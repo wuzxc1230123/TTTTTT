@@ -1,0 +1,24 @@
+# 多阶段构建：本地无需安装 Go，直接在 Docker 里编译
+FROM golang:1.27-alpine AS builder
+
+# gorm.io/driver/sqlite 依赖 mattn/go-sqlite3，需要 CGO + gcc
+RUN apk add --no-cache build-base git
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=1 go build -trimpath -ldflags "-s -w" -o /out/main .
+
+# ---- 运行时 ----
+FROM alpine
+RUN apk add --no-cache ca-certificates tzdata libc6-compat
+ENV TZ=Asia/Shanghai
+WORKDIR /app
+
+COPY --from=builder /out/main /app/main
+# 自带一份种子数据库，首次启动时拷到 /data 供持久化
+COPY go-admin-db.db /data/seed/go-admin-db.db
+
+EXPOSE 8000
+CMD ["sh", "-c", "[ -f /data/go-admin-db.db ] || cp /data/seed/go-admin-db.db /data/go-admin-db.db; exec /app/main server -c /app/config/settings.yml"]

@@ -1,0 +1,153 @@
+{
+  "version": 1,
+  "dialect": "newapi",
+  "auth": {
+    "kind": "static",
+    "header": "Authorization",
+    "prefix": "Bearer ",
+    "patPrefix": "nap_"
+  },
+  "envelope": {
+    "ok": "$.success",
+    "message": "$.message",
+    "data": "$.data",
+    "time": "$.time"
+  },
+  "units": {
+    "path": "/api/status",
+    "field": "$.data.quota_per_unit"
+  },
+  "modules": {
+    "status": {
+      "ping": { "method": "GET", "path": "/api/channel/?p=1&page_size=1" }
+    },
+    "groups": {
+      "list": { "method": "GET", "path": "/api/group/", "row": "plainString" }
+    },
+    "channels": {
+      "list": {
+        "method": "GET",
+        "path": "/api/channel/?p={{page}}&page_size=100&id_sort=true",
+        "paging": "page",
+        "row": "channelRow",
+        "rowsPath": "$.items",
+        "totalPath": "$.total"
+      },
+      "get": { "method": "GET", "path": "/api/channel/:id", "row": "channelRow" },
+      "create": {
+        "method": "POST",
+        "path": "/api/channel/",
+        "body": {
+          "mode": "{{mode}}",
+          "multi_key_mode": "{{multiKeyMode}}",
+          "channel": {
+            "type": "{{channel.type}}",
+            "key": "{{keyMaterial.joined}}",
+            "name": "{{channel.name}}",
+            "base_url": "{{channel.baseURL}}",
+            "models": "{{channel.modelsJoined}}",
+            "group": "{{channel.group}}",
+            "priority": "{{channel.priority}}",
+            "weight": "{{channel.weight}}",
+            "status": "{{channel.statusCode}}",
+            "test_model": "{{channel.testModel}}"
+          }
+        }
+      },
+      "update": {
+        "method": "PUT",
+        "path": "/api/channel/",
+        "body": {
+          "id": "{{id}}",
+          "name": "{{name}}",
+          "models": "{{modelsJoined}}",
+          "test_model": "{{testModel}}"
+        }
+      },
+      "setKey": {
+        "method": "PUT",
+        "path": "/api/channel/",
+        "body": {
+          "id": "{{id}}",
+          "name": "{{name}}",
+          "models": "{{modelsJoined}}",
+          "test_model": "{{testModel}}",
+          "key": "{{key}}"
+        }
+      },
+      "delete": { "method": "DELETE", "path": "/api/channel/:id" },
+      "setStatus": {
+        "method": "POST",
+        "path": "/api/channel/:id/status",
+        "body": { "status": "{{statusCode}}" }
+      }
+    },
+    "test": {
+      "run": { "method": "GET", "path": "/api/channel/test/:id" },
+      "modelParam": "model",
+      "endpointTypeParam": "endpoint_type",
+      "streamParam": "stream"
+    },
+    "logs": {
+      "export": {
+        "method": "GET",
+        "path": "/api/log/export?start_timestamp={{start}}&end_timestamp={{end}}",
+        "stream": "ndjson",
+        "row": "logRow",
+        "trailerOk": "$.success",
+        "trailerCount": "$.data.count"
+      },
+      "mode": "ndjson"
+    },
+    "multikey": {
+      "manage": { "method": "POST", "path": "/api/channel/multi_key/manage" }
+    }
+  },
+  "codecs": {
+    "channelRow": {
+      "fields": {
+        "id":         "$.id",
+        "type":       "$.type",
+        "name":       "$.name",
+        "status":     { "from": "$.status", "enum": { "1": "enabled", "2": "disabled", "3": "auto" }, "default": "unknown", "type": "string" },
+        "group":      "$.group",
+        "models":     { "from": "$.models", "split": ",", "trim": true },
+        "priority":   { "from": "$.priority", "type": "int64", "default": 0 },
+        "weight":     { "from": "$.weight", "type": "int", "default": 0 },
+        "usedQuota":  { "from": "$.used_quota", "type": "int64", "default": 0 },
+        "balance":    { "from": "$.balance", "type": "float", "default": 0 },
+        "createdAt":  { "from": "$.created_time", "type": "unixsec", "default": 0 },
+        "testTime":   { "from": "$.test_time", "type": "unixsec", "default": 0 },
+        "responseTime": { "from": "$.response_time", "type": "unixsec", "default": 0 },
+        "baseURL":    { "from": "$.base_url", "type": "string", "emptyAsNull": true },
+        "testModel":  { "from": "$.test_model", "type": "string", "emptyAsNull": true },
+        "autoBan":    { "from": "$.auto_ban", "type": "bool-ptr" },
+        "multiKey":   { "from": "$.channel_info.is_multi_key", "type": "bool", "default": false }
+      },
+      "keep": ["other_info", "tag"]
+    },
+    "logRow": {
+      "fields": {
+        "id":               "$.id",
+        "createdAt":        { "from": "$.created_at", "type": "unixsec" },
+        "type":             { "from": "$.type", "type": "int" },
+        "channelID":        { "from": "$.channel", "type": "int" },
+        "channelName":      { "from": "$.channel_name", "type": "string" },
+        "modelName":        { "from": "$.model_name", "type": "string" },
+        "quota":            { "from": "$.quota", "type": "int64" },
+        "promptTokens":     { "from": "$.prompt_tokens", "type": "int64" },
+        "completionTokens": { "from": "$.completion_tokens", "type": "int64" },
+        "useTime":          { "from": "$.use_time", "type": "int64" },
+        "isStream":         { "from": "$.is_stream", "type": "bool" },
+        "content":          { "from": "$.content", "type": "string" },
+        "username":         { "from": "$.username", "type": "string" },
+        "tokenName":        { "from": "$.token_name", "type": "string" },
+        "ip":               { "from": "$.ip", "type": "string" },
+        "group":            { "from": "$.group", "type": "string" },
+        "requestID":        { "from": "$.request_id", "type": "string" },
+        "upstreamRequestID": { "from": "$.upstream_request_id", "type": "string" },
+        "other":            { "from": "$.other", "type": "string" }
+      }
+    }
+  }
+}

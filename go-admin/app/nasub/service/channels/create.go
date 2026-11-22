@@ -1,0 +1,374 @@
+package channels
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"gorm.io/gorm"
+
+	"go-admin/app/nasub/models"
+	"go-admin/app/nasub/runtime"
+	"go-admin/app/nasub/service/connection"
+	"go-admin/app/nasub/service/newapi"
+	"go-admin/app/nasub/service/secret"
+)
+
+const (
+	maxKeyBytes = 64 << 10
+	typeCodex   = 57
+	typeAzure   = 3
+	typeVertex  = 41
+)
+
+// CreateRequest is the body of a channel submission; anything else in it is
+// ignored. UserID counts for admins only (a key on behalf of one of their
+// suppliers). TemplateID 0 means none was chosen. The channel always uses its
+// template's base URL — BaseURL in a submission is ignored for every caller
+// (an address the operator did not choose is an attack surface). Label is the
+// supplier-chosen 标识 the pushed name is generated from; the name itself is
+// no longer the caller's. Extra holds the new-api fields the type needs —
+// Azure's default API version (other) and Vertex AI's key format / project id
+// (settings) and deployment region (other) — validated by ParseExtra.
+type CreateRequest struct {
+	Type         int             `json:"type"`
+	Label        string          `json:"label"`
+	Key          string          `json:"key"`
+	Mode         string          `json:"mode"`
+	MultiKeyMode string          `json:"multi_key_mode"`
+	UserID       int64           `json:"user_id"`
+	Models       string          `json:"models"`
+	TemplateID   int64           `json:"template_id"`
+	BaseURL      string          `json:"base_url"`
+	Extra        json.RawMessage `json:"extra"`
+}
+
+func errf(status int, format string, args ...any) error {
+	return &connection.Error{Status: status, Msg: fmt.Sprintf(format, args...)}
+}
+
+// validLabel trims and checks a channel 标识: 1-40 characters, no control
+// characters. The pushed name appends 21 more (17-digit timestamp + 4 random),
+// well inside new-api's 128.
+func validLabel(label string) (string, error) {
+	label = strings.TrimSpace(label)
+	n := utf8.RuneCountInString(label)
+	if n < 1 || n > 40 || !utf8.ValidString(label) || strings.ContainsFunc(label, unicode.IsControl) {
+		return "", errf(http.StatusBadRequest, "渠道标识须为 1–40 个字符且不含控制字符")
+	}
+	return label, nil
+}
+
+// CleanKey trims every line and drops the empty ones, in every mode: a pasted
+// trailing newline would otherwise make a key that always fails upstream.
+func CleanKey(raw string) string {
+	var lines []string
+	for line := range strings.Lines(raw) {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ValidURL is the format check for a base URL set in a template, which may
+// point at http and internal hosts. Credentials are refused: the URL ends up
+// in the audit log.
+func ValidURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil
+}
+
+// checkMode also refuses what new-api would accept but cannot work: several
+// plain keys stored as one key, or a Codex JSON key split into lines.
+func checkMode(req CreateRequest, key string) error {
+	switch req.Mode {
+	case "single":
+		if strings.Contains(key, "\n") && !strings.HasPrefix(key, "{") && !strings.HasPrefix(key, "[") {
+			return errf(http.StatusBadRequest, "单个添加只能填一个密钥，多个密钥请选择批量添加或多密钥聚合")
+		}
+		return nil
+	case "batch", "multi_to_single":
+		if req.Type == typeCodex {
+			return errf(http.StatusBadRequest, "Codex 渠道只支持单个添加")
+		}
+		if req.Mode == "multi_to_single" && req.MultiKeyMode != "" && req.MultiKeyMode != "random" && req.MultiKeyMode != "polling" {
+			return errf(http.StatusBadRequest, "multi_key_mode 只能为 random 或 polling")
+		}
+		return nil
+	}
+	return errf(http.StatusBadRequest, "mode 只能为 single、batch 或 multi_to_single")
+}
+
+// ModelList splits a comma-separated model list, trimmed and without repeats.
+func ModelList(models string) []string {
+	var out []string
+	for m := range strings.SplitSeq(models, ",") {
+		if m = strings.TrimSpace(m); m != "" && !slices.Contains(out, m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// pickModels checks that requested names at least one model of the template and
+// no other, and returns them in the template's order.
+func pickModels(template, requested string) (string, error) {
+	allowed, want := ModelList(template), ModelList(requested)
+	if len(want) == 0 {
+		return "", errf(http.StatusBadRequest, "至少选择一个模型")
+	}
+	for _, m := range want {
+		if !slices.Contains(allowed, m) {
+			return "", errf(http.StatusBadRequest, "模型 %s 不在可选范围内", m)
+		}
+	}
+	allowed = slices.DeleteFunc(allowed, func(m string) bool { return !slices.Contains(want, m) })
+	return strings.Join(allowed, ","), nil
+}
+
+// pickTemplate applies the caller's choice among the enabled templates of a
+// type. A type with only one needs no choice.
+func pickTemplate(enabled []Template, id int64) (Template, error) {
+	switch {
+	case len(enabled) == 0:
+		return Template{}, errf(http.StatusBadRequest, "该类型未开放")
+	case id != 0:
+		i := slices.IndexFunc(enabled, func(t Template) bool { return t.ID == id })
+		if i < 0 {
+			return Template{}, errf(http.StatusBadRequest, "所选模板已停用或不属于该类型，请重新选择")
+		}
+		return enabled[i], nil
+	case len(enabled) > 1:
+		return Template{}, errf(http.StatusBadRequest, "该类型有多个模板，请选择一个")
+	}
+	return enabled[0], nil
+}
+
+// settings decides the channel's fields and template. A chosen template
+// (TemplateID) decides its own type; without one the type must have exactly
+// one enabled template. Only the models, as a subset of the template's own,
+// are the caller's; so is Extra (Azure's API version, Vertex AI's key format
+// and region). The channel's upstream address is the template's, for every
+// caller — a submission cannot name one, whatever the role: an address the
+// operator did not choose is an attack surface (SSRF toward hosts new-api
+// would then call). No models means all. The test model is the first of the
+// selection — new-api's scheduled test would otherwise go on testing a model
+// the channel gave up.
+func settings(ctx context.Context, orm *gorm.DB, req CreateRequest) (newapi.ChannelInput, Template, error) {
+	var ch newapi.ChannelInput
+	var enabled []Template
+	var err error
+	if req.TemplateID != 0 {
+		enabled, err = ListTemplates(ctx, orm, true)
+	} else {
+		enabled, err = EnabledTemplates(ctx, orm, req.Type)
+	}
+	if err != nil {
+		return ch, Template{}, err
+	}
+	tpl, err := pickTemplate(enabled, req.TemplateID)
+	if err != nil {
+		return ch, tpl, err
+	}
+	extra, err := newapi.ParseExtra(req.Extra)
+	if err != nil {
+		return ch, tpl, err
+	}
+	if extra.MissingOther(tpl.ChannelType) {
+		return ch, tpl, errf(http.StatusBadRequest, "该渠道类型需要填写版本/区域等配置（extra.other）")
+	}
+	// 地址只认模板：类型必需地址而模板没配，是模板配置错误，提交即报。
+	if typeNeedsBaseURL(tpl.ChannelType) && strings.TrimSpace(tpl.BaseURL) == "" {
+		return ch, tpl, errf(http.StatusBadRequest, "该模板未配置渠道地址，请联系管理员在模板中配置")
+	}
+	if tpl.ChannelType == typeVertex && extra.Public().VertexKeyType == "api_key" && req.Mode != "" && req.Mode != "single" {
+		return ch, tpl, errf(http.StatusBadRequest, "Vertex AI API 密钥模式只支持单个上号")
+	}
+	models := strings.Join(ModelList(tpl.Models), ",")
+	if strings.TrimSpace(req.Models) != "" {
+		if models, err = pickModels(tpl.Models, req.Models); err != nil {
+			return ch, tpl, err
+		}
+	}
+	selected := ModelList(models)
+	if len(selected) == 0 {
+		return ch, tpl, errf(http.StatusBadRequest, "该类型未配置可用模型")
+	}
+	// 分组随模板（模板建时从号池分组列表选定）；地址随模板（请求里的
+	// BaseURL 一律忽略，含管理员），extra 是类型附加配置，原样透传 new-api。
+	ch = newapi.ChannelInput{Type: tpl.ChannelType, BaseURL: tpl.BaseURL, Models: models, Group: tpl.Group,
+		Priority: tpl.Priority, Weight: tpl.Weight, Status: 1, TestModel: selected[0], Extra: extra}
+	return ch, tpl, nil
+}
+
+// typeNeedsBaseURL is the set of channel types new-api cannot reach without an
+// explicit upstream address (the TYPE_FIELDS set the onboarding form marks
+// required, mirrored server-side).
+func typeNeedsBaseURL(t int) bool {
+	switch t {
+	case typeAzure, 8, 36, 45: // Azure, 自定义, Suno, 火山方舟
+		return true
+	}
+	return false
+}
+
+// Owner resolves whose the new channel is: a supplier owns theirs; an admin
+// owns it themselves or gives it to a supplier in their scope. Either way the
+// channel lands in the "own chain" of the supplier's admin (A6: AdminId is
+// the owner's create_by, or the owner themself).
+type Owner struct {
+	UserID  int64 // the owner sys_user id
+	AdminID int64
+}
+
+// resolveOwner checks the caller (a sys_user id) and, for an admin submitting
+// on behalf of a supplier, that the supplier is in the caller's chain: their
+// own create_by, or anything for a caller that may see all data. AdminID is
+// the owner's create_by, or the owner themself when nobody created them.
+func resolveOwner(ctx context.Context, orm *gorm.DB, caller int64, allData bool, requested int64) (Owner, error) {
+	var n int64
+	if err := orm.WithContext(ctx).Table("sys_user").Where("user_id = ?", caller).Count(&n).Error; err != nil {
+		return Owner{}, err
+	}
+	if n == 0 {
+		return Owner{}, errf(http.StatusNotFound, "用户不存在")
+	}
+	const profileOf = `SELECT u.create_by AS create_by,
+		(SELECT COUNT(*) FROM nasub_portal_profile p WHERE p.user_id = u.user_id) AS profile
+		FROM sys_user u WHERE u.user_id = ?`
+	var me struct {
+		CreateBy int
+		Profile  int64
+	}
+	if err := orm.WithContext(ctx).Raw(profileOf, caller).Scan(&me).Error; err != nil {
+		return Owner{}, err
+	}
+	if me.Profile > 0 { // a supplier submits only for themselves
+		if requested != 0 && requested != caller {
+			return Owner{}, errf(http.StatusForbidden, "供应商只能为自己上号")
+		}
+		admin := int64(me.CreateBy)
+		if admin == 0 {
+			admin = caller
+		}
+		return Owner{UserID: caller, AdminID: admin}, nil
+	}
+	if requested == 0 { // an admin's own key
+		return Owner{UserID: caller, AdminID: caller}, nil
+	}
+	var target struct {
+		CreateBy int
+		Profile  int64
+	}
+	if err := orm.WithContext(ctx).Raw(profileOf, requested).Scan(&target).Error; err != nil {
+		return Owner{}, err
+	}
+	if target.Profile == 0 {
+		return Owner{}, errf(http.StatusBadRequest, "所选用户不是供应商")
+	}
+	if !allData && int64(target.CreateBy) != caller {
+		return Owner{}, errf(http.StatusNotFound, "用户不存在")
+	}
+	admin := int64(target.CreateBy)
+	if admin == 0 {
+		admin = requested
+	}
+	return Owner{UserID: requested, AdminID: admin}, nil
+}
+
+// Created is one channel a submission made: its local id and the new-api id
+// it was pushed to the pool as.
+type Created struct {
+	ID       int
+	NewAPIID int
+}
+
+// maxBatchKeys caps a batch submission. The push is asynchronous: the request
+// only validates and records, the worker paces the remote calls per pool, so
+// the cap guards the queue and the list, not the request duration.
+const maxBatchKeys = 50
+
+// Create validates a submission and records it: a channel per key line, each
+// under its own generated name, whose placement lands pending in the push
+// queue (nothing touches new-api here). The worker pushes each channel at the
+// pool's pace and fills in the remote id; a channel whose push fails keeps
+// its row with push_state failed, retryable without resubmitting the key.
+func Create(ctx context.Context, orm *gorm.DB, box *secret.Box, caller int64, allData bool, req CreateRequest) ([]Created, error) {
+	label, err := validLabel(req.Label)
+	if err != nil {
+		return nil, err
+	}
+	key := CleanKey(req.Key)
+	if key == "" || len(key) > maxKeyBytes {
+		return nil, errf(http.StatusBadRequest, "密钥不能为空且不超过 64KB")
+	}
+	if err := checkMode(req, key); err != nil {
+		return nil, err
+	}
+	owner, err := resolveOwner(ctx, orm, caller, allData, req.UserID)
+	if err != nil {
+		return nil, err
+	}
+	ch, tpl, err := settings(ctx, orm, req)
+	if err != nil {
+		return nil, err
+	}
+
+	sp := Spec{ChannelInput: ch, Mode: req.Mode}
+	keys := []string{key}
+	switch req.Mode {
+	case "batch":
+		sp.Mode, keys = "single", strings.Split(key, "\n")
+	case "multi_to_single":
+		sp.MultiKeyMode = req.MultiKeyMode
+	}
+	if len(keys) > maxBatchKeys {
+		return nil, errf(http.StatusBadRequest, "批量上号一次最多 %d 个密钥，请分批提交", maxBatchKeys)
+	}
+	raw, err := json.Marshal(sp)
+	if err != nil {
+		return nil, err
+	}
+	pools := runtime.Pools()
+	pool := pools.Get(tpl.PoolID)
+	if pool == nil || pool.Reason != "" {
+		return nil, errf(http.StatusServiceUnavailable, "号池暂时不可用，请稍后再试")
+	}
+	var takesNew int64
+	if err := orm.WithContext(ctx).Model(&models.Pool{}).Where("id = ? AND accept_new = ?", tpl.PoolID, true).Count(&takesNew).Error; err != nil {
+		return nil, err
+	}
+	if takesNew == 0 {
+		return nil, errf(http.StatusBadRequest, "该模板的号池已停止接收新渠道，请联系管理员")
+	}
+
+	// 上号是异步的（设计变更）：请求只做校验和落库，渠道行带 pending 的
+	// placement 进推送队列，worker 按号池限速推到 new-api 后回填远程 id。
+	// 落库必须完成，不受客户端断开影响。
+	ctx = context.WithoutCancel(ctx)
+	chs := make([]NewChannel, len(keys))
+	for i, k := range keys {
+		chs[i] = NewChannel{OwnerUserID: owner.UserID, AdminID: owner.AdminID, TemplateID: tpl.ID,
+			Label: label, Name: PushName(label), Spec: raw, Key: k, PoolID: tpl.PoolID,
+			Remark: newRemark(owner.UserID, owner.AdminID)}
+	}
+	ids, err := CreateChannels(ctx, orm, box, chs)
+	if err != nil {
+		return nil, err // nothing recorded, nothing was pushed: nothing to compensate
+	}
+	out := make([]Created, len(ids))
+	for i, id := range ids {
+		out[i] = Created{ID: id}
+	}
+	return out, nil
+}
+
+var _ = gorm.ErrRecordNotFound
+var _ = models.Channel{}

@@ -1,0 +1,129 @@
+{
+  "version": 1,
+  "dialect": "subapi",
+  "auth": {
+    "kind": "login",
+    "header": "Authorization",
+    "prefix": "Bearer ",
+    "login": {
+      "path": "/api/v1/auth/login",
+      "usernameField": "email",
+      "passwordField": "password",
+      "tokenPath": "$.data.access_token"
+    }
+  },
+  "envelope": {
+    "okZero": "$.code",
+    "message": "$.message",
+    "data": "$.data"
+  },
+  "units": {
+    "static": 1000000
+  },
+  "modules": {
+    "status": {
+      "ping": { "method": "GET", "path": "/api/v1/admin/groups?page=1&page_size=1" }
+    },
+    "groups": {
+      "list": {
+        "method": "GET",
+        "path": "/api/v1/admin/groups?page=1&page_size=100",
+        "paging": "single",
+        "row": "groupRow",
+        "rowsPath": "$.items"
+      }
+    },
+    "channels": {
+      "list": {
+        "method": "GET",
+        "path": "/api/v1/admin/accounts?page={{page}}&page_size=50",
+        "paging": "page",
+        "row": "channelRow",
+        "rowsPath": "$.items",
+        "totalPath": "$.total"
+      },
+      "get": { "method": "GET", "path": "/api/v1/admin/accounts/:id", "row": "channelRow" },
+      "create": {
+        "method": "POST",
+        "path": "/api/v1/admin/accounts",
+        "idPath": "$.data.id",
+        "body": {
+          "name": "{{channel.name}}",
+          "platform": "anthropic",
+          "type": "apikey",
+          "credentials": {
+            "api_key": "{{keyMaterial.joined}}",
+            "base_url": "{{channel.baseURL}}"
+          },
+          "priority": "{{channel.priority}}",
+          "group_ids": ["{{channel.groupID}}"]
+        }
+      },
+      "update": {
+        "method": "PUT",
+        "path": "/api/v1/admin/accounts/:id",
+        "body": { "name": "{{name}}" }
+      },
+      "setKey": {
+        "method": "PUT",
+        "path": "/api/v1/admin/accounts/:id",
+        "body": {
+          "credentials": {
+            "api_key": "{{key}}",
+            "base_url": "{{baseURL}}"
+          }
+        }
+      },
+      "setStatus": { "method": "PUT", "path": "/api/v1/admin/accounts/:id" },
+      "delete": { "method": "DELETE", "path": "/api/v1/admin/accounts/:id" }
+    },
+    "logs": {
+      "export": {
+        "method": "GET",
+        "path": "/api/v1/admin/usage?page={{page}}&page_size={{pageSize}}",
+        "row": "logRow",
+        "rowsPath": "$.items"
+      },
+      "mode": "paged",
+      "rowsPath": "$.items",
+      "pageParam": "page",
+      "pageSizeParam": "page_size",
+      "pageSize": 50,
+      "createdAtField": "created_at"
+    }
+  },
+  "codecs": {
+    "groupRow": {
+      "fields": {
+        "id":   { "from": "$.id", "type": "int64" },
+        "name": { "from": "$.name", "type": "string" }
+      }
+    },
+    "channelRow": {
+      "fields": {
+        "id":        { "from": "$.id", "type": "int64" },
+        "name":      { "from": "$.name", "type": "string" },
+        "status":    { "from": "$.status", "enum": { "active": "enabled", "inactive": "disabled" }, "default": "unknown", "type": "string" },
+        "priority":  { "from": "$.priority", "type": "int64", "default": 0 },
+        "notes":     { "from": "$.notes", "type": "string", "emptyAsNull": true },
+        "createdAt": { "from": "$.created_at", "type": "time", "default": 0 }
+      },
+      "keep": ["platform", "type", "extra", "error_message", "rate_multiplier"]
+    },
+    "logRow": {
+      "fields": {
+        "id":               { "from": "$.id", "type": "int64" },
+        "createdAt":        { "from": "$.created_at", "type": "time" },
+        "type":             { "const": 2 },
+        "channelID":        { "from": "$.account_id", "type": "int64" },
+        "modelName":        { "from": "$.model", "type": "string" },
+        "quota":            { "from": "$.actual_cost", "type": "float", "scale": 1000000 },
+        "promptTokens":     { "from": "$.input_tokens", "type": "int64" },
+        "completionTokens": { "from": "$.output_tokens", "type": "int64" },
+        "requestID":        { "from": "$.request_id", "type": "string" },
+        "group":            { "from": "$.group.name", "type": "string", "default": "" },
+        "other":            { "from": "$.api_key_id", "type": "string" }
+      }
+    }
+  }
+}
