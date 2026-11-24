@@ -1,7 +1,6 @@
 package newapi
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,10 +29,14 @@ const (
 	// clientTimeout is the per-client safety net above the largest per-call
 	// timeout (export); every call still carries its own shorter ctx deadline.
 	clientTimeout = 130 * time.Second
+
+	// refreshCookieName 是该 new-api 分支的刷新令牌 cookie 名(登录/刷新
+	// 响应都会 Set-Cookie,且每次刷新轮换新值)。
+	refreshCookieName = "new_api_refresh"
 )
 
 type Client struct {
-	base      string
+	base       string
 	pat       string
 	loginMode bool
 	loginUser string
@@ -42,7 +44,13 @@ type Client struct {
 	loginMu   sync.Mutex
 	jwt       string
 	jwtExpires int64
-	http      *http.Client
+	// 刷新令牌与会话 id(定制分支):access JWT 15 分钟过期,凭
+	// POST /api/user/auth/refresh(Cookie new_api_refresh + X-Auth-Session)
+	// 在同一登录会话内换新 access —— 不再每 15 分钟产生一个新登录会话,
+	// 不再累积撞上站点的 AUTH_SESSION_LIMIT。
+	refreshCookie string
+	sessionSID    string
+	http          *http.Client
 }
 
 // splitCredential classifies the PAT field: "user:password" enables the
@@ -65,17 +73,17 @@ func NewClient(baseURL, pat string) *Client {
 	return &Client{base: strings.TrimRight(baseURL, "/"), pat: pat,
 		loginMode: loginMode, loginUser: user, loginPass: pass,
 		http: &http.Client{
-		Timeout: clientTimeout,
-		Transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			MaxIdleConns:          256,
-			MaxIdleConnsPerHost:   64,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: time.Second,
-			ForceAttemptHTTP2:     true,
-		},
-	}}
+			Timeout: clientTimeout,
+			Transport: &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				MaxIdleConns:          256,
+				MaxIdleConnsPerHost:   64,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ExpectContinueTimeout: time.Second,
+				ForceAttemptHTTP2:     true,
+			},
+		}}
 }
 
 // ChannelInput is the channel object of POST /api/channel/.
@@ -125,6 +133,15 @@ func (c *Client) authHeader(ctx context.Context) (string, error) {
 	if c.jwt != "" && time.Now().Add(skew).Unix() < c.jwtExpires {
 		return "Bearer " + c.jwt, nil
 	}
+	// access 已过期:优先用刷新令牌在同一登录会话内换新 access(不新建
+	// 登录会话,不累积撞站点的 AUTH_SESSION_LIMIT);刷新失败(会话被站点
+	// 清理/轮换链断裂)才回落完整登录。
+	if c.refreshCookie != "" {
+		if err := c.refreshSession(ctx); err == nil {
+			return "Bearer " + c.jwt, nil
+		}
+		c.refreshCookie, c.sessionSID = "", ""
+	}
 	body, err := json.Marshal(map[string]string{"username": c.loginUser, "password": c.loginPass})
 	if err != nil {
 		return "", err
@@ -143,12 +160,16 @@ func (c *Client) authHeader(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	c.captureRefreshCookie(resp)
 	var env struct {
-		Success bool `json:"success"`
+		Success bool   `json:"success"`
 		Message string `json:"message"`
 		Data    struct {
 			AccessToken     string `json:"access_token"`
 			AccessExpiresAt int64  `json:"access_expires_at"`
+			Session         struct {
+				SID string `json:"sid"`
+			} `json:"session"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -159,7 +180,65 @@ func (c *Client) authHeader(ctx context.Context) (string, error) {
 	}
 	c.jwt = env.Data.AccessToken
 	c.jwtExpires = env.Data.AccessExpiresAt
+	if env.Data.Session.SID != "" {
+		c.sessionSID = env.Data.Session.SID
+	}
 	return "Bearer " + c.jwt, nil
+}
+
+// captureRefreshCookie grabs the rotated refresh cookie the login/refresh
+// responses hand out (the branch rotates it on every refresh).
+func (c *Client) captureRefreshCookie(resp *http.Response) {
+	for _, ck := range resp.Cookies() {
+		if ck.Name == refreshCookieName && ck.Value != "" {
+			c.refreshCookie = ck.Value
+		}
+	}
+}
+
+// refreshSession exchanges the cached refresh cookie for a fresh access token
+// within the same login session. The branch rotates the refresh cookie on
+// every refresh — the new one is captured back.
+func (c *Client) refreshSession(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/api/user/auth/refresh", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Cookie", refreshCookieName+"="+c.refreshCookie)
+	if c.sessionSID != "" {
+		req.Header.Set("X-Auth-Session", c.sessionSID)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("new-api refresh: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	var env struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+		Data    struct {
+			AccessToken     string `json:"access_token"`
+			AccessExpiresAt int64  `json:"access_expires_at"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return fmt.Errorf("new-api refresh: decode: %w", err)
+	}
+	if !env.Success || env.Data.AccessToken == "" {
+		return fmt.Errorf("new-api 刷新被拒绝：%s", MaskKeys(env.Message))
+	}
+	c.jwt = env.Data.AccessToken
+	c.jwtExpires = env.Data.AccessExpiresAt
+	for _, ck := range resp.Cookies() {
+		if ck.Name == refreshCookieName && ck.Value != "" {
+			c.refreshCookie = ck.Value
+		}
+	}
+	return nil
 }
 
 // call performs a request and decodes the envelope. Request bodies (which
@@ -317,9 +396,9 @@ func (c *Client) sameHost(raw string) bool {
 }
 
 func (c *Client) CreateChannel(ctx context.Context, req CreateRequest) ([]int, error) {
-	// 渠道 base_url 指向号池自身（同主机）时置空：远端 new-api 对自指地址
+	// 渠道 base_url 指向站点自身（同主机）时置空：远端 new-api 对自指地址
 	// 的防环校验会拒绝（渠道配置不受接收平台支持），而 base_url 留空正是
-	// new-api "使用本机" 的标准语义——号池渠道本就回指号池自身。
+	// new-api "使用本机" 的标准语义——站点渠道本就回指站点自身。
 	if ch := req.Channel; ch.BaseURL != "" && c.sameHost(ch.BaseURL) {
 		req.Channel.BaseURL = ""
 	}
@@ -558,128 +637,4 @@ func (c *Client) Channel(ctx context.Context, id int) (Channel, error) {
 	ch.ChannelInfo = listChannelInfo(string(ch.ChannelInfo))
 	ch.OtherInfo = maskJSON(ch.OtherInfo, MaskKeys)
 	return ch, nil
-}
-
-const (
-	exportPath    = "/api/log/export"
-	exportTimeout = 120 * time.Second
-	exportLineMax = 16 << 20 // content and other are TEXT: a line can be long
-)
-
-// ErrRateLimited is new-api's rate limit (HTTP 429): try again later.
-var ErrRateLimited = errors.New("new-api rate limit (HTTP 429)")
-
-// exportLine is a line of /api/log/export: a log, which names its channel
-// "channel", or the trailer, an envelope with the number of logs before it.
-type exportLine struct {
-	Log
-	Channel int    `json:"channel"`
-	Success *bool  `json:"success"`
-	Message string `json:"message"`
-	Data    *struct {
-		Count *int `json:"count"`
-	} `json:"data"`
-}
-
-// ExportLogs streams every log with created_at in [start, end], end included as
-// new-api has it, newest first, to fn. count is the number of logs; served is
-// new-api's clock (its Date header), zero if it sent none. An error means the
-// window was not read whole, though fn may have seen some of it: a stream cut
-// before its trailer, a trailer whose count differs, success=false (a
-// *Rejected, as is another export of the same user running) or ErrRateLimited.
-func (c *Client) ExportLogs(ctx context.Context, start, end int64, fn func(Log) error) (count int, served time.Time, err error) {
-	ctx, cancel := context.WithTimeout(ctx, exportTimeout)
-	defer cancel()
-	q := url.Values{"start_timestamp": {strconv.FormatInt(start, 10)}, "end_timestamp": {strconv.FormatInt(end, 10)}}
-	auth, err := c.authHeader(ctx)
-	if err != nil {
-		return 0, served, err
-	}
-	buildReq := func() (*http.Request, error) {
-		return http.NewRequestWithContext(ctx, http.MethodGet, c.base+exportPath+"?"+q.Encode(), nil)
-	}
-	req, err := buildReq()
-	if err != nil {
-		return 0, served, err
-	}
-	req.Header.Set("Authorization", auth)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return 0, served, fmt.Errorf("new-api GET %s: %w", exportPath, err)
-	}
-	// 登录模式 JWT 过期 → 强制重登一次重试（PAT 模式 401 照常报错）
-	if resp.StatusCode == http.StatusUnauthorized && c.loginMode {
-		resp.Body.Close()
-		c.loginMu.Lock()
-		c.jwt = ""
-		c.loginMu.Unlock()
-		if auth, err = c.authHeader(ctx); err != nil {
-			return 0, served, err
-		}
-		if req, err = buildReq(); err != nil {
-			return 0, served, err
-		}
-		req.Header.Set("Authorization", auth)
-		resp, err = c.http.Do(req)
-		if err != nil {
-			return 0, served, fmt.Errorf("new-api GET %s: %w", exportPath, err)
-		}
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return 0, served, exportStatusErr(resp)
-	}
-	served, _ = http.ParseTime(resp.Header.Get("Date"))
-	sc := bufio.NewScanner(resp.Body)
-	sc.Buffer(make([]byte, 64<<10), exportLineMax)
-	done := false
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		if done {
-			return count, served, fmt.Errorf("new-api GET %s: a line after the trailer", exportPath)
-		}
-		var l exportLine
-		if err := json.Unmarshal(line, &l); err != nil {
-			return count, served, fmt.Errorf("new-api GET %s: line %d: %w", exportPath, count+1, err)
-		}
-		if l.Success != nil {
-			if !*l.Success {
-				return count, served, &Rejected{Method: http.MethodGet, Path: exportPath, Message: MaskKeys(l.Message)}
-			}
-			if l.Data == nil || l.Data.Count == nil || *l.Data.Count != count {
-				return count, served, fmt.Errorf("new-api GET %s: the trailer does not count the %d logs read", exportPath, count)
-			}
-			done = true
-			continue
-		}
-		l.Log.ChannelID = l.Channel
-		count++
-		if err := fn(l.Log); err != nil {
-			return count, served, err
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return count, served, fmt.Errorf("new-api GET %s: read: %w", exportPath, err)
-	}
-	if !done {
-		return count, served, fmt.Errorf("new-api GET %s: the stream ended before its trailer", exportPath)
-	}
-	return count, served, nil
-}
-
-// exportStatusErr is call's reading of a failed status, 429 apart.
-func exportStatusErr(resp *http.Response) error {
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return fmt.Errorf("new-api GET %s: %w", exportPath, ErrRateLimited)
-	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-	var env envelope
-	jsonErr := json.Unmarshal(raw, &env)
-	if msg := MaskKeys(env.Message); resp.StatusCode/100 == 4 && jsonErr == nil && msg != "" {
-		return &Rejected{http.MethodGet, exportPath, msg, resp.StatusCode}
-	}
-	return fmt.Errorf("new-api GET %s: HTTP %d: %s", exportPath, resp.StatusCode, MaskKeys(strings.TrimSpace(string(raw[:min(len(raw), 200)]))))
 }

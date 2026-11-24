@@ -9,7 +9,11 @@
       "path": "/api/v1/auth/login",
       "usernameField": "email",
       "passwordField": "password",
-      "tokenPath": "$.data.access_token"
+      "tokenPath": "$.data.access_token",
+      "expiresPath": "$.data.expires_in",
+      "refreshPath": "/api/v1/auth/refresh",
+      "refreshTokenPath": "$.data.refresh_token",
+      "refreshTokenField": "refresh_token"
     }
   },
   "envelope": {
@@ -22,7 +26,10 @@
   },
   "modules": {
     "status": {
-      "ping": { "method": "GET", "path": "/api/v1/admin/groups?page=1&page_size=1" }
+      "ping": {
+        "method": "GET",
+        "path": "/api/v1/admin/groups?page=1&page_size=1"
+      }
     },
     "groups": {
       "list": {
@@ -42,7 +49,11 @@
         "rowsPath": "$.items",
         "totalPath": "$.total"
       },
-      "get": { "method": "GET", "path": "/api/v1/admin/accounts/:id", "row": "channelRow" },
+      "get": {
+        "method": "GET",
+        "path": "/api/v1/admin/accounts/:id",
+        "row": "channelRow"
+      },
       "create": {
         "method": "POST",
         "path": "/api/v1/admin/accounts",
@@ -56,13 +67,17 @@
             "base_url": "{{channel.baseURL}}"
           },
           "priority": "{{channel.priority}}",
-          "group_ids": ["{{channel.groupID}}"]
+          "group_ids": [
+            "{{channel.groupID}}"
+          ]
         }
       },
       "update": {
         "method": "PUT",
         "path": "/api/v1/admin/accounts/:id",
-        "body": { "name": "{{name}}" }
+        "body": {
+          "name": "{{name}}"
+        }
       },
       "setKey": {
         "method": "PUT",
@@ -74,8 +89,14 @@
           }
         }
       },
-      "setStatus": { "method": "PUT", "path": "/api/v1/admin/accounts/:id" },
-      "delete": { "method": "DELETE", "path": "/api/v1/admin/accounts/:id" }
+      "setStatus": {
+        "method": "PUT",
+        "path": "/api/v1/admin/accounts/:id"
+      },
+      "delete": {
+        "method": "DELETE",
+        "path": "/api/v1/admin/accounts/:id"
+      }
     },
     "logs": {
       "export": {
@@ -95,34 +116,106 @@
   "codecs": {
     "groupRow": {
       "fields": {
-        "id":   { "from": "$.id", "type": "int64" },
-        "name": { "from": "$.name", "type": "string" }
+        "id": {
+          "from": "$.id",
+          "type": "int64"
+        },
+        "name": {
+          "from": "$.name",
+          "type": "string"
+        }
       }
     },
     "channelRow": {
       "fields": {
-        "id":        { "from": "$.id", "type": "int64" },
-        "name":      { "from": "$.name", "type": "string" },
-        "status":    { "from": "$.status", "enum": { "active": "enabled", "inactive": "disabled" }, "default": "unknown", "type": "string" },
-        "priority":  { "from": "$.priority", "type": "int64", "default": 0 },
-        "notes":     { "from": "$.notes", "type": "string", "emptyAsNull": true },
-        "createdAt": { "from": "$.created_at", "type": "time", "default": 0 }
+        "id": {
+          "from": "$.id",
+          "type": "int64"
+        },
+        "name": {
+          "from": "$.name",
+          "type": "string"
+        },
+        "status": {
+          "from": "$.status",
+          "enum": {
+            "active": "enabled",
+            "inactive": "disabled"
+          },
+          "default": "unknown",
+          "type": "string"
+        },
+        "priority": {
+          "from": "$.priority",
+          "type": "int64",
+          "default": 0
+        },
+        "notes": {
+          "from": "$.notes",
+          "type": "string",
+          "emptyAsNull": true
+        },
+        "createdAt": {
+          "from": "$.created_at",
+          "type": "time",
+          "default": 0
+        }
       },
-      "keep": ["platform", "type", "extra", "error_message", "rate_multiplier"]
+      "keep": [
+        "platform",
+        "type",
+        "extra",
+        "error_message",
+        "rate_multiplier"
+      ]
     },
     "logRow": {
       "fields": {
-        "id":               { "from": "$.id", "type": "int64" },
-        "createdAt":        { "from": "$.created_at", "type": "time" },
-        "type":             { "const": 2 },
-        "channelID":        { "from": "$.account_id", "type": "int64" },
-        "modelName":        { "from": "$.model", "type": "string" },
-        "quota":            { "from": "$.actual_cost", "type": "float", "scale": 1000000 },
-        "promptTokens":     { "from": "$.input_tokens", "type": "int64" },
-        "completionTokens": { "from": "$.output_tokens", "type": "int64" },
-        "requestID":        { "from": "$.request_id", "type": "string" },
-        "group":            { "from": "$.group.name", "type": "string", "default": "" },
-        "other":            { "from": "$.api_key_id", "type": "string" }
+        "id": {
+          "from": "$.id",
+          "type": "int64"
+        },
+        "createdAt": {
+          "from": "$.created_at",
+          "type": "time"
+        },
+        "type": {
+          "const": 2
+        },
+        "channelID": {
+          "from": "$.account_id",
+          "type": "int64"
+        },
+        "modelName": {
+          "from": "$.model",
+          "type": "string"
+        },
+        "quota": {
+          "from": "$.actual_cost",
+          "type": "float",
+          "scale": 1000000
+        },
+        "promptTokens": {
+          "from": "$.input_tokens",
+          "type": "int64"
+        },
+        "completionTokens": {
+          "from": "$.output_tokens",
+          "type": "int64"
+        },
+        "requestID": {
+          "from": "$.request_id",
+          "type": "string"
+        },
+        "group": {
+          "from": "$.group.name",
+          "type": "string",
+          "default": ""
+        },
+        "other": {
+          "from": "$.api_key_id",
+          "type": "string"
+        }
       }
     }
   }

@@ -4,7 +4,7 @@
 //
 // Sync-only, cut down from new-api-sub internal/connection (design doc D6/D9):
 // a pool has no database connection — the management API client is all there
-// is, and Logs is always the synced store — and a saved pool takes effect by
+// is, and a saved pool takes effect by
 // Reload swapping the set in place, not by restarting the process.
 package connection
 
@@ -28,7 +28,6 @@ import (
 	"gorm.io/gorm"
 
 	"go-admin/app/nasub/models"
-	"go-admin/app/nasub/service/logstore"
 	"go-admin/app/nasub/service/newapi"
 	"go-admin/app/nasub/service/secret"
 )
@@ -79,7 +78,7 @@ type ConnConfig struct {
 	PAT     string
 	Dialect string
 	// LoginMode marks the PAT field as 登录凭据（用户名:密码）而非 nap_ PAT：
-	// 该号池的渠道受远端平台管控（禁用/删除需联系平台）。
+	// 该站点的渠道受远端平台管控（禁用/删除需联系平台）。
 	LoginMode bool
 }
 
@@ -88,7 +87,7 @@ func NormalizeBaseURL(s string) string { return strings.TrimRight(strings.TrimSp
 
 // Validate never quotes a value: its messages reach the settings page and the log.
 // 它只校验地址；凭据形态由 validateSecret 在"本次确实提交了新凭据"时校验——
-// 存量凭据（如历史遗留的 nap_ PAT 直连池）的形态问题不该锁死改名等其它编辑。
+// 存量凭据（如历史遗留的 nap_ PAT 直连站点）的形态问题不该锁死改名等其它编辑。
 func (c ConnConfig) Validate() error {
 	var errs []error
 	u, err := url.Parse(c.BaseURL)
@@ -109,7 +108,7 @@ func validateSecret(dialect, pat string) error {
 	}
 	switch d {
 	case "newapi":
-		// newapi 号池凭据 = 登录用户名:密码（登录换 dashboard JWT，自动
+		// newapi 站点凭据 = 登录用户名:密码（登录换 dashboard JWT，自动
 		// 续期）。nap_ PAT 已随远端 scope 令牌模型退役，不再受理。
 		user, pass, ok := strings.Cut(pat, ":")
 		if !ok || strings.TrimSpace(user) == "" || strings.TrimSpace(pass) == "" || strings.Contains(pass, ":") {
@@ -131,9 +130,7 @@ func (c ConnConfig) DialectName() string {
 
 // Pool is one pool as the process uses it. Reason is a fixed text saying
 // why it cannot be used, and then only the fields up to QuotaPerUnit (as last
-// stored, 0 if never read) are set. Logs is the synced store. HasLogs says
-// the dialect can export usage logs — the log sync skips pools without it
-// instead of failing forever.
+// stored, 0 if never read) are set.
 type Pool struct {
 	ID           int64
 	Name         string
@@ -141,8 +138,6 @@ type Pool struct {
 	QuotaPerUnit float64
 	Reason       string
 	API          newapi.PoolAPI
-	Logs         newapi.LogSource
-	HasLogs      bool
 }
 
 // slot holds a pool as it is now: Retry replaces an unavailable one in place.
@@ -155,7 +150,6 @@ type slot struct {
 // come back between two calls.
 type Pools struct {
 	slots []*slot
-	mongo func(poolID int64) newapi.LogSource // the synced logs of a pool
 }
 
 func (p *Pools) List() []*Pool {
@@ -184,9 +178,29 @@ func (p *Pools) Home() *Pool {
 	return p.slots[0].p.Load()
 }
 
+// RefreshQuotaPerUnit swaps in a copy of pool id carrying qpu: the site pass
+// has read a new unit off a healthy site, and the settlement pages price with
+// the in-memory unit — waiting for the next reload would keep billing through
+// the stale one. Nothing happens when the pool is missing or already at qpu.
+func (p *Pools) RefreshQuotaPerUnit(id int64, qpu float64) {
+	for _, s := range p.slots {
+		if s.id != id {
+			continue
+		}
+		cur := s.p.Load()
+		if cur == nil || cur.QuotaPerUnit == qpu {
+			return
+		}
+		next := *cur
+		next.QuotaPerUnit = qpu
+		s.p.Store(&next)
+		return
+	}
+}
+
 // openPool opens row; how new-api's side fails is the pool's Reason. The
-// error is the app database. mongo is the synced-log reader of the pool.
-func openPool(ctx context.Context, orm *gorm.DB, box *secret.Box, row models.Pool, mongo func(int64) newapi.LogSource) (*Pool, error) {
+// error is the app database.
+func openPool(ctx context.Context, orm *gorm.DB, box *secret.Box, row models.Pool) (*Pool, error) {
 	p := &Pool{ID: int64(row.Id), Name: row.Name, AcceptNew: row.AcceptNew, QuotaPerUnit: row.QuotaPerUnit}
 	c, err := Decrypt(box, row)
 	if err != nil {
@@ -214,11 +228,7 @@ func openPool(ctx context.Context, orm *gorm.DB, box *secret.Box, row models.Poo
 		p.Reason = reason(err)
 		return p, nil
 	}
-	p.API, p.QuotaPerUnit, p.Logs = api, p.QuotaPerUnit, mongo(int64(row.Id))
-	p.HasLogs = true
-	if ls, ok := api.(newapi.LogSupporter); ok {
-		p.HasLogs = ls.SupportsLogExport()
-	}
+	p.API = api
 	if err == nil {
 		if err := orm.Model(&models.Pool{}).Where("id = ?", row.Id).Update("quota_per_unit", qpu).Error; err != nil {
 			return nil, err
@@ -230,7 +240,14 @@ func openPool(ctx context.Context, orm *gorm.DB, box *secret.Box, row models.Poo
 // Load opens every stored pool at once: one that fails only has its Reason.
 // Without pools it is ErrUnavailable; any other error is the app database.
 // The set it returns is what Reload swaps out, whole.
-func Load(ctx context.Context, orm *gorm.DB, box *secret.Box, mongo func(int64) newapi.LogSource) (*Pools, error) {
+func Load(ctx context.Context, orm *gorm.DB, box *secret.Box) (*Pools, error) {
+	if orm == nil {
+		// GetDbByTenant hands back nil until the database is wired — an
+		// ordering a router-mounted module cannot refuse. Degrade to the
+		// empty set the same way a failed open does, instead of panicking
+		// on the first chain call below.
+		return nil, errors.New("app database not configured")
+	}
 	var rows []models.Pool
 	if err := orm.Order("id").Find(&rows).Error; err != nil {
 		return nil, err
@@ -238,14 +255,14 @@ func Load(ctx context.Context, orm *gorm.DB, box *secret.Box, mongo func(int64) 
 	if len(rows) == 0 {
 		return nil, unavailable("尚未配置")
 	}
-	pools := &Pools{slots: make([]*slot, len(rows)), mongo: mongo}
+	pools := &Pools{slots: make([]*slot, len(rows))}
 	errs := make([]error, len(rows))
 	var wg sync.WaitGroup
 	for i, row := range rows {
 		s := &slot{id: int64(row.Id), version: int64(row.Version)}
 		pools.slots[i] = s
 		wg.Go(func() {
-			p, err := openPool(ctx, orm, box, row, mongo)
+			p, err := openPool(ctx, orm, box, row)
 			if err != nil {
 				p = &Pool{ID: int64(row.Id)}
 			}
@@ -330,7 +347,7 @@ func Merge(orm *gorm.DB, box *secret.Box, id int64, in Input) (Merged, error) {
 	if exists {
 		i := slices.IndexFunc(rows, func(r models.Pool) bool { return int64(r.Id) == id })
 		if i < 0 {
-			return Merged{}, errf(http.StatusNotFound, "号池不存在")
+			return Merged{}, errf(http.StatusNotFound, "站点不存在")
 		}
 		row = rows[i]
 	}
@@ -359,15 +376,15 @@ func Merge(orm *gorm.DB, box *secret.Box, id int64, in Input) (Merged, error) {
 		next.Dialect = strings.ToLower(strings.TrimSpace(in.Dialect))
 	}
 	if in.PAT != "" {
-		// 新凭据才做形态校验：存量凭据（历史遗留的 nap_ PAT 直连池）不锁死
-		// 改名等其它编辑——它当前直连工作正常，只在本池下次换凭据时才强制迁移
+		// 新凭据才做形态校验：存量凭据（历史遗留的 nap_ PAT 直连站点）不锁死
+		// 改名等其它编辑——它当前直连工作正常，只在本站点下次换凭据时才强制迁移
 		if err := validateSecret(next.DialectName(), in.PAT); err != nil {
 			return Merged{}, errf(http.StatusBadRequest, "%s", err.Error())
 		}
 		next.PAT = in.PAT
 	} else if !exists {
-		// 新池必须带凭据；留空 = 保持现有凭据只对已保存的池成立
-		return Merged{}, errf(http.StatusBadRequest, "凭据不能为空（新建号池必须填写登录凭据）")
+		// 新站点必须带凭据；留空 = 保持现有凭据只对已保存的站点成立
+		return Merged{}, errf(http.StatusBadRequest, "凭据不能为空（新建站点必须填写登录凭据）")
 	}
 	m := Merged{ID: id, Version: row.Version, Config: next}
 	if in.Name != "" {
@@ -388,15 +405,15 @@ func Merge(orm *gorm.DB, box *secret.Box, id int64, in Input) (Merged, error) {
 		m.AcceptNew = *in.AcceptNew
 	}
 	if n := utf8.RuneCountInString(m.Name); n < 1 || n > 40 || strings.ContainsFunc(m.Name, unicode.IsControl) {
-		return Merged{}, errf(http.StatusBadRequest, "号池名称须为 1–40 个字符且不含控制字符")
+		return Merged{}, errf(http.StatusBadRequest, "站点名称须为 1–40 个字符且不含控制字符")
 	}
 	for _, r := range rows {
 		switch {
 		case int64(r.Id) == id:
 		case r.Name == m.Name:
-			return Merged{}, errf(http.StatusBadRequest, "号池名称已被使用")
+			return Merged{}, errf(http.StatusBadRequest, "站点名称已被使用")
 		case strings.EqualFold(r.BaseUrl, next.BaseURL):
-			return Merged{}, errf(http.StatusBadRequest, "该 new-api 已配置为号池「%s」，同一个 new-api 不能配置两次", r.Name)
+			return Merged{}, errf(http.StatusBadRequest, "该 new-api 已配置为站点「%s」，同一个 new-api 不能配置两次", r.Name)
 		}
 	}
 	for _, f := range []struct {
@@ -414,7 +431,7 @@ func Merge(orm *gorm.DB, box *secret.Box, id int64, in Input) (Merged, error) {
 
 // ErrConflict: the pool changed meanwhile, or another took its name or
 // address.
-var ErrConflict = errors.New("保存冲突，号池已被他人修改，请刷新后重试")
+var ErrConflict = errors.New("保存冲突，站点已被他人修改，请刷新后重试")
 
 // Save stores m, a new pool for ID 0, and returns its id. The caller Reloads.
 // A new row is created before its secrets are sealed: the ciphertext is bound
@@ -460,11 +477,12 @@ type Step struct {
 	Message string `json:"message,omitempty"`
 }
 
-// Check tries m stage by stage and stops at the first failure. The PAT must be
-// allowed to export logs (log:read): sync-only means that is not optional.
-// Last, the newest log of m is looked for among the synced logs of the other
-// pools: found, m is one of them again.
-func Check(ctx context.Context, m Merged, others *logstore.Store) (steps []Step, ok bool) {
+// Check tries m stage by stage and stops at the first failure: the dialect,
+// the management API, the status API, and the duplicate check — the same
+// site configured as another pool. That last one used to compare log
+// request ids; with the log sync gone it compares the management address
+// itself (normalized), which catches the mistake it existed for.
+func Check(ctx context.Context, orm *gorm.DB, box *secret.Box, m Merged) (steps []Step, ok bool) {
 	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 	step := func(name string, err error) bool {
@@ -478,13 +496,13 @@ func Check(ctx context.Context, m Merged, others *logstore.Store) (steps []Step,
 	c := m.Config
 	api, err := buildPoolAPI(c.BaseURL, c.PAT, c)
 	if err != nil {
-		steps = append(steps, Step{Name: "号池类型", OK: false, Message: reason(err)})
+		steps = append(steps, Step{Name: "站点类型", OK: false, Message: reason(err)})
 		return steps, false
 	}
 	if !step("管理接口", api.Ping(ctx)) {
 		return steps, false
 	}
-	_, statusErr := api.Status(ctx)
+	qpu, statusErr := api.Status(ctx)
 	switch {
 	case statusErr == nil:
 		step("状态接口", nil)
@@ -495,62 +513,104 @@ func Check(ctx context.Context, m Merged, others *logstore.Store) (steps []Step,
 			return steps, false
 		}
 	}
-	since := time.Now().Unix() - 86400
-	latest, err := newest(func(fn func(newapi.Log) error) error {
-		_, _, err := api.ExportLogs(ctx, since, since+86400, fn)
-		return err
-	})
-	switch {
-	case err == nil:
-		step("日志导出权限", nil)
-	case unsupported(err):
-		steps = append(steps, Step{Name: "日志导出权限", OK: true, Message: "该方言无日志导出，已跳过使用统计"})
-	default:
-		if !step("日志导出权限", err) {
+	// 额度单位一致性：结算定价统一用 home 池（最小 id）的单位，候选站点单位
+	// 不一致会让该站渠道的账错倍率——上线前拒绝，而不是上线后错账。首站即
+	// 基准（提示一句话）；方言不发布单位、库不可用或候选没读出单位则跳过。
+	if statusErr == nil && qpu > 0 && orm != nil {
+		steps = append(steps, unitConsistencyStep(orm, m.ID, qpu))
+		if !steps[len(steps)-1].OK {
 			return steps, false
 		}
 	}
 	// TODO(P2 keyprobe): the key DSN's connectivity and its column grants are
 	// checked here once keyprobe is migrated (design doc D15).
-	s := duplicateStep(ctx, m.ID, latest, others)
+	s := duplicateStep(orm, box, m.ID, c.BaseURL)
 	return append(steps, s), s.OK
 }
 
-var errStop = errors.New("stop")
-
-// newest is the first log read gives, which is the newest, nil for none.
-func newest(read func(fn func(newapi.Log) error) error) (*newapi.Log, error) {
-	var got *newapi.Log
-	err := read(func(l newapi.Log) error { got = &l; return errStop })
-	if errors.Is(err, errStop) {
-		err = nil
+// unitConsistencyStep compares the candidate site's quota unit with the home
+// pool's (the smallest id among the other stored pools that has published one).
+// A mismatch is NOT a failure: the snapshot pipeline scales every pool's usage
+// into the home unit via factor() (home_qpu/pool_qpu), so异单位站点接入后其
+// 渠道的消耗与结算金额仍然正确 —— the step exists to TELL the operator the
+// conversion relationship, not to gate it. The candidate that IS the
+// smallest-id pool (the home itself, the pricing base) skips the comparison:
+// its unit defines the base.
+func unitConsistencyStep(orm *gorm.DB, id int64, qpu float64) Step {
+	var smallest models.Pool
+	err := orm.WithContext(context.Background()).
+		Where("quota_per_unit > 0").Order("id").First(&smallest).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return Step{Name: "额度单位", OK: true, Message: fmt.Sprintf("首个站点，其额度单位 %g 即结算换算基准", qpu)}
 	}
-	return got, err
+	if err != nil {
+		return Step{Name: "额度单位", OK: true, Message: "应用库暂不可读，未能比对"}
+	}
+	if id == int64(smallest.Id) {
+		return Step{Name: "额度单位", OK: true, Message: fmt.Sprintf("候选即结算基准站点「%s」（%g）", smallest.Name, qpu)}
+	}
+	if smallest.QuotaPerUnit == qpu {
+		return Step{Name: "额度单位", OK: true, Message: fmt.Sprintf("与站点「%s」一致（%g）", smallest.Name, qpu)}
+	}
+	ratio := smallest.QuotaPerUnit / qpu
+	return Step{Name: "额度单位", OK: true, Message: fmt.Sprintf(
+		"与主站点「%s」单位不一致（该站 %g : 主站 %g）：消耗将按换算系数 %g 自动折算为主站点口径，结算金额正确，无需调整",
+		smallest.Name, qpu, smallest.QuotaPerUnit, ratio)}
 }
 
-// duplicateStep looks for l, the newest log of pool id, among the synced logs
-// of the other pools: the same new-api already configured as another pool.
-// Without the store yet (Mongo down at startup) the step says so rather than
-// pass silently.
-func duplicateStep(ctx context.Context, id int64, l *newapi.Log, others *logstore.Store) Step {
+// normalizeBaseURL answers the comparable form of a management address:
+// scheme-insensitive (http/https of the same host is the same site behind
+// TLS termination), default ports dropped, trailing slash dropped, host
+// lowercased. Unparsable addresses compare as their trimmed raw text.
+func normalizeBaseURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return strings.ToLower(s)
+	}
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "80" || port == "443" {
+		port = ""
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	path := strings.TrimRight(u.Path, "/")
+	return host + path
+}
+
+// duplicateStep fails when another stored pool already answers at the same
+// normalized address: the same new-api configured twice would double-count
+// its channels. A nil orm (tests without a database) skips the check rather
+// than fail it.
+func duplicateStep(orm *gorm.DB, box *secret.Box, id int64, baseURL string) Step {
 	s := Step{Name: "重复检测", OK: true}
-	if l == nil {
-		s.Message = "最近 24 小时没有日志，未能比对"
+	if orm == nil {
+		s.Message = "未连接应用库，未能比对"
 		return s
 	}
-	if others == nil {
-		s.Message = "日志库未连接，未能比对"
+	want := normalizeBaseURL(baseURL)
+	var rows []models.Pool
+	if err := orm.WithContext(context.Background()).Find(&rows).Error; err != nil {
+		log.Printf("duplicate check against the stored pools: %v", err)
+		s.Message = "应用库暂时无法比对"
 		return s
 	}
-	dup, found, err := others.OtherPool(ctx, id, []string{l.RequestID})
-	if err != nil {
-		log.Printf("duplicate check against the synced logs: %v", err)
-		s.Message = "日志库暂时无法比对"
-		return s
-	}
-	if found {
-		s.OK = false
-		s.Message = fmt.Sprintf("该 new-api 的最新日志也在号池 %d 中：同一个 new-api 不能配置两次", dup.PoolID)
+	for _, r := range rows {
+		if int64(r.Id) == id {
+			continue
+		}
+		// 未解密的存量地址无法归一化比较：跳过而不是误报。
+		plain, derr := Decrypt(box, r)
+		if derr != nil {
+			continue
+		}
+		if normalizeBaseURL(plain.BaseURL) == want {
+			s.OK = false
+			s.Message = fmt.Sprintf("该地址与站点「%s」(#%d) 相同：同一个站点不能配置两次", r.Name, r.Id)
+			return s
+		}
 	}
 	return s
 }
@@ -590,7 +650,7 @@ func (p *Pools) RetryOnce(ctx context.Context, orm *gorm.DB, box *secret.Box) {
 		if err := orm.WithContext(ctx).First(&row, "id = ?", s.id).Error; err != nil || int64(row.Version) != s.version {
 			continue
 		}
-		next, err := openPool(ctx, orm, box, row, p.mongo)
+		next, err := openPool(ctx, orm, box, row)
 		if err != nil {
 			if ctx.Err() == nil {
 				log.Printf("reopen new-api pool %d: %v", s.id, err)

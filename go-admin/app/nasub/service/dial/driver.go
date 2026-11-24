@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -62,7 +63,13 @@ type Driver struct {
 	user    string
 	pass    string
 	token   string
-	loginMu sync.Mutex
+	// tokenExpires is the token's lifetime deadline (Unix seconds, 0 = no
+	// expiry declared): ensureLogin re-logins proactively just before it.
+	tokenExpires int64
+	// refreshToken 是登录/刷新响应下发的刷新令牌(RefreshTokenPath 声明),
+	// 同会话续期(RefreshPath)时用;未声明即整登录。
+	refreshToken string
+	loginMu      sync.Mutex
 }
 
 // NewDriver builds a driver for one pool: base URL, its secret and the
@@ -132,9 +139,6 @@ func NewDriver(baseURL, secret string, d Descriptor, opts Options) (*Driver, err
 	return drv, nil
 }
 
-// SupportsLogExport says whether the dialect declared a logs module. The
-// bridge passes it through, so a pool's adapter answers the same.
-func (d *Driver) SupportsLogExport() bool { return d.Has("logs") }
 
 // Has reports whether the dialect declares a module.
 func (d *Driver) Has(which string) bool {
@@ -332,14 +336,101 @@ func (d *Driver) resetToken() {
 	d.token = ""
 }
 
-// ensureLogin holds the session token, exchanging credentials once.
+// loginSkew is how long before the declared token expiry a proactive relogin
+// happens (covers clock drift and the call in flight).
+const loginSkew = 60 * time.Second
+
+// ensureLogin holds the session token, exchanging credentials once. A token
+// with a declared lifetime (ExpiresPath in the preset) is re-logined
+// proactively just before expiry: sites that rate-limit re-issuance reject
+// the 401-driven relogin, and the pool would stay offline until the window
+// passes.
 func (d *Driver) ensureLogin(ctx context.Context) error {
 	d.loginMu.Lock()
 	defer d.loginMu.Unlock()
 	if d.token != "" {
+		if d.tokenExpires == 0 || time.Now().Add(loginSkew).Unix() < d.tokenExpires {
+			return nil
+		}
+		// 到期临近:优先走同会话刷新(RefreshPath 声明,不新建登录会话,
+		// 不堆积站点侧会话数);刷新失败回落完整登录。
+		if spec := d.desc.Auth.Login; spec != nil && spec.RefreshPath != "" && d.refreshToken != "" {
+			if err := d.refreshVia(ctx, spec); err != nil && ctx.Err() == nil {
+				log.Printf("dial: same-session refresh failed, falling back to login: %v", err)
+			} else {
+				return nil
+			}
+		}
+		// 无刷新声明:完整登录(失败则保留旧 token,让它死在 401 重试上)
+		if err := d.loginLocked(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("dial: proactive relogin before token expiry: %v", err)
+		}
 		return nil
 	}
 	return d.loginLocked(ctx)
+}
+
+// refreshVia renews the access token inside the same login session: POST the
+// stored refresh token to spec.RefreshPath, then re-read the access token,
+// its lifetime and the rotated refresh token from the response. It never
+// creates a new login session.
+func (d *Driver) refreshVia(ctx context.Context, spec *LoginSpec) error {
+	body := map[string]any{}
+	field := spec.RefreshTokenField
+	if field == "" {
+		field = "refresh_token"
+	}
+	body[field] = d.refreshToken
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.base+spec.RefreshPath, func() io.Reader {
+		b, _ := json.Marshal(body)
+		return bytes.NewReader(b)
+	}())
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := d.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("refresh: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == 401 || resp.StatusCode == 403 {
+		return &Rejected{Op: "refresh", Message: d.mask(strings.TrimSpace(string(raw[:min(len(raw), 200)]))), Status: resp.StatusCode}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("refresh: HTTP %d", resp.StatusCode)
+	}
+	var root any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil {
+		return fmt.Errorf("refresh: %w", err)
+	}
+	if v, ok := pathGet(root, spec.TokenPath); !ok {
+		return fmt.Errorf("refresh: response carried no token")
+	} else if s, ok := v.(string); !ok || s == "" {
+		return fmt.Errorf("refresh: response carried no token")
+	} else {
+		d.token = s
+	}
+	if spec.ExpiresPath != "" {
+		if ev, ok := pathGet(root, spec.ExpiresPath); ok {
+			if n, ok := ev.(json.Number); ok {
+				if ttl, err := n.Int64(); err == nil && ttl > 0 {
+					d.tokenExpires = time.Now().Unix() + ttl
+				}
+			}
+		}
+	}
+	if spec.RefreshTokenPath != "" {
+		if rv, ok := pathGet(root, spec.RefreshTokenPath); ok {
+			if s, ok := rv.(string); ok && s != "" {
+				d.refreshToken = s
+			}
+		}
+	}
+	return nil
 }
 
 func (d *Driver) login(ctx context.Context) error {
@@ -395,6 +486,26 @@ func (d *Driver) loginLocked(ctx context.Context) error {
 		if v, ok := pathGet(root, spec.TokenPath); ok {
 			if s, ok := v.(string); ok && s != "" {
 				d.token = s
+				// ExpiresPath(可选):记下令牌寿命,ensureLogin 据此在过期前
+				// 主动续登,而不是等一次 401 —— 签发窗口限速的站点会把
+				// 401 驱动的重登拒掉,池会停摆到窗口结束。
+				if spec.ExpiresPath != "" {
+					if ev, ok := pathGet(root, spec.ExpiresPath); ok {
+						if n, ok := ev.(json.Number); ok {
+							if ttl, err := n.Int64(); err == nil && ttl > 0 {
+								d.tokenExpires = time.Now().Unix() + ttl
+							}
+						}
+					}
+				}
+				// RefreshTokenPath(可选):同一会话续期所需的刷新令牌。
+				if spec.RefreshTokenPath != "" {
+					if rv, ok := pathGet(root, spec.RefreshTokenPath); ok {
+						if s, ok := rv.(string); ok && s != "" {
+							d.refreshToken = s
+						}
+					}
+				}
 				return nil
 			}
 		}

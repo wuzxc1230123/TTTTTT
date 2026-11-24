@@ -74,10 +74,3 @@ func (d *Driver) exportLogsPaged(ctx context.Context, start, end int64, fn func(
 	}
 	return count, served, nil
 }
-
-func orStr(v, def string) string {
-	if v == "" {
-		return def
-	}
-	return v
-}

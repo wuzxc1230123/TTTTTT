@@ -21,12 +21,12 @@ const (
 // Validate enforces the structural rules, so a saved pool's descriptor is
 // always executable (fail fast, design doc §12).
 type Descriptor struct {
-	Version  int                `json:"version"`
-	Dialect  string             `json:"dialect"`
-	Auth     AuthSpec           `json:"auth"`
-	Envelope EnvelopeSpec       `json:"envelope"`
-	Units    *UnitsSpec         `json:"units,omitempty"`
-	Modules  ModulesSpec        `json:"modules"`
+	Version  int                  `json:"version"`
+	Dialect  string               `json:"dialect"`
+	Auth     AuthSpec             `json:"auth"`
+	Envelope EnvelopeSpec         `json:"envelope"`
+	Units    *UnitsSpec           `json:"units,omitempty"`
+	Modules  ModulesSpec          `json:"modules"`
 	Codecs   map[string]CodecSpec `json:"codecs"`
 }
 
@@ -34,22 +34,37 @@ type Descriptor struct {
 // kind login is the cookie/token capture flow the generic driver runs
 // itself; anything else (passkeys, MFA flows) needs a dedicated driver.
 type AuthSpec struct {
-	Kind      string    `json:"kind"`      // static | login
-	Header    string    `json:"header,omitempty"`
-	Prefix    string    `json:"prefix,omitempty"`
-	PatPrefix string    `json:"patPrefix,omitempty"` // the secret's own prefix, for save-time checks
+	Kind      string     `json:"kind"` // static | login
+	Header    string     `json:"header,omitempty"`
+	Prefix    string     `json:"prefix,omitempty"`
+	PatPrefix string     `json:"patPrefix,omitempty"` // the secret's own prefix, for save-time checks
 	Login     *LoginSpec `json:"login,omitempty"`
 }
 
 // LoginSpec declares the login-flow dialect's credential exchange: post the
 // credentials to Path, then carry the token (read from TokenPath in the
-// response body) or the named cookie on every later call.
+// response body) or the named cookie on every later call. ExpiresPath, when
+// declared, reads the token's lifetime in seconds from the same response: the
+// driver re-logins proactively just before expiry instead of discovering it
+// via a failed call — sites that rate-limit re-issuance reject the 401-driven
+// relogin and the pool would stay offline until the window passes.
+//
+// RefreshPath/RefreshTokenPath/RefreshTokenField declare the branch's
+// token-refresh flow (same session renewal): when present, an expiring token
+// is refreshed via POST RefreshPath with body {refreshTokenField:
+// <refreshToken>}, the new token/expiry read from TokenPath/ExpiresPath and
+// the next refresh token from RefreshTokenPath — no new login session is
+// created, so per-account session caps are never hit.
 type LoginSpec struct {
-	Path          string `json:"path"`
-	UsernameField string `json:"usernameField"`
-	PasswordField string `json:"passwordField"`
-	TokenPath     string `json:"tokenPath,omitempty"` // response-body path of the token
-	Cookie        string `json:"cookie,omitempty"`    // Set-Cookie name to capture
+	Path              string `json:"path"`
+	UsernameField     string `json:"usernameField"`
+	PasswordField     string `json:"passwordField"`
+	TokenPath         string `json:"tokenPath,omitempty"`         // response-body path of the token
+	ExpiresPath       string `json:"expiresPath,omitempty"`       // response-body path of the token lifetime (seconds)
+	Cookie            string `json:"cookie,omitempty"`            // Set-Cookie name to capture
+	RefreshPath       string `json:"refreshPath,omitempty"`       // token-refresh endpoint (POST)
+	RefreshTokenPath  string `json:"refreshTokenPath,omitempty"`  // response-body path of the next refresh token
+	RefreshTokenField string `json:"refreshTokenField,omitempty"` // request-body field carrying the refresh token
 }
 
 // EnvelopeSpec locates the response envelope's fields inside every payload.
@@ -103,15 +118,15 @@ type ChannelsSpec struct {
 }
 
 type TestSpec struct {
-	Run                OpSpec `json:"run"`
-	ModelParam         string `json:"modelParam,omitempty"`
-	EndpointTypeParam  string `json:"endpointTypeParam,omitempty"`
-	StreamParam        string `json:"streamParam,omitempty"`
+	Run               OpSpec `json:"run"`
+	ModelParam        string `json:"modelParam,omitempty"`
+	EndpointTypeParam string `json:"endpointTypeParam,omitempty"`
+	StreamParam       string `json:"streamParam,omitempty"`
 	// 结果字段（相对响应根）。缺省时用包络的 ok/message/time；无包络方言
 	// （失败也是 2xx 结果）在这里声明自己的结果字段。
-	ResultOKPath       string `json:"resultOkPath,omitempty"`
-	ResultMessagePath  string `json:"resultMessagePath,omitempty"`
-	ResultTimePath     string `json:"resultTimePath,omitempty"`
+	ResultOKPath      string `json:"resultOkPath,omitempty"`
+	ResultMessagePath string `json:"resultMessagePath,omitempty"`
+	ResultTimePath    string `json:"resultTimePath,omitempty"`
 }
 
 type LogsSpec struct {
@@ -120,11 +135,11 @@ type LogsSpec struct {
 	Mode string `json:"mode"`
 	// paged 模式专用：数据在 dataPath 内的位置、总数与分页参数名，
 	// 以及行内时间字段（RFC3339 或 unix 秒；行按其倒序假设）。
-	RowsPath     string `json:"rowsPath,omitempty"`
-	TotalPath    string `json:"totalPath,omitempty"`
-	PageParam    string `json:"pageParam,omitempty"`    // 默认 page
-	PageSizeParam string `json:"pageSizeParam,omitempty"` // 默认 page_size
-	PageSize     int    `json:"pageSize,omitempty"`      // 默认 50
+	RowsPath       string `json:"rowsPath,omitempty"`
+	TotalPath      string `json:"totalPath,omitempty"`
+	PageParam      string `json:"pageParam,omitempty"`      // 默认 page
+	PageSizeParam  string `json:"pageSizeParam,omitempty"`  // 默认 page_size
+	PageSize       int    `json:"pageSize,omitempty"`       // 默认 50
 	CreatedAtField string `json:"createdAtField,omitempty"` // 默认 createdAt
 }
 
@@ -136,18 +151,18 @@ type MultiKeySpec struct {
 // Method and Path follow net/http's mux conventions ("GET /api/channel/:id");
 // {{placeholders}} in the path are the call's variables (page/start/end/…).
 type OpSpec struct {
-	Method   string          `json:"method"`
-	Path     string          `json:"path"`
-	DataPath string          `json:"dataPath,omitempty"` // 该操作的数据位置覆盖；"$" = 整个响应体
-	Paging   string          `json:"paging,omitempty"` // page | single (list operations)
-	Row      string          `json:"row,omitempty"`    // codec name, or plainString
-	RowsPath string          `json:"rowsPath,omitempty"`
-	TotalPath string         `json:"totalPath,omitempty"`
-	Body     json.RawMessage `json:"body,omitempty"`   // request body template (design doc §5.2)
-	IDPath   string          `json:"idPath,omitempty"` // create 响应里新 id 的位置（$.data.id）；缺省找 $.ids/$.id
-	Stream   string          `json:"stream,omitempty"` // ndjson
-	TrailerOK    string      `json:"trailerOk,omitempty"`
-	TrailerCount string      `json:"trailerCount,omitempty"`
+	Method       string          `json:"method"`
+	Path         string          `json:"path"`
+	DataPath     string          `json:"dataPath,omitempty"` // 该操作的数据位置覆盖；"$" = 整个响应体
+	Paging       string          `json:"paging,omitempty"`   // page | single (list operations)
+	Row          string          `json:"row,omitempty"`      // codec name, or plainString
+	RowsPath     string          `json:"rowsPath,omitempty"`
+	TotalPath    string          `json:"totalPath,omitempty"`
+	Body         json.RawMessage `json:"body,omitempty"`   // request body template (design doc §5.2)
+	IDPath       string          `json:"idPath,omitempty"` // create 响应里新 id 的位置（$.data.id）；缺省找 $.ids/$.id
+	Stream       string          `json:"stream,omitempty"` // ndjson
+	TrailerOK    string          `json:"trailerOk,omitempty"`
+	TrailerCount string          `json:"trailerCount,omitempty"`
 }
 
 // CodecSpec is the declared form of one codec: canonical field name → spec,

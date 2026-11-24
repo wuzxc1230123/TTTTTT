@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"time"
 	"sync/atomic"
 	"testing"
 )
@@ -103,5 +104,84 @@ func TestLoginFlowTokenBody(t *testing.T) {
 	}
 	if err := drv.Ping(context.Background()); err != nil {
 		t.Fatalf("token-body login: %v", err)
+	}
+}
+
+// ExpiresPath(可选)驱动的主动续登:token 短寿命(2 秒)时,ensureLogin 应
+// 在过期前主动重登(而不是等一次 401 被动重试)——签发窗口限速的站点会拒绝
+// 401 驱动的重登,池会停摆到窗口结束。这条路径靠 preset 的 expiresPath 声明。
+func TestLoginExpiresPathProactiveRelogin(t *testing.T) {
+	var logins atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Email, Password string }
+		json.NewDecoder(r.Body).Decode(&body)
+		if body.Email != "ops@sub2api.dev" || body.Password != "pw" {
+			w.Write([]byte(`{"code":1,"message":"bad credentials"}`))
+			return
+		}
+		n := logins.Add(1)
+		// expires_in: 2 秒 —— 短寿命令牌,触发 ensureLogin 的主动续登
+		w.Write([]byte(`{"code":0,"data":{"access_token":"tok-` + loginsStr(n) + `","expires_in":2}}`))
+	})
+	groupsOK := func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"code":0,"data":{"items":[{"id":1,"name":"default"}],"total":1}}`))
+	}
+	mux.HandleFunc("GET /api/v1/admin/groups", groupsOK)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	desc, err := SubAPIDescriptor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	drv, err := NewDriver(srv.URL, `{"username":"ops@sub2api.dev","password":"pw"}`, desc, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := drv.Ping(ctx); err != nil {
+		t.Fatalf("ping1: %v", err)
+	}
+	first := logins.Load()
+	// 过期临近(2s < 60s skew):下一次 ensureLogin 应主动重登
+	time.Sleep(2500 * time.Millisecond)
+	if _, err := drv.Groups(ctx); err != nil {
+		t.Fatalf("groups after expiry: %v", err)
+	}
+	if logins.Load() <= first {
+		t.Fatalf("过期后应主动重登(ExpiresPath 缺失时 tokenExpires 不生效)")
+	}
+}
+
+// 无 ExpiresPath 声明的方言保持旧行为:token 缓存直至 401 被动重试。
+func TestLoginNoExpiresPathKeepsTokenUntil401(t *testing.T) {
+	var logins atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Email, Password string }
+		json.NewDecoder(r.Body).Decode(&body)
+		n := logins.Add(1)
+		w.Write([]byte(`{"code":0,"data":{"access_token":"tok-` + loginsStr(n) + `"}}`))
+	})
+	mux.HandleFunc("GET /api/v1/admin/groups", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"code":0,"data":{"items":[],"total":0}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	desc, err := SubAPIDescriptor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc.Auth.Login.TokenPath = "$.data.access_token"
+	desc.Auth.Login.ExpiresPath = "" // 不声明寿命
+	drv, err := NewDriver(srv.URL, `{"username":"ops@sub2api.dev","password":"pw"}`, desc, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := drv.Ping(ctx); err != nil {
+		t.Fatalf("ping1: %v", err)
 	}
 }
