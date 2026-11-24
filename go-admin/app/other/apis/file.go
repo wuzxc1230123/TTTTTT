@@ -4,7 +4,10 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"io/ioutil"
+	"net/http"
+	"os"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -26,6 +29,36 @@ type FileResponse struct {
 }
 
 const path = "static/uploadfile/"
+
+// 上传白名单:上传入口只服务图片场景(头像/配置图),且文件会落在被
+// /static 直接服务的目录里 —— 按**内容嗅探**收图片,其余(可被同源以
+// text/html 渲染的 html/svg、可执行文件)一律拒绝,否则构成存储型 XSS
+// 与恶意文件分发通道。校验读文件头 512 字节做 MIME 嗅探,扩展名不参与。
+var allowedUploadTypes = map[string]bool{
+	"image/jpeg": true,
+	"image/png":  true,
+	"image/gif":  true,
+	"image/webp": true,
+}
+
+// ensureImage sniffs the first 512 bytes of the stored file, requires a
+// whitelisted image type and removes the file otherwise. The returned error
+// is user-facing.
+func ensureImage(filePath string) error {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return errors.New("读取上传文件失败")
+	}
+	head := make([]byte, 512)
+	n, _ := io.ReadFull(f, head)
+	_ = f.Close()
+	ct := http.DetectContentType(head)
+	if n == 0 || !allowedUploadTypes[ct] {
+		_ = os.Remove(filePath)
+		return errors.New("仅支持上传图片(JPEG/PNG/GIF/WebP)")
+	}
+	return nil
+}
 
 type File struct {
 	api.Api
@@ -90,6 +123,10 @@ func (e File) baseImg(c *gin.Context, fileResponse FileResponse, urlPrefix strin
 
 	base64File := path + fileName
 	_ = ioutil.WriteFile(base64File, decodedData, 0666)
+	if err := ensureImage(base64File); err != nil {
+		e.Error(200, err, err.Error())
+		return fileResponse
+	}
 	typeStr := strings.Replace(strings.Replace(file2list[0], "data:", "", -1), ";base64", "", -1)
 
 	fileResponse = e.buildFileResponse(base64File, urlPrefix, "", typeStr)
@@ -122,6 +159,10 @@ func (e File) multipleFile(c *gin.Context, urlPrefix string) []FileResponse {
 
 		multipartFileName := path + fileName
 		if err := c.SaveUploadedFile(f, multipartFileName); err != nil {
+			continue
+		}
+		if err := ensureImage(multipartFileName); err != nil {
+			_ = os.Remove(multipartFileName)
 			continue
 		}
 
@@ -157,6 +198,10 @@ func (e File) singleFile(c *gin.Context, fileResponse FileResponse, urlPrefix st
 	singleFile := path + fileName
 	if err := c.SaveUploadedFile(files, singleFile); err != nil {
 		e.Error(500, errors.New(""), "文件保存失败")
+		return FileResponse{}, true
+	}
+	if err := ensureImage(singleFile); err != nil {
+		e.Error(200, err, err.Error())
 		return FileResponse{}, true
 	}
 

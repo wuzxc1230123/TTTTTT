@@ -30,7 +30,16 @@ func sysStaticFileRouter(r *gin.RouterGroup) {
 	if err != nil {
 		return
 	}
-	r.Static("/static", "./static")
+	// /static 含用户上传目录(uploadfile):以 CSP sandbox 服务,上传文件内
+	// 即便混入 html/svg/脚本也不会在站内执行 —— 掐断存储型 XSS 的执行端。
+	// nosniff 防止浏览器嗅探改判类型。图片作为 <img> 引用不受影响。
+	staticHandler := func(c *gin.Context) {
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("Content-Security-Policy", "sandbox")
+		c.File("./static" + c.Param("filepath"))
+	}
+	r.GET("/static/*filepath", staticHandler)
+	r.HEAD("/static/*filepath", staticHandler)
 }
 
 func sysCheckRoleRouterInit(r *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {

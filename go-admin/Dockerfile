@@ -31,4 +31,6 @@ COPY ./config/settings.demo.yml /config/settings.yml
 COPY ./go-admin-db.db /go-admin-db.db
 EXPOSE 8000
 RUN  chmod +x /main
-CMD ["/main","server","-c", "/config/settings.yml"]
+# 先迁移(幂等)后启动:全新库在服务启动前建好 schema/种子,消除
+# 启动窗口里 worker 的「表不存在」噪音与就绪检查的 schema 滞后。
+CMD ["sh","-c","/main migrate -c /config/settings.yml && exec /main server -c /config/settings.yml"]

@@ -8,8 +8,12 @@ settings:
     name: testApp
     # 端口号
     port: 8000 # 服务端口号
-    readtimeout: 1
-    writertimeout: 2
+    readtimeout: 30
+    # 读写超时（秒）。写超时必须盖过最慢的业务请求（跨公网的站点测试
+    # 实测 5s+，见 docs/architecture.md）：超时一到 net/http 直接断连，
+    # 客户端只看到空 200/502，而应用日志仍是"正常 200"，极难排查。反向
+    # 代理（nginx proxy_read_timeout 等）须 ≥ 此值。
+    writertimeout: 120
     # 数据权限功能开关
     enabledp: false
   logger:
@@ -22,7 +26,9 @@ settings:
     # 数据库日志开关
     enableddb: false
   jwt:
-    # token 密钥，生产环境时及的修改
+    # token 签名密钥：须 >=32 字节随机值（openssl rand -hex 32）。留此默认值
+    # 或过短时非 dev 模式拒绝启动；环境变量 NASUB_JWT_SECRET 优先于本值，
+    # 生产部署建议只走环境变量，密钥不落配置文件
     secret: go-admin
     # token 过期时间 单位：秒
     timeout: 3600
@@ -61,15 +67,13 @@ settings:
       name: data
     # nasub（app/nasub，供应商上号系统）的运行前提。masterKey 建议只经
     # 环境变量 NASUB_MASTER_KEY 注入（≥32 字节，openssl rand -hex 32），
-    # 不随配置文件落盘；不可轮换，丢失即丢失全部密文。日志只走同步
-    # 模式，mongo.uri 为必配：缺失时进程启动即失败（设计文档 D6/D17）。
+    # 不随配置文件落盘；不可轮换，丢失即丢失全部密文。站点日志副本落
+    # 在应用库 nasub_site_log 表（30 天保留，worker 定期清理），不再需要
+    # 独立的 MongoDB。
     # trustedProxies 是逗号分隔的 CIDR，审计里的真实客户端 IP 从这里
     # 信任的代理解析。
     nasub:
       #masterKey: ""
-      mongo:
-        uri: ""
-        db: nasub
       #trustedProxies: ""
     # rateLimit 全局入站限流。不配置时为 200 QPS，与此前写死在
     # common/middleware/sentinel.go 里的值一致，升级不会改变行为。

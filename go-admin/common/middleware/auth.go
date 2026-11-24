@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"fmt"
+	"os"
 	"time"
 
 	jwt "github.com/go-admin-team/go-admin-core/v2/jwtauth"
@@ -27,12 +28,13 @@ func AuthInit() (*jwt.GinJWTMiddleware, error) {
 			timeout = time.Duration(config.JwtConfig.Timeout) * time.Second
 		}
 	}
-	if err := guardJwtSecret(config.JwtConfig.Secret); err != nil {
+	secret := jwtSecret()
+	if err := guardJwtSecret(secret); err != nil {
 		return nil, err
 	}
 	return jwt.New(&jwt.GinJWTMiddleware{
 		Realm:           "test zone",
-		Key:             []byte(config.JwtConfig.Secret),
+		Key:             []byte(secret),
 		Timeout:         timeout,
 		MaxRefresh:      time.Hour,
 		PayloadFunc:     handler.PayloadFunc,
@@ -69,6 +71,19 @@ func GetAuthMiddleware() *jwt.GinJWTMiddleware {
 	return authMiddleware
 }
 
+// JwtSecretEnv overrides settings.jwt.secret, so a deployment can keep the
+// signing key out of the configuration file entirely - the same arrangement
+// the nasub master key has (config.MasterKeyEnv).
+const JwtSecretEnv = "NASUB_JWT_SECRET"
+
+// jwtSecret answers the signing key: NASUB_JWT_SECRET wins over settings.
+func jwtSecret() string {
+	if v := os.Getenv(JwtSecretEnv); v != "" {
+		return v
+	}
+	return config.JwtConfig.Secret
+}
+
 // guardJwtSecret refuses to serve on a JWT secret anyone can guess: the
 // upstream template's default ("go-admin") or anything under 32 bytes lets a
 // caller mint admin tokens. Dev mode gets a loud warning and continues (the
@@ -82,5 +97,5 @@ func guardJwtSecret(secret string) error {
 		log.Errorf("JWT 密钥为默认值或过短（%d 字节）：%q — 开发模式继续运行，生产部署必须更换（openssl rand -hex 32）", len(secret), secret)
 		return nil
 	}
-	return fmt.Errorf("JWT 密钥为默认值或过短（%d 字节），拒绝启动：请在 settings.yml 配置 >=32 字节随机密钥（openssl rand -hex 32）", len(secret))
+	return fmt.Errorf("JWT 密钥为默认值或过短（%d 字节），拒绝启动：请设置环境变量 %s 或在 settings.yml 配置 >=32 字节随机密钥（openssl rand -hex 32）", len(secret), JwtSecretEnv)
 }

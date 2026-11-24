@@ -33,3 +33,20 @@ func TestGuardJwtSecret(t *testing.T) {
 		}
 	}
 }
+
+// 环境变量覆盖 settings：NASUB_JWT_SECRET 存在时优先，退出后回落。
+func TestJwtSecretEnvOverride(t *testing.T) {
+	old := config.JwtConfig.Secret
+	defer func() { config.JwtConfig.Secret = old }()
+	config.JwtConfig.Secret = "from-settings-0123456789abcdef0123456789abcdef"
+
+	t.Setenv(JwtSecretEnv, "from-env-0123456789abcdef0123456789abcdef")
+	if got := jwtSecret(); got != "from-env-0123456789abcdef0123456789abcdef" {
+		t.Fatalf("env 应覆盖 settings，得到 %q", got)
+	}
+
+	t.Setenv(JwtSecretEnv, "")
+	if got := jwtSecret(); got != config.JwtConfig.Secret {
+		t.Fatalf("空 env 应回落 settings，得到 %q", got)
+	}
+}
