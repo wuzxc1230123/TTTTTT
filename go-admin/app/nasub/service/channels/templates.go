@@ -17,7 +17,7 @@ type Template struct {
 	BaseURL     string
 	Models      string
 	Group       string
-	PoolID      int64 // 一个模板对应一个号池
+	PoolID      int64 // 一个模板对应一个站点
 	Priority    int64
 	Weight      int
 	SettleRate  float64

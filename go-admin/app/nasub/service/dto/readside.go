@@ -7,7 +7,7 @@ type OwnSettlements struct {
 	PendingUsd    float64         `json:"pendingUsd"`
 	LastSettledAt *int64          `json:"lastSettledAt,omitempty"` // Unix seconds of the newest payment; nil = none yet
 	AsOf          *int64          `json:"asOf,omitempty"`          // Unix seconds of the newest snapshot
-	Payments            []SettlementRow `json:"payments"`
+	Payments      []SettlementRow `json:"payments"`
 }
 
 type SettlementRow struct {
@@ -29,37 +29,13 @@ type SettlementItemRow struct {
 	ChannelName  string  `json:"name"`
 	TemplateName string  `json:"template"`
 	PoolName     string  `json:"pool"`
-	PoolId       int64   `json:"poolId"`              // 弹窗过滤用
+	PoolId       int64   `json:"poolId"`               // 弹窗过滤用
 	TemplateId   int64   `json:"templateId,omitempty"` // 弹窗过滤用
-	FaceUsd      float64 `json:"faceUsd"`             // 结算窗口内面额（= 本次结算依据）
-	FaceAllUsd   float64 `json:"faceAllUsd"`          // 全周期当前消耗（仅预览）
-	Rate         float64 `json:"rate"`                // 当时折扣
-	PayableUsd   float64 `json:"payableUsd"`          // 应付 = 面额 × 折扣（剩余结款）
+	FaceUsd      float64 `json:"faceUsd"`              // 结算窗口内面额（= 本次结算依据）
+	FaceAllUsd   float64 `json:"faceAllUsd"`           // 全周期当前消耗（仅预览）
+	Rate         float64 `json:"rate"`                 // 当时折扣
+	PayableUsd   float64 `json:"payableUsd"`           // 应付 = 面额 × 折扣（剩余结款）
 	WindowStart  int64   `json:"windowStart"`
 	WindowEnd    int64   `json:"windowEnd"`
 	Watermark    int64   `json:"watermark,omitempty"` // 上次结款时间（0 = 从未结过）
-}
-
-// AuditQuery filters the audit trail.
-type AuditQuery struct {
-	Action  string `form:"action"`
-	Actor   string `form:"actor"`
-	IP      string `form:"ip"`
-	Success *bool  `form:"success"`
-	Page    int    `form:"pageIndex"`
-	Size    int    `form:"pageSize"`
-}
-
-func (q *AuditQuery) Limit() int {
-	if q.Size <= 0 || q.Size > 200 {
-		return 50
-	}
-	return q.Size
-}
-
-func (q *AuditQuery) Offset() int {
-	if q.Page <= 0 {
-		return 0
-	}
-	return (q.Page - 1) * q.Limit()
 }

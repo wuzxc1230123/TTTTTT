@@ -10,7 +10,7 @@ import (
 	common "go-admin/common/models"
 )
 
-// 模板表单的分组下拉数据源：GET /nasub/pools/:id/groups 读所选号池远端
+// 模板表单的分组下拉数据源：GET /nasub/pools/:id/groups 读所选站点远端
 // new-api 的分组列表。只给「全部数据」的上号管理员（模板页的使用者）。
 func init() {
 	_, fileName, _, _ := runtime.Caller(0)
@@ -20,7 +20,7 @@ func init() {
 func _1794997549110NasubPoolGroupsApi(db *gorm.DB, version string) error {
 	return db.Transaction(func(tx *gorm.DB) error {
 		apis := []adminmodels.SysApi{
-			{Id: nasubApiP2Base + 48, Handle: "go-admin/app/nasub/apis.Pools.Groups", Title: "号池远端分组列表", Path: "/api/v1/nasub/pools/:id/groups", Type: "SYS", Action: "GET"},
+			{Id: nasubApiP2Base + 48, Handle: "go-admin/app/nasub/apis.Pools.Groups", Title: "站点远端分组列表", Path: "/api/v1/nasub/pools/:id/groups", Type: "SYS", Action: "GET"},
 		}
 		for i := range apis {
 			if err := upsert(tx, &adminmodels.SysApi{}, "id = ?", apis[i].Id, &apis[i]); err != nil {

@@ -46,21 +46,3 @@ func TestMaskJSONKeepsNonStringTokens(t *testing.T) {
 		t.Errorf("not valid JSON any more: %s", got)
 	}
 }
-
-func TestOwnerOther(t *testing.T) {
-	// Cases from new-api-sub other_test.go, kept with the code they check.
-	cases := []struct {
-		name, in, want string
-	}{
-		{"empty", "", ""},
-		{"not json", "not json", "{}"},
-		{"hidden key dropped", `{"reject_reason":"boom","frt":1.5}`, `{"frt":1.5}`},
-		{"subscription prefix dropped", `{"subscription_balance":"12"}`, `{}`},
-		{"nothing hidden stays", `{"frt":1.5}`, `{"frt":1.5}`},
-	}
-	for _, c := range cases {
-		if got := OwnerOther(c.in); got != c.want {
-			t.Errorf("%s: OwnerOther(%q) = %q, want %q", c.name, c.in, got, c.want)
-		}
-	}
-}

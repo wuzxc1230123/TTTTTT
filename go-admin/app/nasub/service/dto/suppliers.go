@@ -42,16 +42,17 @@ type SettlementReq struct {
 	Note       string  `json:"note"`
 	PaidAt     int64   `json:"paidAt"`     // 结算期间（Unix 秒）；0 = 录入即期间
 	ReversesId int     `json:"reversesId"` // >0：本笔冲销那一行（金额须为负）
-	ChannelIds []int   `json:"channelIds"` // 本次结清的渠道：服务端按各自水位冻结明细
+	// ChannelIds 勾选结清的渠道：服务端按各自快照水位冻结明细（增量>0 的才落）。
+	ChannelIds []int  `json:"channelIds"`
 }
 
 // SettlementsGetPageReq 结账记录搜索（服务端分页，可选时间范围）。
 // SumUsd 是响应侧输出：窗口净额合计（含冲销，全部行非仅本页）。
 type SettlementsGetPageReq struct {
 	dto.Pagination `search:"-"`
-	Id             int     `uri:"id" form:"-"`
-	Start          int64   `form:"start"` // Unix 秒，含
-	End            int64   `form:"end"`   // Unix 秒，不含
+	Id             int   `uri:"id" form:"-"`
+	Start          int64 `form:"start"` // Unix 秒，含
+	End            int64 `form:"end"`   // Unix 秒，不含
 }
 
 // SettlementsAllGetPageReq 结账日志（跨供应商）搜索：账号/昵称模糊 + 时间范围。
@@ -67,30 +68,69 @@ type SettlementsAllGetPageReq struct {
 
 // SettlementAllRow 结账日志的一行：金额之外还带供应商是谁。
 type SettlementAllRow struct {
-	Id         int     `json:"id"`
-	UserId     int     `json:"userId"`
-	Username   string  `json:"username"`
-	NickName   string  `json:"nickName"`
-	AmountUsd  float64 `json:"amountUsd"`
-	Note       string  `json:"note"`
-	ReversesId int     `json:"reversesId"` // >0：本行冲销那一行
-	Reversed   float64 `json:"reversed"`   // 本行已被冲销的合计（净额 = amount − reversed）
-	CreatedAt  int64   `json:"createdAt"`  // 录入时间（补记时与期间不同，Unix 秒）
-	By         string  `json:"by"`         // 登记人
-	MadeAt     int64   `json:"madeAt"`     // 期间时间（COALESCE(paid_at, created_at)，Unix 秒）
+	Id         int                 `json:"id"`
+	UserId     int                 `json:"userId"`
+	Username   string              `json:"username"`
+	NickName   string              `json:"nickName"`
+	AmountUsd  float64             `json:"amountUsd"`
+	Note       string              `json:"note"`
+	ReversesId int                 `json:"reversesId"`     // >0：本行冲销那一行
+	Reversed   float64             `json:"reversed"`       // 本行已被冲销的合计（净额 = amount − reversed）
+	CreatedAt  int64               `json:"createdAt"`      // 录入时间（补记时与期间不同，Unix 秒）
+	By         string              `json:"by"`             // 登记人
+	MadeAt     int64               `json:"madeAt"`         // 期间时间（COALESCE(paid_at, created_at)，Unix 秒）
 	Items      []SettlementItemRow `json:"items" gorm:"-"` // 结账渠道明细（冻结；非持久化字段）
 }
 
-// StatementChannel 对账单/结账弹窗里一条渠道的行。
+// Statement 一个供应商一个期间的对账单：汇总 + 期间结账明细 + 期间渠道消耗。
+type Statement struct {
+	Username         string             `json:"username"`
+	NickName         string             `json:"nickName"`
+	Start            int64              `json:"start"`            // Unix 秒，含
+	End              int64              `json:"end"`              // Unix 秒，不含
+	PeriodSettledUsd float64            `json:"periodSettledUsd"` // 期间结账净额（含冲销）
+	UsedUsd          float64            `json:"usedUsd"`          // 全周期已用（对账口径，含软删渠道）
+	SettledUsd       float64            `json:"settledUsd"`
+	PendingUsd       float64            `json:"pendingUsd"`
+	LastSettledAt    *int64             `json:"lastSettledAt,omitempty"`
+	AsOf             *int64             `json:"asOf,omitempty"`
+	Payments         []StatementPayment `json:"payments"`
+	// 期间渠道消耗（快照水位插值口径）：面额、折扣、应付。
+	PeriodUsedUsd    float64            `json:"periodUsedUsd"`
+	PeriodPayableUsd float64            `json:"periodPayableUsd"`
+	Channels         []StatementChannel `json:"channels"`
+	Notes            []string           `json:"notes,omitempty"`
+}
+
+// StatementChannel 对账单里一条渠道的期间消耗行（快照水位口径）。
 type StatementChannel struct {
-	ChannelId int     `json:"channelId"`
-	Name      string  `json:"name"`
-	Template  string  `json:"template"`
-	Pool      string  `json:"pool"`
-	UsedUsd   float64 `json:"usedUsd"`    // 面额（日志口径）
-	Rate      float64 `json:"rate"`       // 该渠道的结算折扣（覆盖>模板>1）
+	ChannelId  int     `json:"channelId"`
+	Name       string  `json:"name"`
+	Template   string  `json:"template"`
+	Pool       string  `json:"pool"`
+	UsedUsd    float64 `json:"usedUsd"`    // 期间面额（快照读数差 × 单位）
+	Rate       float64 `json:"rate"`       // 该渠道的结算折扣（覆盖>模板>1）
 	PayableUsd float64 `json:"payableUsd"` // 应付 = 面额 × 折扣
-	Watermark int64   `json:"watermark"`  // 上次结款时间（Unix 秒；0 = 从未结过）
+}
+
+// SettleItemsResp 登记结账弹窗的按渠道可选行：勾选哪些渠道结哪些，应付
+// 合计随勾选联动（后端只出数，勾选纯前端行为）。FaceUsd 是自该渠道上次
+// 结账水位以来的增量（未结部分），FaceAllUsd 是当前消耗。
+type SettleItemsResp struct {
+	Count        int                 `json:"count"`
+	PageIndex    int                 `json:"pageIndex"`
+	PageSize     int                 `json:"pageSize"`
+	FaceTotal    float64             `json:"faceTotal"`
+	PayableTotal float64             `json:"payableTotal"`
+	Channels     []SettlementItemRow `json:"channels"`
+}
+
+// SettleItemsReq 登记结账弹窗的渠道表：过滤 + 分页。
+type SettleItemsReq struct {
+	dto.Pagination `search:"-"`
+	Name           string `form:"name"`
+	PoolId         int64  `form:"pool_id"`
+	TemplateId     int64  `form:"template_id"`
 }
 
 // StatementPayment 对账单里一条期间内的结账（含冲销）。
@@ -99,46 +139,4 @@ type StatementPayment struct {
 	AmountUsd  float64 `json:"amountUsd"`
 	Note       string  `json:"note"`
 	ReversesId int     `json:"reversesId"`
-}
-
-// SettleItemsResp 登记结账弹窗的按渠道可选行：勾选哪些渠道结哪些，应付
-// 合计随勾选联动（后端只出数，勾选纯前端行为）。start=0 表示自上次结账
-// （从未结过则全周期）。
-type SettleItemsResp struct {
-	Start        int64               `json:"start"`
-	End          int64               `json:"end"`
-	Count        int                 `json:"count"`      // 过滤后的渠道总数
-	PageIndex    int                 `json:"pageIndex"`
-	PageSize     int                 `json:"pageSize"`
-	FaceTotal    float64             `json:"faceTotal"`    // 过滤全集面额合计
-	PayableTotal float64             `json:"payableTotal"` // 过滤全集剩余结款合计
-	Degraded     []string            `json:"degraded,omitempty"`
-	Channels     []SettlementItemRow `json:"channels"`     // 本页
-}
-
-// SettleItemsReq 登记结账弹窗的渠道表：过滤 + 分页。
-type SettleItemsReq struct {
-	dto.Pagination `search:"-"`
-	Name           string `form:"name"`        // 渠道名模糊
-	PoolId         int64  `form:"pool_id"`     // 号池
-	TemplateId     int64  `form:"template_id"` // 模板
-}
-
-// Statement 一个供应商一个期间的对账单：汇总 + 期间结账明细 + 期间渠道消耗。
-type Statement struct {
-	Username  string `json:"username"`
-	NickName  string `json:"nickName"`
-	Start     int64  `json:"start"` // Unix 秒，含
-	End       int64  `json:"end"`   // Unix 秒，不含
-	PeriodUsedUsd    float64 `json:"periodUsedUsd"`    // 期间消耗（日志聚合，面额）
-	PeriodPayableUsd float64 `json:"periodPayableUsd"` // 期间应付 = Σ(面额×各渠道折扣)
-	PeriodSettledUsd float64 `json:"periodSettledUsd"` // 期间结账净额（含冲销）
-	UsedUsd          float64 `json:"usedUsd"`          // 全周期已用（对账口径，含软删渠道）
-	SettledUsd       float64 `json:"settledUsd"`
-	PendingUsd       float64 `json:"pendingUsd"`
-	LastSettledAt    *int64  `json:"lastSettledAt,omitempty"`
-	AsOf             *int64  `json:"asOf,omitempty"`
-	Payments  []StatementPayment  `json:"payments"`
-	Channels  []StatementChannel  `json:"channels"`
-	Degraded  []string            `json:"degraded,omitempty"` // 期间消耗未计入的号池（名字或 #id）
 }

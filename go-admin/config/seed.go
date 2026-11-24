@@ -5,7 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"path"
+	"path/filepath"
 )
 
 // The seed scripts ship inside the binary so a database can be created from
@@ -24,7 +24,10 @@ func ReadSeed(name string) ([]byte, error) {
 	if err == nil || !errors.Is(err, fs.ErrNotExist) {
 		return b, err
 	}
-	if emb, embErr := seedFS.ReadFile(path.Base(name)); embErr == nil {
+	// filepath.Base, not path.Base: on Windows the caller's separators are
+	// backslashes, which path.Base does not split on — the whole path would
+	// be looked up in the embedded FS and the fallback never fire.
+	if emb, embErr := seedFS.ReadFile(filepath.Base(name)); embErr == nil {
 		return emb, nil
 	}
 	return nil, err

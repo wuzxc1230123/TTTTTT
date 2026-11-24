@@ -47,7 +47,7 @@ func TestOptions(t *testing.T) {
 		if got := w.Header().Get("Access-Control-Allow-Methods"); got != "GET,POST,PUT,PATCH,DELETE,OPTIONS" {
 			t.Errorf("Access-Control-Allow-Methods = %q", got)
 		}
-		if got := w.Header().Get("Access-Control-Allow-Headers"); got != "authorization, origin, content-type, accept" {
+		if got := w.Header().Get("Access-Control-Allow-Headers"); got != "authorization, origin, content-type, accept, x-nasub-proof" {
 			t.Errorf("Access-Control-Allow-Headers = %q", got)
 		}
 		if got := w.Header().Get("Allow"); got != "HEAD,GET,POST,PUT,PATCH,DELETE,OPTIONS" {

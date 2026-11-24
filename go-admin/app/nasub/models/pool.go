@@ -20,7 +20,7 @@ type Pool struct {
 	Name         string  `gorm:"size:40;uniqueIndex"`
 	BaseUrl      string  `gorm:"size:255;uniqueIndex"`
 	Pat          []byte  // AES-GCM, AAD pool:<id>:pat
-	Dialect      string  `gorm:"size:20;default:newapi"` // 号池方言：newapi / subapi（设计文档 pool-dialect-design.md）
+	Dialect      string  `gorm:"size:20;default:newapi"` // 站点方言：newapi / subapi（设计文档 pool-dialect-design.md）
 	AcceptNew    bool    // off: keep pushing to channels already placed, take no new ones
 	QuotaPerUnit float64 `gorm:"type:decimal(18,6)"`
 	Version      int     `` // optimistic lock

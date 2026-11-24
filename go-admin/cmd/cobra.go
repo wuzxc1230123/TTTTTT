@@ -13,7 +13,6 @@ import (
 	"go-admin/cmd/api"
 	"go-admin/cmd/config"
 	"go-admin/cmd/migrate"
-	"go-admin/cmd/nasubimport"
 	"go-admin/cmd/version"
 )
 
@@ -48,7 +47,6 @@ func init() {
 	rootCmd.AddCommand(version.StartCmd)
 	rootCmd.AddCommand(config.StartCmd)
 	rootCmd.AddCommand(app.StartCmd)
-	rootCmd.AddCommand(nasubimport.StartCmd)
 }
 
 // Execute : apply commands

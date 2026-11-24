@@ -12,7 +12,7 @@
             <el-form-item :label="$t('nasub.users.nickName')">
               <el-input v-model="table.query.nickName" clearable />
             </el-form-item>
-            <el-form-item :label="$t('nasub.logs.time')" class="is-wide">
+            <el-form-item :label="$t('nasub.settlementLog.time')" class="is-wide">
               <el-date-picker v-model="range" type="datetimerange" value-format="X" :clearable="false" @change="search" />
             </el-form-item>
           </template>
@@ -48,7 +48,7 @@
               </div>
             </template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.logs.time')" min-width="140">
+          <el-table-column :label="$t('nasub.settlementLog.time')" min-width="140">
             <template #default="{ row }">{{ fmtMinute(row.madeAt * 1000) }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.username')" min-width="120" show-overflow-tooltip>
@@ -145,7 +145,7 @@ const netOf = (row: SettlementLogRow) => Number(row.amountUsd || 0) - Number(row
 const isBackfilled = (row: SettlementLogRow) =>
   Number(row.paidAt || 0) > 0 && Math.abs(Number(row.madeAt) - Number(row.createdAt)) >= 60
 
-// ── 账号下拉（与渠道/日志页一致；值仍传 username，后端 LIKE 全匹配） ──
+// ── 账号下拉（与渠道页一致；值仍传 username，后端 LIKE 全匹配） ──
 const suppliers = ref<SupplierView[]>([])
 onMounted(async() => {
   try {

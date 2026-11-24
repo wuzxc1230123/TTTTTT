@@ -35,7 +35,7 @@ func (e Pools) clientErr(c *gin.Context, err error, msg string) {
 
 // GetPage
 //
-//	@Summary      号池列表
+//	@Summary      站点列表
 //	@Description  凭据只显示是否已设置与 key 库 host；运行状态来自当前连接集
 //	@Tags         nasub-pools
 //	@Param        name  query  string  false  "名称包含"
@@ -53,7 +53,7 @@ func (e Pools) GetPage(c *gin.Context) {
 		return
 	}
 	if err := s.GetPage(&req, &list, &count); err != nil {
-		e.Error(500, err, "获取号池列表失败")
+		e.Error(500, err, "获取站点列表失败")
 		return
 	}
 	e.PageOK(list, int(count), req.GetPageIndex(), req.GetPageSize(), "ok")
@@ -61,9 +61,9 @@ func (e Pools) GetPage(c *gin.Context) {
 
 // Get
 //
-//	@Summary      号池详情
+//	@Summary      站点详情
 //	@Tags         nasub-pools
-//	@Param        id  path  int  true  "号池 id"
+//	@Param        id  path  int  true  "站点 id"
 //	@Security    Bearer
 //	@Success      200  {object} response.Response
 //	@Router       /api/v1/nasub/pools/{id} [get]
@@ -85,10 +85,10 @@ func (e Pools) Get(c *gin.Context) {
 
 // Groups
 //
-//	@Summary      号池远端分组列表
-//	@Description  读所选号池的 new-api 分组（模板表单的分组下拉数据源）
+//	@Summary      站点远端分组列表
+//	@Description  读所选站点的 new-api 分组（模板表单的分组下拉数据源）
 //	@Tags         nasub-pools
-//	@Param        id  path  int  true  "号池 id"
+//	@Param        id  path  int  true  "站点 id"
 //	@Security    Bearer
 //	@Success      200  {object} response.Response
 //	@Router       /api/v1/nasub/pools/{id}/groups [get]
@@ -110,11 +110,11 @@ func (e Pools) Groups(c *gin.Context) {
 
 // Insert
 //
-//	@Summary      新建号池
+//	@Summary      新建站点
 //	@Description  凭据落库后热重载；名称与地址全局唯一
 //	@Tags         nasub-pools
 //	@Accept       json
-//	@Param        body  body  dto.PoolsInsertReq  true  "号池表单"
+//	@Param        body  body  dto.PoolsInsertReq  true  "站点表单"
 //	@Security    Bearer
 //	@Success      200  {object} response.Response
 //	@Router       /api/v1/nasub/pools [post]
@@ -128,20 +128,20 @@ func (e Pools) Insert(c *gin.Context) {
 	}
 	id, fields, err := s.Insert(c.Request.Context(), &req, user.GetUserId(c), user.GetUserName(c))
 	if err != nil {
-		e.clientErr(c, err, "新建号池失败")
+		e.clientErr(c, err, "新建站点失败")
 		return
 	}
-	e.OK(gin.H{"id": id, "fields": fields}, "新建号池成功")
+	e.OK(gin.H{"id": id, "fields": fields}, "新建站点成功")
 }
 
 // Update
 //
-//	@Summary      修改号池
+//	@Summary      修改站点
 //	@Description  改地址必须带新 PAT 并确认；乐观锁冲突返回 409
 //	@Tags         nasub-pools
 //	@Accept       json
-//	@Param        id    path  int                 true  "号池 id"
-//	@Param        body  body  dto.PoolsUpdateReq  true  "号池表单"
+//	@Param        id    path  int                 true  "站点 id"
+//	@Param        body  body  dto.PoolsUpdateReq  true  "站点表单"
 //	@Security    Bearer
 //	@Success      200  {object} response.Response
 //	@Router       /api/v1/nasub/pools/{id} [put]
@@ -155,20 +155,20 @@ func (e Pools) Update(c *gin.Context) {
 	}
 	fields, err := s.Update(c.Request.Context(), &req, user.GetUserId(c), user.GetUserName(c))
 	if err != nil {
-		e.clientErr(c, err, "修改号池失败")
+		e.clientErr(c, err, "修改站点失败")
 		return
 	}
-	e.OK(gin.H{"fields": fields}, "修改号池成功")
+	e.OK(gin.H{"fields": fields}, "修改站点成功")
 }
 
 
 // Test
 //
-//	@Summary      测试号池连接
+//	@Summary      测试站点连接
 //	@Description  只试不存：管理接口 / 状态接口 / 日志导出权限 / 重复检测 分步返回
 //	@Tags         nasub-pools
 //	@Accept       json
-//	@Param        body  body  dto.PoolsTestReq  true  "号池表单（id 0 = 按新池试）"
+//	@Param        body  body  dto.PoolsTestReq  true  "站点表单（id 0 = 按新站点试）"
 //	@Security    Bearer
 //	@Success      200  {object} response.Response
 //	@Router       /api/v1/nasub/pools/test [post]
@@ -188,10 +188,10 @@ func (e Pools) Test(c *gin.Context) {
 	e.OK(gin.H{"ok": ok, "steps": steps}, "ok")
 }
 
-// Dialects 号池类型清单（注册表下发，表单下拉数据源）。
+// Dialects 站点类型清单（注册表下发，表单下拉数据源）。
 //
-//	@Summary      号池类型清单
-//	@Description  返回支持的号池方言及能力说明；前端下拉由此动态生成
+//	@Summary      站点类型清单
+//	@Description  返回支持的站点方言及能力说明；前端下拉由此动态生成
 //	@Tags         nasub-pools
 //	@Security    Bearer
 //	@Success      200  {object} response.Response

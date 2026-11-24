@@ -61,7 +61,7 @@
               type="primary"
               @click="openEdit(row)"
             >{{ $t('common.edit') }}</el-button>
-            <el-popconfirm :title="$t('common.deleteConfirm')" @confirm="remove(row.id)">
+            <el-popconfirm :title="$t('nasub.templates.deleteConfirm')" :width="360" @confirm="remove(row.id)">
               <template #reference>
                 <el-button v-permisaction="['nasub:templates:delete']" link type="danger">
                   {{ $t('common.delete') }}
@@ -73,7 +73,7 @@
       </el-col>
     </el-row>
 
-    <!-- 表单：先选号池和供应商，再出现该类型的动态配置 -->
+    <!-- 表单：先选站点和供应商，再出现该类型的动态配置 -->
     <el-dialog
       v-model="form.visible"
       :title="form.id ? $t('nasub.templates.editTitle') : $t('nasub.templates.addTitle')"
@@ -109,7 +109,7 @@
           </el-select>
         </el-form-item>
 
-        <!-- 动态配置：选了号池和供应商才有 -->
+        <!-- 动态配置：选了站点和供应商才有 -->
         <template v-if="form.model.poolId > 0 && form.model.channelType > 0">
           <el-divider content-position="left">{{ $t('nasub.templates.dynamicTitle') }}</el-divider>
           <el-form-item :label="$t('nasub.templates.group')" required>
@@ -184,11 +184,11 @@ const table = useTable<TemplateItem, { name?: string; poolId?: number; all?: str
   defaultQuery: () => ({ name: undefined, poolId: undefined, all: 'enabled' })
 })
 
-// ── 号池（过滤框用全部；表单里只允许选择启用的） ─────────────────
+// ── 站点（过滤框用全部；表单里只允许选择启用的） ─────────────────
 const pools = ref<PoolView[]>([])
 let poolsLoadingOnce: Promise<void> | null = null
 
-/** 号池列表只取一次；打开新建前也会等它就绪，杜绝默认值落在 0 上。 */
+/** 站点列表只取一次；打开新建前也会等它就绪，杜绝默认值落在 0 上。 */
 function ensurePools() {
   poolsLoadingOnce ??= listPools({ all: 'all', pageIndex: 1, pageSize: 100 })
     .then(res => { pools.value = ((res.data as unknown as { list: PoolView[] }).list) ?? [] })
@@ -198,7 +198,7 @@ function ensurePools() {
 onMounted(ensurePools)
 
 const poolOptions = computed(() => {
-  // 编辑中的模板其号池可能已停收：保留展示但禁选，提示换池
+  // 编辑中的模板其站点可能已停收：保留展示但禁选，提示换站点
   const current = form.id ? pools.value.find(p => p.id === form.model.poolId) : undefined
   const enabled = pools.value.filter(p => p.accept_new)
   if (current && !current.accept_new) return [current, ...enabled]
@@ -235,7 +235,7 @@ function blank() {
 const ready = computed(() =>
   form.model.poolId > 0 && form.model.channelType > 0 && form.model.name.trim() !== '' && form.model.groupName !== '')
 
-// ── 远端分组：换号池即重取该号池 new-api 的分组列表 ────────────────
+// ── 远端分组：换站点即重取该站点 new-api 的分组列表 ────────────────
 const groups = ref<string[]>([])
 const groupsLoading = ref(false)
 
@@ -259,7 +259,7 @@ async function loadGroups(poolId: number, keep: string) {
 watch(() => form.model.poolId, id => { loadGroups(id, form.id ? form.model.groupName : '') })
 
 // 换供应商即重置渠道配置：地址留空由用户输入（不随供应商联动）、模型、
-// 优先级与权重清空重来；分组随号池，不受影响。
+// 优先级与权重清空重来；分组随站点，不受影响。
 function onTypeChange() {
   form.model.baseUrl = ''
   form.model.models = ''
@@ -268,7 +268,7 @@ function onTypeChange() {
 }
 
 const openCreate = async() => {
-  // 号池默认选第一个启用的；列表未就绪先等它，没有可选的直接报错，不留 0 值
+  // 站点默认选第一个启用的；列表未就绪先等它，没有可选的直接报错，不留 0 值
   await ensurePools()
   const first = pools.value.find(p => p.accept_new)
   if (!first) {
@@ -277,7 +277,7 @@ const openCreate = async() => {
   }
   form.id = 0
   form.model = blank()
-  form.model.poolId = first.id // watch 会取该号池的远端分组并默认第一个
+  form.model.poolId = first.id // watch 会取该站点的远端分组并默认第一个
   // 供应商默认第一个未废弃类型（同下拉顺序），不留 0 值；地址留空待用户输入
   const firstType = CHANNEL_TYPE_CATALOG.find(ty => !ty.deprecated)
   if (firstType) {

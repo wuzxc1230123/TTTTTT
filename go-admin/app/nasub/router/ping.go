@@ -23,8 +23,8 @@ func registerPingRouter(v1 *gin.RouterGroup) {
 	}
 }
 
-// registerDialectsRouter 是号池方言清单：公开只读元数据（类型名与能力
-// 说明），号池表单的类型下拉从它动态生成。挂在 NoCheckRole 组——该元数据
+// registerDialectsRouter 是站点方言清单：公开只读元数据（类型名与能力
+// 说明），站点表单的类型下拉从它动态生成。挂在 NoCheckRole 组——该元数据
 // 无敏感信息，且避开 pools 角色组的中间件后置链（登录流方言的表单在会话
 // 过期时也需要能拉到类型清单渲染）。
 func registerDialectsRouter(v1 *gin.RouterGroup) {

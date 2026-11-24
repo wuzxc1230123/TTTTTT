@@ -9,7 +9,7 @@ import (
 	common "go-admin/common/models"
 )
 
-// 拆除按 Key 测试/查余额模块（key 库）：删 key_balance 表、号池 key_dsn 列、
+// 拆除按 Key 测试/查余额模块（key 库）：删 key_balance 表、站点 key_dsn 列、
 // key_probe 设置行、keys 路由的 sys_api/casbin/菜单关联。
 func init() {
 	_, fileName, _, _ := runtime.Caller(0)

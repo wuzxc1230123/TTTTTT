@@ -84,10 +84,10 @@
     </el-dialog>
 
     <!-- 第一步：登记结账 — 该供应商所有渠道的表格（当前消耗/上次结款/折扣/
-         剩余结款），多选要结的渠道 -->
+         剩余结款），多选要结的渠道。剩余结款 = 快照水位以来的增量 -->
     <el-dialog v-model="settle.visible" :title="$t('nasub.users.settle')" width="720px" :close-on-click-modal="false">
       <div class="items-box">
-        <!-- 过滤条：名称/号池/模板，改变即回第一页重查 -->
+        <!-- 过滤条：名称/站点/模板，改变即回第一页重查 -->
         <div class="items-toolbar">
           <el-input
             v-model="itemQuery.name"
@@ -125,7 +125,7 @@
             <template #default="{ row }">{{ row.watermark ? fmtMinute(row.watermark * 1000) : '—' }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.currentUsage')" width="105">
-            <template #default="{ row }">{{ row.faceAllUsd.toFixed(4) }}</template>
+            <template #default="{ row }">{{ Number(row.faceAllUsd ?? 0).toFixed(4) }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.channels.rateCol')" width="75">
             <template #default="{ row }">{{ row.rate }}</template>
@@ -141,9 +141,6 @@
           :limit="itemQuery.pageSize"
           @pagination="onItemsPage"
         />
-        <div v-if="settleItems?.degraded?.length" class="form-hint items-degraded">
-          {{ $t('nasub.users.degradedHint') }}{{ settleItems.degraded.join(', ') }}
-        </div>
       </div>
       <template #footer>
         <span class="form-hint settle-footer-hint">
@@ -238,17 +235,17 @@
                 <el-table-column :label="$t('nasub.channels.pool')" prop="pool" min-width="100" show-overflow-tooltip />
                 <el-table-column :label="$t('nasub.channels.template')" prop="template" min-width="120" show-overflow-tooltip />
                 <el-table-column :label="$t('nasub.users.face')" width="95">
-                  <template #default="{ r }: { r: SettlementItemRow }">{{ r.faceUsd.toFixed(4) }}</template>
+                  <template #default="{ row }">{{ Number(row.faceUsd ?? 0).toFixed(4) }}</template>
                 </el-table-column>
                 <el-table-column :label="$t('nasub.channels.rateCol')" width="75">
-                  <template #default="{ r }: { r: SettlementItemRow }">{{ r.rate }}</template>
+                  <template #default="{ row }">{{ row.rate }}</template>
                 </el-table-column>
                 <el-table-column :label="$t('nasub.users.payable')" width="100">
-                  <template #default="{ r }: { r: SettlementItemRow }">{{ r.payableUsd.toFixed(4) }}</template>
+                  <template #default="{ row }">{{ Number(row.payableUsd ?? 0).toFixed(4) }}</template>
                 </el-table-column>
                 <el-table-column :label="$t('nasub.settlementLog.window')" min-width="200">
-                  <template #default="{ r }: { r: SettlementItemRow }">
-                    {{ fmtMinute(r.windowStart * 1000) }} ~ {{ fmtMinute(r.windowEnd * 1000) }}
+                  <template #default="{ row }">
+                    {{ row.windowStart ? fmtMinute(row.windowStart * 1000) : '—' }} ~ {{ fmtMinute(row.windowEnd * 1000) }}
                   </template>
                 </el-table-column>
               </el-table>
@@ -259,8 +256,8 @@
           </template>
         </el-table-column>
         <!-- 时间为期间口径：补记的款显示它自己的期间时间 -->
-        <el-table-column :label="$t('nasub.logs.time')" min-width="140">
-          <template #default="{ row }">{{ fmtMinute(row.paidAt || row.createdAt) }}</template>
+        <el-table-column :label="$t('nasub.users.time')" min-width="140">
+          <template #default="{ row }">{{ fmtMinute((row.paidAt || row.createdAt) * 1000) }}</template>
         </el-table-column>
         <el-table-column :label="$t('nasub.users.amount')" min-width="160">
           <template #default="{ row }">
@@ -338,10 +335,9 @@ import { useTable } from '@/composables'
 import {
   listSuppliers, createSupplier, recordSettlement, listSettlements,
   issueProof, downloadStatement, listSettleItems, listPoolNames, listTemplates,
-  type SettlementRow, type SettlementItemRow, type SupplierView, type TemplateItem,
-  type SettleItemsResp
+  type SettlementRow, type SettlementItemRow, type SupplierView,
+  type SettleItemsResp, type TemplateItem
 } from '@/api/nasub'
-
 // Must match the menu_name the backend serves, or keep-alive silently misses
 defineOptions({ name: 'NaSubUsers' })
 
@@ -389,7 +385,7 @@ const makeRun = async() => {
   }
 }
 
-// ── 登记结账（弹窗内嵌对账上下文；金额为增量，预填待结） ──────────
+// ── 登记结账（按渠道勾选；剩余结款 = 快照水位以来的增量） ──────────
 const settle = reactive({
   visible: false, loading: false, userId: 0,
   model: { amountUsd: 0, note: '', paidAt: undefined as string | undefined }
@@ -421,14 +417,14 @@ const loadItems = async(): Promise<SettleItemsResp | null> => {
   if (!settle.userId) return null
   const res = await listSettleItems(settle.userId, {
     name: itemQuery.name || undefined,
-    poolId: itemQuery.poolId || undefined,
-    templateId: itemQuery.templateId || undefined,
+    pool_id: itemQuery.poolId || undefined,
+    template_id: itemQuery.templateId || undefined,
     pageIndex: itemQuery.page, pageSize: itemQuery.pageSize
   })
   settleItems.value = res.data ?? null
   return settleItems.value
 }
-// 过滤下拉数据：号池 + 模板（模板接口管理员可用；失败静默退化）
+// 过滤下拉数据：站点 + 模板（模板接口管理员可用；失败静默退化）
 const poolFilter = ref<{ id: number; name: string }[]>([])
 const templateFilter = ref<TemplateItem[]>([])
 onMounted(async() => {
@@ -679,7 +675,12 @@ const reverseRun = () => withProof(async() => {
   margin-bottom: 6px;
 }
 
-.items-degraded { margin-top: 6px; }
+// 弹窗过滤条：名称输入与两个下拉各占固定宽，避免 el-input 撑满整行
+.filter-name { width: 180px; }
+
+.filter-select { width: 180px; }
+
+.settle-footer-hint { margin-right: 12px; }
 
 .payments-total {
   margin-top: 10px;

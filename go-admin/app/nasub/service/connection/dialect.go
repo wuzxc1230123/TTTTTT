@@ -8,7 +8,7 @@ import (
 	"go-admin/app/nasub/service/newapi"
 )
 
-// Dialects 是号池表单类型下拉的数据源（后端注册表下发，前端不写死）。
+// Dialects 是站点表单类型下拉的数据源（后端注册表下发，前端不写死）。
 func Dialects() []dial.DialectInfo { return dial.Dialects() }
 
 // resolveDescriptor is the dialect's descriptor: its built-in preset. Unknown
@@ -16,7 +16,7 @@ func Dialects() []dial.DialectInfo { return dial.Dialects() }
 // are served.
 func resolveDescriptor(dialect string) (dial.Descriptor, error) {
 	if !dial.KnownDialect(dialect) {
-		return dial.Descriptor{}, fmt.Errorf("未知号池类型 %q（支持：new-api、Sub2API）", dialect)
+		return dial.Descriptor{}, fmt.Errorf("未知站点类型 %q（支持：new-api、Sub2API）", dialect)
 	}
 	return dial.Preset(dialect)
 }

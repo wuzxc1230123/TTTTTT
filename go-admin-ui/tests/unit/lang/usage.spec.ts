@@ -39,8 +39,8 @@ const walk = (dir: string): string[] =>
  * Only literal keys. A key built at runtime -- t(`dict.${type}`) -- cannot be
  * checked this way, and those go through lang/backend.ts anyway, which falls
  * back to the database value by design. The captured key must end in a word
- * character: a literal like 'nasub.logs.' is the prefix half of a runtime-built
- * key ($t('nasub.logs.' + suffix)), not a key anyone resolves.
+ * character: a literal like 'dict.' is the prefix half of a runtime-built
+ * key ($t('dict.' + suffix)), not a key anyone resolves.
  */
 const CALL = /(?:\$|\bi18n\.global\.)?\bt\(\s*['"]([a-zA-Z][\w.]*\w)['"]/g
 

@@ -8,7 +8,7 @@ import (
 )
 
 // 上号是异步落库（设计变更）：保存请求只做校验并把渠道行记成 pending，
-// 由 worker 的推送队列按号池限速逐个推到 new-api 并回填远程 id（推造名
+// 由 worker 的推送队列按站点限速逐个推到 new-api 并回填远程 id（推造名
 // 由标识生成，remark 用于断answer 后按标识找回）。
 
 // nameAlphabet is the random suffix's alphabet: unambiguous letters and digits.

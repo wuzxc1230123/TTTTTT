@@ -133,10 +133,7 @@ func Register(r *gin.Engine) {
 	r.POST("/api/channel/:id/status", auth(channelStatus))
 	r.GET("/api/channel/test/:id", auth(channelTest))
 	r.GET("/api/channel/models", auth(channelModels))
-	// 自见日志与统计
-	r.GET("/api/log/self", auth(logsSelf))
-	r.GET("/api/log/self/stat", auth(logsSelfStat))
-	r.GET("/api/data/self", auth(dataSelf))
+	// 自见日志与统计（/api/log/self、/api/data/self）已随使用日志功能下线
 }
 
 func ok(c *gin.Context, data any) {
@@ -165,7 +162,7 @@ func adapt(err error) error {
 		return nil
 	}
 	// 域层错误（*connection.Error）的文案是受控的定长文本，可作客户端文案；
-	// 其余（GORM/Mongo/内部错误）可能引用 SQL 与拓扑，只进服务端日志，
+	// 其余（GORM/内部错误）可能引用 SQL 与拓扑，只进服务端日志，
 	// 程序端拿到固定文案。
 	var ce *connection.Error
 	if errors.As(err, &ce) {
@@ -290,74 +287,6 @@ func channelModels(c *gin.Context, id Identity) {
 		return
 	}
 	ok(c, types)
-}
-
-// ---- 日志与统计（自见） ----
-
-func selfFilter(c *gin.Context) (newapi.Filter, bool) {
-	f, err := newapi.ParseFilter(c.Request.URL.Query())
-	if err != nil {
-		errEnvelope(c, http.StatusBadRequest, err.Error())
-		return f, false
-	}
-	return f, true
-}
-
-func logsSelf(c *gin.Context, id Identity) {
-	f, okF := selfFilter(c)
-	if !okF {
-		return
-	}
-	orm := runtime.Orm()
-	ms, err := channels.LogScope(c.Request.Context(), orm, id.caller(), false, 0)
-	if err != nil {
-		fail(c, err)
-		return
-	}
-	page, err := channels.Logs(c.Request.Context(), orm, id.caller(), false, f, ms, 0)
-	if err != nil {
-		fail(c, adapt(err))
-		return
-	}
-	ok(c, page)
-}
-
-func logsSelfStat(c *gin.Context, id Identity) {
-	f, okF := selfFilter(c)
-	if !okF {
-		return
-	}
-	orm := runtime.Orm()
-	ms, err := channels.LogScope(c.Request.Context(), orm, id.caller(), false, 0)
-	if err != nil {
-		fail(c, err)
-		return
-	}
-	page, err := channels.Logs(c.Request.Context(), orm, id.caller(), false, f, ms, 0)
-	if err != nil {
-		fail(c, adapt(err))
-		return
-	}
-	ok(c, page.Stat)
-}
-
-func dataSelf(c *gin.Context, id Identity) {
-	f, okF := selfFilter(c)
-	if !okF {
-		return
-	}
-	orm := runtime.Orm()
-	ms, err := channels.LogScope(c.Request.Context(), orm, id.caller(), false, 0)
-	if err != nil {
-		fail(c, err)
-		return
-	}
-	rows, _, err := channels.Stats(c.Request.Context(), id.caller(), false, f, ms)
-	if err != nil {
-		fail(c, adapt(err))
-		return
-	}
-	ok(c, rows)
 }
 
 var _ = json.Marshal

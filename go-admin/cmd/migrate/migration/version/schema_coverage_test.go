@@ -27,6 +27,12 @@ func TestEveryRuntimeSoftDeleteTableIsConverted(t *testing.T) {
 	for _, name := range append(append([]string{}, softDeleteTables...), generatorTables...) {
 		converted[name] = true
 	}
+	// Tables a migration AutoMigrates straight out of the app's nasub models
+	// are born with the marker column — the same struct is the runtime model —
+	// so the datetime-to-marker conversion list has nothing to do for them.
+	for table := range autoMigratedNasubTables(t) {
+		converted[table] = true
+	}
 
 	// tb_demo is built with the marker-less model and has no runtime model at
 	// all, so nothing ever queries it with deleted_at = 0.
@@ -176,6 +182,108 @@ func repoRoot(t *testing.T) string {
 	}
 	t.Fatal("go.mod not found above the test directory")
 	return ""
+}
+
+// nasubModelsPkg is the app models package the nasub migrations import: its
+// structs embed common.ModelTime, and AutoMigrating one creates the table
+// with the marker column from the start.
+const nasubModelsPkg = "go-admin/app/nasub/models"
+
+// autoMigratedNasubTables answers the tables that some migration AutoMigrates
+// from go-admin/app/nasub/models — born marker-correct, no conversion needed.
+func autoMigratedNasubTables(t *testing.T) map[string]bool {
+	t.Helper()
+	root := repoRoot(t)
+
+	// struct name -> table name across the nasub models package
+	// (tablesWithModelTime answers exactly that shape).
+	named := map[string]string{}
+	err := filepath.Walk(filepath.Join(root, "app", "nasub", "models"), func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return err
+		}
+		fset := token.NewFileSet()
+		f, perr := parser.ParseFile(fset, path, nil, 0)
+		if perr != nil || !importsRuntimeModels(f) {
+			return nil
+		}
+		for name, table := range tablesWithModelTime(f) {
+			named[name] = table
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk app/nasub/models: %v", err)
+	}
+
+	credit := map[string]bool{}
+	err = filepath.Walk(filepath.Join(root, "cmd", "migrate", "migration", "version"), func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return err
+		}
+		fset := token.NewFileSet()
+		f, perr := parser.ParseFile(fset, path, nil, 0)
+		if perr != nil {
+			return nil
+		}
+		alias := importAlias(f, nasubModelsPkg)
+		if alias == "" {
+			return nil // does not build nasub tables
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			ce, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := ce.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "AutoMigrate" {
+				return true
+			}
+			for _, arg := range ce.Args {
+				un, ok := arg.(*ast.UnaryExpr)
+				if !ok || un.Op != token.AND {
+					continue
+				}
+				cs, ok := un.X.(*ast.CompositeLit)
+				if !ok {
+					continue
+				}
+				if ms, ok := cs.Type.(*ast.SelectorExpr); ok && isPackageIdent(ms.X, alias) {
+					if table, known := named[ms.Sel.Name]; known {
+						credit[table] = true
+					}
+				}
+			}
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk migrations: %v", err)
+	}
+	return credit
+}
+
+// importAlias answers the identifier a file refers to pkg by ("" when the
+// file does not import it; the package name when imported unnamed).
+func importAlias(f *ast.File, pkg string) string {
+	for _, imp := range f.Imports {
+		p, err := strconv.Unquote(imp.Path.Value)
+		if err != nil || p != pkg {
+			continue
+		}
+		if imp.Name != nil {
+			return imp.Name.Name
+		}
+		return "models" // the package clause name of .../models
+	}
+	return ""
+}
+
+// isPackageIdent says x spells the package identifier alias.
+func isPackageIdent(x ast.Expr, alias string) bool {
+	id, ok := x.(*ast.Ident)
+	return ok && id.Name == alias
 }
 
 // softDeleteConversion is the version at which sys_api, sys_menu and the rest

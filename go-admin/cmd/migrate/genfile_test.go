@@ -3,6 +3,7 @@ package migrate
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -17,6 +18,12 @@ func chdirWithTemplates(t *testing.T) string {
 	}
 	dir := t.TempDir()
 	if err := os.Symlink(tmpl, filepath.Join(dir, "template")); err != nil {
+		// Windows needs a privilege (admin or developer mode) to make a
+		// symlink; without it this setup cannot exist, and the code under
+		// test is unaffected. Linux keeps failing loudly.
+		if runtime.GOOS == "windows" {
+			t.Skipf("cannot symlink template/ without a privilege this host does not hold: %v", err)
+		}
 		t.Fatal(err)
 	}
 	t.Chdir(dir)

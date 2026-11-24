@@ -17,7 +17,7 @@
       <el-col :span="24" :xs="24">
         <ProTable :table="table" row-key="id">
           <template #search>
-            <el-form-item :label="$t('nasub.logs.time')" class="is-wide">
+            <el-form-item :label="$t('nasub.settlements.time')" class="is-wide">
               <el-date-picker v-model="range" type="datetimerange" value-format="X" :clearable="false" @change="search" />
             </el-form-item>
           </template>
@@ -53,7 +53,7 @@
               </div>
             </template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.logs.time')" min-width="140">
+          <el-table-column :label="$t('nasub.settlements.time')" min-width="140">
             <template #default="{ row }">{{ fmtMinute(row.madeAt * 1000) }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.amount')" min-width="150">

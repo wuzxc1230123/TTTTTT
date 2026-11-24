@@ -115,7 +115,6 @@ const nasubShortcuts: Shortcut[] = [
   { titleKey: 'dashboard.home.scPools', descKey: 'dashboard.home.scPoolsDesc', path: '/nasub/pools', icon: Box },
   { titleKey: 'dashboard.home.scChannels', descKey: 'dashboard.home.scChannelsDesc', path: '/nasub/admin/channels', icon: Connection },
   { titleKey: 'dashboard.home.scUsers', descKey: 'dashboard.home.scUsersDesc', path: '/nasub/users', icon: User },
-  { titleKey: 'dashboard.home.scLogs', descKey: 'dashboard.home.scLogsDesc', path: '/nasub/admin/logs', icon: Document },
   { titleKey: 'dashboard.home.scSettleLog', descKey: 'dashboard.home.scSettleLogDesc', path: '/nasub/settlement-log', icon: Money }
 ]
 
@@ -129,7 +128,6 @@ const sysShortcuts: Shortcut[] = [
 
 const portalShortcuts: Shortcut[] = [
   { titleKey: 'dashboard.home.scMyChannels', descKey: 'dashboard.home.scMyChannelsDesc', path: '/portal/channels', icon: Connection },
-  { titleKey: 'dashboard.home.scPortalLogs', descKey: 'dashboard.home.scPortalLogsDesc', path: '/portal/logs', icon: Document },
   { titleKey: 'dashboard.home.scPortalSettle', descKey: 'dashboard.home.scPortalSettleDesc', path: '/portal/settlements', icon: Money }
 ]
 </script>

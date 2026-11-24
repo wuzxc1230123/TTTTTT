@@ -201,7 +201,7 @@ func settings(ctx context.Context, orm *gorm.DB, req CreateRequest) (newapi.Chan
 	if len(selected) == 0 {
 		return ch, tpl, errf(http.StatusBadRequest, "该类型未配置可用模型")
 	}
-	// 分组随模板（模板建时从号池分组列表选定）；地址随模板（请求里的
+	// 分组随模板（模板建时从站点分组列表选定）；地址随模板（请求里的
 	// BaseURL 一律忽略，含管理员），extra 是类型附加配置，原样透传 new-api。
 	ch = newapi.ChannelInput{Type: tpl.ChannelType, BaseURL: tpl.BaseURL, Models: models, Group: tpl.Group,
 		Priority: tpl.Priority, Weight: tpl.Weight, Status: 1, TestModel: selected[0], Extra: extra}
@@ -339,18 +339,18 @@ func Create(ctx context.Context, orm *gorm.DB, box *secret.Box, caller int64, al
 	pools := runtime.Pools()
 	pool := pools.Get(tpl.PoolID)
 	if pool == nil || pool.Reason != "" {
-		return nil, errf(http.StatusServiceUnavailable, "号池暂时不可用，请稍后再试")
+		return nil, errf(http.StatusServiceUnavailable, "站点暂时不可用，请稍后再试")
 	}
 	var takesNew int64
 	if err := orm.WithContext(ctx).Model(&models.Pool{}).Where("id = ? AND accept_new = ?", tpl.PoolID, true).Count(&takesNew).Error; err != nil {
 		return nil, err
 	}
 	if takesNew == 0 {
-		return nil, errf(http.StatusBadRequest, "该模板的号池已停止接收新渠道，请联系管理员")
+		return nil, errf(http.StatusBadRequest, "该模板的站点已停止接收新渠道，请联系管理员")
 	}
 
 	// 上号是异步的（设计变更）：请求只做校验和落库，渠道行带 pending 的
-	// placement 进推送队列，worker 按号池限速推到 new-api 后回填远程 id。
+	// placement 进推送队列，worker 按站点限速推到 new-api 后回填远程 id。
 	// 落库必须完成，不受客户端断开影响。
 	ctx = context.WithoutCancel(ctx)
 	chs := make([]NewChannel, len(keys))

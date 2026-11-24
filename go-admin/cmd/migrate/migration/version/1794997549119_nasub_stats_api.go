@@ -10,7 +10,7 @@ import (
 	common "go-admin/common/models"
 )
 
-// 数据看板接口：GET /api/v1/nasub/stats。首页按号池显示指标与消耗分布，
+// 数据看板接口：GET /api/v1/nasub/stats。首页按站点显示指标与消耗分布，
 // 供应商（工作台首页）与管理侧角色都授——数据范围由 scope 决定。
 func init() {
 	_, fileName, _, _ := runtime.Caller(0)

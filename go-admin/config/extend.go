@@ -212,32 +212,29 @@ func (b ShutdownBudget) Overrun() int {
 }
 
 // NaSub is the new-api-sub module (app/nasub): supplier channel onboarding on
-// top of one or more new-api pools, with logs synced into MongoDB only.
+// top of one or more new-api pools, with logs synced into the app database
+// (nasub_site_log) only.
 //
 //	settings:
 //	  extend:
 //	    nasub:
 //	      masterkey: ""            # ≥32 bytes; env NASUB_MASTER_KEY wins over this
-//	      mongo:
-//	        uri: ""               # required: sync-only means no logs without it
-//	        db: nasub             # optional, defaults to "nasub"
 //	      trustedproxies: ""       # CIDRs comma separated, for audit client IPs
+//	      channelevery: 300        # 渠道快照同步间隔（秒），60–3600，默认 300
+//	      siteevery: 300           # 站点巡检间隔（秒），60–3600，默认 300
+//	      auditkeepdays: 90        # 审计保留期（天），7–1095，默认 90
 //
 // The master key encrypts pool PATs and supplier channel keys (HKDF-derived
 // subkeys, field-bound AAD) and is not rotatable: losing it loses every
 // ciphertext, so it belongs in the environment rather than in this file.
 type NaSub struct {
 	MasterKey      string
-	Mongo          NaSubMongo
 	TrustedProxies string
-}
-
-// NaSubMongo is the synced-log store. Sync-only is a design decision (D6 of
-// the migration design): no pool ever gets a database connection, so there is
-// no log path at all without MongoDB.
-type NaSubMongo struct {
-	URI string
-	DB  string
+	// 节奏与保留期：零值 = 默认，出界与必配项缺失同报（启动即 fatal），
+	// 免得一个手滑的间隔把同步拖垮或把审计清光。
+	ChannelEvery  int // 渠道快照同步间隔（秒）
+	SiteEvery     int // 站点巡检间隔（秒）
+	AuditKeepDays int // 审计保留期（天）
 }
 
 // MasterKeyEnv overrides extend.nasub.masterkey, so a deployment can keep the
@@ -248,21 +245,31 @@ const MasterKeyEnv = "NASUB_MASTER_KEY"
 // applied and the invariants checked.
 type ResolvedNaSub struct {
 	MasterKey      []byte
-	Mongo          NaSubMongo
 	TrustedProxies string
+	// 节奏与保留期，默认值已填（配置零值时）。
+	ChannelEvery  int // 秒
+	SiteEvery     int // 秒
+	AuditKeepDays int // 天
 }
+
+// The tunables' defaults and bounds. The bounds keep a typo from quietly
+// crippling the sync (too slow) or hammering the pools (too fast), and the
+// audit retention from being wiped weekly or kept forever.
+const (
+	defaultChannelEvery  = 300
+	defaultSiteEvery     = 300
+	defaultAuditKeepDays = 90
+)
 
 // Resolve applies the env override and validates the result. Every problem is
 // reported together, so one round of fixing suffices. The caller fail-fasts on
 // the error: the process must not come up serving with these missing (design
 // doc §4.7).
 func (n NaSub) Resolve() (ResolvedNaSub, error) {
-	out := ResolvedNaSub{MasterKey: []byte(n.MasterKey), Mongo: n.Mongo, TrustedProxies: n.TrustedProxies}
+	out := ResolvedNaSub{MasterKey: []byte(n.MasterKey), TrustedProxies: n.TrustedProxies,
+		ChannelEvery: n.ChannelEvery, SiteEvery: n.SiteEvery, AuditKeepDays: n.AuditKeepDays}
 	if v := os.Getenv(MasterKeyEnv); v != "" {
 		out.MasterKey = []byte(v)
-	}
-	if out.Mongo.DB == "" {
-		out.Mongo.DB = "nasub"
 	}
 
 	var problems []string
@@ -270,12 +277,26 @@ func (n NaSub) Resolve() (ResolvedNaSub, error) {
 		problems = append(problems, "主密钥缺失或少于 32 字节：设置环境变量 NASUB_MASTER_KEY "+
 			"或 settings.extend.nasub.masterkey（openssl rand -hex 32）")
 	}
-	if out.Mongo.URI == "" {
-		problems = append(problems, "settings.extend.nasub.mongo.uri 未配置：日志只走同步模式，"+
-			"MongoDB 为必配依赖（设计文档 D6）")
+	if n.ChannelEvery != 0 && (n.ChannelEvery < 60 || n.ChannelEvery > 3600) {
+		problems = append(problems, "settings.extend.nasub.channelevery 须在 60–3600 秒之间（留空默认 300）")
+	}
+	if n.SiteEvery != 0 && (n.SiteEvery < 60 || n.SiteEvery > 3600) {
+		problems = append(problems, "settings.extend.nasub.siteevery 须在 60–3600 秒之间（留空默认 300）")
+	}
+	if n.AuditKeepDays != 0 && (n.AuditKeepDays < 7 || n.AuditKeepDays > 1095) {
+		problems = append(problems, "settings.extend.nasub.auditkeepdays 须在 7–1095 天之间（留空默认 90）")
 	}
 	if len(problems) > 0 {
 		return ResolvedNaSub{}, fmt.Errorf("nasub 配置不完整：%s", strings.Join(problems, "；"))
+	}
+	if out.ChannelEvery == 0 {
+		out.ChannelEvery = defaultChannelEvery
+	}
+	if out.SiteEvery == 0 {
+		out.SiteEvery = defaultSiteEvery
+	}
+	if out.AuditKeepDays == 0 {
+		out.AuditKeepDays = defaultAuditKeepDays
 	}
 	return out, nil
 }

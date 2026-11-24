@@ -1,7 +1,7 @@
-# NaSub —— 号池渠道管理与结算系统
+# NaSub —— 站点渠道管理与结算系统
 
-统一纳管多个 [new-api](https://github.com/QuantumNous/new-api) / Sub2API 号池:供应商自助上号,
-系统异步推送渠道、同步使用日志,并按渠道折扣完成对账与结算。
+统一纳管多个 [new-api](https://github.com/QuantumNous/new-api) / Sub2API 站点:供应商自助上号,
+系统异步推送渠道,并按渠道折扣完成对账与结算(用量口径:站点渠道快照)。
 
 基于 [go-admin](https://github.com/go-admin-team/go-admin) / [go-admin-ui](https://github.com/go-admin-team/go-admin-ui)
 深度定制(MIT),框架层之上新增 `nasub` 业务模块,前后端约 2 万行定制代码。
@@ -10,7 +10,7 @@
 
 ```
 TTTTTT/
-├── go-admin/       后端:Go 1.27 + Gin + GORM + Casbin + MongoDB
+├── go-admin/       后端:Go 1.27 + Gin + GORM + Casbin
 └── go-admin-ui/    前端:Vue 3.5 + TypeScript + Element Plus + Vite 8 + Pinia
 ```
 
@@ -20,17 +20,17 @@ TTTTTT/
 
 | 能力 | 说明 |
 |---|---|
-| **号池管理** | 一个号池 = 一套被管理的 new-api / Sub2API 实例,只走管理 API(sync-only),不连号池数据库;连通性五步预检(类型/管理接口/状态接口/日志导出权限/重复检测) |
-| **渠道上号** | 供应商在门户自助提交,或管理员代上;落库后由后台 worker 按号池限速异步推送,placement 状态机跟踪推送结果,失败可重试 |
-| **模板** | 预定义"渠道形状":渠道类型、可收窄的模型集合、分组、优先级/权重、结算折扣;一个模板绑定一个号池 |
-| **使用日志** | 各号池日志按游标窗口同步进 MongoDB(30 天 TTL),前端统一查询/导出,单渠道与跨池视图共用读侧 |
+| **站点管理** | 一个站点 = 一套被管理的 new-api / Sub2API 实例,只走管理 API(sync-only),不连站点数据库;连通性五步预检(类型/管理接口/状态接口/日志导出权限/重复检测) |
+| **渠道上号** | 供应商在门户自助提交,或管理员代上;落库后由后台 worker 按站点限速异步推送,placement 状态机跟踪推送结果,失败可重试 |
+| **模板** | 预定义"渠道形状":渠道类型、可收窄的模型集合、分组、优先级/权重、结算折扣;一个模板绑定一个站点 |
+| **数据预警** | worker 定期(默认 5 分钟,`channelevery`/`siteevery` 可配)同步站点额度单位与渠道消耗快照;金额比上次同步变少即落 `nasub_data_alert` 预警表(聚合次数/最差值,回基线自动标记恢复),后台「数据预警」页可查 |
 | **结算体系** | append-only 结账流水 + 渠道明细(冻结当时折扣);应付 = 面额 × 折扣(渠道覆盖 > 模板 > 1);支持冲正净额化、补记期间、对账单 CSV 导出 |
 | **供应商体系** | 供应商 = `sys_user` + 档案行;SupplierGuard 硬边界隔离后台与门户;敏感写操作一律 proof 密码二次确认 |
-| **程序 API** | `ptl_` Bearer 令牌,new-api 兼容路径(`/api/channel`、`/api/log/self`…),供外部程序自动化操作 |
+| **程序 API** | `ptl_` Bearer 令牌,new-api 兼容路径(`/api/channel` 等),供外部程序自动化操作 |
 
 ## 快速启动
 
-前置:Go 1.27+、Node 22+ / pnpm 9+、MySQL 或 PostgreSQL、MongoDB。
+前置:Go 1.27+、Node 22+ / pnpm 9+、MySQL 或 PostgreSQL。
 
 ```bash
 # 1. 后端配置
@@ -41,7 +41,6 @@ vi config/settings.yml
 
 # 2. nasub 必配项(建议走环境变量,不写进文件)
 export NASUB_MASTER_KEY=$(openssl rand -hex 32)   # 主密钥,不可轮换,丢失即丢失全部密文
-#   settings.yml 的 extend.nasub.mongo.uri 填 MongoDB 地址(缺失启动即退出)
 
 # 3. 初始化并启动
 go run . migrate -c config/settings.yml
@@ -54,7 +53,7 @@ pnpm dev                                          # 开发服务器在 :9527,直
 ```
 
 默认账号 `admin / 123456`,登录后先改密。SQLite 仅用于框架本地测试
-(`make build-sqlite`),完整 nasub 功能需 MySQL/PostgreSQL + MongoDB。
+(`make build-sqlite`),完整 nasub 功能需 MySQL/PostgreSQL。
 
 ## 文档索引
 

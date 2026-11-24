@@ -13,7 +13,6 @@ import (
 	"go-admin/app/nasub/service/audit"
 	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/dto"
-	"go-admin/app/nasub/service/logstore"
 )
 
 type Pools struct {
@@ -30,8 +29,8 @@ func (e *Pools) views(rows []models.Pool, live *connection.Pools) []dto.PoolView
 			liveByID[p.ID] = p
 		}
 	}
-	// 登录模式号池标记（凭据为 用户名:密码）：渠道禁用/删除受远端平台管控，
-	// 号池管理页据此提示（登录凭据形态判定统一在 connection 层）
+	// 登录模式站点标记（凭据为 用户名:密码）：渠道禁用/删除受远端平台管控，
+	// 站点管理页据此提示（登录凭据形态判定统一在 connection 层）
 	loginMode := connection.LoginModePoolIDs(context.Background(), e.Orm, runtime.Box())
 	for i, r := range rows {
 		dialect := r.Dialect
@@ -41,7 +40,7 @@ func (e *Pools) views(rows []models.Pool, live *connection.Pools) []dto.PoolView
 		v := dto.PoolView{Id: r.Id, Name: r.Name, BaseUrl: r.BaseUrl, AcceptNew: r.AcceptNew,
 			QuotaPerUnit: r.QuotaPerUnit, Version: r.Version, PatSet: len(r.Pat) > 0,
 			LoginMode: loginMode[int64(r.Id)],
-			Dialect: dialect}
+			Dialect:   dialect}
 		if p := liveByID[int64(r.Id)]; p != nil {
 			v.QuotaPerUnit = p.QuotaPerUnit
 			v.Reason = p.Reason
@@ -51,7 +50,7 @@ func (e *Pools) views(rows []models.Pool, live *connection.Pools) []dto.PoolView
 	return out
 }
 
-// GetPage 号池列表（服务端分页 + 名称/状态过滤）。
+// GetPage 站点列表（服务端分页 + 名称/状态过滤）。
 func (e *Pools) GetPage(c *dto.PoolsGetPageReq, list *[]dto.PoolView, count *int64) error {
 	var rows []models.Pool
 	q := e.Orm.Model(&models.Pool{}).Order("id")
@@ -77,12 +76,12 @@ func (e *Pools) GetPage(c *dto.PoolsGetPageReq, list *[]dto.PoolView, count *int
 	return nil
 }
 
-// Get 号池详情。
+// Get 站点详情。
 func (e *Pools) Get(id int, out *dto.PoolView) error {
 	var row models.Pool
 	if err := e.Orm.First(&row, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ValidationError{errors.New("号池不存在")}
+			return ValidationError{errors.New("站点不存在")}
 		}
 		return err
 	}
@@ -95,7 +94,7 @@ func inOf(c dto.PoolsControl) connection.Input {
 		Dialect: c.Dialect, ConfirmAddressChange: c.ConfirmAddressChange}
 }
 
-// Insert 建号池：Merge → Save → 热重载。
+// Insert 建站点：Merge → Save → 热重载。
 func (e *Pools) Insert(ctx context.Context, c *dto.PoolsInsertReq, by int, byName string) (int64, []string, error) {
 	m, err := connection.Merge(e.Orm, runtime.Box(), 0, inOf(c.PoolsControl))
 	if err != nil {
@@ -110,7 +109,7 @@ func (e *Pools) Insert(ctx context.Context, c *dto.PoolsInsertReq, by int, byNam
 	return id, m.Fields, nil
 }
 
-// Update 改号池：地址变更必须带新 PAT 并确认，乐观锁防并发。
+// Update 改站点：地址变更必须带新 PAT 并确认，乐观锁防并发。
 func (e *Pools) Update(ctx context.Context, c *dto.PoolsUpdateReq, by int, byName string) ([]string, error) {
 	m, err := connection.Merge(e.Orm, runtime.Box(), int64(c.Id), inOf(c.PoolsControl))
 	if err != nil {
@@ -124,13 +123,13 @@ func (e *Pools) Update(ctx context.Context, c *dto.PoolsUpdateReq, by int, byNam
 	return m.Fields, nil
 }
 
-// Groups 列出一个号池远端 new-api 的分组（其渠道表单的分组选择器同源），
+// Groups 列出一个站点远端 new-api 的分组（其渠道表单的分组选择器同源），
 // 模板表单的分组下拉从这里取值——渠道的 group 只有命中其中之一才会被路由。
 func (e *Pools) Groups(ctx context.Context, id int) ([]string, error) {
 	p := runtime.Pools().Get(int64(id))
 	if p == nil || p.API == nil {
 		// 占位 Pool（连接失败）的 API 为 nil，直接调会 panic
-		return nil, ValidationError{errors.New("号池不存在或连接不可用")}
+		return nil, ValidationError{errors.New("站点不存在或连接不可用")}
 	}
 	return p.API.Groups(ctx)
 }
@@ -141,11 +140,7 @@ func (e *Pools) Test(ctx context.Context, c *dto.PoolsTestReq) ([]connection.Ste
 	if err != nil {
 		return nil, false, err
 	}
-	var store *logstore.Store
-	if mongo := runtime.Mongo(); mongo != nil {
-		store = mongo.Get()
-	}
-	steps, ok := connection.Check(ctx, m, store)
+	steps, ok := connection.Check(ctx, e.Orm, runtime.Box(), m)
 	return steps, ok, nil
 }
 

@@ -18,6 +18,14 @@ func freshRuntime(t *testing.T) {
 	previous := sdk.Runtime
 	t.Cleanup(func() { sdk.Runtime = previous })
 	sdk.Runtime = runtime.NewConfig()
+
+	// These tests exercise the handler wiring, not guardJwtSecret, and
+	// InitMiddleware fail-fasts (log.Fatalf) on the short test secret in
+	// any mode but dev. Pin the mode instead of inheriting whatever mode
+	// the test that ran before happened to leave behind.
+	previousMode := config.ApplicationConfig.Mode
+	config.ApplicationConfig.Mode = "dev"
+	t.Cleanup(func() { config.ApplicationConfig.Mode = previousMode })
 }
 
 // TestInitMiddlewareRegistersUsableJwtHandlerFunc is the reverse proof for

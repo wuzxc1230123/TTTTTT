@@ -40,14 +40,14 @@ func InitRouter() {
 	// 路由挂载前 fail-fast（设计文档 §4.7）：主密钥 / Mongo 必配 / 多租户互斥。
 	setup.Validate()
 
-	// 构建运行时（主密钥盒 / Mongo 懒连接 / 打开已存号池）。校验失败在上面
-	// 已经退出；这里的错误只剩"号池打不开"，按池降级而非终止。
+	// 构建运行时（主密钥盒 / Mongo 懒连接 / 打开已存站点）。校验失败在上面
+	// 已经退出；这里的错误只剩"站点打不开"，按站点降级而非终止。
 	if err := runtime.Setup(context.Background()); err != nil {
 		log.Fatalf("nasub: %v", err)
 		os.Exit(1)
 	}
 
-	// 后台任务（推送/行刷新/日志同步/号池重试）在单写者锁下运行：拿不到锁
+	// 后台任务（推送/行刷新/日志同步/站点重试）在单写者锁下运行：拿不到锁
 	// 的副本只服务读路径（设计文档 D8/§4.6）。
 	go worker.Start(context.Background())
 

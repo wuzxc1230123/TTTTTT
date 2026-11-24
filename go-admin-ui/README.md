@@ -1,6 +1,6 @@
 # NaSub 前端(go-admin-ui)
 
-号池渠道管理与结算系统的前端。框架层来自
+站点渠道管理与结算系统的前端。框架层来自
 [go-admin-ui](https://github.com/go-admin-team/go-admin-ui),
 业务页面在 `src/views/nasub/` 与 `src/components/nasub/`。
 
@@ -27,13 +27,13 @@
 
 | 页面 | 组件名 | 内容 |
 |---|---|---|
-| `pools/` | NaSubPools | 号池管理:列表/新建/编辑/连通性分步测试/启停(proof) |
+| `pools/` | NaSubPools | 站点管理:列表/新建/编辑/连通性分步测试/启停(proof) |
 | `templates/` | NaSubTemplates | 模板管理:按渠道类型分组下拉、动态配置、折扣 |
 | `users/` | NaSubUsers | 供应商管理:一步建号、两步登记结账(渠道多选→确认)、结账记录/冲销/对账单导出 |
 | `settlement-log/` | NaSubSettlementLog | 跨供应商结账日志,行展开渠道明细,窗口净额合计 |
+| `alerts/` | NaSubAlerts | 数据预警:金额回落记录(渠道消耗/站点额度单位),状态/类型/时间筛选,未恢复计数 |
 | `settlements/` | NaSubSettlements | 供应商工作台:自己的对账汇总卡 + 结账流水 |
 | `admin/channels/` `portal/channels/` | NaSubAdminChannels / NaSubPortalChannels | 渠道管理后台/门户入口(薄壳,共享 ChannelsPanel) |
-| `admin/logs/` `portal/logs/` | NaSubAdminLogs / NaSubPortalLogs | 使用日志后台/门户入口(薄壳,共享 LogsPanel) |
 
 ### 系统页(src/views/admin/ 等)
 
@@ -43,12 +43,9 @@
 
 | 组件 | 用途 |
 |---|---|
-| `ChannelsPanel.vue` | 渠道面板(`admin` prop 区分后台/门户):消耗汇总、上号表单(按类型动态字段)、推送状态、折扣/改密钥/测试/看日志,30 秒自动刷新 |
-| `LogsPanel.vue` | 使用日志面板:仿 new-api 日志表,双行单元格,降级号池警告 |
+| `ChannelsPanel.vue` | 渠道面板(`admin` prop 区分后台/门户):消耗汇总、上号表单(按类型动态字段)、推送状态、折扣/改密钥/测试,30 秒自动刷新 |
 | `ChannelTestDialog.vue` | 按模型逐个/批量测试(并发 5,可停止) |
-| `ChannelLogsDialog.vue` | 单渠道日志弹窗 + 整范围 CSV 导出 |
-| `channel-filter-options.ts` | 号池↔模板联动纯函数(规则钉死在单测) |
-| `logs-format.ts` | 日志单元格共享格式化 |
+| `channel-filter-options.ts` | 站点↔模板联动纯函数(规则钉死在单测) |
 | `src/constants/nasubChannelTypes.ts` | new-api 渠道类型目录 |
 
 API 层集中在 `src/api/nasub/index.ts`(约 40 个函数,全部带类型)。
@@ -92,7 +89,7 @@ pnpm e2e           # Playwright(mocked 项目,网络层 mock)
 ## 多语言
 
 语言包在 `src/lang/{zh-CN,en-US}/`,目录结构与 `src/views/` 对应;nasub 文案在
-`nasub.ts`(顶层分组:pools/users/channels/logs/settlements/settlementLog/templates/proof)。
+`nasub.ts`(顶层分组:pools/users/channels/settlements/settlementLog/alerts/templates/proof)。
 en-US 与 zh-CN 键一一镜像,由 `tests/unit/lang/parity.spec.ts` 守着。
 菜单/字典文案来自数据库,不走 `t()`。详见 [AGENTS.md](AGENTS.md)。
 

@@ -4,7 +4,7 @@ import (
 	"go-admin/common/dto"
 )
 
-// PoolsGetPageReq 号池列表搜索。
+// PoolsGetPageReq 站点列表搜索。
 type PoolsGetPageReq struct {
 	dto.Pagination `search:"-"`
 	Name           string `form:"name" search:"type:contains;column:name;table:nasub_pool"`
@@ -39,13 +39,13 @@ type PoolsGetReq struct {
 
 func (s *PoolsGetReq) GetId() interface{} { return s.Id }
 
-// PoolsTestReq 与表单同体：测试连接只试不存（id 0 表示按新池试）。
+// PoolsTestReq 与表单同体：测试连接只试不存（id 0 表示按新站点试）。
 type PoolsTestReq struct {
 	PoolsControl
 	Id int `json:"id"`
 }
 
-// PoolView 是号池对外的全部：凭据只以"是否已设置"出现，
+// PoolView 是站点对外的全部：凭据只以"是否已设置"出现，
 // 密文与 PAT 永不回显。
 type PoolView struct {
 	Id           int     `json:"id"`

@@ -25,7 +25,7 @@ var CasbinExclude = []UrlInfo{
 	{Url: "/api/v1/logout", Method: "POST"},
 	{Url: "/api/v1/user/avatar", Method: "POST"},
 	{Url: "/api/v1/user/pwd", Method: "PUT"},
-	// /api/v1/metrics 刻意不在豁免表：runtime/业务指标（含号池存活、队列
+	// /api/v1/metrics 刻意不在豁免表：runtime/业务指标（含站点存活、队列
 	// 深度）只应有鉴权方可读；采集器需要时挂子角色或内网反代白名单。
 	{Url: "/api/v1/health", Method: "GET"},
 	{Url: "/api/v1/ready", Method: "GET"},

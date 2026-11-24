@@ -5,56 +5,8 @@ import (
 	"regexp"
 )
 
-// TestTokenName is the token name new-api gives a channel test; a test has no
-// end user, so its token name stays when the end user is hidden.
+// TestTokenName is the token name new-api gives a channel test.
 const TestTokenName = "Model test"
-
-// Log is a row of new-api's logs table. ChannelName, PoolID and PoolName are
-// filled by the caller from its own mapping.
-type Log struct {
-	PoolID            int64  `json:"pool_id"`
-	PoolName          string `json:"pool_name,omitempty"`
-	ID                int64  `json:"id"`
-	CreatedAt         int64  `json:"created_at"`
-	Type              int    `json:"type"`
-	ChannelID         int    `json:"channel_id"`
-	ChannelName       string `json:"channel_name"`
-	ModelName         string `json:"model_name"`
-	Quota             int64  `json:"quota"`
-	// QuotaUSD is Quota in dollars, divided on the backend: a field named Usd
-	// really divides before it reaches the frontend (readside's rule).
-	QuotaUSD float64 `json:"quota_usd"`
-	PromptTokens      int64  `json:"prompt_tokens"`
-	CompletionTokens  int64  `json:"completion_tokens"`
-	UseTime           int64  `json:"use_time"`
-	IsStream          bool   `json:"is_stream"`
-	Content           string `json:"content"`
-	UserID            int64  `json:"user_id"`
-	Username          string `json:"username"`
-	TokenID           int64  `json:"token_id"`
-	TokenName         string `json:"token_name"`
-	IP                string `json:"ip"`
-	Group             string `json:"group"`
-	RequestID         string `json:"request_id"`
-	UpstreamRequestID string `json:"upstream_request_id"`
-	Other             string `json:"other"`
-}
-
-// peerAddr matches the addresses in Go's network errors. new-api stores those as
-// they are in other.stream_status, and the far end of a failed write to a client
-// is that client: write tcp 172.18.0.3:3000->203.0.113.7:51324: write: broken pipe.
-var peerAddr = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b|\[[0-9A-Fa-f.]*:[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*(?:%[^\]\s]*)?\]`)
-
-// hideEndUser leaves what anyone but a super may see of a log: nothing about who
-// made the request, and other as OwnerOther has it, without addresses. A channel
-// test has no end user, so its token name stays.
-func (l *Log) hideEndUser() {
-	l.UserID, l.Username, l.TokenID, l.IP = 0, "", 0, ""
-	if l.TokenName != TestTokenName {
-		l.TokenName = ""
-	}
-	l.Other = maskJSON(OwnerOther(l.Other), func(s string) string { return peerAddr.ReplaceAllString(s, hidden) })
-}
 
 const (
 	hidden = "••••" // the page's own stand-in for hidden values

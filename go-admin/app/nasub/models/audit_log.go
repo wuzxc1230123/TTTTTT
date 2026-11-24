@@ -14,20 +14,18 @@ import (
 // from new-api goes through newapi.MaskKeys first (design doc §4.8).
 //
 // ActorId is a sys_user.id: the old actor_type split went away when the two
-// user tables merged. The IP index is a MySQL prefix index, built by the
-// migration (a column tag cannot say it portably).
+// user tables merged. No IP/UA columns: no call site ever filled them, and
+// the query side went with the「操作记录」page — the audit table is
+// write-only now, read straight from the database when needed.
 type AuditLog struct {
 	models.Model
-	ActorId      int    `gorm:"index"`
-	ActorName    string `gorm:"size:128"`
-	Action       string `gorm:"size:64;index"`
-	TargetType   string `gorm:"size:32"`
-	TargetId     string `gorm:"size:64"`
-	Success      bool
-	Detail       json.RawMessage `gorm:"type:json"`
-	Ip           string          `gorm:"size:64"`
-	ForwardedFor string          `gorm:"size:255"`
-	UserAgent    string          `gorm:"size:255"`
+	ActorId    int    `gorm:"index"`
+	ActorName  string `gorm:"size:128"`
+	Action     string `gorm:"size:64;index"`
+	TargetType string `gorm:"size:32"`
+	TargetId   string `gorm:"size:64"`
+	Success    bool
+	Detail     json.RawMessage `gorm:"type:json"`
 	models.ControlBy
 	models.ModelTime
 }

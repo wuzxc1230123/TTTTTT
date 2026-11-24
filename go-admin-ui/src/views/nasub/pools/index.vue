@@ -37,7 +37,7 @@
             <template #default="{ row }">
               <div class="cred-stack">
                 <el-tag v-if="row.pat_set" type="success" disable-transitions>{{ $t('nasub.pools.patSet') }}</el-tag>
-                <!-- 登录凭据接入：该池渠道的禁用/删除受远端平台管控 -->
+                <!-- 登录凭据接入：该站点渠道的禁用/删除受远端平台管控 -->
                 <el-tag v-if="row.login_mode" size="small" type="warning" disable-transitions class="managed-tag">
                   {{ $t('nasub.pools.loginModeTag') }}
                 </el-tag>

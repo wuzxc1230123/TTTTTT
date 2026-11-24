@@ -15,14 +15,12 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sync/singleflight"
 
 	"gorm.io/gorm"
 
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/connection"
-	"go-admin/app/nasub/service/logstore"
 	"go-admin/app/nasub/service/newapi"
 )
 
@@ -35,10 +33,10 @@ import (
 // few minutes and right after a write that went through that pool (recache).
 
 var (
-	errPushing  = errf(http.StatusConflict, "渠道正在推送到号池，请稍后再试")
-	errPoolDown = errf(http.StatusServiceUnavailable, "号池暂时不可用，请稍后再试")
+	errPushing  = errf(http.StatusConflict, "渠道正在推送到站点，请稍后再试")
+	errPoolDown = errf(http.StatusServiceUnavailable, "站点暂时不可用，请稍后再试")
 	errGone     = errf(http.StatusNotFound, "渠道已在 new-api 删除")
-	errFailed   = errf(http.StatusConflict, "渠道推送到号池失败，请联系管理员重试")
+	errFailed   = errf(http.StatusConflict, "渠道推送到站点失败，请联系管理员重试")
 )
 
 // errNotRead: the push worker has not read the channels of a pool since one
@@ -228,7 +226,7 @@ func lead(t target, poolID int64) (live, error) {
 			return l, nil
 		}
 	}
-	return live{}, errf(http.StatusNotFound, "该渠道在此号池没有可用的投放")
+	return live{}, errf(http.StatusNotFound, "该渠道在此站点没有可用的投放")
 }
 
 // fanOut runs fn on every live placement. pending are the pools it did not
@@ -321,7 +319,7 @@ func merged(pools *connection.Pools, t target) (c newapi.Channel, exists bool) {
 		if t.pushing() { // the status it will be created with
 			c.Status = t.m.WantStatus
 		}
-		if t.m.CachedUsedQuota != nil { // 号池读不到：消耗列保留最后一次同步的已使用
+		if t.m.CachedUsedQuota != nil { // 站点读不到：消耗列保留最后一次同步的已使用
 			c.UsedQuota = int64(math.Round(*t.m.CachedUsedQuota))
 		}
 		return c, len(t.down) > 0
@@ -363,203 +361,6 @@ func scale(quota int64, factor float64) int64 {
 	return int64(math.Round(float64(quota) * factor))
 }
 
-// liveUsage is one channel's used quota answered by the log store.
-type liveUsage struct {
-	quota int64 // home pool units
-	live  bool  // false: some pool's sum was unreadable, keep the snapshot
-}
-
-// quotaCacheTTL is how long a pool's per-channel usage sums are reused across
-// list requests: the aggregate runs over the whole 30-day collection, and the
-// figures are only as fresh as the sync interval anyway. quotaStaleGrace is
-// how long the last good read keeps serving while Mongo is failing — the
-// caller's own rule (a stale column beats a failed page), now across requests.
-const (
-	quotaCacheTTL   = time.Minute
-	quotaStaleGrace = 5 * time.Minute
-)
-
-type quotaEntry struct {
-	quotas map[int64]int64
-	readAt time.Time
-}
-
-var quotaCache = struct {
-	sync.Mutex
-	m map[int64]quotaEntry
-}{m: map[int64]quotaEntry{}}
-
-// quotaInflight collapses concurrent refreshes of one pool into a single
-// Mongo aggregation: without it, the TTL expiry moment fires one full 30-day
-// $group per concurrent list request.
-var quotaInflight singleflight.Group
-
-// cachedQuotas answers the pool's per-channel sums, from cache while fresh;
-// a failing refresh keeps serving the last good read for the grace period.
-func cachedQuotas(ctx context.Context, store *logstore.Store, poolID int64) (map[int64]int64, error) {
-	quotaCache.Lock()
-	e, read := quotaCache.m[poolID]
-	if read && time.Since(e.readAt) < quotaCacheTTL {
-		quotaCache.Unlock()
-		return e.quotas, nil
-	}
-	quotaCache.Unlock()
-	v, err, _ := quotaInflight.Do(strconv.FormatInt(poolID, 10), func() (any, error) {
-		return store.ChannelQuotas(ctx, poolID)
-	})
-	if err != nil {
-		quotaCache.Lock()
-		e, read := quotaCache.m[poolID]
-		grace := read && time.Since(e.readAt) < quotaStaleGrace
-		quotaCache.Unlock()
-		if grace {
-			return e.quotas, nil // the refresh failed; the old sums stay one minute more
-		}
-		return nil, err
-	}
-	quotas := v.(map[int64]int64)
-	quotaCache.Lock()
-	quotaCache.m[poolID] = quotaEntry{quotas: quotas, readAt: time.Now()}
-	quotaCache.Unlock()
-	return quotas, nil
-}
-
-// liveUsages answers each channel's used quota from the log store's
-// per-channel sums — as fresh as the pool's sync interval (消耗实时更新),
-// not the push worker's five-minute snapshot — scaled into the home pool's
-// unit exactly as merged() scales its copy. A log store that is down answers
-// no live values at all: a stale column beats a failed page.
-func liveUsages(ctx context.Context, pools *connection.Pools, ms []Mapping) map[int]liveUsage {
-	out := map[int]liveUsage{}
-	lazy := runtime.Mongo()
-	if lazy == nil || pools == nil {
-		return out
-	}
-	store := lazy.Get()
-	if store == nil {
-		return out
-	}
-	quotasByPool := map[int64]map[int64]int64{}
-	factors := map[int64]float64{}
-	noLogs := map[int64]bool{} // 方言没有日志导出的池：Mongo 里永远没有它的日志，
-	                          // live 聚合会把消耗清成 0，必须保留快照/merged 值
-	readPool := func(poolID int64) map[int64]int64 {
-		if quotas, read := quotasByPool[poolID]; read {
-			return quotas
-		}
-		quotas, err := cachedQuotas(ctx, store, poolID)
-		if err != nil {
-			logf("usage of pool %d: %v", poolID, err)
-			quotasByPool[poolID] = nil // unreadable: keep the snapshot value
-			return nil
-		}
-		quotasByPool[poolID] = quotas
-		if pool := pools.Get(poolID); pool != nil {
-			if !pool.HasLogs {
-				noLogs[poolID] = true
-			}
-			if f, ok := factor(pools, pool); ok {
-				factors[poolID] = f
-			}
-		}
-		return quotas
-	}
-	for _, m := range ms {
-		total, live := int64(0), true
-		for _, p := range m.Placements {
-			if p.State != "created" || p.NewAPIID == 0 {
-				continue
-			}
-			quotas := readPool(p.PoolID) // 先读池，factors 才会被填充
-			f, scaled := factors[p.PoolID]
-			if !scaled || quotas == nil || noLogs[p.PoolID] {
-				live = false // 无日志能力的池：消耗保留 merged/快照值，不能用 0 覆盖
-				break
-			}
-			total += scale(quotas[int64(p.NewAPIID)], f)
-		}
-		if live {
-			out[m.ChannelID] = liveUsage{quota: total, live: true}
-		}
-	}
-	return out
-}
-
-// applyUsage replaces each item's used quota with its live value, leaving the
-// merged snapshot value where there is none. out is built of ms, in order.
-// UsedDollar follows the quota: the home pool's quota_per_unit turns the
-// home-unit sum into the dollar figure new-api's pages show.
-func applyUsage(ctx context.Context, pools *connection.Pools, ms []Mapping, out []ListItem) {
-	usages := liveUsages(ctx, pools, ms)
-	var home *connection.Pool
-	if pools != nil {
-		home = pools.Home()
-	}
-	for i := range ms {
-		if u, ok := usages[ms[i].ChannelID]; ok {
-			out[i].UsedQuota = u.quota
-			if home != nil && home.QuotaPerUnit > 0 {
-				out[i].UsedDollar = float64(u.quota) / home.QuotaPerUnit
-			}
-		}
-	}
-}
-
-// LiveUsageTotal sums the live used quota of the channels of ms — the
-// reconciliation pages' 消耗 — answering false when any of them has none, so
-// the caller falls back to the snapshot columns whole.
-func LiveUsageTotal(ctx context.Context, pools *connection.Pools, ms []Mapping) (int64, bool) {
-	usages := liveUsages(ctx, pools, ms)
-	if len(usages) == 0 {
-		return 0, false
-	}
-	var total int64
-	for _, m := range ms {
-		u, ok := usages[m.ChannelID]
-		if !ok {
-			return 0, false
-		}
-		total += u.quota
-	}
-	return total, true
-}
-
-// LiveUsageOf is LiveUsageTotal for one owner's channels, soft-deleted ones
-// included — the reconciliation pages' 消耗: a deleted channel's usage still
-// happened and still owes, so dropping it would quietly shrink the bill
-// ( deleting a channel must never write off what it consumed ). Lean: the
-// supplier list calls this once per row, and the live sums need only the
-// placements' routing columns — not each channel's fat Spec. ok=false to
-// fall back to the snapshot columns whole.
-func LiveUsageOf(ctx context.Context, orm *gorm.DB, pools *connection.Pools, ownerUserID int64) (int64, bool) {
-	ms, err := Mappings(ctx, orm, Filter{UserID: ownerUserID, IncludeDeleted: true, Lean: true})
-	if err != nil {
-		logf("usage of owner %d: %v", ownerUserID, err)
-		return 0, false
-	}
-	return LiveUsageTotal(ctx, pools, ms)
-}
-
-// usageSummary sums the used quota of every channel of ms — the channels
-// page's 消耗汇总, the settlement figure for the current filter. The 口径 is
-// LiveUsageTotal's: all live, else the snapshot columns whole, never a mix
-// that would undercount. An empty set is 0 live (an empty filter is not a
-// degraded log store).
-func usageSummary(ctx context.Context, pools *connection.Pools, ms []Mapping) (quota int64, live bool) {
-	if len(ms) == 0 {
-		return 0, true
-	}
-	if total, live := LiveUsageTotal(ctx, pools, ms); live {
-		return total, true
-	}
-	var sum float64
-	for _, m := range ms {
-		if m.CachedUsedQuota != nil {
-			sum += *m.CachedUsedQuota
-		}
-	}
-	return int64(math.Round(sum)), false
-}
 
 // UpstreamErr turns a failed new-api call into a 502. new-api's own refusal,
 // from which the client has hidden any quoted key, is passed on so the user

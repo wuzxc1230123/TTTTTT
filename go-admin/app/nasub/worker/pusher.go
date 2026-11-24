@@ -21,8 +21,8 @@ import (
 	"go-admin/app/nasub/service/audit"
 	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/connection"
+	"go-admin/app/nasub/service/dataalert"
 	"go-admin/app/nasub/service/newapi"
-	"go-admin/app/nasub/service/poolsync"
 	"go-admin/app/nasub/service/secret"
 )
 
@@ -78,6 +78,9 @@ type Pusher struct {
 	DB    *gorm.DB
 	Pools func() *connection.Pools // the runtime set, hot-reloaded
 	Box   *secret.Box
+	// Every 是渠道快照同步间隔（extend.nasub.channelevery）；零值退回
+	// 编译期默认 stateEvery。
+	Every time.Duration
 
 	cooling map[int64]time.Time // pool -> until when it is left alone
 	due     map[int64]time.Time // pool -> when its channels are read next
@@ -85,7 +88,7 @@ type Pusher struct {
 	// lastCache is the previous refresh round's serialized row per new-api
 	// channel per pool: the write-amplification guard for CacheStates.
 	lastCache map[int64]map[int]string
-	offset  map[int64]time.Duration
+	offset    map[int64]time.Duration
 }
 
 // Run drains the queue every every until ctx ends.
@@ -201,7 +204,7 @@ func (p *Pusher) run(ctx context.Context, j channels.Job) {
 	var err error
 	switch {
 	case pool == nil || pool.Reason != "":
-		err = &jobErr{msg: "号池不可用", limited: true}
+		err = &jobErr{msg: "站点不可用", limited: true}
 	case j.State == "pushing":
 		err = p.create(ctx, pool, j)
 	default:
@@ -427,19 +430,28 @@ func (p *Pusher) Refresh(ctx context.Context) {
 	if pools == nil {
 		return
 	}
+	every := p.Every
+	if every <= 0 {
+		every = stateEvery
+	}
 	for _, pool := range pools.List() {
 		if ctx.Err() != nil || pool.Reason != "" || time.Now().Before(p.due[pool.ID]) {
 			continue
 		}
 		if _, set := p.offset[pool.ID]; !set { // first round after a reload: stagger by id
-			p.offset[pool.ID] = time.Duration(pool.ID%5) * time.Minute
+			// 错峰随间隔自适应：默认 5 分钟仍是 %5，更短的间隔按分钟数取模
+			slots := int(every / time.Minute)
+			if slots < 1 {
+				slots = 1
+			}
+			p.offset[pool.ID] = time.Duration(int(pool.ID)%slots) * time.Minute
 			p.due[pool.ID] = time.Now().Add(p.offset[pool.ID])
 			if p.offset[pool.ID] > 0 {
 				continue
 			}
 		}
 		left, err := p.readChannels(ctx, pool, p.unread[pool.ID])
-		p.due[pool.ID] = time.Now().Add(stateEvery)
+		p.due[pool.ID] = time.Now().Add(every)
 		if left > 0 {
 			p.due[pool.ID] = time.Now().Add(stateAgain)
 		}
@@ -472,7 +484,7 @@ func (p *Pusher) readChannels(ctx context.Context, pool *connection.Pool, reserv
 	for _, pl := range ours {
 		want[pl.NewAPIID] = true
 	}
-	rows, groups, whole := map[int]*newapi.Channel{}, []string{}, false
+	rows, whole := map[int]*newapi.Channel{}, false
 	pages := statePages
 	if reserve {
 		pages -= stateReserve
@@ -483,7 +495,6 @@ func (p *Pusher) readChannels(ctx context.Context, pool *connection.Pool, reserv
 			return 0, err
 		}
 		for _, c := range cs {
-			groups = append(groups, c.Group)
 			if want[c.ID] {
 				row := c.Channel
 				rows[c.ID] = &row
@@ -492,11 +503,6 @@ func (p *Pusher) readChannels(ctx context.Context, pool *connection.Pool, reserv
 		// A list too long to read whole is read no further than its first page.
 		if whole = len(cs) == 0 || page*newapi.ChannelPageSize >= total; whole || total > statePages*newapi.ChannelPageSize {
 			break
-		}
-	}
-	if whole {
-		if err := poolsync.SetPoolGroups(ctx, p.DB, pool.ID, newapi.Groups(groups...)); err != nil {
-			return 0, err
 		}
 	}
 	// Beyond the pages read, or moved by a delete while they were read.
@@ -592,6 +598,13 @@ func (p *Pusher) readStates(ctx context.Context, pool *connection.Pool, ids []in
 // the rows just read from poolID this round: they override the cached copy,
 // so a status that changed on the far side lands in the list this round, not
 // one round late.
+//
+// On the way it watches the money: m.CachedUsedQuota is what the last sync
+// wrote, and the merged value only ever grows — a real shrink (past
+// dataalert.Dropped's tolerance) is a data problem on the far side or in the
+// sync itself, recorded as an open alert; a value back at or above the open
+// row's baseline closes it. A channel whose pool could not be read keeps its
+// cached value, so an unreachable pool files nothing.
 func (p *Pusher) snapshots(ctx context.Context, ms []channels.Mapping, poolID int64, fresh map[int]*newapi.Channel) {
 	pools := p.Pools()
 	if pools == nil {
@@ -603,9 +616,24 @@ func (p *Pusher) snapshots(ctx context.Context, ms []channels.Mapping, poolID in
 			found[channels.PoolChannel{PoolID: poolID, NewAPIID: id}] = *c
 		}
 	}
+	ids := make([]int64, len(ms))
+	for i, m := range ms {
+		ids[i] = int64(m.ChannelID)
+	}
+	open := dataalert.OpenMap(ctx, p.DB, dataalert.KindUsedQuotaDrop, ids)
 	for _, m := range ms {
 		t := channels.ResolveOf(m, found, down, pools)
 		c, _ := channels.MergedOf(pools, t)
+		if old := m.CachedUsedQuota; old != nil {
+			nowV := float64(c.UsedQuota)
+			if dataalert.Dropped(*old, nowV) {
+				dataalert.Record(ctx, p.DB, dataalert.KindUsedQuotaDrop, dataalert.TargetChannel,
+					int64(m.ChannelID), *old, nowV, map[string]any{"name": m.Name})
+			} else if row, isOpen := open[int64(m.ChannelID)]; isOpen && nowV >= row.OldValue {
+				dataalert.Recover(ctx, p.DB, dataalert.KindUsedQuotaDrop, dataalert.TargetChannel,
+					int64(m.ChannelID), nowV)
+			}
+		}
 		channels.WriteSnapshot(ctx, p.DB, m.ChannelID, channels.Snapshot{Status: c.Status, UsedQuota: c.UsedQuota})
 	}
 }

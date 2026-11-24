@@ -74,8 +74,6 @@ func IssueProof(ctx context.Context, callerID int, password, purpose string) (st
 	if err := runtime.Orm().Create(&flow).Error; err != nil {
 		return "", err
 	}
-	_ = audit.Write(ctx, runtime.Orm(), audit.Record{ActorID: callerID, Action: "auth.proof",
-		Target: "proof", TargetID: purpose, Success: true, Detail: nil})
 	return token, nil
 }
 

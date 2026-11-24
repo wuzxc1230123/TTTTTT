@@ -31,6 +31,7 @@ CLAUDE.md
 !.claude/skills/
 .claude/skills/*
 !.claude/skills/new-business-module/
+config/settings.local.yml
 config/settings.local.dev.yml
 
 # Go workspace files. They exist to point this module at a local checkout of

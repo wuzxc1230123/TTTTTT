@@ -8,9 +8,7 @@ import (
 
 	"gorm.io/gorm"
 
-	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
-	"go-admin/app/nasub/service/logstore"
 	"go-admin/app/nasub/service/secret"
 )
 
@@ -79,27 +77,16 @@ func runJobs(ctx context.Context, orm *gorm.DB, box *secret.Box, lock *singleWri
 		}
 	}()
 
-	pusher := &Pusher{DB: orm, Pools: runtime.Pools, Box: box}
+	pusher := &Pusher{DB: orm, Pools: runtime.Pools, Box: box, Every: runtime.Tune().ChannelEvery}
 	go pusher.Run(jobs, drainEvery)
-
-	syncer := &logstore.Syncer{DB: orm, Logs: runtime.Mongo(), Pool: func(poolID int64) logstore.Exporter {
-		// API is nil while the pool is down (openPool leaves it unset when the
-		// ping fails). Returning that nil pointer as the Exporter interface
-		// would be a non-nil interface holding nil — the caller's ex == nil
-		// check would miss it and ExportLogs would panic on the receiver.
-		if p := poolOf(runtime.Pools(), poolID); p != nil && p.API != nil {
-			return p.API
-		}
-		return nil
-	}, Supports: func(poolID int64) bool {
-		p := poolOf(runtime.Pools(), poolID)
-		return p != nil && p.HasLogs
-	}}
-	go syncer.Run(jobs)
 
 	go retryLoop(jobs, orm, box)
 
-	updateSyncMetrics(jobs, orm)
+	go siteLoop(jobs, orm)
+
+	go auditPurgeLoop(jobs, orm)
+
+	updateRuntimeMetrics(jobs, orm)
 	<-monitor
 }
 
@@ -126,9 +113,9 @@ func retryLoop(ctx context.Context, orm *gorm.DB, box *secret.Box) {
 	}
 }
 
-// updateSyncMetrics refreshes the sync-side gauges (lag, open conflicts, pool
-// up) once a round; the pusher updates its own queue depth.
-func updateSyncMetrics(ctx context.Context, orm *gorm.DB) {
+// updateRuntimeMetrics refreshes the pool-up gauge once a round and prunes
+// expired auth flows; the pusher updates its own queue depth.
+func updateRuntimeMetrics(ctx context.Context, orm *gorm.DB) {
 	go func() {
 		tick := time.NewTicker(time.Minute)
 		defer tick.Stop()
@@ -137,33 +124,15 @@ func updateSyncMetrics(ctx context.Context, orm *gorm.DB) {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				var conflicts int64
-				if err := orm.WithContext(ctx).Model(&models.SyncConflict{}).Where("resolved = 0").Count(&conflicts).Error; err == nil {
-					syncConflicts.Set(float64(conflicts))
-				}
-				var rows []models.PoolSync
-				if err := orm.WithContext(ctx).Find(&rows).Error; err == nil {
-					now := time.Now().Unix()
-					for _, ps := range rows {
-						lag := now - ps.NewestLogAt
-						if lag < 0 {
-							lag = 0
-						}
-						if ps.NewestLogAt == 0 {
-							lag = 0
-						}
-						syncLag.WithLabelValues(poolLabel(ps.PoolId)).Set(float64(lag))
+			}
+			orm.WithContext(ctx).Exec("DELETE FROM nasub_auth_flow WHERE expires_at < ?", time.Now().Unix()-86400)
+			if pools := runtime.Pools(); pools != nil {
+				for _, p := range pools.List() {
+					up := 0.0
+					if p.Reason == "" {
+						up = 1
 					}
-				}
-				orm.WithContext(ctx).Exec("DELETE FROM nasub_auth_flow WHERE expires_at < ?", time.Now().Unix()-86400)
-				if pools := runtime.Pools(); pools != nil {
-					for _, p := range pools.List() {
-						up := 0.0
-						if p.Reason == "" {
-							up = 1
-						}
-						poolUp.WithLabelValues(poolLabel(p.ID)).Set(up)
-					}
+					poolUp.WithLabelValues(poolLabel(p.ID)).Set(up)
 				}
 			}
 		}

@@ -7,7 +7,7 @@ import (
 // Template is what a supplier picks to submit a channel: the channel type,
 // the model set they may narrow, and the one pool the channel is pushed to.
 // GroupName is the remote group picked from the pool's new-api list
-// (设计 B3：一个模板对应一个号池，分组随号池选择)。
+// (设计 B3：一个模板对应一个站点，分组随站点选择)。
 type Template struct {
 	models.Model
 	Name        string `gorm:"size:128;uniqueIndex"`
@@ -15,7 +15,7 @@ type Template struct {
 	BaseUrl     string `gorm:"size:255"`
 	Models      string `gorm:"type:text"` // new-api's comma-separated model list
 	GroupName   string `gorm:"size:128"`
-	PoolId      int64  `gorm:"index"` // 一个模板对应一个号池
+	PoolId      int64  `gorm:"index"` // 一个模板对应一个站点
 	Priority    int
 	Weight      int
 	Enabled     bool

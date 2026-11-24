@@ -8,7 +8,7 @@ import (
 type ChannelsGetPageReq struct {
 	dto.Pagination `search:"-"`
 	Name           string `form:"name"`        // 推送名模糊匹配（标识是其前缀）
-	PoolID         int64  `form:"pool_id"`     // 投放所在号池
+	PoolID         int64  `form:"pool_id"`     // 投放所在站点
 	TemplateID     int64  `form:"template_id"` // 上号所用模板
 	Status         int    `form:"status"`      // 1 启用 / 2 停用
 	OwnerSelf      string `form:"owner"`       // "self"：仅管理员自上的号

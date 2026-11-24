@@ -5,9 +5,6 @@
       <span class="usage-label">{{ $t('nasub.channels.usageSummary') }}</span>
       <span class="usage-usd">${{ usage.used_dollar.toFixed(2) }}</span>
       <span class="usage-count">{{ $t('nasub.channels.usageChannels', { count: usage.count }) }}</span>
-      <el-tooltip v-if="!usage.live" :content="$t('nasub.channels.usageSnapshotHint')" placement="top">
-        <el-tag size="small" type="info" disable-transitions>{{ $t('nasub.channels.usageSnapshot') }}</el-tag>
-      </el-tooltip>
     </div>
 
     <el-row :gutter="16">
@@ -44,7 +41,7 @@
                 <el-option :label="$t('nasub.channels.allStatus')" :value="0" />
               </el-select>
             </el-form-item>
-            <!-- 归属：供应商下拉（与日志页一致，user_id 精确过滤；结算场景
+            <!-- 归属：供应商下拉（user_id 精确过滤；结算场景
                  最常用的"选供应商看总额"不再手打名字） -->
             <el-form-item v-if="admin" :label="$t('nasub.channels.owner')">
               <el-select v-model="table.query.ownerId" clearable filterable>
@@ -118,7 +115,7 @@
             <template #default="{ row }">
               <div class="push-stack">
                 <el-tag :type="pushType(row.push_state)" disable-transitions>{{ pushLabel(row.push_state) }}</el-tag>
-                <!-- 平台管控：登录凭据接入的号池，渠道禁用/删除由远端平台拒绝 -->
+                <!-- 平台管控：登录凭据接入的站点，渠道禁用/删除由远端平台拒绝 -->
                 <el-tooltip
                   v-if="row.platform_managed"
                   :content="$t('nasub.channels.platformManagedHint')"
@@ -168,13 +165,12 @@
             </el-button>
             <el-button link type="primary" @click="openKey(row)">{{ $t('nasub.channels.keyAction') }}</el-button>
             <el-button link type="primary" @click="openTest(row)">{{ $t('nasub.channels.test') }}</el-button>
-            <el-button link type="primary" @click="openLogs(row)">{{ $t('nasub.channels.viewLogs') }}</el-button>
           </template>
         </ProTable>
       </el-col>
     </el-row>
 
-    <!-- 上号表单：先选号池，再按类型分组选模板，然后按类型动态加载上号配置 -->
+    <!-- 上号表单：先选站点，再按类型分组选模板，然后按类型动态加载上号配置 -->
     <el-dialog v-model="form.visible" :title="$t('nasub.channels.addTitle')" width="680px" :close-on-click-modal="false">
       <el-form :model="form.model" label-width="auto">
         <el-form-item :label="$t('nasub.channels.pool')" required>
@@ -209,7 +205,7 @@
           <div class="form-hint">{{ $t('nasub.channels.labelHint') }}</div>
         </el-form-item>
 
-        <!-- 动态上号配置：选了号池和模板才有；字段随渠道类型（new-api 供应商配置） -->
+        <!-- 动态上号配置：选了站点和模板才有；字段随渠道类型（new-api 供应商配置） -->
         <template v-if="currentTemplate">
           <el-divider content-position="left">{{ $t('nasub.channels.dynamicTitle') }}</el-divider>
           <el-form-item :label="$t('nasub.channels.type')">
@@ -372,8 +368,6 @@
     <!-- 渠道测试：选模型，跑 new-api 的测试并展示结果（弹窗内完成） -->
     <ChannelTestDialog v-model:visible="test.visible" :channel="test.channel" />
 
-    <!-- 查看日志：该渠道的使用日志（时间过滤，精简列） -->
-    <ChannelLogsDialog v-model:visible="logs.visible" :channel="logs.channel" />
   </div>
 </template>
 
@@ -387,7 +381,6 @@ import { useTable } from '@/composables'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
 import { poolOptionsOf, templateOptionsOf, templateKeptAfterPoolChange } from '@/components/nasub/channel-filter-options'
 import ChannelTestDialog from '@/components/nasub/ChannelTestDialog.vue'
-import ChannelLogsDialog from '@/components/nasub/ChannelLogsDialog.vue'
 import {
   listChannels, addChannel, setChannelStatus, setChannelRate, setChannelKey, retryPlacement,
   listChannelTypes, listPoolNames, listSuppliers, issueProof,
@@ -398,7 +391,7 @@ import {
  * The shared channel panel both the backend page and the workspace page
  * render (design doc §5.2). 上号（保存即同步推送并启用，渠道名 =
  * 标识-时间戳-随机4）两侧都开放，按钮只随 nasub:channels:add 权限；
- * 它与启停都是敏感操作，先过 proof（channel.save），与号池/模板页
+ * 它与启停都是敏感操作，先过 proof（channel.save），与站点/模板页
  * 同一套交互；启停先改 new-api、成功后再落库（启停仍是后台侧操作）。
  */
 const props = withDefaults(defineProps<{ admin?: boolean }>(), { admin: false })
@@ -409,7 +402,7 @@ const types = ref<ChannelTypeView[]>([])
 const poolNames = ref<Map<number, { name: string; accept_new: boolean }>>(new Map())
 const suppliers = ref<SupplierView[]>([])
 
-// ── The list（服务端分页，同号池页；搜索：推送名/号池/模板/状态/归属） ──
+// ── The list（服务端分页，同站点页；搜索：推送名/站点/模板/状态/归属） ──
 // 消耗汇总随每次列表回答回来（usage 挂在分页信封的同级字段上）。
 const usage = ref<ChannelsUsageSummary | null>(null)
 const table = useTable<ChannelItem, { name?: string; poolId?: number; templateId?: number; status?: number; ownerId?: number }>({
@@ -426,17 +419,17 @@ const table = useTable<ChannelItem, { name?: string; poolId?: number; templateId
   defaultQuery: () => ({ name: undefined, poolId: undefined, templateId: undefined, status: 1, ownerId: undefined })
 })
 
-/** 搜索的号池下拉：全部号池（不限有无模板）；选了模板则只剩其所在号池。 */
+/** 搜索的站点下拉：全部站点（不限有无模板）；选了模板则只剩其所在站点。 */
 const searchPoolOptions = computed(() =>
   poolOptionsOf([...poolNames.value.entries()].map(([id, p]) => ({ id, name: p.name })), types.value, table.query.templateId))
 
-/** 搜索的模板下拉：启用模板去重，选了号池只显示该号池的模板
+/** 搜索的模板下拉：启用模板去重，选了站点只显示该站点的模板
  *  （与上号表单同一步调；联动规则见 channel-filter-options）。 */
 const templateOptions = computed(() =>
   templateOptionsOf(types.value, table.query.poolId))
 
-/** 号池与模板联动：换号池后已选模板不属于它就清掉，让随后的搜索只用
- *  号池条件；清空号池不动模板（模板单独筛选仍有效）。 */
+/** 站点与模板联动：换站点后已选模板不属于它就清掉，让随后的搜索只用
+ *  站点条件；清空站点不动模板（模板单独筛选仍有效）。 */
 const onPoolFilterChange = () => {
   if (!templateKeptAfterPoolChange(types.value, table.query.templateId, table.query.poolId)) {
     table.query.templateId = undefined
@@ -447,7 +440,7 @@ const onPoolFilterChange = () => {
 const AUTO_REFRESH_MS = 30000
 let autoTimer: number | undefined
 const anyDialogOpen = () =>
-  [form, proof, rate, test, logs].some(d => d.visible)
+  [form, proof, rate, test].some(d => d.visible)
 onMounted(() => {
   autoTimer = window.setInterval(() => {
     if (anyDialogOpen() || toggling.value) return
@@ -473,7 +466,7 @@ onMounted(async() => {
   }
 })
 
-// ---- 上号：号池 → 模板（按类型分组，默认第一个，不留 0）→ 动态配置 ----
+// ---- 上号：站点 → 模板（按类型分组，默认第一个，不留 0）→ 动态配置 ----
 const saving = ref(false)
 const form = reactive({ visible: false, model: blank() })
 
@@ -487,7 +480,7 @@ function blank() {
   }
 }
 
-/** 有启用模板的号池才是可选项；停收的号池保留展示但禁选。 */
+/** 有启用模板的站点才是可选项；停收的站点保留展示但禁选。 */
 const poolOptions = computed(() => {
   const ids = [...new Set(types.value.map(tp => tp.pool_id))]
   return ids.map(id => ({
@@ -574,7 +567,7 @@ const ready = computed(() => {
 })
 
 function onPoolChange() {
-  // 和号池一样不留 0：默认选该号池的第一个模板
+  // 和站点一样不留 0：默认选该站点的第一个模板
   form.model.templateId = poolTemplates.value[0]?.template_id ?? 0
   onTemplateChange()
 }
@@ -620,7 +613,7 @@ const proofRun = async() => {
   }
 }
 
-// ---- 保存（异步：落库进推送队列，worker 按号池限速推送） ──────────
+// ---- 保存（异步：落库进推送队列，worker 按站点限速推送） ──────────
 const save = () => withProof(async() => {
   saving.value = true
   try {
@@ -761,18 +754,12 @@ const keyRun = () => withProof(async() => {
   }
 })
 
-// 渠道测试与查看日志：行操作只剩这两个，各自一个弹窗（设计 §5.2 的共享面板）
+// 渠道测试：行内弹窗（设计 §5.2 的共享面板）
 const test = reactive({ visible: false, channel: null as ChannelItem | null })
-const logs = reactive({ visible: false, channel: null as ChannelItem | null })
 
 const openTest = (row: ChannelItem) => {
   test.channel = row
   test.visible = true
-}
-
-const openLogs = (row: ChannelItem) => {
-  logs.channel = row
-  logs.visible = true
 }
 
 // ---- 视图小件 ────────────────────────────────────────────────────
@@ -785,7 +772,7 @@ const pushLabel = (s: string) =>
   s === 'done' ? t('nasub.channels.pushDone') : s === 'failed' ? t('nasub.channels.pushFailed')
     : s === 'partial' ? t('nasub.channels.pushPartial') : s === 'pushing' ? t('nasub.channels.pushPushing')
       : t('nasub.channels.pushPending')
-// 「!」状态警示的说明：远端回填的 status_reason 优先（登录凭据池多为
+// 「!」状态警示的说明：远端回填的 status_reason 优先（登录凭据接入的站点多为
 // 上架失败），没有才退回自动禁用的通用文案
 const statusReason = (row: { other_info?: string }) => {
   try {

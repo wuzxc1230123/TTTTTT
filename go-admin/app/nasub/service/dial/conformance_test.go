@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"go-admin/app/nasub/service/newapi"
 )
@@ -98,20 +97,20 @@ func dialChannelOf(t *testing.T, raw string) Channel {
 	t.Helper()
 	codec, err := NewCodec("cmp", map[string]FieldSpec{
 		"id": {From: "$.id", Type: "int"}, "type": {From: "$.type", Type: "int"}, "name": {From: "$.name"},
-		"status":     {From: "$.status", Enum: map[string]string{"1": "enabled", "2": "disabled", "3": "auto"}},
-		"group":      {From: "$.group"},
-		"models":     {From: "$.models", Split: ","},
-		"priority":   {From: "$.priority", Type: "int64"},
-		"weight":     {From: "$.weight", Type: "int"},
-		"usedQuota":  {From: "$.used_quota", Type: "int64"},
-		"balance":    {From: "$.balance", Type: "float"},
-		"createdAt":  {From: "$.created_time", Type: "unixsec"},
-		"testTime":   {From: "$.test_time", Type: "unixsec"},
+		"status":       {From: "$.status", Enum: map[string]string{"1": "enabled", "2": "disabled", "3": "auto"}},
+		"group":        {From: "$.group"},
+		"models":       {From: "$.models", Split: ","},
+		"priority":     {From: "$.priority", Type: "int64"},
+		"weight":       {From: "$.weight", Type: "int"},
+		"usedQuota":    {From: "$.used_quota", Type: "int64"},
+		"balance":      {From: "$.balance", Type: "float"},
+		"createdAt":    {From: "$.created_time", Type: "unixsec"},
+		"testTime":     {From: "$.test_time", Type: "unixsec"},
 		"responseTime": {From: "$.response_time", Type: "unixsec"},
-		"baseURL":    {From: "$.base_url", Type: "string", EmptyAsNull: true},
-		"testModel":  {From: "$.test_model", Type: "string", EmptyAsNull: true},
-		"autoBan":    {From: "$.auto_ban", Type: "bool-ptr"},
-		"multiKey":   {From: "$.channel_info.is_multi_key", Type: "bool", Default: false},
+		"baseURL":      {From: "$.base_url", Type: "string", EmptyAsNull: true},
+		"testModel":    {From: "$.test_model", Type: "string", EmptyAsNull: true},
+		"autoBan":      {From: "$.auto_ban", Type: "bool-ptr"},
+		"multiKey":     {From: "$.channel_info.is_multi_key", Type: "bool", Default: false},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -289,41 +288,6 @@ func TestConformance(t *testing.T) {
 		}
 		if failed.OK || failed.Message != "upstream error" {
 			t.Fatalf("failed test is a result: %+v", failed)
-		}
-	})
-
-	t.Run("logExport", func(t *testing.T) {
-		var fromDial []Log
-		count, _, err := drv.ExportLogs(ctx, 0, time.Now().Unix(), func(l Log) error {
-			fromDial = append(fromDial, l)
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if count != 2 || len(fromDial) != 2 {
-			t.Fatalf("log count: %d", count)
-		}
-		if fromDial[0].ID != 1 || fromDial[0].ChannelID != 55 || fromDial[0].Quota != 500000 ||
-			fromDial[0].ChannelName != "ch-55" || fromDial[1].IsStream != true {
-			t.Fatalf("logs: %+v", fromDial)
-		}
-		var fromClient []newapi.Log
-		_, _, err = client.ExportLogs(ctx, 0, time.Now().Unix(), func(l newapi.Log) error {
-			fromClient = append(fromClient, l)
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(fromClient) != len(fromDial) {
-			t.Fatalf("client logs: %d vs dial %d", len(fromClient), len(fromDial))
-		}
-		for i := range fromClient {
-			if fromClient[i].ID != fromDial[i].ID || fromClient[i].Quota != fromDial[i].Quota ||
-				fromClient[i].ChannelID != fromDial[i].ChannelID {
-				t.Fatalf("log %d: %+v vs %+v", i, fromClient[i], fromDial[i])
-			}
 		}
 	})
 

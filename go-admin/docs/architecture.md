@@ -3,7 +3,7 @@
 > 本文记录**为什么这样设计**与不易从代码直接读出的语义。
 > 编码规范见根目录 `AGENTS.md`,第三方应用接入见 `docs/contract.md`。
 > 系统由两部分组成:框架层(用户/角色/菜单/鉴权/迁移,来自 go-admin)与
-> nasub 业务层(号池/渠道/结算)。先框架后 nasub。
+> nasub 业务层(站点/渠道/结算)。先框架后 nasub。
 
 ---
 
@@ -21,7 +21,7 @@ Service 查询时通过 `actions.Permission(tableName, p)` 这个 GORM Scope 追
 排查"看不到数据"先确认此项。五档之外的值 fail-closed(加 `1=0`),
 不会越权、只会空结果。
 
-nasub 的读侧(使用日志、结账)复用同一套 scope 语义:`data_scope=1` 全部、
+nasub 的读侧(结账)复用同一套 scope 语义:`data_scope=1` 全部、
 供应商=自己、其余管理员=自己创建链,按钮权限 `nasub:logs:scopeAll` 再放开
 user_id 过滤(实现见 `app/nasub/service/readside.go`)。
 
@@ -35,7 +35,7 @@ user_id 过滤(实现见 `app/nasub/service/readside.go`)。
 
 连接从请求上下文取(`pkg.GetOrm(c)`),**不要用全局 DB 变量**。
 框架支持按 host 注册多库(多租户),但 **nasub 部署禁用多租户**
-(`app/nasub/setup/setup.go` 启动校验直接拒绝):号池推送状态机、日志同步
+(`app/nasub/setup/setup.go` 启动校验直接拒绝):站点推送状态机、日志同步
 游标、worker 单写者锁都是全局单例,天然假设一个业务库。
 
 ### 数据库迁移
@@ -67,39 +67,38 @@ nasub 的功能演进史可以直接按迁移文件名读:`1794997549xxx` 系列
                               │
                               ▼
                     worker(单写者,数据库锁选主)
-                    ├── pusher:按号池限速推送渠道 ──▶ 号池管理 API
-                    ├── syncer:按游标窗口拉日志 ──▶ MongoDB(30 天 TTL)
-                    └── 号池重试 / 指标
+                    ├── pusher:按站点限速推送渠道 ──▶ 站点管理 API
+                    ├── 站点巡检:刷健康站点的额度单位(可配) ──▶ nasub_pool
+                    └── 站点重试 / 指标
                               │
                               ▼
-读侧:使用日志/结算/对账 ◀── MySQL(业务库) + MongoDB(日志副本)
+读侧:结算/对账 ◀── MySQL(业务库;已用=渠道快照 CachedUsedQuota)
 ```
 
-### 号池是 sync-only 的
+### 站点是 sync-only 的
 
-一个号池 = 一套被管理的 new-api / Sub2API 实例,**只有管理 API 地址 + 凭据,
-没有任何号池数据库连接**。使用日志的唯一来源是同步进 MongoDB 的副本。
-这是刻意的设计决策(迁移史上的 D6):直连号池库在版本升级、方言差异、
-只读副本上都会静默出错,管理 API 是号池唯一承诺稳定的面。
+一个站点 = 一套被管理的 new-api / Sub2API 实例,**只有管理 API 地址 + 凭据,
+没有任何站点数据库连接**。用量口径是站点管理 API 的渠道快照。
+这是刻意的设计决策(迁移史上的 D6):直连站点库在版本升级、方言差异、
+只读副本上都会静默出错,管理 API 是站点唯一承诺稳定的面。
 
-保存号池前的连通性预检(`Check`)分五步:号池类型 / 管理接口 / 状态接口 /
-日志导出权限 / 重复检测(用 Mongo 里的 request_id 比对,防同一个 new-api
-配两个号池)。改地址必须同时交新凭据并显式确认;保存走乐观锁 `Version`。
+保存站点前的连通性预检(Check)分四步:站点类型 / 管理接口 / 状态接口
+(日志导出与重复检测两步随日志同步下线)。改地址必须同时交新凭据并显式确认;保存走乐观锁 `Version`。
 
 ### 方言层:描述符 + 通用驱动
 
-号池方言只有两种,都是 `service/dial/presets/*.json` 里的**声明式描述符**:
+站点方言只有两种,都是 `service/dial/presets/*.json` 里的**声明式描述符**:
 认证方式(静态 Bearer 或登录流)、响应信封、单位探针、各模块的路径与字段映射
 (codecs DSL:JSON path / 类型 / 枚举 / scale 换算…)。`driver.go` 是解释描述符
 的无状态通用 HTTP 驱动,`bridge.go` 把它适配到业务层依赖的 `PoolAPI` 接口面。
 
 - **newapi**(完整能力:渠道 CRUD / 测试 / ndjson 日志导出 / 多密钥)
 - **sub2api**(登录流 JWT;渠道=订阅账号;美元原生计费;分页日志,无时间过滤,
-  全页扫描靠 Mongo 唯一键幂等,保险丝 maxPages=400)
+  全页扫描靠 (pool_id, log_id) 唯一键幂等,保险丝 maxPages=400)
 
 **newapi 例外**:出于行为逐字节兼容的保守考虑,newapi 方言仍走传统客户端
 `service/newapi/Client`(`connection/dialect.go` 分发)。描述符路径与传统路径
-的等价性由 `conformance_test.go` 锁定:两边对同一假号池必须同答。
+的等价性由 `conformance_test.go` 锁定:两边对同一假站点必须同答。
 **新增方言 = 写一个 JSON + 过一致性测试,不写新 client。**
 
 登录流方言的会话令牌:secret 是 `{"username","password"}` JSON,首次调用登录
@@ -107,39 +106,37 @@ nasub 的功能演进史可以直接按迁移文件名读:`1794997549xxx` 系列
 
 ### 渠道推送状态机
 
-上号(供应商门户或管理员代上)只落库:`nasub_channel` + 每目标号池一条
+上号(供应商门户或管理员代上)只落库:`nasub_channel` + 每目标站点一条
 `nasub_channel_placement`。推送异步进行,状态机
 `pending → pushing → created / failed`:
 
 - pushing 兼作 5 分钟租约,worker 崩溃后可被重新认领
-- 退避与限速:每渠道最多 10 次尝试、冷却 1 分钟;号池级推送限速 60 次/180s
+- 退避与限速:每渠道最多 10 次尝试、冷却 1 分钟;站点级推送限速 60 次/180s
 - 脏标(StatusDirty / ConfigDirty / KeysDirty)驱动后续同步
 - 失败可重试(前端"重试推送"按钮 → placement retry)
 
 渠道归属只有一个权威 `OwnerUserId`(提交的供应商或代上号的管理员),
 `AdminId` 是派生副本;不支持转移所有权。渠道状态里有两个特殊语义:
-`StatusPending`(本地已禁用但某号池还没改过去)与 `PlatformManaged`
-(号池为登录凭据接入,禁用/删除会被远端拒绝)。
+`StatusPending`(本地已禁用但某站点还没改过去)与 `PlatformManaged`
+(站点为登录凭据接入,禁用/删除会被远端拒绝)。
 
-本地渠道 id 从 10000 起——与号池自身的 new-api 渠道 id 是**两个 id 空间**,
+本地渠道 id 从 10000 起——与站点自身的 new-api 渠道 id 是**两个 id 空间**,
 任何比较逻辑都要先想清楚比的是哪个。
 
-### 日志同步链路
+### 用量口径（日志同步已下线）
 
-`nasub_pool_sync` 每号池一行:开关、间隔(30–3600s)、窗口(60–3600s)、
-游标。worker 按窗口从号池导出日志写入 MongoDB(集合带 TTL 索引,保留 30 天;
-写入按日志指纹幂等)。游标前进用 CAS;id 回退(号池清库重建)有检测;
-连续失败进指数退避,可暂停(带原因);`sync/reset` 支持按天数回填。
-
-同一日志两来源版本不一致时进 `nasub_sync_conflict` 冲突队列,后台人工裁决
-(Resolve)。Mongo 不可用时懒重连(down 10s 快速失败),期间读侧对号池降级
-并给出 Notices(前端顶部警告),不阻塞其它号池。
+日志同步链路（nasub_site_log 表、pool_sync 游标、冲突队列、站点日志导出）
+已整体移除。结算与对账的「已用」口径是渠道快照：worker 的渠道推送循环按
+站点巡检刷新 nasub_channel_placement 的 CachedUsedQuota，reconciliationOf
+汇总即为已用。登记结账弹窗按渠道勾选（`settle-items` 出各行剩余结款，
+自该渠道上次结款水位起算），提交带 channelIds 即按快照水位冻结渠道明细；
+不勾渠道的手工金额提交也可（只记结账行，无明细）。
 
 ### 主密钥盒
 
 `service/secret/`:masterkey(HKDF)派生 TOTP / NewAPI / ChannelKey 三个子密钥,
 AES-GCM 加密,密文绑定 AAD(`pool:<id>:pat`、`channel:<id>:key`…)——密文与
-字段身份绑死,挪列等于作废。**masterkey 不可轮换**:所有号池凭据、渠道密钥、
+字段身份绑死,挪列等于作废。**masterkey 不可轮换**:所有站点凭据、渠道密钥、
 两步验证因子都在盒里,丢钥匙 = 丢数据;这也是它只经环境变量注入的原因。
 
 ### proof 二次确认与审计
@@ -147,9 +144,9 @@ AES-GCM 加密,密文绑定 AAD(`pool:<id>:pat`、`channel:<id>:key`…)——�
 敏感写操作要求"重新证明是本人":`POST /nasub/security/proof` 用登录密码换
 60 秒一次性令牌(SHA-256 入 `nasub_auth_flow`,CAS Delete 一次性消费,
 请求头 `X-NaSub-Proof`)。错误密码 5 次/15 分钟锁 15 分钟。
-purpose 白名单限定了令牌用途,不能拿池的令牌去结算。
+purpose 白名单限定了令牌用途,不能拿站点的令牌去结算。
 
-领域事件(上号、改价、结算、冲突裁决…)写 `nasub_audit_log`,
+领域事件(上号、改价、结算、冲突裁决…)写 `nasub_audit_log`(只写不读,页面已下线;worker 每日按 `auditkeepdays` 清理,默认 90 天),
 `WithoutCancel` 5 秒超时(不阻塞业务事务),自动脱敏——不落密钥/PAT,
 new-api 文本先过 `MaskKeys`。
 
@@ -172,18 +169,32 @@ new-api 文本先过 `MaskKeys`。
   面额/折扣/应付,同事务写入 `nasub_settlement_item`,永不更新——改价只影响
   下一张账
 - **折扣查找**:渠道级覆盖 > 模板 > 1(原价);应付 = 面额 × 折扣,
-  面额按日志聚合口径,永不改写
+  面额按快照水位口径,永不改写
 - **期间**:`paid_at` 是该笔自身的结算期间(nil = 录入即期间),期间过滤一律
   `COALESCE(paid_at, created_at)`
 - **渠道水位**:每渠道的"已结到哪里"= 明细行 `window_end` 的最大值(被完全
   冲销的结账其明细被忽略,窗口重开);`settle-items` 的"剩余面额"从水位起算
-- 对账三数(`reconciliationOf`):已用(实时日志求和,软删渠道在内)/
+- 对账三数(`reconciliationOf`):已用(快照列求和,软删渠道在内)/
   已结(SUM)/ 待结(差,负数=预付)
+
+### 数据预警(nasub_data_alert)
+
+渠道消耗与站点额度单位正常只增不减;worker 的定期同步在写入前先比上一次
+的值,变少(过 `dataalert.Dropped` 容差:0.01 配额单位或基线的 0.1%)即落
+`nasub_data_alert`:
+
+- **渠道消耗回落**:pusher 的快照通道按 `channelevery`(默认 5 分钟)比 `cached_used_quota`;宕站
+  渠道保留旧值,不误报
+- **额度单位回落**:站点巡检(siteLoop)按 `siteevery`(默认 5 分钟)对健康站点调状态接口比
+  `nasub_pool.quota_per_unit`(不发布单位的方言静默跳过)
+- 同一 (kind, target) 聚合到一条 open 行:次数累计、当前值取最低、落差取
+  最大;值回到基线后自动标记已恢复,历史保留
+- 后台「数据预警」页(`GET /nasub/alerts`)按状态/类型/时间查询,
+  `openCount` 是当前筛选的未恢复条数
 
 ### 程序 API(programapi)
 
-挂在**引擎根**(不在 `/api/v1` 下),路径与 new-api 兼容(`/api/channel`、
-`/api/log/self`…),鉴权是 `Authorization: Bearer ptl_…` 对
+挂在**引擎根**(不在 `/api/v1` 下),路径与 new-api 兼容(`/api/channel` 等),鉴权是 `Authorization: Bearer ptl_…` 对
 `nasub_api_token.token_hash`(SHA-256),独立限速 120 次/180s/用户。
 这是给外部程序(脚本、监控、供应商自动化)的稳定面——兼容是设计目标,
 别把它挪进 JWT 路由组。
@@ -196,11 +207,6 @@ new-api 文本先过 `MaskKeys`。
 但要注意"任意时刻可能另一个副本持锁",一切后台任务的中间状态都要可重入。
 Prometheus 指标在 `worker/metrics.go`。
 
-### 旧系统导入
-
-`go run . nasubimport`:从旧 new-api-sub PostgreSQL 一次性导入(用户两表 →
-`sys_user` 经 id 映射;渠道本地 id 原样保留;号池重建为 sync-only 形态;
-密文逐字节迁移)。幂等可续跑,详见 `cmd/nasubimport/server.go` 包注释。
 
 ---
 

@@ -3,7 +3,6 @@ package newapi
 import (
 	"context"
 	"encoding/json"
-	"time"
 )
 
 // PoolAPI is everything the nasub business layer may ask of a pool's
@@ -26,23 +25,11 @@ type PoolAPI interface {
 
 	TestChannel(ctx context.Context, id int, opts TestOptions) (ok bool, msg string, secs float64, err error)
 
-	ExportLogs(ctx context.Context, start, end int64, fn func(Log) error) (count int, served time.Time, err error)
-
 	KeyStatuses(ctx context.Context, channelID int) ([]KeyStatus, error)
 	SetKeyEnabled(ctx context.Context, channelID, index int, enabled bool) error
 
 	Data(ctx context.Context, method, path string, body any) (json.RawMessage, error)
 }
 
-// LogSupporter is the optional capability of a pool whose dialect can export
-// usage logs (new-api can; a read-mostly dialect cannot). Callers that would
-// otherwise retry forever check it first.
-type LogSupporter interface{ SupportsLogExport() bool }
-
 // compile-time proof the new-api client is the reference implementation.
 var _ PoolAPI = (*Client)(nil)
-var _ LogSupporter = (*Client)(nil)
-
-// SupportsLogExport is always true for new-api: the export route is what the
-// whole sync design (D6) stands on.
-func (c *Client) SupportsLogExport() bool { return true }

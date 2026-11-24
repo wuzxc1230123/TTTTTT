@@ -8,7 +8,6 @@ import (
 	"gorm.io/gorm"
 
 	"go-admin/app/nasub/models"
-	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/dto"
 )
@@ -39,17 +38,13 @@ func reconciliationOf(ctx context.Context, orm *gorm.DB, userID int64, out *dto.
 	if err := orm.WithContext(ctx).Unscoped().Where("owner_user_id = ?", userID).Find(&rows).Error; err != nil {
 		return err
 	}
-	if total, live := channels.LiveUsageOf(ctx, orm, runtime.Pools(), userID); live {
-		out.UsedUsd = float64(total) * homeUnitUsd()
-	} else {
-		var used float64
-		for _, ch := range rows {
-			if ch.CachedUsedQuota != nil {
-				used += *ch.CachedUsedQuota
-			}
+	var used float64
+	for _, ch := range rows {
+		if ch.CachedUsedQuota != nil {
+			used += *ch.CachedUsedQuota
 		}
-		out.UsedUsd = used * homeUnitUsd()
 	}
+	out.UsedUsd = used * homeUnitUsd()
 	var agg struct {
 		Sum  float64
 		Last *time.Time
@@ -113,42 +108,5 @@ func reversalSums(ctx context.Context, orm *gorm.DB, userID int64) map[int]float
 	return out
 }
 
-// AuditLogs answers the module's own trail: a supplier their own actions
-// (view.* excluded, no forwarding chain or user agent), an admin anything
-// with the filters. In go-admin, sys_operate_log keeps the API view; this is
-// the domain's (design doc §4.8).
-type AuditLogs struct {
-	service.Service
-}
 
-// List answers audit rows for the caller.
-func (e *AuditLogs) List(ctx context.Context, c channels.Caller, q dto.AuditQuery, out *[]models.AuditLog, count *int64) error {
-	db := e.Orm.WithContext(ctx).Model(&models.AuditLog{})
-	if c.Supplier {
-		db = db.Where("actor_id = ?", c.UserID).Where("action NOT LIKE ?", "view.%")
-	} else {
-		if q.Action != "" {
-			db = db.Where("action LIKE ?", q.Action+"%")
-		}
-		if q.Actor != "" {
-			db = db.Where("actor_name LIKE ?", "%"+q.Actor+"%")
-		}
-		if q.Success != nil {
-			db = db.Where("success = ?", *q.Success)
-		}
-		if q.IP != "" {
-			db = db.Where("ip LIKE ?", q.IP+"%")
-		}
-	}
-	if err := db.Order("id DESC").Limit(q.Limit()).Offset(q.Offset()).Find(out).Limit(-1).Offset(-1).Count(count).Error; err != nil {
-		return err
-	}
-	if c.Supplier { // no forwarding chain or user agent on a supplier's rows
-		for i := range *out {
-			(*out)[i].ForwardedFor, (*out)[i].UserAgent = "", ""
-		}
-	}
-	return nil
-}
 
-var _ = gorm.ErrRecordNotFound

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"go-admin/app/nasub/service/dial"
 	"go-admin/app/nasub/service/newapi"
@@ -114,20 +113,6 @@ func (b dialBridge) TestChannel(ctx context.Context, id int, opts newapi.TestOpt
 	return res.OK, res.Message, res.Seconds, nil
 }
 
-// ExportLogs translates every canonical row back into the new-api log shape
-// the logstore and the pages consume. The pool fields stay zero — the sync
-// fills them in, exactly as the new-api client's export does.
-func (b dialBridge) ExportLogs(ctx context.Context, start, end int64, fn func(newapi.Log) error) (int, time.Time, error) {
-	return b.d.ExportLogs(ctx, start, end, func(l dial.Log) error {
-		return fn(toNewAPILog(l))
-	})
-}
-
-// SupportsLogExport follows the dialect: sub-api has no log export, so the
-// sync skips it instead of failing forever.
-func (b dialBridge) SupportsLogExport() bool { return b.d.SupportsLogExport() }
-
-// multi-key management is new-api's own surface; a dialect without the
 // module says so and the callers degrade.
 func (b dialBridge) KeyStatuses(ctx context.Context, channelID int) ([]newapi.KeyStatus, error) {
 	return nil, dial.ErrUnsupported
@@ -245,16 +230,5 @@ func toNewAPIChannel(ch dial.Channel) newapi.Channel {
 		TestTime: ch.TestTime, ResponseTime: ch.ResponseTime,
 		BaseURL: &baseURL, TestModel: &testModel, AutoBan: &autoBan,
 		ChannelInfo: ci, OtherInfo: string(ch.Extra),
-	}
-}
-
-func toNewAPILog(l dial.Log) newapi.Log {
-	return newapi.Log{
-		ID: l.ID, CreatedAt: l.CreatedAt, Type: l.Type, ChannelID: l.ChannelID,
-		ChannelName: l.ChannelName, ModelName: l.ModelName, Quota: l.Quota,
-		PromptTokens: l.PromptTokens, CompletionTokens: l.CompletionTokens,
-		UseTime: l.UseTime, IsStream: l.IsStream, Content: l.Content,
-		Username: l.Username, TokenName: l.TokenName, IP: l.IP, Group: l.Group,
-		RequestID: l.RequestID, UpstreamRequestID: l.UpstreamRequestID, Other: l.Other,
 	}
 }

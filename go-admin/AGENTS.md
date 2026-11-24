@@ -218,7 +218,7 @@ go run -tags sqlite3 . server  -c config/settings.sqlite.yml
 
 改 `app/nasub/` 前必知的机制,设计背景见 `docs/architecture.md`:
 
-- **proof 二次确认**:敏感写操作(池/模板/渠道保存、启停、改价、改密钥、结算)
+- **proof 二次确认**:敏感写操作(站点/模板/渠道保存、启停、改价、改密钥、结算)
   要挂 `middleware.RequireProof(purpose)`,purpose 白名单见 `middleware/proof.go`
   (pool.save / template.save / channel.save / pool.sync_reset / settlement.save…)。
   前端先 `POST /nasub/security/proof` 用登录密码换 60 秒一次性令牌,随
@@ -226,23 +226,23 @@ go run -tags sqlite3 . server  -c config/settings.sqlite.yml
 - **SupplierGuard**:有供应商档案的调用者在一切后台管理 API 上被拒
   (`middleware/supplier_guard.go`),与角色/Casbin 配置无关。新加后台路由组时
   挂上它,不要靠角色名判断。
-- **主密钥盒**(`service/secret/`):号池凭据、渠道密钥、TOTP 密文都经它
+- **主密钥盒**(`service/secret/`):站点凭据、渠道密钥、TOTP 密文都经它
   AES-GCM 加密,密文绑定 AAD(如 `channel:<id>:key`)。**改字段名/格式等于
   作废对应密文**;masterkey 不可轮换。
-- **worker 单写者**(`worker/`):渠道推送、日志同步、号池重试只在拿到数据库
+- **worker 单写者**(`worker/`):渠道推送、站点重试只在拿到数据库
   锁(GET_LOCK / pg_try_advisory_lock)的副本上跑,拿不到锁的副本只读。
   改推送/同步逻辑要考虑"任意时刻可能有另一副本持有锁"。
 - **渠道推送是异步的**:上号只落库 + 写 placement(`service/channels/store.go`
-  的状态机 pending→pushing→created/failed),推送由 worker 按号池限速执行。
-  不要在 Api 里同步调号池写接口。
-- **新方言走描述符,不写新 client**:号池方言(newapi / sub2api)是
+  的状态机 pending→pushing→created/failed),推送由 worker 按站点限速执行。
+  不要在 Api 里同步调站点写接口。
+- **新方言走描述符,不写新 client**:站点方言(newapi / sub2api)是
   `service/dial/presets/*.json` 声明式描述符 + 通用驱动解释执行;新增/改方言
   改 JSON,并过 `conformance_test.go` 一致性套件。只有 newapi 保留传统客户端
   直连实现(`service/newapi/`),行为逐字节兼容由测试锁定。
 - **结算 append-only**:`nasub_settlement` 只有插入,没有更新/删除路径;冲正
   写负数行(`ReversesId` 指向原行);明细在结账时冻结当时折扣。不要给结算加
   "编辑"能力。
-- **本地渠道 id 从 10000 起**(迁移设的 AUTO_INCREMENT 起点),防止与号池自身的
+- **本地渠道 id 从 10000 起**(迁移设的 AUTO_INCREMENT 起点),防止与站点自身的
   new-api 渠道 id 混淆。任何 id 比较逻辑都要记得这两个 id 空间不同。
 - **programapi 挂在引擎根**(不在 `/api/v1` 下),`ptl_` Bearer 自鉴权——
   这是为了兼容 new-api 生态的程序。别把它挪进鉴权路由组。

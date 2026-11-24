@@ -33,8 +33,6 @@ type Record struct {
 	TargetID  string
 	Success   bool
 	Detail    Detail
-	IP        string
-	UA        string
 }
 
 // Write stores r, best effort: an error is returned to the caller's log, not
@@ -49,6 +47,6 @@ func Write(parent context.Context, orm *gorm.DB, r Record) error {
 	return orm.WithContext(ctx).Create(&models.AuditLog{
 		ActorId: r.ActorID, ActorName: r.ActorName, Action: r.Action,
 		TargetType: r.Target, TargetId: r.TargetID, Success: r.Success,
-		Detail: detail, Ip: r.IP, UserAgent: r.UA,
+		Detail: detail,
 	}).Error
 }

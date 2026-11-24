@@ -4,9 +4,8 @@
 package mismatch
 
 import (
-	"go-admin/app/demo/models"
-	jobdto "go-admin/app/jobs/service/dto"
 	"go-admin/common/actions"
+	"go-admin/common/actions/testdata/support"
 )
 
-var _ = actions.Create[models.DemoProduct, jobdto.SysJobControl]
+var _ = actions.Create[support.Product, support.OrderControl]

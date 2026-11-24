@@ -10,7 +10,7 @@ import (
 	common "go-admin/common/models"
 )
 
-// 补登号池的日志同步接口（设计文档 §4.3 的 sync 族），并挂到号池菜单的
+// 补登站点的日志同步接口（设计文档 §4.3 的 sync 族），并挂到站点菜单的
 // sys_menu_api_rule。v1.4 的设计说明：菜单与接口随实现阶段分批落种子，
 // 本迁移对应 P1d。
 func init() {
@@ -21,10 +21,10 @@ func init() {
 func _1794997549098NasubSyncApi(db *gorm.DB, version string) error {
 	return db.Transaction(func(tx *gorm.DB) error {
 		apis := []adminmodels.SysApi{
-			{Id: nasubApiBaseId + 7, Handle: "go-admin/app/nasub/apis.Pools.GetSync", Title: "号池同步状态", Path: "/api/v1/nasub/pools/:id/sync", Type: "SYS", Action: "GET"},
-			{Id: nasubApiBaseId + 8, Handle: "go-admin/app/nasub/apis.Pools.SetSync", Title: "设置号池同步", Path: "/api/v1/nasub/pools/:id/sync", Type: "SYS", Action: "PUT"},
+			{Id: nasubApiBaseId + 7, Handle: "go-admin/app/nasub/apis.Pools.GetSync", Title: "站点同步状态", Path: "/api/v1/nasub/pools/:id/sync", Type: "SYS", Action: "GET"},
+			{Id: nasubApiBaseId + 8, Handle: "go-admin/app/nasub/apis.Pools.SetSync", Title: "设置站点同步", Path: "/api/v1/nasub/pools/:id/sync", Type: "SYS", Action: "PUT"},
 			{Id: nasubApiBaseId + 9, Handle: "go-admin/app/nasub/apis.Pools.ResetSync", Title: "清空并重新同步", Path: "/api/v1/nasub/pools/:id/sync/reset", Type: "SYS", Action: "POST"},
-			{Id: nasubApiBaseId + 10, Handle: "go-admin/app/nasub/apis.Pools.ListConflicts", Title: "号池同步冲突", Path: "/api/v1/nasub/pools/:id/conflicts", Type: "SYS", Action: "GET"},
+			{Id: nasubApiBaseId + 10, Handle: "go-admin/app/nasub/apis.Pools.ListConflicts", Title: "站点同步冲突", Path: "/api/v1/nasub/pools/:id/conflicts", Type: "SYS", Action: "GET"},
 			{Id: nasubApiBaseId + 11, Handle: "go-admin/app/nasub/apis.Pools.ResolveConflict", Title: "处理同步冲突", Path: "/api/v1/nasub/pools/:id/conflicts/resolve", Type: "SYS", Action: "POST"},
 		}
 		for i := range apis {
@@ -37,7 +37,7 @@ func _1794997549098NasubSyncApi(db *gorm.DB, version string) error {
 			ids = append(ids, a.Id)
 		}
 
-		// 挂到号池菜单：幂等追加关联（保留 1794997549097 建的 6 条，不重建整表）
+		// 挂到站点菜单：幂等追加关联（保留 1794997549097 建的 6 条，不重建整表）
 		if err := tx.Exec(
 			"INSERT INTO sys_menu_api_rule (sys_menu_menu_id, sys_api_id) SELECT ?, a.id FROM sys_api a "+
 				"WHERE a.id IN ? AND NOT EXISTS (SELECT 1 FROM sys_menu_api_rule r WHERE r.sys_menu_menu_id = ? AND r.sys_api_id = a.id)",

@@ -20,13 +20,19 @@ func NoCache(c *gin.Context) {
 // for options requests and aborts then exits the middleware
 // chain and ends the request.
 //
-// No CORS headers: the UI reaches the API same-origin (nginx proxies /api,
-// vite proxies in dev), so a wildcard Allow-Origin is pure attack surface —
-// any origin's script could read the unauthenticated endpoints.
+// CORS headers are open on purpose: the dev UI (vite, no proxy — see
+// .env.development) calls the API from another origin, and the JWT travels
+// in the Authorization header, not a cookie, so a wildcard Allow-Origin
+// exposes no credentialed request. x-nasub-proof is the one-time password
+// proof header; without it in the preflight list the browser blocks every
+// sensitive nasub action in dev.
 func Options(c *gin.Context) {
 	if c.Request.Method != "OPTIONS" {
 		c.Next()
 	} else {
+		c.Header("Access-Control-Allow-Origin", "*")
+		c.Header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+		c.Header("Access-Control-Allow-Headers", "authorization, origin, content-type, accept, x-nasub-proof")
 		c.Header("Allow", "HEAD,GET,POST,PUT,PATCH,DELETE,OPTIONS")
 		c.Header("Content-Type", "application/json")
 		c.AbortWithStatus(200)
@@ -38,6 +44,8 @@ func Options(c *gin.Context) {
 func Secure(c *gin.Context) {
 	c.Header("X-Frame-Options", "DENY")
 	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("X-XSS-Protection", "1; mode=block")
+	c.Header("Access-Control-Allow-Origin", "*")
 	c.Header("Referrer-Policy", "same-origin")
 	if c.Request.TLS != nil {
 		c.Header("Strict-Transport-Security", "max-age=31536000")

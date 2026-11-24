@@ -1,0 +1,13 @@
+# ZCode 工具的本地运行时（任务库、服务日志）——含开发数据，不入库
+.zcode/
+
+# 前端包管理本地存储（pnpm 内容寻址库，体积大且可重建）
+go-admin-ui/.pnpm-store/
+
+# 本地构建产物
+go-admin/main
+
+# 参考用的第三方源码树（new-api / sub2api），只读参考不修改、不随本仓库分发
+new-api-main/
+new-api-deploy/
+sub2api-main/

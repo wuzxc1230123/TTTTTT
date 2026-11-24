@@ -3,11 +3,11 @@ import axios from 'axios'
 import request from '@/utils/request'
 import { useUserStore } from '@/stores/user'
 import { getToken } from '@/utils/auth'
-import type { ApiResponse, Id, PageResult } from '@/types/api'
+import type { ApiResponse, PageResult } from '@/types/api'
 
 /** nasub（供应商上号）endpoints。信封之外没有第二种响应形态。 */
 
-// ---- 号池 ----
+// ---- 站点 ----
 
 export interface PoolDialect {
   id: string
@@ -68,62 +68,9 @@ export function updatePool(id: number, data: PoolControl, proof: string) {
   })
 }
 
-export function delPool(id: number, proof: string) {
-  return request<ApiResponse<unknown>>({
-    url: '/api/v1/nasub/pools/' + id, method: 'delete',
-    headers: { 'X-NaSub-Proof': proof }
-  })
-}
-
 export function testPool(data: PoolControl & { id: number }) {
   return request<ApiResponse<{ ok: boolean; steps: PoolTestStep[] }>>({
     url: '/api/v1/nasub/pools/test', method: 'post', data
-  })
-}
-
-export interface PoolSyncView {
-  poolId: number
-  enabled: boolean
-  intervalS: number
-  windowS: number
-  maxWindows: number
-  cursor: number
-  paused: string
-  failures: number
-  lastError: string
-  rowsTotal: number
-  openConflicts: number
-}
-
-export function getPoolSync(id: number) {
-  return request<ApiResponse<PoolSyncView>>({ url: `/api/v1/nasub/pools/${id}/sync`, method: 'get' })
-}
-
-export function setPoolSync(id: number, data: { enabled: boolean; interval_s: number; window_s: number; max_windows: number }) {
-  return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/pools/${id}/sync`, method: 'put', data })
-}
-
-export function resetPoolSync(id: number, backfill_days: number) {
-  return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/pools/${id}/sync/reset`, method: 'post', data: { backfill_days }})
-}
-
-export interface SyncConflict {
-  ID: number
-  PoolId: number
-  Kind: string
-  LogId: number
-  Count: number
-  FirstSeen: number
-  LastSeen: number
-}
-
-export function listPoolConflicts(id: number) {
-  return request<ApiResponse<SyncConflict[]>>({ url: `/api/v1/nasub/pools/${id}/conflicts`, method: 'get' })
-}
-
-export function resolvePoolConflict(poolId: number, id: number) {
-  return request<ApiResponse<{ resumed: boolean }>>({
-    url: `/api/v1/nasub/pools/${poolId}/conflicts/resolve`, method: 'post', data: { id }
   })
 }
 
@@ -166,18 +113,18 @@ export function recordSettlement(id: number, data: {
   })
 }
 
-/** 对账摘要（登记结账弹窗的数据源）：与工作台同源同口径。 */
-export function getReconciliation(id: number) {
-  return request<ApiResponse<OwnSettlements>>({ url: `/api/v1/nasub/users/${id}/reconciliation`, method: 'get' })
-}
-
-/** 一条结账覆盖的一个渠道的冻结明细。 */
+/** 一条结账覆盖的一个渠道的冻结明细（弹窗行还带全周期消耗与过滤键）。 */
 export interface SettlementItemRow {
   channelId: number
   name: string
   template: string
   pool: string
+  /** 弹窗过滤用：站点 id / 模板 id（冻结明细行为空）。 */
+  poolId?: number
+  templateId?: number
   faceUsd: number
+  /** 全周期当前消耗（快照计数器，仅弹窗预览）。 */
+  faceAllUsd?: number
   rate: number
   payableUsd: number
   windowStart: number
@@ -188,25 +135,14 @@ export interface SettlementItemRow {
 
 /** 登记结账弹窗的按渠道可选行：过滤 + 分页；窗口 = 渠道自己的水位（剩余结款）。 */
 export interface SettleItemsResp {
-  start: number
-  end: number
   count: number
   pageIndex: number
   pageSize: number
   faceTotal: number
   payableTotal: number
-  degraded?: string[]
   channels: SettlementItemRow[]
 }
 
-/** 按渠道结算行：勾选哪些渠道结哪些，应付合计随勾选联动（跨页保留）。 */
-export function listSettleItems(id: number, params?: {
-  name?: string; poolId?: number; templateId?: number; pageIndex?: number; pageSize?: number
-}) {
-  return request<ApiResponse<SettleItemsResp>>({ url: `/api/v1/nasub/users/${id}/settle-items`, method: 'get', params })
-}
-
-/** One recorded payment of one supplier (dto.SettlementRow). */
 export interface SettlementRow {
   id: number
   amountUsd: number
@@ -230,6 +166,14 @@ export function listSettlements(id: number, params?: Record<string, unknown>) {
   return request<ApiResponse<PageResult<SettlementRow> & { sumUsd?: number }>>(
     { url: `/api/v1/nasub/users/${id}/settlements`, method: 'get', params }
   )
+}
+
+/** 按渠道结算行：勾选哪些渠道结哪些，应付合计随勾选联动（跨页保留）。
+ *  pool_id/template_id 与后端 form 标签同名（camelCase 会静默不生效）。 */
+export function listSettleItems(id: number, params?: {
+  name?: string; pool_id?: number; template_id?: number; pageIndex?: number; pageSize?: number
+}) {
+  return request<ApiResponse<SettleItemsResp>>({ url: `/api/v1/nasub/users/${id}/settle-items`, method: 'get', params })
 }
 
 // ---- 渠道 ----
@@ -290,9 +234,8 @@ export interface ChannelTypeView {
 export interface ChannelsUsageSummary {
   count: number
   used_dollar: number
-  /** 所属号池为登录凭据接入（用户名:密码）——禁用/删除由远端平台管控。 */
+  /** 所属站点为登录凭据接入（用户名:密码）——禁用/删除由远端平台管控。 */
   platform_managed?: boolean
-  live: boolean
 }
 
 /** 渠道列表页：useTable 只读 list/count，面板另读 usage（消耗汇总）。 */
@@ -307,10 +250,6 @@ export interface ChannelsPage {
 /** 渠道列表（服务端分页，活动渠道一页）。 */
 export function listChannels(params?: Record<string, unknown>) {
   return request<ApiResponse<ChannelsPage>>({ url: '/api/v1/nasub/channels', method: 'get', params })
-}
-
-export function getChannel(id: number) {
-  return request<ApiResponse<ChannelItem>>({ url: '/api/v1/nasub/channels/' + id, method: 'get' })
 }
 
 /** 上号：校验后落库进推送队列，返回本地 id；worker 异步推送并回填远程 id。 */
@@ -359,20 +298,8 @@ export function setChannelRate(id: number, rate: number | null, proof: string) {
   })
 }
 
-export function delChannel(id: number) {
-  return request<ApiResponse<{ pending_pools?: number[] }>>({ url: '/api/v1/nasub/channels/' + id, method: 'delete' })
-}
-
-export function restoreChannel(id: number) {
-  return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/channels/${id}/restore`, method: 'post' })
-}
-
 export function retryPlacement(id: number, poolId: number) {
   return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/channels/${id}/placements/${poolId}/retry`, method: 'post' })
-}
-
-export function cancelPlacement(id: number, poolId: number) {
-  return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/channels/${id}/placements/${poolId}`, method: 'delete' })
 }
 
 export function listChannelTypes() {
@@ -385,93 +312,13 @@ export function listPoolNames() {
   )
 }
 
-// ---- 日志与看板 ----
-
-export interface LogRow {
-  pool_id: number
-  pool_name: string
-  id: number
-  created_at: number
-  type: number
-  channel_id: number
-  channel_name: string
-  model_name: string
-  quota: number
-  /** quota in dollars, divided by the backend at the home pool's unit. */
-  quota_usd: number
-  prompt_tokens: number
-  completion_tokens: number
-  use_time: number
-  is_stream: boolean
-  content: string
-  user_id: number
-  username: string
-  token_id: number
-  token_name: string
-  ip: string
-  group: string
-  request_id: string
-  upstream_request_id: string
-  /** new-api's log.other JSON -- the backend masks it for non-supers. */
-  other: string
-}
-
-export interface LogsPage {
-  logs: LogRow[]
-  total: number
-  stat: { quota: number; quota_usd: number; rpm: number; tpm: number; concurrency: number }
-  notices?: { degraded?: { pool_id: number; name?: string; reason: string }[] }
-  channel_names?: Record<string, string>
-  /** local channel id -> owner name; admins only. */
-  owners?: Record<string, string>
-}
-
-export function listLogs(params: Record<string, unknown>) {
-  return request<ApiResponse<LogsPage>>({ url: '/api/v1/nasub/logs', method: 'get', params })
-}
-
-export function listLogGroups() {
-  return request<ApiResponse<string[]>>({ url: '/api/v1/nasub/logs/groups', method: 'get' })
-}
-
-/**
- * Download the usage-log CSV. The route sits behind the JWT middleware, and
- * window.open cannot carry the Authorization header -- the export button used
- * to open a 401 envelope in a tab. So this fetches with the same header the
- * shared client sends and hands back the blob for the caller to save.
- *
- * A raw axios call rather than request(): its response interceptor destructures
- * {code, msg} off every body, which turns a Blob into a code-less rejection.
- * An error that arrives as a JSON envelope is unwrapped here so the caller can
- * show its message.
- */
-export async function downloadLogs(params: Record<string, unknown>): Promise<Blob> {
-  const headers: Record<string, string> = {}
-  if (useUserStore().token) {
-    headers.Authorization = 'Bearer ' + getToken()
-  }
-  const res = await axios.get(process.env.VUE_APP_BASE_API + '/api/v1/nasub/logs/export', {
-    params, responseType: 'blob', headers
-  })
-  const blob = res.data as Blob
-  if (blob.type && !blob.type.includes('csv')) {
-    const text = await blob.text()
-    let msg = text
-    try {
-      msg = (JSON.parse(text) as { msg?: string }).msg || text
-    } catch {
-      // not a JSON envelope; the raw text is the message
-    }
-    throw new Error(msg)
-  }
-  return blob
-}
-
 // ---- 结账 / 审计 ----
 
 /**
- * Download one supplier's period statement as CSV — same fetch-with-header
- * dance as downloadLogs (window.open cannot carry the Authorization header).
+ * Download one supplier's period statement as CSV: the route sits behind the
+ * JWT middleware, and window.open cannot carry the Authorization header, so
+ * this fetches with the same header the shared client sends and hands back
+ * the blob for the caller to save.
  */
 export async function downloadStatement(id: number, params: { start: number; end: number }): Promise<Blob> {
   const headers: Record<string, string> = {}
@@ -525,6 +372,38 @@ export function listAllSettlements(params: Record<string, unknown>) {
   )
 }
 
+// ---- 数据预警 ----
+
+/** One money-value regression the periodic sync caught (nasub_data_alert). */
+export interface AlertRow {
+  id: number
+  kind: 'used_quota_drop' | 'quota_per_unit_drop' | string
+  target: 'channel' | 'pool' | string
+  target_id: number
+  pool_id: number
+  new_api_id: number
+  /** 渠道预警：渠道推送名（软删后可能为空，前端兜底显示 target_id）。 */
+  channel_name?: string
+  /** 站点预警：站点名。 */
+  pool_name?: string
+  /** 金额均为主站配额单位；old_value 是首次发现时的基线。 */
+  old_value: number
+  new_value: number
+  drop_value: number
+  count: number
+  first_seen: number
+  last_seen: number
+  recovered: boolean
+  recovered_at: number
+}
+
+/** 数据预警: money-value regressions, server-paged, status/kind/time filters. */
+export function listAlerts(params: Record<string, unknown>) {
+  return request<ApiResponse<PageResult<AlertRow> & { openCount?: number }>>(
+    { url: '/api/v1/nasub/alerts', method: 'get', params }
+  )
+}
+
 // ---- 数据看板 ----
 
 export interface OwnSettlements {
@@ -551,8 +430,6 @@ export function issueProof(data: { purpose: string; password: string }) {
     url: '/api/v1/nasub/security/proof', method: 'post', data
   })
 }
-
-export type NaSubId = Id
 
 // ---- 模板 ----
 
@@ -624,7 +501,7 @@ export function delTemplate(id: number) {
   return request<ApiResponse<unknown>>({ url: '/api/v1/nasub/templates/' + id, method: 'delete' })
 }
 
-/** 号池远端 new-api 的分组列表（模板表单的分组下拉数据源）。 */
+/** 站点远端 new-api 的分组列表（模板表单的分组下拉数据源）。 */
 export function listPoolGroups(poolId: number) {
   return request<ApiResponse<string[]>>({ url: `/api/v1/nasub/pools/${poolId}/groups`, method: 'get' })
 }

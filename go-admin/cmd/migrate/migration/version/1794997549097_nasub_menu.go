@@ -17,7 +17,7 @@ import (
 // 零角色名引用，改名/删除/新建角色不影响任何逻辑，后台硬边界由
 // SupplierGuard 保证而非角色配置。
 //
-// 本迁移先落「上号管理」目录与号池管理页（随 P1 的 pools 接口）；其余
+// 本迁移先落「上号管理」目录与站点管理页（随 P1 的 pools 接口）；其余
 // 菜单（用户/模板/渠道/日志/看板/结算/令牌/审计与工作台目录）随各自
 // 接口阶段在后续迁移中补齐，避免菜单指向尚不存在的页面。
 func init() {
@@ -27,7 +27,7 @@ func init() {
 
 const (
 	nasubAdminDirId  = 9500 // 目录：上号管理（后台）
-	nasubPoolsMenuId = 9501 // 菜单：号池管理
+	nasubPoolsMenuId = 9501 // 菜单：站点管理
 	nasubApiBaseId   = 9500 // sys_api 起始 id（9500-9599 为 nasub 段）
 
 	// 三个初始角色模板。role_key 只出现在种子里，代码不引用。
@@ -38,14 +38,14 @@ const (
 
 func _1794997549097NasubMenu(db *gorm.DB, version string) error {
 	return db.Transaction(func(tx *gorm.DB) error {
-		// ---- 1. 接口登记（P1：号池 CRUD 与测试连接）----
+		// ---- 1. 接口登记（P1：站点 CRUD 与测试连接）----
 		apis := []adminmodels.SysApi{
-			{Id: nasubApiBaseId + 1, Handle: "go-admin/app/nasub/apis.Pools.GetPage", Title: "号池列表", Path: "/api/v1/nasub/pools", Type: "SYS", Action: "GET"},
-			{Id: nasubApiBaseId + 2, Handle: "go-admin/app/nasub/apis.Pools.Get", Title: "号池详情", Path: "/api/v1/nasub/pools/:id", Type: "SYS", Action: "GET"},
-			{Id: nasubApiBaseId + 3, Handle: "go-admin/app/nasub/apis.Pools.Insert", Title: "号新池", Path: "/api/v1/nasub/pools", Type: "SYS", Action: "POST"},
-			{Id: nasubApiBaseId + 4, Handle: "go-admin/app/nasub/apis.Pools.Update", Title: "改号池", Path: "/api/v1/nasub/pools/:id", Type: "SYS", Action: "PUT"},
-			{Id: nasubApiBaseId + 5, Handle: "go-admin/app/nasub/apis.Pools.Remove", Title: "删号池（级联清理投放与同步数据）", Path: "/api/v1/nasub/pools/:id", Type: "SYS", Action: "DELETE"},
-			{Id: nasubApiBaseId + 6, Handle: "go-admin/app/nasub/apis.Pools.Test", Title: "测试号池连接（只试不存）", Path: "/api/v1/nasub/pools/test", Type: "SYS", Action: "POST"},
+			{Id: nasubApiBaseId + 1, Handle: "go-admin/app/nasub/apis.Pools.GetPage", Title: "站点列表", Path: "/api/v1/nasub/pools", Type: "SYS", Action: "GET"},
+			{Id: nasubApiBaseId + 2, Handle: "go-admin/app/nasub/apis.Pools.Get", Title: "站点详情", Path: "/api/v1/nasub/pools/:id", Type: "SYS", Action: "GET"},
+			{Id: nasubApiBaseId + 3, Handle: "go-admin/app/nasub/apis.Pools.Insert", Title: "新建站点", Path: "/api/v1/nasub/pools", Type: "SYS", Action: "POST"},
+			{Id: nasubApiBaseId + 4, Handle: "go-admin/app/nasub/apis.Pools.Update", Title: "改站点", Path: "/api/v1/nasub/pools/:id", Type: "SYS", Action: "PUT"},
+			{Id: nasubApiBaseId + 5, Handle: "go-admin/app/nasub/apis.Pools.Remove", Title: "删站点（级联清理投放与同步数据）", Path: "/api/v1/nasub/pools/:id", Type: "SYS", Action: "DELETE"},
+			{Id: nasubApiBaseId + 6, Handle: "go-admin/app/nasub/apis.Pools.Test", Title: "测试站点连接（只试不存）", Path: "/api/v1/nasub/pools/test", Type: "SYS", Action: "POST"},
 		}
 		for i := range apis {
 			if err := upsert(tx, &adminmodels.SysApi{}, "id = ?", apis[i].Id, &apis[i]); err != nil {
@@ -66,7 +66,7 @@ func _1794997549097NasubMenu(db *gorm.DB, version string) error {
 
 		// menu_name 与前端组件 name 一致（keep-alive）
 		page := adminmodels.SysMenu{
-			MenuId: nasubPoolsMenuId, MenuName: "NaSubPools", Title: "号池管理", Icon: "international",
+			MenuId: nasubPoolsMenuId, MenuName: "NaSubPools", Title: "站点管理", Icon: "international",
 			Path: "/nasub/pools", Paths: "/0/9500/9501", MenuType: "C", ParentId: nasubAdminDirId,
 			Component: "/nasub/pools/index", Sort: 1, Visible: "0", IsFrame: "1",
 			SysApi: apis,
@@ -90,9 +90,9 @@ func _1794997549097NasubMenu(db *gorm.DB, version string) error {
 
 		// ---- 3. 三个角色模板 ----
 		// 纯配置起点：改 data_scope / 换菜单即改变行为，代码不看名字。
-		// 号池管理只授给「全部数据」模板；供应商模板此阶段无任何 nasub 菜单。
+		// 站点管理只授给「全部数据」模板；供应商模板此阶段无任何 nasub 菜单。
 		roles := []adminmodels.SysRole{
-			{RoleName: "上号管理员·全部数据", RoleKey: roleNasubSuper, DataScope: "1", Status: "2", RoleSort: 1, Remark: "nasub 初始模板：可见全部数据，管理号池/模板/设置"},
+			{RoleName: "上号管理员·全部数据", RoleKey: roleNasubSuper, DataScope: "1", Status: "2", RoleSort: 1, Remark: "nasub 初始模板：可见全部数据，管理站点/模板/设置"},
 			{RoleName: "上号管理员·仅名下", RoleKey: roleNasubAdmin, DataScope: "5", Status: "2", RoleSort: 2, Remark: "nasub 初始模板：仅自己名下的用户与渠道"},
 			{RoleName: "供应商", RoleKey: roleNasubPortal, DataScope: "5", Status: "2", RoleSort: 3, Remark: "nasub 初始模板：供应商工作台"},
 		}
@@ -113,7 +113,7 @@ func _1794997549097NasubMenu(db *gorm.DB, version string) error {
 			roleIds[existing.RoleKey] = existing.RoleId
 		}
 
-		// ---- 4. 授权与 Casbin（号池 → 全部数据模板）----
+		// ---- 4. 授权与 Casbin（站点 → 全部数据模板）----
 		superId := roleIds[roleNasubSuper]
 		for _, id := range []int{nasubAdminDirId, nasubPoolsMenuId, 9502, 9503, 9504, 9505} {
 			if err := tx.Exec(

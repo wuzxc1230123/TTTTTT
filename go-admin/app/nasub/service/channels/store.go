@@ -284,12 +284,6 @@ func RetryPlacement(ctx context.Context, orm *gorm.DB, channelID int, poolID int
 		Updates(map[string]any{"state": "pending", "attempts": 0, "last_error": "", "next_attempt_at": time.Now().Unix()}))
 }
 
-// CancelPlacement drops a placement that is not created and not being pushed.
-func CancelPlacement(ctx context.Context, orm *gorm.DB, channelID int, poolID int64) error {
-	return affected(orm.WithContext(ctx).Where("channel_id = ? AND pool_id = ? AND state IN ('pending', 'failed')", channelID, poolID).
-		Delete(&models.ChannelPlacement{}))
-}
-
 // CacheStates stores what was read of a pool's new-api channels: by new-api
 // id, the channel row as JSON, or nil for one new-api no longer has.
 func CacheStates(ctx context.Context, orm *gorm.DB, poolID int64, rows map[int]*newapi.Channel) error {
@@ -325,8 +319,8 @@ type Mapping struct {
 	DeletedAt     *int64 // soft-delete time; nil while active
 	TemplateID    *int64
 	WantStatus    int
-	// CachedUsedQuota 是最后一次 Refresh 从号池同步的已使用额度：
-	// 号池读不到时列表用它兜底（Lean 路径不取，恒 nil）。
+	// CachedUsedQuota 是最后一次 Refresh 从站点同步的已使用额度：
+	// 站点读不到时列表用它兜底（Lean 路径不取，恒 nil）。
 	CachedUsedQuota *float64
 	// SettleRate 本渠道结算折扣覆盖；nil = 随模板（定价查找 渠道>模板>1）。
 	SettleRate  *float64
@@ -366,7 +360,7 @@ type Filter struct {
 	IncludeDeleted bool
 	ChannelID      int
 	Name           string // 推送名（标识是其前缀）模糊匹配
-	PoolID         int64  // 投放所在号池
+	PoolID         int64  // 投放所在站点
 	TemplateID     int64  // 上号所用模板
 	Status         int    // 1 启用 / 2 禁用，按实际展示状态（快照优先，意向兜底）
 	Limit          int    // paging of the channel rows; 0 = all
@@ -662,28 +656,6 @@ func SoftDeleteChannel(ctx context.Context, orm *gorm.DB, channelID int, by int)
 	return affected(orm.WithContext(ctx).Model(&models.Channel{}).
 		Where("id = ? AND deleted_at = 0", channelID).
 		Updates(map[string]any{"deleted_by": by, "deleted_at": time.Now().UnixMilli()}))
-}
-
-// RestoreChannel clears the soft delete; ErrNotFound if it was not deleted.
-// Unscoped: the plugin's deleted_at = 0 would contradict the very rows this
-// must touch.
-func RestoreChannel(ctx context.Context, orm *gorm.DB, channelID int) error {
-	return affected(orm.WithContext(ctx).Unscoped().Model(&models.Channel{}).
-		Where("id = ? AND deleted_at > 0", channelID).
-		Updates(map[string]any{"deleted_at": 0, "deleted_by": 0}))
-}
-
-// DeleteMapping removes the record of a channel no pool has any more, with its
-// placements (purge). It never calls new-api's DELETE. Unscoped + hard delete:
-// a purged record is gone — and the row is usually soft-deleted already, where
-// a plain Delete would be a no-op behind the plugin's filter.
-func DeleteMapping(ctx context.Context, orm *gorm.DB, channelID int) error {
-	return orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Unscoped().Where("channel_id = ?", channelID).Delete(&models.ChannelPlacement{}).Error; err != nil {
-			return err
-		}
-		return affected(tx.Unscoped().Where("id = ?", channelID).Delete(&models.Channel{}))
-	})
 }
 
 // IDs returns the local channel ids of ms: for scope checks.

@@ -3,9 +3,8 @@
 package matched
 
 import (
-	"go-admin/app/demo/models"
-	"go-admin/app/demo/service/dto"
 	"go-admin/common/actions"
+	"go-admin/common/actions/testdata/support"
 )
 
-var _ = actions.Create[models.DemoProduct, dto.DemoProductControl]
+var _ = actions.Create[support.Product, support.ProductControl]

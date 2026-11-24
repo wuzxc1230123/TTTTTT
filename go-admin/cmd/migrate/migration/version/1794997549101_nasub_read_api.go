@@ -10,8 +10,8 @@ import (
 	common "go-admin/common/models"
 )
 
-// 读侧细分路径的接口登记与白名单补齐：P3 实现的 logs/groups|export，
-// 路径随实现补登（设计 §4.9 分阶段种子）。
+// 读侧细分路径的接口登记与白名单补齐：P3 实现的 logs/groups|export。
+// 使用日志功能已下线，两条接口不再登记（存量库由兜底迁移清理）。
 func init() {
 	_, fileName, _, _ := runtime.Caller(0)
 	migration.Migrate.SetVersion(migration.GetFilename(fileName), _1794997549101NasubReadApi)
@@ -19,10 +19,7 @@ func init() {
 
 func _1794997549101NasubReadApi(db *gorm.DB, version string) error {
 	return db.Transaction(func(tx *gorm.DB) error {
-		apis := []adminmodels.SysApi{
-			{Id: nasubApiP2Base + 27, Handle: "go-admin/app/nasub/apis.ReadSide.LogsGroups", Title: "日志分组列表", Path: "/api/v1/nasub/logs/groups", Type: "SYS", Action: "GET"},
-			{Id: nasubApiP2Base + 28, Handle: "go-admin/app/nasub/apis.ReadSide.LogsExport", Title: "导出日志", Path: "/api/v1/nasub/logs/export", Type: "SYS", Action: "GET"},
-		}
+		apis := []adminmodels.SysApi{}
 		for i := range apis {
 			if err := upsert(tx, &adminmodels.SysApi{}, "id = ?", apis[i].Id, &apis[i]); err != nil {
 				return err

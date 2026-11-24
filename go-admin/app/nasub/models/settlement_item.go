@@ -17,11 +17,15 @@ type SettlementItem struct {
 	ChannelName  string  `gorm:"size:128"`           // 冻结
 	TemplateName string  `gorm:"size:128"`           // 冻结
 	PoolName     string  `gorm:"size:128"`           // 冻结
-	FaceUsd      float64 `gorm:"type:decimal(18,6)"` // 面额消耗（日志聚合口径）
+	FaceUsd      float64 `gorm:"type:decimal(18,6)"` // 面额消耗（快照口径：水位差 × 单位）
 	Rate         float64 `gorm:"type:decimal(18,6)"` // 当时折扣
 	PayableUsd   float64 `gorm:"type:decimal(18,6)"` // 应付 = 面额 × 折扣
 	WindowStart  int64                               // 结算窗口起点（渠道水位，Unix 秒）
 	WindowEnd    int64                               // 窗口终点
+	// UsedQuota 是冻结时点的渠道合并用量计数器（home 配额单位，与
+	// nasub_channel.cached_used_quota 同口径）：下一次结算的"上次读数"，
+	// 剩余结款 = 当前快照 − 本值。快照单调只增，这个差就是水位以来的增量。
+	UsedQuota float64 `gorm:"type:decimal(18,6);not null;default:0"`
 	models.ControlBy
 	models.ModelTime
 }

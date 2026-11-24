@@ -1,5 +1,5 @@
 // Package setup checks what nasub needs before any of its routes are mounted:
-// the master key, the MongoDB connection, and the single-tenant invariant.
+// the master key and the single-tenant invariant.
 //
 // Any failure is fatal on purpose (design doc §4.7): a process that comes up
 // with these missing has already announced itself as serving, and the failure
@@ -34,7 +34,7 @@ func Validate() {
 	for key := range config.DatabasesConfig {
 		if key != "*" {
 			log.Fatal("nasub: 检测到多租户数据库配置（settings.database.databases 的 " + key + "）。" +
-				"nasub 的号池、推送状态机与日志同步是全局单例，不支持按 Host 分库；" +
+				"nasub 的站点、推送状态机与日志同步是全局单例，不支持按 Host 分库；" +
 				"请移除多租户配置或停用 nasub（设计文档 D17）")
 			os.Exit(1)
 		}

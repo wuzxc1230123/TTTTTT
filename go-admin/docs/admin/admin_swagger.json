@@ -78,258 +78,6 @@
                 }
             }
         },
-        "/api/v1/db/columns/page": {
-            "get": {
-                "description": "数据库表列分页列表 / database table column page list",
-                "tags": [
-                    "工具 / 生成工具"
-                ],
-                "summary": "分页列表数据 / page list data",
-                "parameters": [
-                    {
-                        "type": "string",
-                        "description": "tableName / 数据表名称",
-                        "name": "tableName",
-                        "in": "query"
-                    },
-                    {
-                        "type": "integer",
-                        "description": "pageSize / 页条数",
-                        "name": "pageSize",
-                        "in": "query"
-                    },
-                    {
-                        "type": "integer",
-                        "description": "pageIndex / 页码",
-                        "name": "pageIndex",
-                        "in": "query"
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "{\"code\": 200, \"data\": [...]}",
-                        "schema": {
-                            "$ref": "#/definitions/response.Response"
-                        }
-                    }
-                }
-            }
-        },
-        "/api/v1/db/tables/page": {
-            "get": {
-                "description": "数据库表分页列表 / database table page list",
-                "tags": [
-                    "工具 / 生成工具"
-                ],
-                "summary": "分页列表数据 / page list data",
-                "parameters": [
-                    {
-                        "type": "string",
-                        "description": "tableName / 数据表名称",
-                        "name": "tableName",
-                        "in": "query"
-                    },
-                    {
-                        "type": "integer",
-                        "description": "pageSize / 页条数",
-                        "name": "pageSize",
-                        "in": "query"
-                    },
-                    {
-                        "type": "integer",
-                        "description": "pageIndex / 页码",
-                        "name": "pageIndex",
-                        "in": "query"
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "{\"code\": 200, \"data\": [...]}",
-                        "schema": {
-                            "$ref": "#/definitions/response.Response"
-                        }
-                    }
-                }
-            }
-        },
-        "/api/v1/dept": {
-            "get": {
-                "security": [
-                    {
-                        "Bearer": []
-                    }
-                ],
-                "description": "分页列表",
-                "tags": [
-                    "部门"
-                ],
-                "summary": "分页部门列表数据",
-                "parameters": [
-                    {
-                        "type": "string",
-                        "description": "deptName",
-                        "name": "deptName",
-                        "in": "query"
-                    },
-                    {
-                        "type": "string",
-                        "description": "deptId",
-                        "name": "deptId",
-                        "in": "query"
-                    },
-                    {
-                        "type": "string",
-                        "description": "position",
-                        "name": "position",
-                        "in": "query"
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "{\"code\": 200, \"data\": [...]}",
-                        "schema": {
-                            "$ref": "#/definitions/response.Response"
-                        }
-                    }
-                }
-            },
-            "post": {
-                "security": [
-                    {
-                        "Bearer": []
-                    }
-                ],
-                "description": "获取JSON",
-                "consumes": [
-                    "application/json"
-                ],
-                "tags": [
-                    "部门"
-                ],
-                "summary": "添加部门",
-                "parameters": [
-                    {
-                        "description": "data",
-                        "name": "data",
-                        "in": "body",
-                        "required": true,
-                        "schema": {
-                            "$ref": "#/definitions/dto.SysDeptInsertReq"
-                        }
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "{\"code\": -1, \"message\": \"添加失败\"}",
-                        "schema": {
-                            "type": "string"
-                        }
-                    }
-                }
-            },
-            "delete": {
-                "security": [
-                    {
-                        "Bearer": []
-                    }
-                ],
-                "description": "删除数据",
-                "tags": [
-                    "部门"
-                ],
-                "summary": "删除部门",
-                "parameters": [
-                    {
-                        "description": "body",
-                        "name": "data",
-                        "in": "body",
-                        "required": true,
-                        "schema": {
-                            "$ref": "#/definitions/dto.SysDeptDeleteReq"
-                        }
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "{\"code\": -1, \"message\": \"删除失败\"}",
-                        "schema": {
-                            "type": "string"
-                        }
-                    }
-                }
-            }
-        },
-        "/api/v1/dept/{deptId}": {
-            "get": {
-                "security": [
-                    {
-                        "Bearer": []
-                    }
-                ],
-                "description": "获取JSON",
-                "tags": [
-                    "部门"
-                ],
-                "summary": "获取部门数据",
-                "parameters": [
-                    {
-                        "type": "string",
-                        "description": "deptId",
-                        "name": "deptId",
-                        "in": "path"
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "{\"code\": 200, \"data\": [...]}",
-                        "schema": {
-                            "$ref": "#/definitions/response.Response"
-                        }
-                    }
-                }
-            },
-            "put": {
-                "security": [
-                    {
-                        "Bearer": []
-                    }
-                ],
-                "description": "获取JSON",
-                "consumes": [
-                    "application/json"
-                ],
-                "tags": [
-                    "部门"
-                ],
-                "summary": "修改部门",
-                "parameters": [
-                    {
-                        "type": "integer",
-                        "description": "id",
-                        "name": "id",
-                        "in": "path",
-                        "required": true
-                    },
-                    {
-                        "description": "body",
-                        "name": "data",
-                        "in": "body",
-                        "required": true,
-                        "schema": {
-                            "$ref": "#/definitions/dto.SysDeptUpdateReq"
-                        }
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "{\"code\": -1, \"message\": \"添加失败\"}",
-                        "schema": {
-                            "type": "string"
-                        }
-                    }
-                }
-            }
-        },
         "/api/v1/dict-data/option-select": {
             "get": {
                 "security": [
@@ -1061,47 +809,158 @@
                 }
             }
         },
-        "/api/v1/post": {
+        "/api/v1/nasub/alerts": {
             "get": {
                 "security": [
                     {
                         "Bearer": []
                     }
                 ],
-                "description": "获取JSON",
+                "description": "定期同步发现的金额回落：渠道消耗或站点额度单位比上次同步变少，\n恢复后自动标记。openCount 是当前筛选下未恢复的条数",
                 "tags": [
-                    "岗位"
+                    "nasub-alerts"
                 ],
-                "summary": "岗位列表数据",
+                "summary": "数据预警（金额回落记录）",
                 "parameters": [
                     {
                         "type": "string",
-                        "description": "postName",
-                        "name": "postName",
+                        "description": "used_quota_drop | quota_per_unit_drop",
+                        "name": "kind",
                         "in": "query"
                     },
                     {
                         "type": "string",
-                        "description": "postCode",
-                        "name": "postCode",
-                        "in": "query"
-                    },
-                    {
-                        "type": "string",
-                        "description": "postId",
-                        "name": "postId",
-                        "in": "query"
-                    },
-                    {
-                        "type": "string",
-                        "description": "status",
+                        "description": "open | recovered",
                         "name": "status",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "LastSeen 起点 Unix 秒（含）",
+                        "name": "start",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "终点 Unix 秒（不含）",
+                        "name": "end",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "页码，从 1 起",
+                        "name": "pageIndex",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "每页条数",
+                        "name": "pageSize",
                         "in": "query"
                     }
                 ],
                 "responses": {
                     "200": {
-                        "description": "{\"code\": 200, \"data\": [...]}",
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/channel-types": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "tags": [
+                    "nasub-channels"
+                ],
+                "summary": "可用渠道类型（按启用模板）",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/channels": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "合并视图（快照+缓存行+实时消耗）；供应商只见自己的活动渠道；usage 为整个过滤集的消耗汇总（结算口径）",
+                "tags": [
+                    "nasub-channels"
+                ],
+                "summary": "渠道列表（分页）",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "推送名模糊匹配",
+                        "name": "name",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "投放所在站点",
+                        "name": "pool_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "上号所用模板",
+                        "name": "template_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "1 启用 / 2 停用",
+                        "name": "status",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "self：仅管理员自上的号",
+                        "name": "owner",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "归属用户名模糊匹配（管理员）",
+                        "name": "owner_name",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "按供应商过滤（管理员）",
+                        "name": "user_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "页码，从 1 起",
+                        "name": "pageIndex",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "每页条数",
+                        "name": "pageSize",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/response.Response"
                         }
@@ -1114,28 +973,734 @@
                         "Bearer": []
                     }
                 ],
-                "description": "获取JSON",
+                "description": "按模板校验后落库进推送队列，worker 按站点限速异步推送到站点；batch 一行一个渠道",
                 "consumes": [
                     "application/json"
                 ],
                 "tags": [
-                    "岗位"
+                    "nasub-channels"
                 ],
-                "summary": "添加岗位",
+                "summary": "提交渠道（上号）",
                 "parameters": [
                     {
-                        "description": "data",
-                        "name": "data",
+                        "description": "上号表单",
+                        "name": "body",
                         "in": "body",
                         "required": true,
                         "schema": {
-                            "$ref": "#/definitions/dto.SysPostInsertReq"
+                            "$ref": "#/definitions/channels.CreateRequest"
                         }
                     }
                 ],
                 "responses": {
                     "200": {
-                        "description": "{\"code\": 200, \"data\": [...]}",
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/channels/{id}/key": {
+            "put": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "nasub-channels"
+                ],
+                "summary": "修改渠道密钥（远端全部投放 + 本地密封同步替换）",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "渠道本地 id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "{\\",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "object"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/channels/{id}/placements/{pool_id}/retry": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "tags": [
+                    "nasub-channels"
+                ],
+                "summary": "重试失败的投放",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "渠道本地 id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "description": "站点 id",
+                        "name": "pool_id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/channels/{id}/settle-rate": {
+            "put": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "定价查找 渠道覆盖 \u003e 模板 \u003e 1；仅管理员；对账单与签字冻结当时折扣",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "nasub-channels"
+                ],
+                "summary": "设置渠道结算折扣（覆盖模板；null 清除回随模板）",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "渠道本地 id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "{\\",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "object"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/channels/{id}/status": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "nasub-channels"
+                ],
+                "summary": "启用/禁用渠道",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "渠道本地 id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "{\\",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "object"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/channels/{id}/test": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "tags": [
+                    "nasub-channels"
+                ],
+                "summary": "测试渠道",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "渠道本地 id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "description": "指定站点（默认 lead）",
+                        "name": "pool_id",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/ping": {
+            "get": {
+                "description": "免鉴权。orm 字段报告 NoCheckRole 组经 WithContextDb 能否解析到默认库（设计文档 §4.3 C2 验证项）",
+                "tags": [
+                    "nasub-ping"
+                ],
+                "summary": "nasub 存活探针",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/gin.H"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/pool-dialects": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "返回支持的站点方言及能力说明；前端下拉由此动态生成",
+                "tags": [
+                    "nasub-pools"
+                ],
+                "summary": "站点类型清单",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/pool-names": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "tags": [
+                    "nasub-channels"
+                ],
+                "summary": "站点名称列表",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/pools": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "凭据只显示是否已设置与 key 库 host；运行状态来自当前连接集",
+                "tags": [
+                    "nasub-pools"
+                ],
+                "summary": "站点列表",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "名称包含",
+                        "name": "name",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "凭据落库后热重载；名称与地址全局唯一",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "nasub-pools"
+                ],
+                "summary": "新建站点",
+                "parameters": [
+                    {
+                        "description": "站点表单",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.PoolsInsertReq"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/pools/test": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "只试不存：管理接口 / 状态接口 / 日志导出权限 / 重复检测 分步返回",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "nasub-pools"
+                ],
+                "summary": "测试站点连接",
+                "parameters": [
+                    {
+                        "description": "站点表单（id 0 = 按新站点试）",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.PoolsTestReq"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/pools/{id}": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "tags": [
+                    "nasub-pools"
+                ],
+                "summary": "站点详情",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "站点 id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "改地址必须带新 PAT 并确认；乐观锁冲突返回 409",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "nasub-pools"
+                ],
+                "summary": "修改站点",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "站点 id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "站点表单",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.PoolsUpdateReq"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/pools/{id}/groups": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "读所选站点的 new-api 分组（模板表单的分组下拉数据源）",
+                "tags": [
+                    "nasub-pools"
+                ],
+                "summary": "站点远端分组列表",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "站点 id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/security/proof": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "校验当前密码后返回 X-NaSub-Proof 令牌（60 秒内一次性使用）",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "nasub-security"
+                ],
+                "summary": "敏感操作身份验证（签发一次性 proof）",
+                "parameters": [
+                    {
+                        "description": "{\\",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "object"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/settlements": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "tags": [
+                    "nasub-settlements"
+                ],
+                "summary": "我的结账（供应商自见）",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/settlements/all": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "data_scope=1 见全部；否则仅自己创建账号的流水。账号/昵称模糊 + 时间范围",
+                "tags": [
+                    "nasub-settlements"
+                ],
+                "summary": "结账日志（跨供应商，分页）",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "账号模糊匹配",
+                        "name": "username",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "昵称模糊匹配",
+                        "name": "nick_name",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "起始 Unix 秒（含）",
+                        "name": "start",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "截止 Unix 秒（不含）",
+                        "name": "end",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "页码，从 1 起",
+                        "name": "pageIndex",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "每页条数",
+                        "name": "pageSize",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/templates": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "服务端分页 + 名称/站点/状态过滤（默认仅启用）",
+                "tags": [
+                    "nasub-templates"
+                ],
+                "summary": "模板列表",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "extra 白名单校验；pool_ids 有序且须存在",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "nasub-templates"
+                ],
+                "summary": "新建模板",
+                "parameters": [
+                    {
+                        "description": "模板表单",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.TemplateControl"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/templates/{id}": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "tags": [
+                    "nasub-templates"
+                ],
+                "summary": "模板详情",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "模板 id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "站点顺序变更仅影响新投放（设计 B3）",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "nasub-templates"
+                ],
+                "summary": "修改模板",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "模板 id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "模板表单",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.TemplateControl"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/response.Response"
                         }
@@ -1148,84 +1713,15 @@
                         "Bearer": []
                     }
                 ],
-                "description": "删除数据",
+                "description": "渠道的模板引用置空，投放不受影响",
                 "tags": [
-                    "岗位"
+                    "nasub-templates"
                 ],
-                "summary": "删除岗位",
-                "parameters": [
-                    {
-                        "description": "请求参数",
-                        "name": "id",
-                        "in": "body",
-                        "required": true,
-                        "schema": {
-                            "$ref": "#/definitions/dto.SysPostDeleteReq"
-                        }
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "{\"code\": 200, \"data\": [...]}",
-                        "schema": {
-                            "$ref": "#/definitions/response.Response"
-                        }
-                    }
-                }
-            }
-        },
-        "/api/v1/post/{id}": {
-            "put": {
-                "security": [
-                    {
-                        "Bearer": []
-                    }
-                ],
-                "description": "获取JSON",
-                "consumes": [
-                    "application/json"
-                ],
-                "tags": [
-                    "岗位"
-                ],
-                "summary": "修改岗位",
-                "parameters": [
-                    {
-                        "description": "body",
-                        "name": "data",
-                        "in": "body",
-                        "required": true,
-                        "schema": {
-                            "$ref": "#/definitions/dto.SysPostUpdateReq"
-                        }
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "{\"code\": 200, \"data\": [...]}",
-                        "schema": {
-                            "$ref": "#/definitions/response.Response"
-                        }
-                    }
-                }
-            }
-        },
-        "/api/v1/post/{postId}": {
-            "get": {
-                "security": [
-                    {
-                        "Bearer": []
-                    }
-                ],
-                "description": "获取JSON",
-                "tags": [
-                    "岗位"
-                ],
-                "summary": "获取岗位信息",
+                "summary": "删除模板",
                 "parameters": [
                     {
                         "type": "integer",
-                        "description": "编码",
+                        "description": "模板 id",
                         "name": "id",
                         "in": "path",
                         "required": true
@@ -1233,7 +1729,386 @@
                 ],
                 "responses": {
                     "200": {
-                        "description": "{\"code\": 200, \"data\": [...]}",
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/templates/{id}/status": {
+            "put": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "状态开关（参考站点管理），需一次性 proof",
+                "tags": [
+                    "nasub-templates"
+                ],
+                "summary": "快捷启停模板",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "模板 id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "enabled",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.TemplateStatusReq"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/users": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "data_scope=1 见全部；否则仅自己创建的账号。账号/昵称模糊匹配",
+                "tags": [
+                    "nasub-users"
+                ],
+                "summary": "供应商列表（分页）",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "账号模糊匹配",
+                        "name": "username",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "昵称模糊匹配",
+                        "name": "nick_name",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "页码，从 1 起",
+                        "name": "pageIndex",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "每页条数",
+                        "name": "pageSize",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "建 sys_user（工作台角色）+ 供应商档案，一步完成；免 proof（不触碰既有账号）",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "nasub-users"
+                ],
+                "summary": "直接创建供应商账号",
+                "parameters": [
+                    {
+                        "description": "用户名/密码/昵称",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.SupplierCreateReq"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/users/{id}/settle-items": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "快照水位口径：每渠道 当前消耗/自上次结款水位的增量（剩余结款）/折扣；过滤 + 分页",
+                "summary": "按渠道结算行（登记结账弹窗勾选用）",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "sys_user id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "渠道名模糊",
+                        "name": "name",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "站点 id",
+                        "name": "pool_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "模板 id",
+                        "name": "template_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "页码，从 1 起",
+                        "name": "pageIndex",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "每页条数",
+                        "name": "pageSize",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/users/{id}/settlements": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "tags": [
+                    "nasub-users"
+                ],
+                "summary": "供应商的结账记录（分页）",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "sys_user id",
+                        "name": "id",
+                        "in": "path"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "起始 Unix 秒（含）",
+                        "name": "start",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "截止 Unix 秒（不含）",
+                        "name": "end",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "页码，从 1 起",
+                        "name": "pageIndex",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "每页条数",
+                        "name": "pageSize",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "只追加；金额 0-10^12，备注 ≤200 字",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "nasub-users"
+                ],
+                "summary": "登记一笔结账",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "sys_user id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "金额与备注",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.SettlementReq"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/users/{id}/statement": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "一个供应商一个期间：汇总（期间消耗/期间结账/全周期待结）+ 期间结账明细（含冲销）+ 期间渠道消耗",
+                "tags": [
+                    "nasub-users"
+                ],
+                "summary": "导出对账单（CSV）",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "sys_user id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "description": "起始 Unix 秒（含）",
+                        "name": "start",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "description": "截止 Unix 秒（不含）",
+                        "name": "end",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "file"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/nasub/users/{id}/supplier": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "结构校验：账号角色的菜单须全部落在工作台子树内",
+                "tags": [
+                    "nasub-users"
+                ],
+                "summary": "设为供应商",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "sys_user id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.Response"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "前置校验：名下无渠道（含软删）且无结账记录",
+                "tags": [
+                    "nasub-users"
+                ],
+                "summary": "取消供应商",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "sys_user id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/response.Response"
                         }
@@ -1501,28 +2376,6 @@
                 }
             }
         },
-        "/api/v1/server-monitor": {
-            "get": {
-                "security": [
-                    {
-                        "Bearer": []
-                    }
-                ],
-                "description": "获取JSON",
-                "tags": [
-                    "系统信息"
-                ],
-                "summary": "系统信息",
-                "responses": {
-                    "200": {
-                        "description": "{\"code\": 200, \"data\": [...]}",
-                        "schema": {
-                            "$ref": "#/definitions/response.Response"
-                        }
-                    }
-                }
-            }
-        },
         "/api/v1/set-config": {
             "get": {
                 "security": [
@@ -1670,7 +2523,7 @@
                                                         "list": {
                                                             "type": "array",
                                                             "items": {
-                                                                "$ref": "#/definitions/models.SysApi"
+                                                                "$ref": "#/definitions/go-admin_app_admin_models.SysApi"
                                                             }
                                                         }
                                                     }
@@ -1748,7 +2601,7 @@
                                     "type": "object",
                                     "properties": {
                                         "data": {
-                                            "$ref": "#/definitions/models.SysApi"
+                                            "$ref": "#/definitions/go-admin_app_admin_models.SysApi"
                                         }
                                     }
                                 }
@@ -1864,7 +2717,7 @@
                                                         "list": {
                                                             "type": "array",
                                                             "items": {
-                                                                "$ref": "#/definitions/models.SysApi"
+                                                                "$ref": "#/definitions/go-admin_app_admin_models.SysApi"
                                                             }
                                                         }
                                                     }
@@ -2434,165 +3287,6 @@
                 }
             }
         },
-        "/api/v1/sys/tables/info": {
-            "put": {
-                "security": [
-                    {
-                        "Bearer": []
-                    }
-                ],
-                "description": "修改表结构",
-                "consumes": [
-                    "application/json"
-                ],
-                "tags": [
-                    "工具 / 生成工具"
-                ],
-                "summary": "修改表结构",
-                "parameters": [
-                    {
-                        "description": "body",
-                        "name": "data",
-                        "in": "body",
-                        "required": true,
-                        "schema": {
-                            "$ref": "#/definitions/tools.SysTables"
-                        }
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "{\"code\": -1, \"message\": \"添加失败\"}",
-                        "schema": {
-                            "type": "string"
-                        }
-                    }
-                }
-            },
-            "post": {
-                "security": [
-                    {
-                        "Bearer": []
-                    }
-                ],
-                "description": "添加表结构",
-                "consumes": [
-                    "application/json"
-                ],
-                "tags": [
-                    "工具 / 生成工具"
-                ],
-                "summary": "添加表结构",
-                "parameters": [
-                    {
-                        "type": "string",
-                        "description": "tableName / 数据表名称",
-                        "name": "tables",
-                        "in": "query"
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "{\"code\": -1, \"message\": \"添加失败\"}",
-                        "schema": {
-                            "type": "string"
-                        }
-                    }
-                }
-            }
-        },
-        "/api/v1/sys/tables/info/{tableId}": {
-            "get": {
-                "security": [
-                    {
-                        "Bearer": []
-                    }
-                ],
-                "description": "获取JSON",
-                "tags": [
-                    "工具 / 生成工具"
-                ],
-                "summary": "获取配置",
-                "parameters": [
-                    {
-                        "type": "integer",
-                        "description": "configKey",
-                        "name": "configKey",
-                        "in": "path",
-                        "required": true
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "{\"code\": 200, \"data\": [...]}",
-                        "schema": {
-                            "$ref": "#/definitions/response.Response"
-                        }
-                    }
-                }
-            },
-            "delete": {
-                "description": "删除表结构",
-                "tags": [
-                    "工具 / 生成工具"
-                ],
-                "summary": "删除表结构",
-                "parameters": [
-                    {
-                        "type": "integer",
-                        "description": "tableId",
-                        "name": "tableId",
-                        "in": "path",
-                        "required": true
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "{\"code\": -1, \"message\": \"删除失败\"}",
-                        "schema": {
-                            "type": "string"
-                        }
-                    }
-                }
-            }
-        },
-        "/api/v1/sys/tables/page": {
-            "get": {
-                "description": "生成表分页列表",
-                "tags": [
-                    "工具 / 生成工具"
-                ],
-                "summary": "分页列表数据",
-                "parameters": [
-                    {
-                        "type": "string",
-                        "description": "tableName / 数据表名称",
-                        "name": "tableName",
-                        "in": "query"
-                    },
-                    {
-                        "type": "integer",
-                        "description": "pageSize / 页条数",
-                        "name": "pageSize",
-                        "in": "query"
-                    },
-                    {
-                        "type": "integer",
-                        "description": "pageIndex / 页码",
-                        "name": "pageIndex",
-                        "in": "query"
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "{\"code\": 200, \"data\": [...]}",
-                        "schema": {
-                            "$ref": "#/definitions/response.Response"
-                        }
-                    }
-                }
-            }
-        },
         "/api/v1/user/avatar": {
             "post": {
                 "security": [
@@ -2781,6 +3475,44 @@
         }
     },
     "definitions": {
+        "channels.CreateRequest": {
+            "type": "object",
+            "properties": {
+                "base_url": {
+                    "type": "string"
+                },
+                "extra": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "key": {
+                    "type": "string"
+                },
+                "label": {
+                    "type": "string"
+                },
+                "mode": {
+                    "type": "string"
+                },
+                "models": {
+                    "type": "string"
+                },
+                "multi_key_mode": {
+                    "type": "string"
+                },
+                "template_id": {
+                    "type": "integer"
+                },
+                "type": {
+                    "type": "integer"
+                },
+                "user_id": {
+                    "type": "integer"
+                }
+            }
+        },
         "dto.GetSetSysConfigReq": {
             "type": "object",
             "properties": {
@@ -2799,6 +3531,81 @@
                     "type": "string"
                 },
                 "oldPassword": {
+                    "type": "string"
+                }
+            }
+        },
+        "dto.PoolsInsertReq": {
+            "type": "object",
+            "properties": {
+                "accept_new": {
+                    "type": "boolean"
+                },
+                "base_url": {
+                    "type": "string"
+                },
+                "confirm_address_change": {
+                    "type": "boolean"
+                },
+                "dialect": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "pat": {
+                    "type": "string"
+                }
+            }
+        },
+        "dto.PoolsTestReq": {
+            "type": "object",
+            "properties": {
+                "accept_new": {
+                    "type": "boolean"
+                },
+                "base_url": {
+                    "type": "string"
+                },
+                "confirm_address_change": {
+                    "type": "boolean"
+                },
+                "dialect": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "pat": {
+                    "type": "string"
+                }
+            }
+        },
+        "dto.PoolsUpdateReq": {
+            "type": "object",
+            "properties": {
+                "accept_new": {
+                    "type": "boolean"
+                },
+                "base_url": {
+                    "type": "string"
+                },
+                "confirm_address_change": {
+                    "type": "boolean"
+                },
+                "dialect": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "pat": {
                     "type": "string"
                 }
             }
@@ -2829,6 +3636,7 @@
             ],
             "properties": {
                 "dataScope": {
+                    "description": "must be one of actions.DataScope{All,Custom,Dept,DeptTree,Self}; PRD 006 F14/H2",
                     "type": "string"
                 },
                 "deptIds": {
@@ -2839,6 +3647,49 @@
                 },
                 "roleId": {
                     "type": "integer"
+                }
+            }
+        },
+        "dto.SettlementReq": {
+            "type": "object",
+            "properties": {
+                "amountUsd": {
+                    "type": "number"
+                },
+                "channelIds": {
+                    "description": "ChannelIds 勾选结清的渠道：服务端按各自快照水位冻结明细（增量\u003e0 的才落）。",
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "note": {
+                    "type": "string"
+                },
+                "paidAt": {
+                    "description": "结算期间（Unix 秒）；0 = 录入即期间",
+                    "type": "integer"
+                },
+                "reversesId": {
+                    "description": "\u003e0：本笔冲销那一行（金额须为负）",
+                    "type": "integer"
+                }
+            }
+        },
+        "dto.SupplierCreateReq": {
+            "type": "object",
+            "properties": {
+                "nickName": {
+                    "type": "string"
+                },
+                "password": {
+                    "type": "string"
+                },
+                "username": {
+                    "type": "string"
                 }
             }
         },
@@ -2924,125 +3775,14 @@
                 }
             }
         },
-        "dto.SysDeptDeleteReq": {
-            "type": "object",
-            "properties": {
-                "ids": {
-                    "type": "array",
-                    "items": {
-                        "type": "integer"
-                    }
-                }
-            }
-        },
-        "dto.SysDeptInsertReq": {
-            "type": "object",
-            "properties": {
-                "createBy": {
-                    "type": "integer"
-                },
-                "deptId": {
-                    "description": "编码",
-                    "type": "integer"
-                },
-                "deptName": {
-                    "description": "部门名称",
-                    "type": "string"
-                },
-                "deptPath": {
-                    "description": "路径",
-                    "type": "string"
-                },
-                "email": {
-                    "description": "邮箱",
-                    "type": "string"
-                },
-                "leader": {
-                    "description": "负责人",
-                    "type": "string"
-                },
-                "parentId": {
-                    "description": "上级部门",
-                    "type": "integer"
-                },
-                "phone": {
-                    "description": "手机",
-                    "type": "string"
-                },
-                "sort": {
-                    "description": "排序",
-                    "type": "integer"
-                },
-                "status": {
-                    "description": "状态",
-                    "type": "integer"
-                },
-                "updateBy": {
-                    "type": "integer"
-                }
-            }
-        },
-        "dto.SysDeptUpdateReq": {
-            "type": "object",
-            "properties": {
-                "createBy": {
-                    "type": "integer"
-                },
-                "deptId": {
-                    "description": "编码",
-                    "type": "integer"
-                },
-                "deptName": {
-                    "description": "部门名称",
-                    "type": "string"
-                },
-                "deptPath": {
-                    "description": "路径",
-                    "type": "string"
-                },
-                "email": {
-                    "description": "邮箱",
-                    "type": "string"
-                },
-                "leader": {
-                    "description": "负责人",
-                    "type": "string"
-                },
-                "parentId": {
-                    "description": "上级部门",
-                    "type": "integer"
-                },
-                "phone": {
-                    "description": "手机",
-                    "type": "string"
-                },
-                "sort": {
-                    "description": "排序",
-                    "type": "integer"
-                },
-                "status": {
-                    "description": "状态",
-                    "type": "integer"
-                },
-                "updateBy": {
-                    "type": "integer"
-                }
-            }
-        },
         "dto.SysDictDataDeleteReq": {
             "type": "object",
             "properties": {
-                "createBy": {
-                    "type": "integer"
-                },
                 "ids": {
                     "type": "array",
                     "items": {
                         "type": "integer"
                     }
-                },
-                "updateBy": {
-                    "type": "integer"
                 }
             }
         },
@@ -3310,7 +4050,7 @@
                 "sysApi": {
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/models.SysApi"
+                        "$ref": "#/definitions/go-admin_app_admin_models.SysApi"
                     }
                 },
                 "title": {
@@ -3397,7 +4137,7 @@
                 "sysApi": {
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/models.SysApi"
+                        "$ref": "#/definitions/go-admin_app_admin_models.SysApi"
                     }
                 },
                 "title": {
@@ -3424,81 +4164,6 @@
                 }
             }
         },
-        "dto.SysPostDeleteReq": {
-            "type": "object",
-            "properties": {
-                "createBy": {
-                    "type": "integer"
-                },
-                "ids": {
-                    "type": "array",
-                    "items": {
-                        "type": "integer"
-                    }
-                },
-                "updateBy": {
-                    "type": "integer"
-                }
-            }
-        },
-        "dto.SysPostInsertReq": {
-            "type": "object",
-            "properties": {
-                "createBy": {
-                    "type": "integer"
-                },
-                "postCode": {
-                    "type": "string"
-                },
-                "postId": {
-                    "type": "integer"
-                },
-                "postName": {
-                    "type": "string"
-                },
-                "remark": {
-                    "type": "string"
-                },
-                "sort": {
-                    "type": "integer"
-                },
-                "status": {
-                    "type": "integer"
-                },
-                "updateBy": {
-                    "type": "integer"
-                }
-            }
-        },
-        "dto.SysPostUpdateReq": {
-            "type": "object",
-            "properties": {
-                "createBy": {
-                    "type": "integer"
-                },
-                "postCode": {
-                    "type": "string"
-                },
-                "postId": {
-                    "type": "integer"
-                },
-                "postName": {
-                    "type": "string"
-                },
-                "remark": {
-                    "type": "string"
-                },
-                "sort": {
-                    "type": "integer"
-                },
-                "status": {
-                    "type": "integer"
-                },
-                "updateBy": {
-                    "type": "integer"
-                }
-            }
-        },
         "dto.SysRoleDeleteReq": {
             "type": "object",
             "properties": {
@@ -3520,6 +4185,7 @@
                     "type": "integer"
                 },
                 "dataScope": {
+                    "description": "must be one of actions.DataScope{All,Custom,Dept,DeptTree,Self}; PRD 006 F14/H2",
                     "type": "string"
                 },
                 "deptIds": {
@@ -3565,13 +4231,13 @@
                 "sysDept": {
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/models.SysDept"
+                        "$ref": "#/definitions/go-admin_app_admin_models.SysDept"
                     }
                 },
                 "sysMenu": {
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/models.SysMenu"
+                        "$ref": "#/definitions/go-admin_app_admin_models.SysMenu"
                     }
                 },
                 "updateBy": {
@@ -3589,6 +4255,7 @@
                     "type": "integer"
                 },
                 "dataScope": {
+                    "description": "must be one of actions.DataScope{All,Custom,Dept,DeptTree,Self}; PRD 006 F14/H2",
                     "type": "string"
                 },
                 "deptIds": {
@@ -3634,13 +4301,13 @@
                 "sysDept": {
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/models.SysDept"
+                        "$ref": "#/definitions/go-admin_app_admin_models.SysDept"
                     }
                 },
                 "sysMenu": {
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/models.SysMenu"
+                        "$ref": "#/definitions/go-admin_app_admin_models.SysMenu"
                     }
                 },
                 "updateBy": {
@@ -3749,6 +4416,49 @@
                 }
             }
         },
+        "dto.TemplateControl": {
+            "type": "object",
+            "properties": {
+                "baseUrl": {
+                    "type": "string"
+                },
+                "channelType": {
+                    "type": "integer"
+                },
+                "groupName": {
+                    "type": "string"
+                },
+                "models": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "poolId": {
+                    "type": "integer"
+                },
+                "priority": {
+                    "type": "integer"
+                },
+                "settleRate": {
+                    "type": "number"
+                },
+                "weight": {
+                    "type": "integer"
+                }
+            }
+        },
+        "dto.TemplateStatusReq": {
+            "type": "object",
+            "properties": {
+                "enabled": {
+                    "type": "boolean"
+                },
+                "id": {
+                    "type": "integer"
+                }
+            }
+        },
         "dto.UpdateStatusReq": {
             "type": "object",
             "properties": {
@@ -3786,33 +4496,18 @@
                 }
             }
         },
-        "handler.Login": {
+        "gin.H": {
             "type": "object",
-            "required": [
-                "code",
-                "password",
-                "username",
-                "uuid"
-            ],
-            "properties": {
-                "code": {
-                    "type": "string"
-                },
-                "password": {
-                    "type": "string"
-                },
-                "username": {
-                    "type": "string"
-                },
-                "uuid": {
-                    "type": "string"
-                }
-            }
+            "additionalProperties": {}
         },
-        "models.SysApi": {
+        "go-admin_app_admin_models.SysApi": {
             "type": "object",
             "properties": {
                 "action": {
+                    "type": "string"
+                },
+                "appCode": {
+                    "description": "AppCode identifies which application's seed.SeedMenus call wrote this\nrow; empty for the host's own built-in APIs. Same NOT NULL DEFAULT ''\nreasoning as SysMenu.AppCode.",
                     "type": "string"
                 },
                 "createBy": {
@@ -3844,7 +4539,7 @@
                 }
             }
         },
-        "models.SysConfig": {
+        "go-admin_app_admin_models.SysConfig": {
             "type": "object",
             "properties": {
                 "configKey": {
@@ -3882,13 +4577,13 @@
                 }
             }
         },
-        "models.SysDept": {
+        "go-admin_app_admin_models.SysDept": {
             "type": "object",
             "properties": {
                 "children": {
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/models.SysDept"
+                        "$ref": "#/definitions/go-admin_app_admin_models.SysDept"
                     }
                 },
                 "createBy": {
@@ -3946,7 +4641,7 @@
                 }
             }
         },
-        "models.SysMenu": {
+        "go-admin_app_admin_models.SysMenu": {
             "type": "object",
             "properties": {
                 "action": {
@@ -3958,13 +4653,17 @@
                         "type": "integer"
                     }
                 },
+                "appCode": {
+                    "description": "AppCode identifies which application's seed.SeedMenus call wrote this\nrow; empty for the host's own built-in menus. NOT NULL DEFAULT '' for\nthe same reason sys_migration.app_code is (see contract/models.Migration):\nAutoMigrate adding this column to an existing table leaves every\npre-existing row reading back as \"\" rather than NULL.",
+                    "type": "string"
+                },
                 "breadcrumb": {
                     "type": "string"
                 },
                 "children": {
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/models.SysMenu"
+                        "$ref": "#/definitions/go-admin_app_admin_models.SysMenu"
                     }
                 },
                 "component": {
@@ -4018,13 +4717,17 @@
                 "roleId": {
                     "type": "integer"
                 },
+                "seedCode": {
+                    "description": "SeedCode is the raw seed.MenuSpec.Code this row was created from, kept\nso seedMenuTree can ask \"did I already write this node\" without\nrelying on MenuName's PascalCase concatenation, which is not\ninjective (see design doc §1.6). Nullable, unlike AppCode: every row\nseed.SeedMenus writes sets a real value, but every pre-existing row -\nthe host's own hand-placed menus, and every app-seeded row written\nbefore this column existed - has none, and there is no way to\nbackfill one that means anything. NULL is what lets an unbounded\nnumber of those coexist under the same app_code without tripping the\nunique index below: the database never treats two NULLs as equal, so\nonly rows that do carry a real code participate in the uniqueness\ncheck at all.\nuk_sys_menu_app_seed_code_del is created by the migration, not from\nthis tag, and deliberately: it covers (app_code, seed_code,\ndeleted_at), and this struct cannot say so. A named uniqueIndex tag\nputs every field carrying that name into one index, and deleted_at\ncomes from the shared ModelTime embed, which no single model can add a\ntag to. Naming it here anyway declared a unique index on seed_code\nalone under the same name - stricter than the real one, forbidding two\napplications from both having a \"dir\" node - and AutoMigrate on this\nmodel would have created that one first, after which the migration's\nHasIndex guard finds the name taken and leaves the wrong index in\nplace.",
+                    "type": "string"
+                },
                 "sort": {
                     "type": "integer"
                 },
                 "sysApi": {
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/models.SysApi"
+                        "$ref": "#/definitions/go-admin_app_admin_models.SysApi"
                     }
                 },
                 "title": {
@@ -4037,6 +4740,29 @@
                     "type": "string"
                 },
                 "visible": {
+                    "type": "string"
+                }
+            }
+        },
+        "handler.Login": {
+            "type": "object",
+            "required": [
+                "code",
+                "password",
+                "username",
+                "uuid"
+            ],
+            "properties": {
+                "code": {
+                    "type": "string"
+                },
+                "password": {
+                    "type": "string"
+                },
+                "username": {
+                    "type": "string"
+                },
+                "uuid": {
                     "type": "string"
                 }
             }
@@ -4069,270 +4795,6 @@
                     "type": "string"
                 },
                 "status": {
-                    "type": "string"
-                }
-            }
-        },
-        "tools.Params": {
-            "type": "object",
-            "properties": {
-                "treeCode": {
-                    "type": "string"
-                },
-                "treeName": {
-                    "type": "string"
-                },
-                "treeParentCode": {
-                    "type": "string"
-                }
-            }
-        },
-        "tools.SysColumns": {
-            "type": "object",
-            "properties": {
-                "columnComment": {
-                    "type": "string"
-                },
-                "columnId": {
-                    "type": "integer"
-                },
-                "columnName": {
-                    "type": "string"
-                },
-                "columnType": {
-                    "type": "string"
-                },
-                "createBy": {
-                    "type": "integer"
-                },
-                "createdAt": {
-                    "type": "string"
-                },
-                "deletedAt": {
-                    "type": "string"
-                },
-                "dictType": {
-                    "type": "string"
-                },
-                "edit": {
-                    "type": "boolean"
-                },
-                "fkCol": {
-                    "type": "array",
-                    "items": {
-                        "$ref": "#/definitions/tools.SysColumns"
-                    }
-                },
-                "fkLabelId": {
-                    "type": "string"
-                },
-                "fkLabelName": {
-                    "type": "string"
-                },
-                "fkTableName": {
-                    "type": "string"
-                },
-                "fkTableNameClass": {
-                    "type": "string"
-                },
-                "fkTableNamePackage": {
-                    "type": "string"
-                },
-                "goField": {
-                    "type": "string"
-                },
-                "goType": {
-                    "type": "string"
-                },
-                "htmlType": {
-                    "type": "string"
-                },
-                "increment": {
-                    "type": "boolean"
-                },
-                "insert": {
-                    "type": "boolean"
-                },
-                "isEdit": {
-                    "type": "string"
-                },
-                "isIncrement": {
-                    "type": "string"
-                },
-                "isInsert": {
-                    "type": "string"
-                },
-                "isList": {
-                    "type": "string"
-                },
-                "isPk": {
-                    "type": "string"
-                },
-                "isQuery": {
-                    "type": "string"
-                },
-                "isRequired": {
-                    "type": "string"
-                },
-                "jsonField": {
-                    "type": "string"
-                },
-                "list": {
-                    "type": "string"
-                },
-                "pk": {
-                    "type": "boolean"
-                },
-                "query": {
-                    "type": "boolean"
-                },
-                "queryType": {
-                    "type": "string"
-                },
-                "remark": {
-                    "type": "string"
-                },
-                "required": {
-                    "type": "boolean"
-                },
-                "sort": {
-                    "type": "integer"
-                },
-                "superColumn": {
-                    "type": "boolean"
-                },
-                "tableId": {
-                    "type": "integer"
-                },
-                "updateBy": {
-                    "type": "integer"
-                },
-                "updatedAt": {
-                    "type": "string"
-                },
-                "usableColumn": {
-                    "type": "boolean"
-                }
-            }
-        },
-        "tools.SysTables": {
-            "type": "object",
-            "properties": {
-                "businessName": {
-                    "type": "string"
-                },
-                "className": {
-                    "description": "类名",
-                    "type": "string"
-                },
-                "columns": {
-                    "type": "array",
-                    "items": {
-                        "$ref": "#/definitions/tools.SysColumns"
-                    }
-                },
-                "createBy": {
-                    "type": "integer"
-                },
-                "createdAt": {
-                    "type": "string"
-                },
-                "crud": {
-                    "type": "boolean"
-                },
-                "dataScope": {
-                    "type": "string"
-                },
-                "deletedAt": {
-                    "type": "string"
-                },
-                "functionAuthor": {
-                    "description": "功能作者",
-                    "type": "string"
-                },
-                "functionName": {
-                    "description": "功能名称",
-                    "type": "string"
-                },
-                "isActions": {
-                    "type": "integer"
-                },
-                "isAuth": {
-                    "type": "integer"
-                },
-                "isDataScope": {
-                    "type": "integer"
-                },
-                "isLogicalDelete": {
-                    "type": "string"
-                },
-                "logicalDelete": {
-                    "type": "boolean"
-                },
-                "logicalDeleteColumn": {
-                    "type": "string"
-                },
-                "moduleFrontName": {
-                    "description": "前端文件名",
-                    "type": "string"
-                },
-                "moduleName": {
-                    "description": "go文件名",
-                    "type": "string"
-                },
-                "options": {
-                    "type": "string"
-                },
-                "packageName": {
-                    "description": "包名",
-                    "type": "string"
-                },
-                "params": {
-                    "$ref": "#/definitions/tools.Params"
-                },
-                "pkColumn": {
-                    "type": "string"
-                },
-                "pkGoField": {
-                    "type": "string"
-                },
-                "pkJsonField": {
-                    "type": "string"
-                },
-                "remark": {
-                    "type": "string"
-                },
-                "tableComment": {
-                    "description": "表备注",
-                    "type": "string"
-                },
-                "tableId": {
-                    "description": "表编码",
-                    "type": "integer"
-                },
-                "tableName": {
-                    "description": "表名称",
-                    "type": "string"
-                },
-                "tplCategory": {
-                    "type": "string"
-                },
-                "tree": {
-                    "type": "boolean"
-                },
-                "treeCode": {
-                    "type": "string"
-                },
-                "treeName": {
-                    "type": "string"
-                },
-                "treeParentCode": {
-                    "type": "string"
-                },
-                "updateBy": {
-                    "type": "integer"
-                },
-                "updatedAt": {
                     "type": "string"
                 }
             }

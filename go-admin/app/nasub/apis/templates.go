@@ -19,7 +19,7 @@ type Templates struct {
 // GetPage
 //
 //	@Summary      模板列表
-//	@Description  服务端分页 + 名称/号池/状态过滤（默认仅启用）
+//	@Description  服务端分页 + 名称/站点/状态过滤（默认仅启用）
 //	@Tags         nasub-templates
 //	@Security    Bearer
 //	@Success      200  {object} response.Response
@@ -95,7 +95,7 @@ func (e Templates) Insert(c *gin.Context) {
 // Update
 //
 //	@Summary      修改模板
-//	@Description  号池顺序变更仅影响新投放（设计 B3）
+//	@Description  站点顺序变更仅影响新投放（设计 B3）
 //	@Tags         nasub-templates
 //	@Accept       json
 //	@Param        id    path  int                  true  "模板 id"
@@ -153,7 +153,7 @@ var _ = strconv.Itoa
 // Status
 //
 //	@Summary      快捷启停模板
-//	@Description  状态开关（参考号池管理），需一次性 proof
+//	@Description  状态开关（参考站点管理），需一次性 proof
 //	@Tags         nasub-templates
 //	@Param        id    path  int                    true  "模板 id"
 //	@Param        body  body  dto.TemplateStatusReq  true  "enabled"

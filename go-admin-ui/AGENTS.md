@@ -210,12 +210,12 @@ boundary;手工设头文件会被序列化成 JSON 丢失。
 
 改 nasub 页面/组件前必知:
 
-- **proof 流**:所有敏感写操作(池/模板/渠道保存、启停、折扣、改密钥、结算、
+- **proof 流**:所有敏感写操作(站点/模板/渠道保存、启停、折扣、改密钥、结算、
   冲销)先弹密码框,`issueProof({ purpose, password })` 换 60 秒一次性令牌,
   随请求头 `X-NaSub-Proof` 发送。现有 purpose:`pool.save` `template.save`
   `channel.save` `settlement.save`。**新增敏感操作时前端弹框 + 后端挂
   `RequireProof`,两边都要**
-- **后台/门户共享面板**:`ChannelsPanel` / `LogsPanel` 通过 `admin` prop 区分
+- **后台/门户共享面板**:`ChannelsPanel` 通过 `admin` prop 区分
   (归属列、数据范围、操作集不同);`views/nasub/admin/*` 与 `views/nasub/portal/*`
   是薄壳入口,别在壳里写业务。数据范围由后端 scope 决定,前端不做权限裁剪
 - **上号是异步的**:`addChannel` 落库即返回 ids,推送状态看 `push_state`
@@ -223,7 +223,7 @@ boundary;手工设头文件会被序列化成 JSON 丢失。
   **任一弹窗打开或操作进行中要跳过**,照抄现有判断
 - **禁用失败警示**存 localStorage(`nasub-disable-failed`),远端平台拒绝禁用时
   给持久提示,别随手清掉
-- **号池↔模板联动**规则在 `channel-filter-options.ts` 的三个纯函数里,
+- **站点↔模板联动**规则在 `channel-filter-options.ts` 的三个纯函数里,
   规则钉死在 `tests/unit/components/channel-filter-options.spec.ts`——改联动
   先改测试
 - 渠道类型目录在 `src/constants/nasubChannelTypes.ts`(含 deprecated 标记),
