@@ -221,34 +221,6 @@ export interface SysDictDataQuery {
   status?: string
 }
 
-/** A scheduled job. */
-export interface SysJob {
-  jobId?: number
-  jobName?: string
-  jobGroup?: string
-  jobType?: number
-  cronExpression?: string
-  invokeTarget?: string
-  args?: string
-  misfirePolicy?: number
-  concurrent?: number
-  /** '1' disabled, '2' normal. Number on the wire; see the api module. */
-  status?: number | string
-  /**
-   * Snake case, alone among every field in this file: the Go struct tags it
-   * `json:"entry_id"`. Zero means the job is not scheduled with cron right now,
-   * which is what decides between the 启动 and 停止 buttons.
-   */
-  entry_id?: number
-  createdAt?: string
-}
-
-export interface SysJobQuery {
-  jobName?: string
-  jobGroup?: string
-  status?: string
-}
-
 /** Filters the login audit accepts. */
 export interface SysLoginLogQuery {
   username?: string

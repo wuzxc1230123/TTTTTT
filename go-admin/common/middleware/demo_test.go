@@ -21,75 +21,48 @@ func demoMode(t *testing.T, mode, msg string) {
 	config.ApplicationConfig.Mode, config.ApplicationConfig.DemoMsg = mode, msg
 }
 
-// The method is not enough on its own. Three of the generator's routes are
-// registered as GET and write anyway - two of them onto the server's
-// filesystem, one into the database - so a guard that reads only the method
-// serves them to anybody who can log in, which on a demo host is everybody.
-func TestDemoRefusesTheWritesThatAreServedOverGET(t *testing.T) {
+// Demo mode serves reads and the login pair, and refuses every other method.
+// The generator's write-over-GET routes are gone with the module, so there is
+// no route-pattern exception left to test - the method is the whole judgement.
+func TestDemoRefusesEverythingThatWrites(t *testing.T) {
 	const login = "/api/v1/login"
 	for _, tc := range []struct {
 		name        string
-		method      string
-		route, uri  string
+		method, uri string
 		wantThrough bool
 	}{
-		{"a plain read", http.MethodGet, "/api/v1/dept", "/api/v1/dept", true},
-		{"a write, by method", http.MethodPost, "/api/v1/dept", "/api/v1/dept", false},
-		{"login is how a visitor gets in", http.MethodPost, login, login, true},
-		{"logout", http.MethodPost, "/api/v1/logout", "/api/v1/logout", true},
-		{"preflight", http.MethodOptions, "/api/v1/dept", "/api/v1/dept", true},
-		// A request that matched no route has an empty pattern, and the guard
-		// still has to refuse it by method - this is what a POST to a path
-		// that does not exist looks like from in here.
-		{"a write to nothing at all", http.MethodPost, "", "/api/v1/__probe__", false},
-
-		// The three this change is about.
-		{"generator writes the database", http.MethodGet,
-			"/api/v1/gen/todb/:tableId", "/api/v1/gen/todb/3", false},
-		{"generator writes source files", http.MethodGet,
-			"/api/v1/gen/toproject/:tableId", "/api/v1/gen/toproject/3", false},
-		{"generator writes an api file", http.MethodGet,
-			"/api/v1/gen/apitofile/:tableId", "/api/v1/gen/apitofile/3", false},
-
-		// The read-only half of the generator has to keep working, or the demo
-		// host cannot demonstrate the feature at all. Refusing too much is as
-		// much of a defect as refusing too little.
-		{"generator preview stays available", http.MethodGet,
-			"/api/v1/gen/preview/:tableId", "/api/v1/gen/preview/3", true},
-		{"generator table tree stays available", http.MethodGet,
-			"/api/v1/gen/tabletree", "/api/v1/gen/tabletree", true},
-		{"table list stays available", http.MethodGet,
-			"/api/v1/db/tables/page", "/api/v1/db/tables/page", true},
-		{"column list stays available", http.MethodGet,
-			"/api/v1/db/columns/page", "/api/v1/db/columns/page", true},
+		{"a plain read", http.MethodGet, "/api/v1/dept", true},
+		{"a write, by method", http.MethodPost, "/api/v1/dept", false},
+		{"login is how a visitor gets in", http.MethodPost, login, true},
+		{"logout", http.MethodPost, "/api/v1/logout", true},
+		{"preflight", http.MethodOptions, "/api/v1/dept", true},
+		{"a write to nothing at all", http.MethodPost, "/api/v1/__probe__", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := demoAllows(tc.method, tc.route, tc.uri); got != tc.wantThrough {
-				t.Errorf("demoAllows(%s %s) = %v, want %v", tc.method, tc.route, got, tc.wantThrough)
+			if got := demoAllows(tc.method, tc.uri); got != tc.wantThrough {
+				t.Errorf("demoAllows(%s %s) = %v, want %v", tc.method, tc.uri, got, tc.wantThrough)
 			}
 		})
 	}
 }
 
-// Everything above is about demo mode only. A deployment that is not a demo
-// runs the generator for real, and a guard that reached it there would have
-// taken the feature away from every production install.
+// A deployment that is not a demo runs its handlers for real.
 func TestOutsideDemoModeNothingIsRefused(t *testing.T) {
 	demoMode(t, "prod", "")
 	gin.SetMode(gin.TestMode)
 
-	for _, route := range append(DemoWriteRoutes(), "/api/v1/dept") {
-		t.Run(route, func(t *testing.T) {
-			r := gin.New()
-			r.Use(DemoEvn())
-			r.GET(route, func(c *gin.Context) { c.String(http.StatusOK, "served") })
+	const route = "/api/v1/dept"
+	r := gin.New()
+	r.Use(DemoEvn())
+	r.GET(route, func(c *gin.Context) { c.String(http.StatusOK, "served") })
+	r.POST(route, func(c *gin.Context) { c.String(http.StatusOK, "served") })
 
-			w := httptest.NewRecorder()
-			r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, requestFor(route), nil))
-			if w.Body.String() != "served" {
-				t.Errorf("answered %q; outside demo mode the handler must run", w.Body.String())
-			}
-		})
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(method, route, nil))
+		if w.Body.String() != "served" {
+			t.Errorf("%s answered %q; outside demo mode the handler must run", method, w.Body.String())
+		}
 	}
 }
 
@@ -98,7 +71,7 @@ func TestOutsideDemoModeNothingIsRefused(t *testing.T) {
 // being turned away is explained.
 func TestDemoRefusalCarriesTheConfiguredMessage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	const route = "/api/v1/gen/todb/:tableId"
+	const route = "/api/v1/dept"
 
 	for _, tc := range []struct {
 		name, configured, want string
@@ -113,10 +86,10 @@ func TestDemoRefusalCarriesTheConfiguredMessage(t *testing.T) {
 
 			r := gin.New()
 			r.Use(DemoEvn())
-			r.GET(route, func(c *gin.Context) { c.String(http.StatusOK, "served") })
+			r.POST(route, func(c *gin.Context) { c.String(http.StatusOK, "served") })
 
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, requestFor(route), nil))
+			r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, route, nil))
 
 			if w.Code != http.StatusOK {
 				t.Errorf("answered %d, want 200 so the front end reads the body", w.Code)
@@ -129,16 +102,4 @@ func TestDemoRefusalCarriesTheConfiguredMessage(t *testing.T) {
 			}
 		})
 	}
-}
-
-// requestFor turns a route pattern into a request target by giving every path
-// parameter a value.
-func requestFor(route string) string {
-	segments := strings.Split(route, "/")
-	for i, segment := range segments {
-		if strings.HasPrefix(segment, ":") {
-			segments[i] = "1"
-		}
-	}
-	return strings.Join(segments, "/")
 }

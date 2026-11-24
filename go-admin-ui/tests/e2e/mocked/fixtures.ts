@@ -64,12 +64,7 @@ export const userInfo = {
       'admin:sysDictData:edit',
       'admin:sysDictData:remove',
       'admin:sysApi:edit',
-      'admin:sysConfigSet:list',
-      'job:sysJob:add',
-      'job:sysJob:edit',
-      'job:sysJob:remove',
-      'job:sysJob:start',
-      'job:sysJob:log'
+      'admin:sysConfigSet:list'
     ]
   }
 }
@@ -124,93 +119,6 @@ export const menuTree = {
           // cacheable. With that override removed this menu stops caching.
           menuName: 'DemoRenamedInAdminUi',
           title: 'Renamed',
-          icon: 'star',
-          noCache: false,
-          children: null
-        }
-      ]
-    },
-    {
-      path: '/dev-tools',
-      component: 'Layout',
-      visible: '0',
-      menuName: 'Tools',
-      title: 'Tools',
-      icon: 'star',
-      noCache: false,
-      children: [
-        {
-          // Both of these mount an iframe and install a window resize handler.
-          // Absent from this tree until now, which is why nothing ever caught
-          // the two of them overwriting each other's handler.
-          path: 'swagger',
-          component: '/dev-tools/swagger/index',
-          visible: '0',
-          menuName: 'Swagger',
-          title: 'Swagger',
-          icon: 'star',
-          noCache: false,
-          children: null
-        },
-        {
-          path: 'build',
-          component: '/dev-tools/build/index',
-          visible: '0',
-          menuName: 'Build',
-          title: 'Build',
-          icon: 'star',
-          noCache: false,
-          children: null
-        },
-        {
-          path: 'gen',
-          component: '/dev-tools/gen/index',
-          visible: '0',
-          menuName: 'Gen',
-          title: 'Gen',
-          icon: 'star',
-          noCache: false,
-          children: null
-        },
-        {
-          path: 'editTable',
-          component: '/dev-tools/gen/editTable',
-          visible: '1',
-          menuName: 'EditTable',
-          title: 'EditTable',
-          icon: 'star',
-          noCache: false,
-          children: null
-        }
-      ]
-    },
-    {
-      path: '/schedule',
-      component: 'Layout',
-      visible: '0',
-      menuName: 'Schedule',
-      title: 'Schedule',
-      icon: 'star',
-      noCache: false,
-      children: [
-        {
-          path: 'manage',
-          component: '/schedule/index',
-          visible: '0',
-          menuName: 'ScheduleManage',
-          title: 'Jobs',
-          icon: 'star',
-          noCache: false,
-          children: null
-        },
-        {
-          // Reached from the 日志 button rather than the sidebar, which is why
-          // the seed hides it -- and why its route name has to be right
-          path: 'log',
-          component: '/schedule/log',
-          visible: '1',
-          menuName: 'JobLog',
-          title: 'JobLog',
           icon: 'star',
           noCache: false,
           children: null
@@ -421,131 +329,6 @@ export const deptRows = [
     status: 1,
     createdAt: '2026-08-02T10:00:00Z',
     children: []
-  }
-]
-
-/** Rows served by GET /api/v1/sys/tables/page -- the generator's own configs. */
-export const genTableRows = [
-  {
-    tableId: 1,
-    tableName: 'sys_demo',
-    tableComment: '演示表',
-    className: 'SysDemo',
-    createdAt: '2026-08-01T10:00:00Z'
-  },
-  {
-    tableId: 2,
-    tableName: 'sys_widget',
-    tableComment: '组件表',
-    className: 'SysWidget',
-    createdAt: '2026-08-02T10:00:00Z'
-  }
-]
-
-/** The columns of a generated table, as the detail endpoint nests them. */
-export const genColumnRows = [
-  {
-    columnId: 1,
-    columnName: 'name',
-    columnComment: '名称',
-    columnType: 'varchar(128)',
-    goType: 'string',
-    goField: 'Name',
-    jsonField: 'name',
-    isInsert: '1',
-    isEdit: '1',
-    isList: '1',
-    isQuery: '1',
-    isRequired: '1',
-    queryType: 'LIKE',
-    htmlType: 'input',
-    dictType: '',
-    fkTableName: '',
-    fkLabelId: '',
-    fkLabelName: ''
-  },
-  {
-    columnId: 2,
-    columnName: 'status',
-    columnComment: '状态',
-    columnType: 'tinyint',
-    goType: 'int',
-    goField: 'Status',
-    jsonField: 'status',
-    isInsert: '1',
-    isEdit: '1',
-    isList: '0',
-    isQuery: '0',
-    isRequired: '0',
-    queryType: 'EQ',
-    htmlType: 'select',
-    dictType: 'sys_common_status',
-    fkTableName: '',
-    fkLabelId: '',
-    fkLabelName: ''
-  }
-]
-
-/** Rows served by GET /api/v1/db/tables/page -- what the database actually has. */
-export const dbTableRows = [
-  {
-    tableName: 'sys_order',
-    tableComment: '订单',
-    createTime: '2026-07-01 10:00:00',
-    updateTime: '2026-07-20 10:00:00'
-  },
-  {
-    tableName: 'sys_invoice',
-    tableComment: '发票',
-    createTime: '2026-07-02 10:00:00',
-    updateTime: '2026-07-21 10:00:00'
-  }
-]
-
-/**
- * Rows served by GET /api/v1/sysjob. One job running (entry_id non-zero), one
- * scheduled but stopped (entry_id 0), one disabled -- the three states the
- * action column branches on.
- */
-export const jobRows = [
-  {
-    jobId: 1,
-    jobName: '清理过期日志',
-    jobGroup: 'DEFAULT',
-    jobType: 2,
-    cronExpression: '0 0 2 * * ?',
-    invokeTarget: 'ExamplesNoParam',
-    args: '',
-    misfirePolicy: 1,
-    concurrent: 0,
-    status: 2,
-    entry_id: 7
-  },
-  {
-    jobId: 2,
-    jobName: '同步用户',
-    jobGroup: 'SYSTEM',
-    jobType: 2,
-    cronExpression: '0 */5 * * * ?',
-    invokeTarget: 'SyncUsers',
-    args: 'full',
-    misfirePolicy: 2,
-    concurrent: 1,
-    status: 2,
-    entry_id: 0
-  },
-  {
-    jobId: 3,
-    jobName: '已停用的任务',
-    jobGroup: 'DEFAULT',
-    jobType: 1,
-    cronExpression: '0 0 1 * * ?',
-    invokeTarget: 'Disabled',
-    args: '',
-    misfirePolicy: 3,
-    concurrent: 0,
-    status: 1,
-    entry_id: 0
   }
 ]
 
@@ -902,7 +685,7 @@ async function installSessionMocks(page: Page, counters: { getinfo: number, menu
 }
 
 export async function installApiMocks(page: Page) {
-  const extra = { getinfo: 0, menurole: 0, passwordReset: 0, roleDataScope: 0, operLogClean: 0, jobStarts: 0, jobStops: 0, tableImports: 0, tableImportUrl: '', tableDeletes: 0, tableDeleteUrl: '', genTableList: 0, generated: [] as string[], setConfigSaves: 0, setConfigBody: '' }
+  const extra = { getinfo: 0, menurole: 0, passwordReset: 0, roleDataScope: 0, operLogClean: 0, setConfigSaves: 0, setConfigBody: '' }
 
   /** Milliseconds to hold a write open, so a test can submit again mid-flight. */
   const delays = { userWrite: 0, passwordReset: 0 }
@@ -918,8 +701,6 @@ export async function installApiMocks(page: Page) {
       sys_yes_no: [{ label: '是', value: 'Y' }, { label: '否', value: 'N' }],
       sys_show_hide: [{ label: '显示', value: '0' }, { label: '隐藏', value: '1' }],
       sys_common_status: [{ label: '正常', value: '2' }, { label: '关闭', value: '1' }],
-      sys_job_status: [{ label: '正常', value: '2' }, { label: '停用', value: '1' }],
-      sys_job_group: [{ label: '默认', value: 'DEFAULT' }, { label: '系统', value: 'SYSTEM' }],
       // All twelve, not the two the fallback below would supply: the operation
       // log exports this column, and a value the options do not cover comes out
       // of dictLabel as the code itself -- which is the exact failure the
@@ -937,107 +718,8 @@ export async function installApiMocks(page: Page) {
     await route.fulfill(json({ code: 200, data }))
   })
 
-  // The generator does not sit on one REST base -- its list is /sys/tables/page
-  // while its record is /sys/tables/info/:id -- so these are spelled out rather
-  // than going through mockCrud.
-  await page.route('**/api/v1/sys/tables/page*', async route => {
-    extra.genTableList++
-    await route.fulfill(json({
-      code: 200,
-      data: { list: genTableRows, count: genTableRows.length }
-    }))
-  })
-
-  await page.route('**/api/v1/db/tables/page*', async route => {
-    await route.fulfill(json({
-      code: 200,
-      data: { list: dbTableRows, count: dbTableRows.length }
-    }))
-  })
-
-  // `info*`, not `info`: the import sends its table list as a query parameter,
-  // and a pattern without the wildcard stops matching the moment one is there.
-  await page.route('**/api/v1/sys/tables/info*', async route => {
-    if (route.request().method() === 'POST') {
-      extra.tableImports++
-      extra.tableImportUrl = route.request().url()
-      await route.fulfill(json({ code: 200, msg: '导入成功', data: null }))
-      return
-    }
-    await route.fulfill(json({ code: 200, data: null }))
-  })
-
-  await page.route('**/api/v1/sys/tables/info/*', async route => {
-    if (route.request().method() === 'DELETE') {
-      extra.tableDeletes++
-      extra.tableDeleteUrl = route.request().url()
-      await route.fulfill(json({ code: 200, msg: '删除成功', data: null }))
-      return
-    }
-    // The detail response nests: the record under `info`, its columns under
-    // `list` -- not the flat shape the list endpoint returns.
-    await route.fulfill(json({
-      code: 200,
-      data: {
-        info: {
-          ...genTableRows[0],
-          functionAuthor: 'wenjian',
-          packageName: 'admin',
-          moduleName: 'sys-demo',
-          businessName: 'sysDemo',
-          functionName: '演示',
-          tplCategory: 'crud',
-          isDataScope: 1,
-          isActions: 2,
-          isAuth: 1
-        },
-        list: genColumnRows
-      }
-    }))
-  })
-
-  await page.route('**/api/v1/gen/tabletree*', async route => {
-    await route.fulfill(json({ code: 200, data: [] }))
-  })
-
   await page.route('**/api/v1/dict/type-option-select*', async route => {
     await route.fulfill(json({ code: 200, data: dictTypeRows }))
-  })
-
-  for (const action of ['toproject', 'todb', 'apitofile']) {
-    await page.route(`**/api/v1/gen/${action}/*`, async route => {
-      extra.generated.push(action)
-      // What the real endpoint answers, verbatim, full-width exclamation mark
-      // and all -- app/other/apis/tools/gen.go. It is English regardless of who
-      // is asking, which is why a Chinese user saw an English toast here for as
-      // long as the frontend preferred response.msg. The mock used to answer
-      // 已生成, matching the language pack exactly, so no test could tell which
-      // of the two sources had produced the text on screen.
-      await route.fulfill(json({ code: 200, msg: 'Code generated successfully！', data: null }))
-    })
-  }
-
-  await page.route('**/api/v1/gen/preview/*', async route => {
-    await route.fulfill(json({
-      code: 200,
-      data: {
-        'template/api.go.template': 'package apis\n\nfunc (e SysDemo) GetPage() {}',
-        'template/model.go.template': 'package models\n\ntype SysDemo struct{}'
-      }
-    }))
-  })
-
-  await page.route('**/api/v1/job/start/*', async route => {
-    extra.jobStarts++
-    // Empty, as the real one is: SysJob.StartJob never sets Msg.
-    await route.fulfill(json({ code: 200, msg: '', data: null }))
-  })
-
-  await page.route('**/api/v1/job/remove/*', async route => {
-    extra.jobStops++
-    // Also empty on success. RemoveJob sets Msg only when the stop times out,
-    // and answers 200 even then -- which is why this page still reads msg.
-    await route.fulfill(json({ code: 200, msg: '', data: null }))
   })
 
   await page.route('**/api/v1/set-config*', async route => {
@@ -1127,9 +809,6 @@ export async function installApiMocks(page: Page) {
     post: await mockCrud(page, { base: 'post', rows: postRows, idKey: 'postId' }),
     role: await mockCrud(page, { base: 'role', rows: roleRows, idKey: 'roleId' }),
     config: await mockCrud(page, { base: 'config', rows: configRows, idKey: 'id' }),
-    job: await mockCrud(page, {
-      base: 'sysjob', rows: jobRows, idKey: 'jobId'
-    }),
     sysApi: await mockCrud(page, {
       base: 'sys-api', rows: sysApiRows, idKey: 'id'
     }),

@@ -473,29 +473,10 @@ test.describe('switching language', () => {
   /**
    * Toasts the server used to overrule.
    *
-   * Every one of these call sites read `msgSuccess(response.msg || t('...'))`,
-   * which put the backend in charge of the wording and left the translation as
-   * a fallback that never ran -- these endpoints all answer with a message. It
-   * was wrong in both directions at once, and the fixtures hid it by answering
-   * with the same strings the language pack holds. They now answer what the
-   * real handlers answer.
+   * The call site reads `msgSuccess(response.msg || t('...'))`, which puts the
+   * backend in charge of the wording and leaves the translation as a fallback
+   * that never runs -- this endpoint answers with a message.
    */
-  test('reports a generated file in the reader\'s language, not the server\'s', async({ page }) => {
-    // The direction that needs no language switch at all: this endpoint replies
-    // in English (app/other/apis/tools/gen.go), so a Chinese user reading a
-    // Chinese interface was shown an English sentence.
-    await page.goto('/#/dev-tools/gen')
-    await page.waitForSelector('.el-table')
-
-    const row = page.getByRole('row', { name: /sys_demo/ })
-    await row.locator('.el-dropdown button').click()
-    await page.locator('.el-dropdown-menu:visible').getByText('生成配置').click()
-
-    const toast = page.locator('.el-message--success')
-    await expect(toast).toContainText('已生成')
-    await expect(toast).not.toContainText('Code generated successfully')
-  })
-
   test('reports a saved setting in the reader\'s language, not the server\'s', async({ page }) => {
     // And the other direction: this endpoint answers 更新成功 whoever is asking,
     // so an English reader got a Chinese toast. Note it is not even the word
@@ -509,45 +490,6 @@ test.describe('switching language', () => {
     const toast = page.locator('.el-message--success')
     await expect(toast).toContainText('Saved successfully')
     expect(await toast.innerText(), 'the server\'s Chinese reached the toast').not.toMatch(/[一-龥]/)
-  })
-
-  /**
-   * The import dialog, which no batch had touched at all.
-   *
-   * It was found by scanning for rendered Chinese rather than from the debt
-   * list: thirteen literals and no useI18n, sitting behind a toolbar button on
-   * an already-migrated page. Its own file rather than keys under gen.ts,
-   * because the two pages disagree on what tableComment means.
-   */
-  test('translates the import dialog, which is opened from a migrated page', async({ page }) => {
-    await page.goto('/#/dev-tools/gen')
-    await page.waitForSelector('.el-table')
-
-    await switchTo(page, 'English')
-    await page.locator('.pro-table__toolbar').getByRole('button', { name: 'Import' }).click()
-
-    const dialog = page.getByRole('dialog').filter({ hasText: 'Import Tables' })
-    await expect(dialog).toBeVisible()
-
-    // The count line is pluralised, which is the one string here Chinese does
-    // not need: 张表 covers any number.
-    await dialog.getByRole('cell', { name: 'sys_order' }).click()
-    await expect(dialog).toContainText('1 table selected')
-
-    // Nothing left behind -- title, search labels, column headers, buttons. The
-    // rows are deliberately excluded: 订单 is the comment MySQL holds on
-    // sys_order, and data out of the database stays in the language it was
-    // written in. That is the same line lang/backend.ts draws.
-    const chrome = [
-      await dialog.locator('.el-dialog__header').innerText(),
-      await dialog.locator('form').first().innerText(),
-      await dialog.locator('.el-table__header-wrapper').innerText(),
-      await dialog.locator('.el-dialog__footer').innerText()
-    ].join('\n')
-    expect(chrome, 'Chinese left in the import dialog').not.toMatch(/[一-龥]/)
-
-    await dialog.getByRole('button', { name: 'OK' }).click()
-    await expect(page.locator('.el-message--success')).toContainText('Imported successfully')
   })
 
   /**

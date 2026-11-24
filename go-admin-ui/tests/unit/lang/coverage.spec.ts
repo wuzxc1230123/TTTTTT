@@ -7,10 +7,7 @@ import { join } from 'node:path'
  *
  * AGENTS.md says new code does not write Chinese literals, and until now
  * nothing enforced it: the migration was driven off a list of pages under
- * src/views, so anything outside that list was never looked at. That is how
- * importTable.vue -- thirteen literals, no useI18n, opened from an
- * already-migrated page -- survived four batches, and how the form designer
- * under src/utils/generator is still entirely untranslated.
+ * src/views, so anything outside that list was never looked at.
  *
  * This is a ratchet, not a gate. The remaining files are listed with their
  * current counts, so the suite fails on a file that grows, on a new file that
@@ -32,14 +29,6 @@ const EXCLUDED = [/^src\/lang\//]
  * want to re-derive.
  */
 const KNOWN: Record<string, number> = {
-  // The form designer, which no batch has touched: the largest piece of
-  // untranslated interface left, and what dev-tools/build renders.
-  'src/utils/generator/config.js': 40,
-  'src/utils/generator/html.js': 11,
-  'src/utils/generator/js.js': 4,
-  'src/utils/generator/drawingDefalut.js': 3,
-  'src/utils/generator/render.js': 1,
-
   // Ships its own utils/language.js and was always meant to be configurable --
   // wiring that file to the language pack is the whole job.
   'src/components/ImageCropper/utils/language.js': 36,

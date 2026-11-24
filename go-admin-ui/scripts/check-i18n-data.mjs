@@ -161,8 +161,8 @@ for (const language of languages) {
    * A translation identical to the Chinese is almost always a copy-paste that
    * was never translated -- the fallback would have produced it for free.
    *
-   * A notice rather than an error: ScheduleManage's stored title really is the
-   * English word "Schedule", so an entry here can be legitimately equal. See
+   * A notice rather than an error: a stored title can legitimately already be
+   * an English word, so an entry here is not automatically wrong. See
    * 术语表.md.
    */
   const echoes = [

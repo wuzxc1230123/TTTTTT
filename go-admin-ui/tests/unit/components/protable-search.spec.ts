@@ -66,7 +66,7 @@ describe('searchFieldSpans', () => {
 describe('colsFor', () => {
   it('reads the panel width, not the window', () => {
     // The widths that matter: a full-width panel on a 1280px screen (~1050),
-    // sys-user's (~850), and the generator's import dialog (~770) all get
+    // sys-user's (~850), and a narrow import dialog (~770) all get
     // three columns; a phone-sized panel gets one.
     expect(colsFor(1050)).toBe(3)
     expect(colsFor(850)).toBe(3)

@@ -25,7 +25,7 @@ describe('readCardColumns', () => {
     // Labelled on purpose: an unlabelled column is already dropped for having
     // no caption, so labelling these is what actually exercises the type check.
     // `<el-table-column fixed label="序号" type="index" width="50" />` is real
-    // -- it exists in dev-tools/gen -- and carries no prop, so without the
+    // -- a generated admin page carries one -- and carries no prop, so without the
     // check the card would show 序号 with an empty value.
     const columns = readCardColumns(slotOf(
       column({ type: 'selection', label: '选择', width: 45 }),

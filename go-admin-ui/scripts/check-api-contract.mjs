@@ -89,8 +89,6 @@ const MODEL_DIRS = [
   [GO, 'common/models'],
   [GO, 'app/admin/models'],
   [GO, 'app/demo/models'], // the reference module
-  [GO, 'app/jobs/models'], // scheduled jobs
-  [GO, 'app/other/models/tools'], // the code generator's own tables
   // Last, so a base the Go repository still declares itself is the one used.
   // This is where the aliased ones are read from once it has stopped.
   [CORE, CORE_MODELS]
@@ -159,9 +157,7 @@ const MODEL_ALIASES = {
 /** Where a resource's DTO may live. */
 const DTO_DIRS = [
   'app/admin/service/dto',
-  'app/demo/service/dto',
-  'app/jobs/service/dto',
-  'app/other/service/dto'
+  'app/demo/service/dto'
 ]
 
 const snakeCase = name => name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase()
@@ -199,11 +195,7 @@ const migratedPages = () => {
  * Pages with no backend rows at all (dashboard, profile, login, error pages)
  * are deliberately absent: there is no contract to check.
  */
-const OPTIONS_PAGES = {
-  'dev-tools/gen/editTable.vue': ['SysTables', 'SysColumns'],
-  'dev-tools/gen/genInfoForm.vue': ['SysTables'],
-  'dev-tools/gen/basicInfoForm.vue': ['SysTables']
-}
+const OPTIONS_PAGES = {}
 
 /** fixture export -> model. */
 const FIXTURES = {

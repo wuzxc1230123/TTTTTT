@@ -50,11 +50,6 @@ export default [
     languageOptions: {
       ecmaVersion: 'latest',
       sourceType: 'module',
-      // The .js files under FormGenRender/slots and utils/generator contain JSX.
-      // @babel/eslint-parser handled it before; flat config must opt in explicitly.
-      parserOptions: {
-        ecmaFeatures: { jsx: true }
-      },
       globals: {
         ...globals.browser,
         ...globals.node,

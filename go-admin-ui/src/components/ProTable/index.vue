@@ -301,8 +301,8 @@ const props = withDefaults(defineProps<{
   actionsWidth?: number | string
   /**
    * Swap the table for a card list below `cardBreakpoint`. Turn off for tables
-   * whose value is the side-by-side comparison itself -- the generator's field
-   * editor is the one such page here.
+   * whose value is the side-by-side comparison itself -- a field editor whose
+   * whole point is that reading is the one such page here.
    */
   card?: boolean
   /** Viewport width, in px, below which cards take over. */
@@ -500,7 +500,7 @@ const loadMore = () => {
  * Ticking a row from a click on the row: the one thing el-table's own instance
  * does that `table` cannot. Exposed by name rather than by handing out the
  * instance, so the rest of its imperative API does not become an ambient escape
- * hatch -- the same reason the generator's forms expose `validate` and not their
+ * hatch -- the same reason complex forms expose `validate` and not their
  * FormInstance.
  */
 defineExpose({

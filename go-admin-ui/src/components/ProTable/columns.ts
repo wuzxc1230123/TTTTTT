@@ -134,7 +134,7 @@ export function splitCard(columns: CardColumn[]) {
  *
  * That accident is what the old rule did: it took the first column whose label
  * contained 状态/内置/类型/是否, which on the dictionary page was 字典类型 and on
- * the generator page was go类型 -- neither of them a status, both of them
+ * one page's 类型 column -- neither of them a status, both of them
  * merely first.
  *
  * Only columns that render something of their own qualify: a status is drawn as

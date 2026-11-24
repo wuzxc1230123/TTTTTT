@@ -2,8 +2,8 @@
  * The one conversion every status field needs.
  *
  * Go declares these columns as ints and the DTOs bind them as ints, while the
- * dictionaries that label them (sys_normal_disable, sys_common_status,
- * sys_job_status) key on strings. So a page works in strings, its endpoint
+ * dictionaries that label them (sys_normal_disable,
+ * sys_common_status) key on strings. So a page works in strings, its endpoint
  * works in numbers, and something has to sit between them.
  *
  * That something is each api module, not this file: whether a resource has the

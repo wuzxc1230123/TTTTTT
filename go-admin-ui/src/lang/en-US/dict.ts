@@ -5,7 +5,7 @@
  * are backend identifiers (sys_user_sex, DEFAULT, Y) rather than the Chinese
  * label, so a label edit in the admin UI cannot break a lookup.
  *
- * Generated against config/db.sql: 33 values across 11 types. Verified
+ * Generated against config/db.sql: 29 values across 9 types. Verified
  * that no dict_value contains a dot -- lang/backend.ts looks these up by plain
  * object access rather than vue-i18n's dotted paths, so a dot would be
  * harmless, but it is worth knowing the seed data is clean.
@@ -32,14 +32,6 @@ export default {
     sys_yes_no: {
       Y: 'Yes', // 是
       N: 'No' // 否
-    },
-    sys_job_status: {
-      '2': 'Normal', // 正常
-      '1': 'Disabled' // 停用
-    },
-    sys_job_group: {
-      DEFAULT: 'Default', // 默认
-      SYSTEM: 'System' // 系统
     },
     sys_notice_type: {
       '1': 'Notification', // 通知
@@ -77,8 +69,6 @@ export default {
     sys_user_sex: 'User Gender', // 用户性别
     sys_show_hide: 'Menu Visibility', // 菜单状态
     sys_yes_no: 'Yes / No', // 系统是否
-    sys_job_status: 'Task Status', // 任务状态
-    sys_job_group: 'Task Group', // 任务分组
     sys_notice_type: 'Notice Type', // 通知类型
     sys_common_status: 'System Status', // 系统状态
     sys_oper_type: 'Operation Type', // 操作类型

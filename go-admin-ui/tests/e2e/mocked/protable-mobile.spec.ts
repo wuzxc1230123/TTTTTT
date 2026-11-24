@@ -196,8 +196,6 @@ const LIST_PAGES = [
   '/#/admin/dict',
   '/#/admin/sys-login-log',
   '/#/admin/sys-oper-log',
-  '/#/schedule/manage',
-  '/#/dev-tools/gen',
   '/#/demo/product'
 ]
 

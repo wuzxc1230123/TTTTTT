@@ -18,10 +18,6 @@ import sysLoginLog from './sys-login-log'
  * still gets one file: sys-config.ts carries the list page at its top level and
  * the settings form under `set`, dict.ts carries the types under `type` and the
  * entries under `data`.
- *
- * The pages still holding their Chinese in the template -- the generator, the
- * scheduler, the monitor -- are left whole until their batch, because a
- * half-migrated page is worse than an unmigrated one.
  */
 export default {
   sysUser,

@@ -20,8 +20,8 @@ import { ElMessage } from 'element-plus'
  * server in charge of the wording and left the translation as a fallback that
  * almost never ran -- these endpoints all answer with a message. The result was
  * wrong in both directions at once: an English user saw 修改成功, and a Chinese
- * user generating code saw the generator's "Code generated successfully！",
- * because that endpoint happens to answer in English.
+ * user saw an endpoint's English success message, because that endpoint
+ * happens to answer in English.
  *
  * Errors are the other way round and still read the server's message: a failure
  * carries a reason the frontend has no copy for.

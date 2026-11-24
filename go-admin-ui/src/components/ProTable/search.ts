@@ -58,7 +58,7 @@ export function searchFieldSpans(slot: Slot | undefined): number[] {
  * These are panel widths, not window widths, so they sit below the ones a
  * window-based layout would use: a 1280px window leaves about 1050px once the
  * sidebar and the page gutter are taken off, sys-user gives its panel some
- * 850px of that, and the generator's import dialog about 770. All three should
+ * 850px of that, and a narrow import dialog about 770. All three should
  * lay out three columns -- at two, a collapsed panel shows a single filter,
  * which is a search bar with one thing in it.
  *
