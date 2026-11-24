@@ -14,7 +14,7 @@ import type { Id } from '@/types/api'
  * is the one list action that cannot avoid a dialog.
  *
  *   const { remove, removing } = useRemove({
- *     api: (ids: number[]) => delProduct({ ids }),
+ *     api: (ids: number[]) => delRole({ ids }),
  *     onSuccess: () => table.getList()
  *   })
  *

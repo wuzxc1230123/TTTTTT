@@ -53,8 +53,8 @@ func AuthInit() (*jwt.GinJWTMiddleware, error) {
 }
 
 // GetAuthMiddleware returns the shared JWT middleware instance InitMiddleware
-// built at startup. Application modules (app/admin, app/jobs, app/other,
-// app/demo) call this instead of AuthInit so their router chains - which
+// built at startup. Application modules (app/admin, app/nasub, app/other)
+// call this instead of AuthInit so their router chains - which
 // still need the instance itself for authMiddleware.MiddlewareFunc() and
 // authMiddleware.LoginHandler, not just the bound closure registered under
 // sdk.Runtime's JwtTokenCheck key - end up using the same instance the host

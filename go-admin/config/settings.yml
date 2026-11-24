@@ -63,8 +63,6 @@ settings:
     # 代码生成是使用前端代码存放位置，需要指定到src文件夹，相对路径
     frontpath: ../go-admin-ui/src
   extend: # 扩展项使用说明
-    demo:
-      name: data
     # nasub（app/nasub，供应商上号系统）的运行前提。masterKey 建议只经
     # 环境变量 NASUB_MASTER_KEY 注入（≥32 字节，openssl rand -hex 32），
     # 不随配置文件落盘；不可轮换，丢失即丢失全部密文。站点日志副本落

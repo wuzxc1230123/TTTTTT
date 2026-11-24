@@ -88,7 +88,6 @@ const goFiles = dir => readdirSync(dir).filter(f => f.endsWith('.go')).map(f => 
 const MODEL_DIRS = [
   [GO, 'common/models'],
   [GO, 'app/admin/models'],
-  [GO, 'app/demo/models'], // the reference module
   // Last, so a base the Go repository still declares itself is the one used.
   // This is where the aliased ones are read from once it has stopped.
   [CORE, CORE_MODELS]
@@ -150,14 +149,12 @@ const formTagsOf = dtoFile => {
  * remembering to add it here.
  */
 const MODEL_ALIASES = {
-  ConfigRow: 'SysConfig', // a local intersection type in sys-config
-  Product: 'DemoProduct' // the demo module names its struct after its table
+  ConfigRow: 'SysConfig' // a local intersection type in sys-config
 }
 
 /** Where a resource's DTO may live. */
 const DTO_DIRS = [
-  'app/admin/service/dto',
-  'app/demo/service/dto'
+  'app/admin/service/dto'
 ]
 
 const snakeCase = name => name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase()

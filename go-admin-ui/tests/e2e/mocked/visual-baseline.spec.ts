@@ -29,8 +29,8 @@ const surfaces = [
       return !!last && getComputedStyle(last).opacity === '1'
     }
   },
-  { name: 'list-page', path: '/#/demo/product', wait: '.el-table' },
-  { name: 'dialog', path: '/#/demo/product', wait: '.el-table', open: '新增' },
+  { name: 'list-page', path: '/#/admin/sys-role', wait: '.el-table' },
+  { name: 'dialog', path: '/#/admin/sys-role', wait: '.el-table', open: '新增' },
   // The densest surface: department tree, search bar, toolbar, sortable table
   { name: 'sys-user', path: '/#/admin/sys-user', wait: '.el-table' },
   { name: 'sys-user-dialog', path: '/#/admin/sys-user', wait: '.el-table', open: '新增' }

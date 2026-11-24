@@ -1,7 +1,6 @@
 import common from './common'
 import layout from './layout'
 import profile from './profile'
-import demo from './demo'
 import route from './route'
 import components from './components'
 import login from './login'
@@ -18,4 +17,4 @@ import dict from './dict'
  * Unlike zh-CN this does carry menu and dict: those are the translations of
  * text the backend only ever sends in Chinese.
  */
-export default { common, demo, profile, layout, route, components, login, dashboard, admin, composables, menu, dict, nasub }
+export default { common, profile, layout, route, components, login, dashboard, admin, composables, menu, dict, nasub }

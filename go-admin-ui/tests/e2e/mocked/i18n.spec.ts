@@ -151,8 +151,8 @@ test.describe('switching language', () => {
   test('leaves a menu with no translation showing its own title', async({ page }) => {
     // The single most likely thing to happen in a real deployment: menus the
     // operator created are not in menu.ts and never will be. PRD R2 and A5 say
-    // they show their stored title -- not a blank, not 'menu.DemoProduct'.
-    await page.goto('/#/demo/product')
+    // they show their stored title -- not a blank, not 'menu.RenamedInAdminUi'.
+    await page.goto('/#/admin/renamed-role')
     await expect(page.locator('.el-table').first()).toBeVisible({ timeout: 15000 })
     await page.locator('#loader-wrapper').waitFor({ state: 'detached', timeout: 10000 })
       .catch(() => { /* already gone */ })
@@ -160,7 +160,7 @@ test.describe('switching language', () => {
     await switchTo(page, 'English')
 
     const sidebar = page.locator('.sidebar-container')
-    await expect(sidebar).toContainText('Product')
+    await expect(sidebar).toContainText('Renamed')
     await expect(sidebar).not.toContainText('menu.')
   })
 

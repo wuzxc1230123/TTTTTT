@@ -25,13 +25,13 @@ Router  →  Api      →  Service      →  Model
 覆盖参数绑定、数据权限过滤、操作人注入、分页与错误响应:
 
 ```go
-r := v1.Group("/demo-product").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole())
+r := v1.Group("/example-items").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole())
 {
-    r.GET("",     actions.PermissionAction(), actions.Index[models.DemoProduct, dto.DemoProductSearch]())
-    r.GET("/:id", actions.PermissionAction(), actions.View[models.DemoProduct, dto.DemoProductById]())
-    r.POST("",    actions.Create[models.DemoProduct, dto.DemoProductControl]())
-    r.PUT("/:id", actions.PermissionAction(), actions.Update[models.DemoProduct, dto.DemoProductControl]())
-    r.DELETE("",  actions.PermissionAction(), actions.Delete[models.DemoProduct, dto.DemoProductById]())
+    r.GET("",     actions.PermissionAction(), actions.Index[models.ExampleItem, dto.ExampleItemSearch]())
+    r.GET("/:id", actions.PermissionAction(), actions.View[models.ExampleItem, dto.ExampleItemById]())
+    r.POST("",    actions.Create[models.ExampleItem, dto.ExampleItemControl]())
+    r.PUT("/:id", actions.PermissionAction(), actions.Update[models.ExampleItem, dto.ExampleItemControl]())
+    r.DELETE("",  actions.PermissionAction(), actions.Delete[models.ExampleItem, dto.ExampleItemById]())
 }
 ```
 
@@ -160,9 +160,8 @@ func registerSysRoleRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddle
 | 权限标识 | `模块:资源:操作` | `nasub:channels:add` |
 
 权限标识需与前端 `v-permisaction` 一致,并写入 `sys_menu` 种子数据——完整可运行
-的参照见 `cmd/migrate/migration/version/1786700001000_demo_menu.go`(sys_api /
-sys_menu / sys_menu_api_rule / casbin_rule 四张表如何配齐,幂等 upsert,可直接
-照抄结构)。
+的参照见 `cmd/migrate/migration/version/1796200000000_nasub_data_alert.go`(sys_api /
+sys_menu / casbin_rule 如何配齐,幂等 upsert,可直接照抄结构)。
 
 ## Swagger
 

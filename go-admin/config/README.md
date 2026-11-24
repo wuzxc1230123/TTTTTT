@@ -57,7 +57,6 @@ database:
 
 ```yml
 extend:
-  demo: {}
   nasub:
     masterkey: ""            # 建议留空,用环境变量 NASUB_MASTER_KEY(env 优先于文件)
     trustedproxies: ""       # 逗号分隔 CIDR,审计日志取真实客户端 IP

@@ -25,10 +25,6 @@ export const userInfo = {
     avatar: 'http://localhost/avatar.png',
     introduction: 'end to end test user',
     permissions: [
-      'demo:product:add',
-      'demo:product:edit',
-      // 'demo:product:delete' is intentionally absent: it proves that
-      // v-permisaction actually hides the delete button.
       'admin:sysUser:add',
       'admin:sysUser:edit',
       'admin:sysUser:remove',
@@ -43,7 +39,8 @@ export const userInfo = {
       'admin:sysRole:add',
       'admin:sysRole:edit',
       'admin:sysRole:update',
-      'admin:sysRole:remove',
+      // 'admin:sysRole:remove' is intentionally absent: the app-shell spec
+      // proves v-permisaction hides the remove button without it.
       'admin:sysConfig:add',
       'admin:sysConfig:edit',
       'admin:sysConfig:remove',
@@ -78,53 +75,6 @@ export const userInfo = {
 export const menuTree = {
   code: 200,
   data: [
-    {
-      path: '/demo',
-      component: 'Layout',
-      visible: '0',
-      menuName: 'DemoRoot',
-      title: 'Demo',
-      icon: 'star',
-      noCache: false,
-      children: [
-        {
-          path: 'product',
-          component: '/demo/product/index',
-          visible: '0',
-          // Must match the component name for keep-alive to cache the page
-          menuName: 'DemoProduct',
-          title: 'Product',
-          icon: 'star',
-          noCache: false,
-          children: null
-        },
-        {
-          path: 'second',
-          component: '/demo/product/index',
-          visible: '0',
-          menuName: 'DemoSecond',
-          title: 'Second',
-          icon: 'star',
-          noCache: false,
-          children: null
-        },
-        {
-          path: 'renamed',
-          component: '/demo/product/index',
-          visible: '0',
-          // Deliberately NOT the component's own name ('DemoProduct'). This is
-          // what happens when someone renames a menu entry in the admin UI:
-          // cachedViews then holds a name no component answers to, and
-          // loadView()'s runtime override is the only thing keeping the page
-          // cacheable. With that override removed this menu stops caching.
-          menuName: 'DemoRenamedInAdminUi',
-          title: 'Renamed',
-          icon: 'star',
-          noCache: false,
-          children: null
-        }
-      ]
-    },
     {
       path: '/admin',
       component: 'Layout',
@@ -170,6 +120,18 @@ export const menuTree = {
           visible: '0',
           menuName: 'SysRoleManage',
           title: 'Role',
+          icon: 'star',
+          noCache: false,
+          children: null
+        },
+        {
+          // Same component under a menuName it does not answer to: the
+          // keep-alive name-override probe below navigates here.
+          path: 'renamed-role',
+          component: '/admin/sys-role/index',
+          visible: '0',
+          menuName: 'RenamedInAdminUi',
+          title: 'Renamed',
           icon: 'star',
           noCache: false,
           children: null
@@ -625,12 +587,6 @@ export const deptTree = [
   { id: 2, label: '测试部', children: [] }
 ]
 
-/** Rows served by GET /api/v1/demo-product */
-export const productRows = [
-  { id: 1, name: 'Alpha', code: 'A-001', price: 10.5, status: '1', createdAt: '2026-08-01T10:00:00Z' },
-  { id: 2, name: 'Beta', code: 'B-002', price: 20, status: '2', createdAt: '2026-08-02T10:00:00Z' }
-]
-
 /** Injects the auth cookie so the router guard treats the session as signed in. */
 export async function authenticate(context: BrowserContext) {
   await context.addCookies([{
@@ -789,7 +745,6 @@ export async function installApiMocks(page: Page) {
 
   const calls = {
     extra,
-    product: await mockCrud(page, { base: 'demo-product', rows: productRows, idKey: 'id' }),
     user: await mockCrud(page, {
       base: 'sys-user',
       rows: userRows,

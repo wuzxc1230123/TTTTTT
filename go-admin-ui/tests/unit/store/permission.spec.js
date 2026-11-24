@@ -31,11 +31,11 @@ const { usePermissionStore, generaMenu, loadView } =
 
 // Matches the shape returned by the backend menu endpoint
 const menuItem = (over = {}) => ({
-  path: '/demo',
-  component: '/demo/product/index',
+  path: '/admin/sys-role',
+  component: '/admin/sys-role/index',
   visible: '0',
-  menuName: 'DemoProduct',
-  title: 'Demo',
+  menuName: 'SysRoleManage',
+  title: 'Role',
   icon: 'star',
   noCache: false,
   ...over
@@ -57,9 +57,9 @@ describe('stores/permission', () => {
 
       expect(routes).toHaveLength(1)
       expect(routes[0]).toMatchObject({
-        path: '/demo',
-        name: 'DemoProduct',
-        meta: { title: 'Demo', icon: 'star', noCache: false }
+        path: '/admin/sys-role',
+        name: 'SysRoleManage',
+        meta: { title: 'Role', icon: 'star', noCache: false }
       })
     })
 
@@ -133,7 +133,7 @@ describe('stores/permission', () => {
 
   describe('loadView', () => {
     it('returns the raw loader when no route name is given', () => {
-      expect(typeof loadView('/demo/product/index')).toBe('function')
+      expect(typeof loadView('/admin/sys-role/index')).toBe('function')
     })
 
     /**
@@ -288,7 +288,7 @@ describe('stores/permission', () => {
 
       const dynamicRoutes = await store.generateRoutes()
 
-      expect(dynamicRoutes.some(r => r.path === '/demo')).toBe(true)
+      expect(dynamicRoutes.some(r => r.path === '/admin/sys-role')).toBe(true)
       expect(store.routes[0]).toMatchObject(constantRoutes[0])
       expect(store.sidebarRouters[0]).toMatchObject(constantRoutes[0])
     })
@@ -303,7 +303,7 @@ describe('stores/permission', () => {
       await store.generateRoutes()
 
       expect(store.defaultRoutes[0]).toMatchObject(constantRoutes[0])
-      expect(store.defaultRoutes.some(r => r.path === '/demo')).toBe(true)
+      expect(store.defaultRoutes.some(r => r.path === '/admin/sys-role')).toBe(true)
     })
 
     // The catch-all belongs to the router, never to the sidebar

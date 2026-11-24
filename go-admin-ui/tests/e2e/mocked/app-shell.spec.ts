@@ -14,7 +14,7 @@ test.describe('app shell', () => {
   test('redirects to login when no session cookie is present', async({ page }) => {
     await installApiMocks(page)
 
-    await page.goto('/#/demo/product')
+    await page.goto('/#/admin/sys-role')
 
     await expect(page).toHaveURL(/#\/login/)
   })
@@ -32,7 +32,7 @@ test.describe('app shell', () => {
     await authenticate(context)
     await installApiMocks(page)
 
-    await page.goto('/#/demo/product')
+    await page.goto('/#/admin/sys-role')
     await page.waitForSelector('.el-menu')
 
     const sprite = page.locator('body > svg[id*="svg"], body > div[id*="svg"] svg').first()
@@ -49,7 +49,7 @@ test.describe('app shell', () => {
    * The logo stays inside the block it is drawn on.
    *
    * Both halves of this only appear once the deployment has a logo image and an
-   * application name long enough to fill the sidebar -- which the demo has and
+   * application name long enough to fill the sidebar -- which the fixture has and
    * the fixture did not, so the layout could break in production while every
    * test stayed green. Branding is fetched on the login page and cached, so a
    * session that resumes straight into an inner page reads it from storage,
@@ -67,7 +67,7 @@ test.describe('app shell', () => {
       localStorage.setItem('app_info', JSON.stringify({ sys_app_name: name, sys_app_logo: src }))
     }, ['go-admin管理系统', logo])
 
-    await page.goto('/#/demo/product')
+    await page.goto('/#/admin/sys-role')
     await page.waitForSelector('.el-menu')
 
     const header = await page.locator('.sidebar-logo-container').boundingBox()
@@ -91,26 +91,26 @@ test.describe('app shell', () => {
     await authenticate(context)
     const { calls } = await installApiMocks(page)
 
-    await page.goto('/#/demo/product')
+    await page.goto('/#/admin/sys-role')
     await page.waitForSelector('.el-menu')
 
     // Guard order: getInfo first, then the menu that depends on its roles
     expect(calls.extra.getinfo).toBe(1)
     expect(calls.extra.menurole).toBe(1)
 
-    await expect(page.locator('.el-sub-menu__title', { hasText: 'Demo' })).toBeVisible()
-    await expect(page.locator('.el-menu-item', { hasText: 'Product' })).toBeVisible()
+    await expect(page.locator('.el-sub-menu__title', { hasText: 'Admin' })).toBeVisible()
+    await expect(page.locator('.el-menu-item', { hasText: 'Role' })).toBeVisible()
   })
 
   test('renders the page behind a dynamically generated route', async({ page, context }) => {
     await authenticate(context)
     await installApiMocks(page)
 
-    await page.goto('/#/demo/product')
+    await page.goto('/#/admin/sys-role')
     await page.waitForSelector('.el-table')
 
     await expect(page.locator('.el-table__row')).toHaveCount(2)
-    await expect(page.locator('.el-table').getByText('Alpha')).toBeVisible()
+    await expect(page.locator('.el-table').getByText('系统管理员')).toBeVisible()
   })
 
   /**
@@ -122,7 +122,7 @@ test.describe('app shell', () => {
     await authenticate(context)
     await installApiMocks(page)
 
-    await page.goto('/#/demo/product')
+    await page.goto('/#/admin/sys-role')
     await page.waitForSelector('.el-table')
 
     await expect(page.getByRole('button', { name: '新增' })).toBeVisible()
@@ -143,28 +143,28 @@ test.describe('app shell', () => {
     await authenticate(context)
     const { calls } = await installApiMocks(page)
 
-    await page.goto('/#/demo/product')
+    await page.goto('/#/admin/sys-role')
     await page.waitForSelector('.el-table')
-    expect(calls.product.list).toBe(1)
+    expect(calls.role.list).toBe(1)
 
     // Navigate away to a sibling page
-    await page.locator('.el-menu-item', { hasText: 'Second' }).click()
-    await page.waitForURL(/#\/demo\/second/)
+    await page.locator('.el-menu-item', { hasText: 'User' }).click()
+    await page.waitForURL(/#\/admin\/sys-user/)
     await page.waitForSelector('.el-table')
 
     // Whatever the sibling page did on its own is irrelevant; what matters is
     // that returning to a cached page issues no further request.
-    const beforeReturn = calls.product.list
+    const beforeReturn = calls.role.list
 
-    await page.locator('.tags-view-item', { hasText: 'Product' }).click()
-    await page.waitForURL(/#\/demo\/product/)
+    await page.locator('.tags-view-item', { hasText: 'Role' }).click()
+    await page.waitForURL(/#\/admin\/sys-role/)
     // The sibling page leaves its own .el-table in the DOM, so waiting on that
     // selector would resolve before the returning page had a chance to re-fetch.
     // Give any request a window to appear instead.
     await page.waitForTimeout(600)
 
     // A cached page is reactivated, not recreated, so created() never re-runs
-    expect(calls.product.list).toBe(beforeReturn)
+    expect(calls.role.list).toBe(beforeReturn)
   })
 
   /**
@@ -183,20 +183,20 @@ test.describe('app shell', () => {
     await authenticate(context)
     const { calls } = await installApiMocks(page)
 
-    await page.goto('/#/demo/renamed')
+    await page.goto('/#/admin/renamed-role')
     await page.waitForSelector('.el-table')
 
-    await page.locator('.el-menu-item', { hasText: 'Second' }).click()
-    await page.waitForURL(/#\/demo\/second/)
+    await page.locator('.el-menu-item', { hasText: 'User' }).click()
+    await page.waitForURL(/#\/admin\/sys-user/)
     await page.waitForSelector('.el-table')
 
-    const beforeReturn = calls.product.list
+    const beforeReturn = calls.role.list
 
     await page.locator('.tags-view-item', { hasText: 'Renamed' }).click()
-    await page.waitForURL(/#\/demo\/renamed/)
+    await page.waitForURL(/#\/admin\/renamed-role/)
     await page.waitForTimeout(600)
 
-    expect(calls.product.list).toBe(beforeReturn)
+    expect(calls.role.list).toBe(beforeReturn)
   })
 
   // The trigger used to be a tile fixed to the right edge of the viewport, which
@@ -206,7 +206,7 @@ test.describe('app shell', () => {
     await authenticate(context)
     await installApiMocks(page)
 
-    await page.goto('/#/demo/product')
+    await page.goto('/#/admin/sys-role')
     await page.waitForSelector('.el-table')
 
     // Nothing floating over the content any more
@@ -226,12 +226,12 @@ test.describe('app shell', () => {
     await authenticate(context)
     await installApiMocks(page)
 
-    await page.goto('/#/demo/product')
+    await page.goto('/#/admin/sys-role')
     await page.waitForSelector('.el-table')
-    await page.locator('.el-menu-item', { hasText: 'Second' }).click()
-    await page.waitForURL(/#\/demo\/second/)
+    await page.locator('.el-menu-item', { hasText: 'User' }).click()
+    await page.waitForURL(/#\/admin\/sys-user/)
 
-    await expect(page.locator('.tags-view-item', { hasText: 'Product' })).toBeVisible()
-    await expect(page.locator('.tags-view-item', { hasText: 'Second' })).toBeVisible()
+    await expect(page.locator('.tags-view-item', { hasText: 'Role' })).toBeVisible()
+    await expect(page.locator('.tags-view-item', { hasText: 'User' })).toBeVisible()
   })
 })

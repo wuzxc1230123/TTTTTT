@@ -39,7 +39,7 @@ const open = async(page: Page, stored?: string) => {
     localStorage.setItem('app_info', JSON.stringify({ sys_app_name: 'go-admin管理系统' }))
     if (value) localStorage.setItem('color-scheme', value)
   }, stored ?? '')
-  await page.goto('/#/demo/product')
+  await page.goto('/#/admin/sys-role')
   await page.waitForSelector('.el-table')
 }
 
@@ -113,7 +113,7 @@ test.describe('colour scheme', () => {
     const darkPage = await dark.newPage()
     await authenticate(dark)
     await installApiMocks(darkPage)
-    await darkPage.goto('/#/demo/product')
+    await darkPage.goto('/#/admin/sys-role')
     await darkPage.waitForSelector('.el-table')
 
     expect(await darkPage.evaluate(() =>

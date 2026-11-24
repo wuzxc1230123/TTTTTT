@@ -73,8 +73,6 @@ settings:
       # 仅在 logger.enableddb 为 true 时才会真正入队。
       poolSize: 1000
   extend: # 扩展项使用说明
-    demo:
-      name: data
     # rateLimit 全局入站限流。不配置时为 200 QPS，与此前写死在
     # common/middleware/sentinel.go 里的值一致，升级不会改变行为。
     # 填 0 关闭限流——部署在自带限流的网关后面时用得上。

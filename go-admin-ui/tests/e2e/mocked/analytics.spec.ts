@@ -119,7 +119,7 @@ test.describe('analytics', () => {
     await authenticate(context)
     await installApiMocks(page)
 
-    await page.goto('/#/demo/product')
+    await page.goto('/#/admin/sys-role')
     await page.waitForSelector('.el-table')
     await expect.poll(pageViews).toHaveLength(1)
 

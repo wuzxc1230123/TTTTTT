@@ -17,11 +17,11 @@ import (
 // Its signature - (v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware)
 // - is not app-order's own invention: it is the exact shape every in-tree
 // go-admin app router package already registers into its own routerCheckRole
-// slice (see app/demo/router/demo_product.go), so a host installs this
+// slice (see app/nasub/router/users.go), so a host installs this
 // exactly where it installs its own app/*/router packages: one file under
 // cmd/api/ that imports this package and appends RegisterRouter (adjusted to
 // the host's own registration slice's calling convention) - see
-// cmd/api/demo.go for the pattern.
+// cmd/api/nasub.go for the pattern.
 //
 // authMiddleware is taken as an explicit parameter rather than fetched
 // through sdk.Runtime.GetHandlerFunc(coreruntime.JwtTokenCheck). As of this

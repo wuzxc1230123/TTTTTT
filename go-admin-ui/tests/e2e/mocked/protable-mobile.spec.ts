@@ -196,7 +196,7 @@ const LIST_PAGES = [
   '/#/admin/dict',
   '/#/admin/sys-login-log',
   '/#/admin/sys-oper-log',
-  '/#/demo/product'
+  '/#/admin/sys-role'
 ]
 
 test.describe('every list page as cards', () => {

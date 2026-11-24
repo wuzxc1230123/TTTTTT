@@ -77,7 +77,7 @@ const open = async(page: Page) => {
   await page.addInitScript(() => {
     localStorage.setItem('app_info', JSON.stringify({ sys_app_name: 'go-admin管理系统' }))
   })
-  await page.goto('/#/demo/product')
+  await page.goto('/#/admin/sys-role')
   await page.waitForSelector('.el-menu')
   await settled(page)
 }

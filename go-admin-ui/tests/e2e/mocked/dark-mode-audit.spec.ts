@@ -26,7 +26,7 @@ const ROUTES = [
   '/#/admin/sys-api',
   '/#/admin/sys-user',
   '/#/admin/sys-dept',
-  '/#/demo/product',
+  '/#/admin/sys-role',
   '/#/profile',
   '/#/404'
 ]

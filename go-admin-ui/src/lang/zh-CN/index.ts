@@ -1,7 +1,6 @@
 import common from './common'
 import layout from './layout'
 import profile from './profile'
-import demo from './demo'
 import route from './route'
 import components from './components'
 import login from './login'
@@ -19,4 +18,4 @@ import nasub from './nasub'
  * drift the first time someone renamed a menu. Chinese always falls through to
  * the database value; see lang/backend.ts.
  */
-export default { common, demo, profile, layout, route, components, login, dashboard, admin, composables, nasub }
+export default { common, profile, layout, route, components, login, dashboard, admin, composables, nasub }
