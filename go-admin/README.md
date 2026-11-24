@@ -31,7 +31,7 @@ go-admin/
 │   ├── app/  config/  version/
 ├── common/        actions(通用 CRUD/数据权限)、middleware、database、storage…
 ├── config/        settings.yml 等配置(说明见 config/README.md)
-├── docs/          architecture.md、contract.md
+├── docs/          architecture.md、contract.md、operations.md
 ├── example/app-order/   第三方应用接入示例(独立 module)
 ├── test/e2e-apporder/   应用安装端到端测试(独立 module)
 └── tools/checksilent/   静默失败静态检查(CI 门禁)
@@ -130,6 +130,7 @@ nasub 功能必须 MySQL/PostgreSQL(站点日志副本也落应用库,无需 Mon
 - 编码约定:[AGENTS.md](AGENTS.md)
 - 架构与设计:[docs/architecture.md](docs/architecture.md)
 - 第三方应用契约:[docs/contract.md](docs/contract.md)
+- 运行与验收:[docs/operations.md](docs/operations.md)
 
 ## 许可
 
