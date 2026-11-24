@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -19,7 +17,8 @@ import (
 	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/dto"
-	"go-admin/app/nasub/service/newapi"
+	"slices"
+	"sort"
 )
 
 // Suppliers is the supplier-identity half of the module's user management
@@ -57,11 +56,21 @@ func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.Suppliers
 	if err := base().Count(count).Error; err != nil {
 		return err
 	}
+	// 时间列直接扫 time.Time 再转 Unix 秒：UNIX_TIMESTAMP/CAST 是 MySQL 专有
+	// 写法，会把 service 层的 sqlite 测试基座排除在外。
+	var rows []struct {
+		UserId     int
+		Username   string
+		NickName   string
+		Status     string
+		CreateBy   int
+		MadeAt     time.Time
+		Channels   int64
+		Settlement float64
+	}
 	if err := base().
 		Select("u.user_id AS user_id, u.username, u.nick_name, u.status, u.create_by, " +
-			// CAST：datetime(3) 上 UNIX_TIMESTAMP 返回小数（1795012752.000），
-			// 扫进 int64 会失败
-			"CAST(UNIX_TIMESTAMP(p.created_at) AS SIGNED) AS made_at, " +
+			"p.created_at AS made_at, " +
 			"(SELECT COUNT(*) FROM nasub_channel ch WHERE ch.owner_user_id = u.user_id) AS channels, " +
 			// 已结 = 流水合计（增量口径；此前取最新一条的累计语义与结账
 			// 记录弹窗的求和互相矛盾——结算分析 P0①）
@@ -69,11 +78,17 @@ func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.Suppliers
 		Order("u.user_id").
 		Limit(q.GetPageSize()).
 		Offset((q.GetPageIndex() - 1) * q.GetPageSize()).
-		Scan(list).Error; err != nil {
+		Scan(&rows).Error; err != nil {
 		return err
 	}
-	// 已用/待结按行补齐：与对账同口径（含软删渠道，live 优先快照兜底）。
-	// 每行一次 LiveUsageOf——号池级配额缓存摊薄后，一页十来个供应商可承受。
+	*list = make([]dto.SupplierView, 0, len(rows))
+	for _, r := range rows {
+		*list = append(*list, dto.SupplierView{
+			UserId: r.UserId, Username: r.Username, NickName: r.NickName, Status: r.Status,
+			CreateBy: r.CreateBy, MadeAt: r.MadeAt.Unix(), Channels: r.Channels, Settlement: r.Settlement,
+		})
+	}
+	// 已用/待结按行补齐：与对账同口径（含软删渠道，快照列求和）。
 	for i := range *list {
 		used := usageOf(ctx, e.Orm, (*list)[i].UserId)
 		(*list)[i].Used = used
@@ -94,12 +109,9 @@ func homeUnitUsd() float64 {
 }
 
 // usageOf answers one supplier's 已用（美元）on the reconciliation 口径 —
-// live log sums first, the snapshot columns whole as the fallback, soft-deleted
-// channels included — without the payment rows: the list page's lighter read.
+// the snapshot columns whole, soft-deleted channels included — without the
+// payment rows: the list page's lighter read.
 func usageOf(ctx context.Context, orm *gorm.DB, userID int) (usd float64) {
-	if total, live := channels.LiveUsageOf(ctx, orm, runtime.Pools(), int64(userID)); live {
-		return float64(total) * homeUnitUsd()
-	}
 	var sum float64
 	if err := orm.WithContext(ctx).Unscoped().Model(&models.Channel{}).
 		Where("owner_user_id = ?", userID).
@@ -109,14 +121,191 @@ func usageOf(ctx context.Context, orm *gorm.DB, userID int) (usd float64) {
 	return sum * homeUnitUsd()
 }
 
-// Reconciliation answers one supplier's settlement figures for the admin-side
-// dialog: the same numbers the supplier's own page shows (reconciliationOf),
-// behind the same creator-chain gate the payments read applies.
-func (e *Suppliers) Reconciliation(ctx context.Context, c channels.Caller, userID int, out *dto.OwnSettlements) error {
-	if err := e.gateSupplier(ctx, c, userID); err != nil {
-		return err
+// ── 快照水位：结算的按渠道面额从这里来 ────────────────────────────
+//
+// 日志同步下线后，按渠道的结算面额走快照水位：cached_used_quota 是渠道的
+// 合并用量计数器（home 配额单位，跨站点换算后只增不减），结算明细把它连同
+// 窗口一起冻结。剩余结款 = 当前快照 − 上次冻结读数；快照单调，这个差就是
+// 水位以来的增量，与日志窗口口径同构。
+
+// quotaPoint is one observation of a channel's merged usage counter: a
+// settlement item's frozen reading, or the live snapshot.
+type quotaPoint struct {
+	At    int64 // Unix seconds of the reading
+	Quota float64
+}
+
+// watermark is a channel's newest settlement cover: the window end and the
+// counter reading frozen there. Reversed settlements do not cover — their
+// window re-opens — but their frozen readings stay valid observations.
+type watermark struct {
+	End  int64
+	Base float64
+}
+
+// channelWatermarks answers each channel's watermark from the newest
+// settlement item that still covers its channel: a settlement whose
+// reversals have netted it to zero no longer covers — its window reopens.
+// Partial reversals keep the coverage (conservative: the channel counts as
+// settled up to its watermark). A channel never settled has no entry (its
+// window starts at zero).
+func channelWatermarks(ctx context.Context, orm *gorm.DB, userID int) map[int]watermark {
+	var rows []models.SettlementItem
+	if err := orm.WithContext(ctx).Raw(`
+		SELECT i.* FROM nasub_settlement_item i
+		JOIN nasub_settlement s ON s.id = i.settlement_id
+		WHERE s.user_id = ? AND s.reverses_id = 0 AND s.deleted_at = 0
+		  AND COALESCE((SELECT SUM(r.amount_usd) FROM nasub_settlement r
+		                WHERE r.reverses_id = s.id), 0) + s.amount_usd > 0.000000001
+		ORDER BY i.channel_id, i.window_end, i.id`, userID).Scan(&rows).Error; err != nil {
+		return map[int]watermark{}
 	}
-	return reconciliationOf(ctx, e.Orm, int64(userID), out)
+	out := make(map[int]watermark, len(rows))
+	for _, r := range rows { // last per channel wins: ordered by window_end, id
+		out[r.ChannelId] = watermark{End: r.WindowEnd, Base: r.UsedQuota}
+	}
+	return out
+}
+
+// channelSnapshots answers each owned channel's live counter reading with
+// its timestamp (cached_updated_at; a zero timestamp means "no snapshot yet"
+// and the channel is priced off zero).
+func channelSnapshots(ctx context.Context, orm *gorm.DB, userID int) map[int]quotaPoint {
+	type row struct {
+		Id    int
+		Quota float64
+		At    *int64
+	}
+	var rows []row
+	if err := orm.WithContext(ctx).Unscoped().Model(&models.Channel{}).
+		Where("owner_user_id = ?", userID).
+		Select("id AS id, COALESCE(cached_used_quota, 0) AS quota, cached_updated_at AS at").
+		Scan(&rows).Error; err != nil {
+		return map[int]quotaPoint{}
+	}
+	out := make(map[int]quotaPoint, len(rows))
+	for _, r := range rows {
+		at := int64(0)
+		if r.At != nil {
+			at = *r.At
+		}
+		out[r.Id] = quotaPoint{At: at, Quota: r.Quota}
+	}
+	return out
+}
+
+// quotaAt answers the counter's reading as of t: the newest observation at
+// or before t. Zero when nothing was observed that early (the channel is
+// priced off zero from the beginning).
+func quotaAt(points []quotaPoint, t int64) float64 {
+	best := 0.0
+	for _, p := range points {
+		if p.At <= t && p.Quota > best { // monotonic: newest = largest
+			best = p.Quota
+		}
+	}
+	return best
+}
+
+// observationsOf groups a channel's frozen readings (reversed included — the
+// counter did read that) with the live snapshot into one series.
+func observationsOf(items []models.SettlementItem, snap quotaPoint) []quotaPoint {
+	pts := make([]quotaPoint, 0, len(items)+1)
+	for _, it := range items {
+		if it.UsedQuota > 0 || it.WindowEnd > 0 {
+			pts = append(pts, quotaPoint{At: it.WindowEnd, Quota: it.UsedQuota})
+		}
+	}
+	if snap.Quota > 0 || snap.At > 0 {
+		pts = append(pts, snap)
+	}
+	return pts
+}
+
+// currentRates answers the effective settle rate per channel: the channel's
+// own override, else its template's, else 1.
+func currentRates(ms []channels.Mapping, tplRates map[int64]float64) map[int]float64 {
+	rates := make(map[int]float64, len(ms))
+	for _, m := range ms {
+		rate := 1.0
+		if m.TemplateID != nil {
+			if r, ok := tplRates[*m.TemplateID]; ok && r > 0 {
+				rate = r
+			}
+		}
+		if m.SettleRate != nil && *m.SettleRate > 0 {
+			rate = *m.SettleRate
+		}
+		rates[m.ChannelID] = rate
+	}
+	return rates
+}
+
+// settleLine is one channel's settle-dialog row plus the counter reading it
+// was priced at — what RecordSettlement freezes as UsedQuota.
+type settleLine struct {
+	row      dto.SettlementItemRow
+	quotaNow float64
+}
+
+// settlementLines prices the given channels (all of ms when ids is empty)
+// off the snapshot watermarks: FaceAllUsd = the counter now, FaceUsd = the
+// increment since the channel's own watermark (its 未结部分), PayableUsd =
+// Face × rate. Zero-increment channels keep their line so the dialog lists
+// ALL channels; the caller decides what to skip.
+func settlementLines(ctx context.Context, orm *gorm.DB, userID int64, ids []int, ms []channels.Mapping, tplRates map[int64]float64) ([]settleLine, float64, error) {
+	wm := channelWatermarks(ctx, orm, int(userID))
+	snap := channelSnapshots(ctx, orm, int(userID))
+	rates := currentRates(ms, tplRates)
+	unit := homeUnitUsd()
+	now := time.Now().Unix()
+	tplNames := map[int64]string{}
+	if ts, terr := channels.ListTemplates(ctx, orm, false); terr == nil {
+		for _, t := range ts {
+			tplNames[t.ID] = t.Name
+		}
+	}
+	var pools *connection.Pools
+	if runtime.Pools() != nil {
+		pools = runtime.Pools()
+	}
+	out := make([]settleLine, 0, len(ms))
+	total := 0.0
+	for _, m := range ms {
+		if len(ids) > 0 && !slices.Contains(ids, m.ChannelID) {
+			continue
+		}
+		quotaNow := snap[m.ChannelID].Quota
+		base := 0.0
+		start := int64(0)
+		if w, ok := wm[m.ChannelID]; ok {
+			base, start = w.Base, w.End
+		}
+		face := (quotaNow - base) * unit
+		if face < 0 {
+			face = 0 // a site DB reset re-baselines; the dialog prices from zero
+		}
+		rate := rates[m.ChannelID]
+		var poolId int64
+		var poolName string
+		if pools != nil && len(m.Placements) > 0 {
+			poolId = m.Placements[0].PoolID
+			if p := pools.Get(poolId); p != nil {
+				poolName = p.Name
+			}
+		}
+		row := dto.SettlementItemRow{ChannelId: m.ChannelID, ChannelName: m.Name,
+			PoolId: poolId, PoolName: poolName, FaceUsd: face, FaceAllUsd: quotaNow * unit, Rate: rate,
+			PayableUsd: face * rate, WindowStart: start, WindowEnd: now, Watermark: start}
+		if m.TemplateID != nil {
+			row.TemplateId = *m.TemplateID
+			row.TemplateName = tplNames[*m.TemplateID]
+		}
+		out = append(out, settleLine{row: row, quotaNow: quotaNow})
+		total += row.PayableUsd
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].row.PayableUsd > out[j].row.PayableUsd })
+	return out, total, nil
 }
 
 // gateSupplier is the creator-chain gate the per-supplier reads share: the
@@ -141,11 +330,14 @@ func (e *Suppliers) gateSupplier(ctx context.Context, c channels.Caller, userID 
 	return nil
 }
 
-// Statement answers one supplier's period bill: the reconciliation figures,
-// the payments whose period falls in [start, end) (reversals included), and
-// each channel's usage over that window from the log store's per-channel
-// aggregation. Pools that could not answer are named in Degraded — the period
-// figure is then a partial one, and the bill says so rather than lie.
+// Statement answers one supplier's period bill: the reconciliation figures
+// (used from the channel snapshots, settled from the payment rows), the
+// payments whose period falls in [start, end) (reversals included), and each
+// channel's usage over that window on the snapshot watermark 口径 — the
+// counter reading as of the period end minus the reading as of its start,
+// interpolated between frozen settlement points and the live snapshot.
+// Channels with no observation that early are priced off zero and named in
+// Notes: the bill says so rather than lie.
 func (e *Suppliers) Statement(ctx context.Context, c channels.Caller, userID int, start, end int64, out *dto.Statement) error {
 	if err := e.gateSupplier(ctx, c, userID); err != nil {
 		return err
@@ -162,8 +354,11 @@ func (e *Suppliers) Statement(ctx context.Context, c channels.Caller, userID int
 	out.UsedUsd, out.SettledUsd, out.PendingUsd = rec.UsedUsd, rec.SettledUsd, rec.PendingUsd
 	out.LastSettledAt, out.AsOf = rec.LastSettledAt, rec.AsOf
 
-	pays, usage, rates, degraded, ms, err := periodFigures(ctx, e.Orm, userID, start, end)
-	if err != nil {
+	var pays []models.Settlement
+	if err := e.Orm.WithContext(ctx).Where("user_id = ?", userID).
+		Where("COALESCE(paid_at, created_at) >= ?", time.Unix(start, 0)).
+		Where("COALESCE(paid_at, created_at) < ?", time.Unix(end, 0)).
+		Order("id DESC").Limit(1000).Find(&pays).Error; err != nil {
 		return err
 	}
 	out.Payments = make([]dto.StatementPayment, 0, len(pays))
@@ -177,63 +372,94 @@ func (e *Suppliers) Statement(ctx context.Context, c channels.Caller, userID int
 		out.PeriodSettledUsd += p.AmountUsd
 	}
 
-	out.Channels, out.PeriodUsedUsd, out.PeriodPayableUsd = channelRows(ctx, e.Orm, ms, usage, rates)
-	out.Degraded = degraded
-	return nil
-}
-
-// channelRows renders the per-channel bill lines (face, rate, payable) from a
-// periodFigures result, payable-desc so the settle dialog's checkbox list
-// leads with the big numbers. Statement renders the bill; SettleItems feeds
-// the dialog's checkboxes — both must price identically, hence one helper.
-func channelRows(ctx context.Context, orm *gorm.DB, ms []channels.Mapping, usage map[int]int64, rates map[int]float64) (rows []dto.StatementChannel, faceTotal, payableTotal float64) {
-	unit := homeUnitUsd()
-	tplNames := map[int64]string{}
-	if ts, terr := channels.ListTemplates(ctx, orm, false); terr == nil {
+	// 期间渠道消耗（快照水位插值口径）。
+	ms, err := channels.Mappings(ctx, e.Orm, channels.Filter{UserID: int64(userID), IncludeDeleted: true})
+	if err != nil {
+		return err
+	}
+	tplRates := map[int64]float64{}
+	if ts, terr := channels.ListTemplates(ctx, e.Orm, false); terr == nil {
 		for _, t := range ts {
-			tplNames[t.ID] = t.Name
+			tplRates[t.ID] = t.SettleRate
 		}
 	}
-	var pools *connection.Pools
-	if runtime.Pools() != nil {
-		pools = runtime.Pools()
+	rates := currentRates(ms, tplRates)
+	snap := channelSnapshots(ctx, e.Orm, userID)
+	// 每渠道的观测序列：全部冻结读数（含已冲销——计数器确实到过那里）+ 当前快照。
+	var items []models.SettlementItem
+	if err := e.Orm.WithContext(ctx).Raw(`
+		SELECT i.* FROM nasub_settlement_item i
+		JOIN nasub_settlement s ON s.id = i.settlement_id
+		WHERE s.user_id = ? AND s.deleted_at = 0
+		ORDER BY i.channel_id, i.window_end, i.id`, userID).Scan(&items).Error; err != nil {
+		return err
 	}
+	byChannel := map[int][]models.SettlementItem{}
+	for _, it := range items {
+		byChannel[it.ChannelId] = append(byChannel[it.ChannelId], it)
+	}
+	unit := homeUnitUsd()
+	tNames := tplNames(ctx, e.Orm)
+	noBaseline := 0
+	out.Channels = []dto.StatementChannel{}
 	for _, m := range ms {
-		quota, ok := usage[m.ChannelID]
-		if !ok || quota == 0 {
+		pts := observationsOf(byChannel[m.ChannelID], snap[m.ChannelID])
+		face := (quotaAt(pts, end) - quotaAt(pts, start)) * unit
+		if face < 0 {
+			face = 0
+		}
+		if face == 0 {
 			continue
 		}
+		if quotaAt(pts, start) == 0 && start > 0 {
+			noBaseline++
+		}
 		rate := rates[m.ChannelID]
-		face := float64(quota) * unit
 		row := dto.StatementChannel{ChannelId: m.ChannelID, Name: m.Name, UsedUsd: face,
 			Rate: rate, PayableUsd: face * rate}
 		if m.TemplateID != nil {
-			row.Template = tplNames[*m.TemplateID]
+			row.Template = tNames[*m.TemplateID]
 		}
-		if pools != nil && len(m.Placements) > 0 {
-			if p := pools.Get(m.Placements[0].PoolID); p != nil {
-				row.Pool = p.Name
+		if len(m.Placements) > 0 {
+			if pools := runtime.Pools(); pools != nil {
+				if p := pools.Get(m.Placements[0].PoolID); p != nil {
+					row.Pool = p.Name
+				}
 			}
 		}
-		rows = append(rows, row)
-		faceTotal += row.UsedUsd
-		payableTotal += row.PayableUsd
+		out.Channels = append(out.Channels, row)
+		out.PeriodUsedUsd += face
+		out.PeriodPayableUsd += face * rate
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].PayableUsd > rows[j].PayableUsd })
-	return rows, faceTotal, payableTotal
+	if noBaseline > 0 {
+		out.Notes = append(out.Notes, fmt.Sprintf(
+			"%d 个渠道在期间起点之前没有用量读数，其期间消耗自 0 起算", noBaseline))
+	}
+	return nil
 }
 
-// SettleItems answers the settle dialog's per-channel lines: every channel
-// (0-usage included) with its face usage since its own watermark (剩余结款
-// 的面额部分), the all-time usage (当前消耗), the current rate, the payable
-// and when it was last settled. Filterable by name/pool/template and paged —
-// FaceTotal/PayableTotal always cover the WHOLE filtered set, so the footer
-// totals stay stable across pages.
+// tplNames answers the template names in one read for the callers that
+// label rows with them.
+func tplNames(ctx context.Context, orm *gorm.DB) map[int64]string {
+	out := map[int64]string{}
+	if ts, terr := channels.ListTemplates(ctx, orm, false); terr == nil {
+		for _, t := range ts {
+			out[t.ID] = t.Name
+		}
+	}
+	return out
+}
+
+// SettleItems answers the settle dialog's per-channel rows: FaceAllUsd =
+// 当前消耗（快照计数器）, FaceUsd = 自该渠道上次结账水位以来的增量（其
+// 未结部分）, PayableUsd = Face × 折扣。Filtered by name/pool/template and
+// paged; every channel gets a line (zero increments too, so the dialog
+// lists ALL channels).
 func (e *Suppliers) SettleItems(ctx context.Context, c channels.Caller, userID int, q dto.SettleItemsReq, out *dto.SettleItemsResp) error {
 	if err := e.gateSupplier(ctx, c, userID); err != nil {
 		return err
 	}
-	ms, err := channels.Mappings(ctx, e.Orm, channels.Filter{UserID: int64(userID), Lean: true, IncludeDeleted: true})
+	ms, err := channels.Mappings(ctx, e.Orm, channels.Filter{UserID: int64(userID), IncludeDeleted: true})
 	if err != nil {
 		return err
 	}
@@ -247,25 +473,21 @@ func (e *Suppliers) SettleItems(ctx context.Context, c channels.Caller, userID i
 	if err != nil {
 		return err
 	}
-	wm := channelWatermarks(ctx, e.Orm, userID)
 	name := strings.TrimSpace(q.Name)
 	filtered := make([]dto.SettlementItemRow, 0, len(lines))
 	for _, l := range lines {
-		if name != "" && !strings.Contains(l.ChannelName, name) {
+		if name != "" && !strings.Contains(l.row.ChannelName, name) {
 			continue
 		}
-		if q.PoolId > 0 && l.PoolId != q.PoolId {
+		if q.PoolId > 0 && l.row.PoolId != q.PoolId {
 			continue
 		}
-		if q.TemplateId > 0 && l.TemplateId != q.TemplateId {
+		if q.TemplateId > 0 && l.row.TemplateId != q.TemplateId {
 			continue
 		}
-		if w, ok := wm[l.ChannelId]; ok {
-			l.Watermark = w
-		}
-		out.FaceTotal += l.FaceUsd
-		out.PayableTotal += l.PayableUsd
-		filtered = append(filtered, l)
+		out.FaceTotal += l.row.FaceUsd
+		out.PayableTotal += l.row.PayableUsd
+		filtered = append(filtered, l.row)
 	}
 	out.Count = len(filtered)
 	out.PageIndex, out.PageSize = q.GetPageIndex(), q.GetPageSize()
@@ -279,59 +501,6 @@ func (e *Suppliers) SettleItems(ctx context.Context, c channels.Caller, userID i
 	}
 	out.Channels = filtered[from:to]
 	return nil
-}
-
-// periodFigures answers the period half of a bill: the payments whose period
-// falls in [start, end) (COALESCE(paid_at, created_at), newest first), each
-// channel's usage over the window (home-unit quota, reconciliation 口径 with
-// soft-deleted channels in), each channel's 结算折扣 (its template's settle
-// rate, 1 = face), the pools that could not answer, and the mappings the
-// usage is keyed by. Statement renders it; Confirm and the settle figures
-// freeze it. 应付 = 面额 × 折扣 — 面额 never changes, the rate rides along.
-func periodFigures(ctx context.Context, orm *gorm.DB, userID int, start, end int64) (
-	pays []models.Settlement, usage map[int]int64, rates map[int]float64, degraded []string, ms []channels.Mapping, err error) {
-	if err = orm.WithContext(ctx).Where("user_id = ?", userID).
-		Where("COALESCE(paid_at, created_at) >= ?", time.Unix(start, 0)).
-		Where("COALESCE(paid_at, created_at) < ?", time.Unix(end, 0)).
-		Order("id DESC").Limit(1000).Find(&pays).Error; err != nil {
-		return
-	}
-	if ms, err = channels.Mappings(ctx, orm, channels.Filter{UserID: int64(userID), Lean: true, IncludeDeleted: true}); err != nil {
-		return
-	}
-	var notices channels.Notices
-	usage, notices, err = channels.ChannelUsage(ctx, newapi.Filter{Start: start, End: end}, ms)
-	if err != nil {
-		return
-	}
-	tplRates := map[int64]float64{}
-	if ts, terr := channels.ListTemplates(ctx, orm, false); terr == nil {
-		for _, t := range ts {
-			tplRates[t.ID] = t.SettleRate
-		}
-	}
-	// 定价查找：渠道覆盖 > 模板 > 1（每个人的每个渠道可各自定价）
-	rates = make(map[int]float64, len(ms))
-	for _, m := range ms {
-		rate := 1.0
-		if m.TemplateID != nil {
-			if r, ok := tplRates[*m.TemplateID]; ok && r > 0 {
-				rate = r
-			}
-		}
-		if m.SettleRate != nil && *m.SettleRate > 0 {
-			rate = *m.SettleRate
-		}
-		rates[m.ChannelID] = rate
-	}
-	for _, d := range notices.Degraded {
-		if d.Name != "" {
-			degraded = append(degraded, d.Name)
-		} else {
-			degraded = append(degraded, fmt.Sprintf("#%d", d.PoolID))
-		}
-	}
-	return
 }
 
 // ErrWorkspaceTree says the workspace directory is not there to check
@@ -585,15 +754,18 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 			Select("COALESCE(SUM(amount_usd), 0)").Scan(&reversed).Error; err != nil {
 			return err
 		}
-		if remaining := orig.AmountUsd + reversed; -req.AmountUsd > remaining {
+		// 全额冲销必须精确可行：req 的金额经 JSON 浮点、remaining 经 DECIMAL
+		// 读回，两条路径的同一十进制值可能差一个 ulp，严格 > 会把全额冲销误判
+		// 为超额。容差 1e-9 美元（远小于任何记账单位）只吸收表示误差。
+		if remaining := orig.AmountUsd + reversed; -req.AmountUsd > remaining+1e-9 {
 			return ValidationError{fmt.Errorf("冲销金额超过原记录可冲销余额（剩 %.2f）", remaining)}
 		}
 	}
-	// 渠道明细先行计算（只读，与弹窗预览共用 settlementLines 一条定价路径），
-	// 再与结账行同事务落库：明细由服务端按每渠道水位冻结，永不更新。
-	var lines []dto.SettlementItemRow
+	// 渠道明细先行计算（只读，与弹窗预览共用 settlementLines 一条定价路
+	// 径），再与结账行同事务落库：明细由服务端按快照水位冻结，永不更新。
+	var lines []settleLine
 	if len(req.ChannelIds) > 0 {
-		ms, merr := channels.Mappings(ctx, e.Orm, channels.Filter{UserID: int64(req.Id), Lean: true, IncludeDeleted: true})
+		ms, merr := channels.Mappings(ctx, e.Orm, channels.Filter{UserID: int64(req.Id), IncludeDeleted: true})
 		if merr != nil {
 			return merr
 		}
@@ -603,13 +775,17 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 				tplRates[t.ID] = t.SettleRate
 			}
 		}
-		var lerr error
-		lines, _, lerr = settlementLines(ctx, e.Orm, int64(req.Id), req.ChannelIds, ms, tplRates)
+		all, _, lerr := settlementLines(ctx, e.Orm, int64(req.Id), req.ChannelIds, ms, tplRates)
 		if lerr != nil {
 			return lerr
 		}
+		for _, l := range all {
+			if l.row.FaceUsd > 0 {
+				lines = append(lines, l)
+			}
+		}
 		if len(lines) == 0 {
-			return ValidationError{errors.New("勾选的渠道在结算窗口内没有消耗，无明细可记录")}
+			return ValidationError{errors.New("勾选的渠道自上次结账以来没有增量，无明细可记录")}
 		}
 	}
 	var row models.Settlement
@@ -620,10 +796,11 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 			return err
 		}
 		for i := range lines {
-			it := models.SettlementItem{SettlementId: row.Id, ChannelId: lines[i].ChannelId,
-				ChannelName: lines[i].ChannelName, TemplateName: lines[i].TemplateName,
-				PoolName: lines[i].PoolName, FaceUsd: lines[i].FaceUsd, Rate: lines[i].Rate,
-				PayableUsd: lines[i].PayableUsd, WindowStart: lines[i].WindowStart, WindowEnd: lines[i].WindowEnd}
+			it := models.SettlementItem{SettlementId: row.Id, ChannelId: lines[i].row.ChannelId,
+				ChannelName: lines[i].row.ChannelName, TemplateName: lines[i].row.TemplateName,
+				PoolName: lines[i].row.PoolName, FaceUsd: lines[i].row.FaceUsd, Rate: lines[i].row.Rate,
+				PayableUsd: lines[i].row.PayableUsd, WindowStart: lines[i].row.WindowStart,
+				WindowEnd: lines[i].row.WindowEnd, UsedQuota: lines[i].quotaNow}
 			it.CreateBy = by
 			if err := tx.Create(&it).Error; err != nil {
 				return err
@@ -644,134 +821,6 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 // ListSettlements answers one page of a supplier's payments, newest first,
 // filtered by an optional [start, end) window in Unix seconds (the dialog's
 // date filter).
-// channelWatermarks answers each channel's settlement watermark: the window
-// end of the newest settlement item whose settlement is NOT reversed — usage
-// before the watermark is already covered by that payment. A channel never
-// settled has no entry (its window starts at zero).
-func channelWatermarks(ctx context.Context, orm *gorm.DB, userID int) map[int]int64 {
-	type row struct {
-		ChannelId int
-		Wm        int64
-	}
-	var rows []row
-	if err := orm.WithContext(ctx).Raw(`
-		SELECT i.channel_id, MAX(i.window_end) AS wm
-		FROM nasub_settlement_item i
-		JOIN nasub_settlement s ON s.id = i.settlement_id
-		WHERE s.user_id = ? AND s.reverses_id = 0 AND s.deleted_at = 0
-		GROUP BY i.channel_id`, userID).Scan(&rows).Error; err != nil {
-		return map[int]int64{}
-	}
-	out := make(map[int]int64, len(rows))
-	for _, r := range rows {
-		out[r.ChannelId] = r.Wm
-	}
-	return out
-}
-
-// currentRates answers the effective settle rate per channel: the channel's
-// own override, else its template's, else 1.
-func currentRates(ms []channels.Mapping, tplRates map[int64]float64) map[int]float64 {
-	rates := make(map[int]float64, len(ms))
-	for _, m := range ms {
-		rate := 1.0
-		if m.TemplateID != nil {
-			if r, ok := tplRates[*m.TemplateID]; ok && r > 0 {
-				rate = r
-			}
-		}
-		if m.SettleRate != nil && *m.SettleRate > 0 {
-			rate = *m.SettleRate
-		}
-		rates[m.ChannelID] = rate
-	}
-	return rates
-}
-
-// settlementLines computes the frozen per-channel lines for the given
-// channels at "now": face usage since the channel's own watermark (its last
-// covered window end), the current rate, and the payable. Channels with no
-// usage in their window are skipped. This is the single pricing path the
-// settle dialog previews and RecordSettlement freezes — they can never
-// disagree.
-// settlementLines computes the per-channel settle lines for the given
-// channels (all of ms when ids is empty) — the settle dialog's table. Every
-// channel gets a line (includeZero keeps the zero-usage ones so the dialog
-// lists ALL channels): FaceAllUsd = all-time usage (当前消耗), FaceUsd =
-// usage since the channel's own watermark (the 未结部分), PayableUsd =
-// Face × rate (剩余结款). total is the sum of remaining payables.
-func settlementLines(ctx context.Context, orm *gorm.DB, userID int64, ids []int, ms []channels.Mapping, tplRates map[int64]float64) ([]dto.SettlementItemRow, float64, error) {
-	wm := channelWatermarks(ctx, orm, int(userID))
-	groups := map[int64][]channels.Mapping{}
-	var starts []int64
-	for _, m := range ms {
-		if len(ids) > 0 && !slices.Contains(ids, m.ChannelID) {
-			continue
-		}
-		end := wm[m.ChannelID]
-		groups[end] = append(groups[end], m)
-		if !slices.Contains(starts, end) {
-			starts = append(starts, end)
-		}
-	}
-	rates := currentRates(ms, tplRates)
-	now := time.Now().Unix()
-	unit := homeUnitUsd()
-	tplNames := map[int64]string{}
-	if ts, terr := channels.ListTemplates(ctx, orm, false); terr == nil {
-		for _, t := range ts {
-			tplNames[t.ID] = t.Name
-		}
-	}
-	var pools *connection.Pools
-	if runtime.Pools() != nil {
-		pools = runtime.Pools()
-	}
-	out := make([]dto.SettlementItemRow, 0, len(ms))
-	total := 0.0
-	for _, start := range starts {
-		group := groups[start]
-		usage, _, err := channels.ChannelUsage(ctx, newapi.Filter{Start: start, End: now}, group)
-		if err != nil {
-			return nil, 0, err
-		}
-		usageAll, _, err := channels.ChannelUsage(ctx, newapi.Filter{Start: 0, End: now}, group)
-		if err != nil {
-			return nil, 0, err
-		}
-		for _, m := range group {
-			quota, ok := usage[m.ChannelID]
-			if !ok {
-				quota = 0
-			}
-			quotaAll, okAll := usageAll[m.ChannelID]
-			if !okAll {
-				quotaAll = 0
-			}
-			rate := rates[m.ChannelID]
-			face := float64(quota) * unit
-			var poolId int64
-			var poolName string
-			if pools != nil && len(m.Placements) > 0 {
-				poolId = m.Placements[0].PoolID
-				if p := pools.Get(poolId); p != nil {
-					poolName = p.Name
-				}
-			}
-			row := dto.SettlementItemRow{ChannelId: m.ChannelID, ChannelName: m.Name,
-				PoolId: poolId, PoolName: poolName, FaceUsd: face, FaceAllUsd: float64(quotaAll) * unit, Rate: rate,
-				PayableUsd: face * rate, WindowStart: start, WindowEnd: now}
-			if m.TemplateID != nil {
-				row.TemplateId = *m.TemplateID
-				row.TemplateName = tplNames[*m.TemplateID]
-			}
-			out = append(out, row)
-			total += row.PayableUsd
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].PayableUsd > out[j].PayableUsd })
-	return out, total, nil
-}
 
 // itemsBySettlement loads the frozen lines of the given settlements, grouped
 // by settlement id — the payment list's expandable trail.
@@ -898,25 +947,44 @@ func (e *Suppliers) ListAllSettlements(ctx context.Context, c channels.Caller, q
 	if err = base().Count(count).Error; err != nil {
 		return
 	}
+	// 时间列扫 time.Time 再转 Unix 秒：UNIX_TIMESTAMP/CAST 为 MySQL 专有（见 List）。
+	var rows []struct {
+		Id         int
+		UserId     int
+		Username   string
+		NickName   string
+		AmountUsd  float64
+		Note       string
+		ReversesId int
+		Reversed   float64
+		CreatedAt  time.Time
+		By         string
+		MadeAt     time.Time
+	}
 	if err = base().
 		Select("s.id, s.user_id, u.username, u.nick_name, s.amount_usd, s.note, s.reverses_id, " +
-		// reversed：该行已被冲销的额度（正数；冲销行为负，取反即抵扣额）。
-		// 净额 = amount − reversed，原行自身带标记，避免 +X 与 -X 被当两笔加总
-		"(SELECT COALESCE(-SUM(s2.amount_usd), 0) FROM nasub_settlement s2 WHERE s2.reverses_id = s.id) AS reversed, " +
-			"CAST(UNIX_TIMESTAMP(s.created_at) AS SIGNED) AS created_at, " +
+			// reversed：该行已被冲销的额度（正数；冲销行为负，取反即抵扣额）。
+			// 净额 = amount − reversed，原行自身带标记，避免 +X 与 -X 被当两笔加总
+			"(SELECT COALESCE(-SUM(s2.amount_usd), 0) FROM nasub_settlement s2 WHERE s2.reverses_id = s.id) AS reversed, " +
+			"s.created_at AS created_at, " +
 			"COALESCE((SELECT su.username FROM sys_user su WHERE su.user_id = s.create_by), '') AS `by`, " +
 			// made_at 为期间口径：补记的款显示它自己的期间时间
-			"CAST(UNIX_TIMESTAMP(COALESCE(s.paid_at, s.created_at)) AS SIGNED) AS made_at").
+			"COALESCE(s.paid_at, s.created_at) AS made_at").
 		Order("s.id DESC").
 		Limit(q.GetPageSize()).
 		Offset((q.GetPageIndex() - 1) * q.GetPageSize()).
-		Scan(list).Error; err != nil {
+		Scan(&rows).Error; err != nil {
 		return
 	}
-	// 明细回溯：本页每笔结账覆盖的渠道行
-	ids := make([]int, len(*list))
-	for i, r := range *list {
+	*list = make([]dto.SettlementAllRow, 0, len(rows))
+	ids := make([]int, len(rows))
+	for i, r := range rows {
 		ids[i] = r.Id
+		*list = append(*list, dto.SettlementAllRow{
+			Id: r.Id, UserId: r.UserId, Username: r.Username, NickName: r.NickName,
+			AmountUsd: r.AmountUsd, Note: r.Note, ReversesId: r.ReversesId, Reversed: r.Reversed,
+			CreatedAt: r.CreatedAt.Unix(), By: r.By, MadeAt: r.MadeAt.Unix(),
+		})
 	}
 	items := itemsBySettlement(ctx, e.Orm, ids)
 	for i := range *list {

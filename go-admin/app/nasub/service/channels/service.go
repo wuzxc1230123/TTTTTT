@@ -68,7 +68,7 @@ type OwnerView struct {
 type ListItem struct {
 	newapi.Channel
 	Label         string          `json:"label"`
-	UsedDollar    float64         `json:"used_dollar"` // UsedQuota 换算的美元（÷主池 quota_per_unit）
+	UsedDollar    float64         `json:"used_dollar"` // UsedQuota 换算的美元（÷主站点 quota_per_unit）
 	NewAPIID      int             `json:"newapi_channel_id"`
 	PoolID        int64           `json:"pool_id"`
 	PoolName      string          `json:"pool_name"`
@@ -82,7 +82,7 @@ type ListItem struct {
 	PushState     string          `json:"push_state"`
 	Placements    []PlacementView `json:"placements"`
 	StatusPending bool            `json:"status_pending,omitempty"`
-	// PlatformManaged：所属号池为登录凭据接入（用户名:密码）——该渠道的
+	// PlatformManaged：所属站点为登录凭据接入（用户名:密码）——该渠道的
 	// 禁用/删除会被远端平台拒绝（供应商角色策略），前端状态列动态提示
 	// 联系平台。与状态/连通性一样由后端实时计算下发。
 	PlatformManaged bool `json:"platform_managed"`
@@ -135,7 +135,7 @@ func item(c Caller, pools *connection.Pools, m Mapping, found map[PoolChannel]ne
 	if m.WantStatus == 2 && ch.Status == 1 && slices.ContainsFunc(m.Placements, func(p Placement) bool { return p.StatusDirty }) {
 		it.Status, it.StatusPending = 2, true
 	}
-	if pools != nil { // 兜底口径的美元（有日志聚合时 applyUsage 会再覆盖）
+	if pools != nil { // 消耗美元口径（÷主站点 quota_per_unit）
 		if home := pools.Home(); home != nil && home.QuotaPerUnit > 0 {
 			it.UsedDollar = float64(it.UsedQuota) / home.QuotaPerUnit
 		}
@@ -167,11 +167,10 @@ type ListQuery struct {
 
 // UsageSummary is the filter-wide 消耗合计 the page shows for settlement:
 // every matching channel (all pages, not just the one shown), summed on the
-// column's 口径 — live log-store sums, else the snapshot columns whole.
+// snapshot columns (cached_used_quota).
 type UsageSummary struct {
 	Count      int64   `json:"count"`       // channels behind the sum
-	UsedDollar float64 `json:"used_dollar"` // the sum in dollars (÷主池 quota_per_unit)
-	Live       bool    `json:"live"`        // true: log-store sums; false: snapshot fallback
+	UsedDollar float64 `json:"used_dollar"` // the sum in dollars (÷主站点 quota_per_unit)
 }
 
 // List answers one page of the channels in the caller's scope, the merged
@@ -214,12 +213,10 @@ func (s Service) List(ctx context.Context, c Caller, q ListQuery) ([]ListItem, i
 	for i, m := range ms {
 		out[i] = item(c, pools, m, found, down, tplNames, tplRates)
 	}
-	// 消耗列按日志聚合（与 new-api 界面的已使用口径一致——渠道字段的
-	// used_quota 因 new-api 批量刷盘滞后数分钟，对不上账）；applyUsage
-	// 同时换算美元（÷主池 quota_per_unit）。号池读不到时保留
-	// merged()/快照的兜底值。
-	applyUsage(ctx, pools, ms, out)
-	// 平台管控标记：所属号池为登录凭据接入（用户名:密码）的渠道，其禁用/
+	// 消耗列按快照口径（同步日志聚合已下线）：渠道字段的 used_quota 由
+	// new-api 批量刷盘滞后数分钟，item() 已换算美元（÷主站点
+	// quota_per_unit）。
+	// 平台管控标记：所属站点为登录凭据接入（用户名:密码）的渠道，其禁用/
 	// 删除会被远端平台拒绝——与状态/连通性一样动态下发，前端状态列提示。
 	managed := connection.LoginModePoolIDs(ctx, runtime.Orm(), runtime.Box())
 	for i := range out {
@@ -227,43 +224,23 @@ func (s Service) List(ctx context.Context, c Caller, q ListQuery) ([]ListItem, i
 			out[i].PlatformManaged = true
 		}
 	}
-	return out, count, usageSummaryOf(ctx, orm, pools, f, ms, count), nil
+	return out, count, usageSummaryOf(ctx, orm, pools, f, count), nil
 }
 
-// usageSummaryOf sums the used quota of every channel matching f — the whole
-// filter, not just the page ms holds. When the page already carries them all
-// (one page, or paged without a limit) it is reused; otherwise a Lean pass
-// reads the rest — identity columns only, the fat spec stays unread. Should
-// that pass fail, a SQL SUM of the snapshot columns answers instead (never a
-// partial sum: settlement reads this figure).
-func usageSummaryOf(ctx context.Context, orm *gorm.DB, pools *connection.Pools, f Filter, ms []Mapping, count int64) *UsageSummary {
+// usageSummaryOf sums the snapshot used quota of every channel matching f —
+// the whole filter, not just the page shown: one SQL SUM over the same scope
+// (never a partial sum: settlement reads this figure).
+func usageSummaryOf(ctx context.Context, orm *gorm.DB, pools *connection.Pools, f Filter, count int64) *UsageSummary {
 	sum := UsageSummary{Count: count}
 	if count == 0 {
-		sum.Live = true
 		return &sum
 	}
-	all := ms
-	if int64(len(ms)) < count {
-		af := f
-		af.Limit, af.Offset, af.Lean = 0, 0, true
-		rest, err := Mappings(ctx, orm, af)
-		if err != nil {
-			logf("usage summary: %v", err)
-			var snap float64
-			if err := f.scope(orm.WithContext(ctx).Model(&models.Channel{})).
-				Select("COALESCE(SUM(cached_used_quota), 0)").Scan(&snap).Error; err != nil {
-				logf("usage summary snapshot: %v", err)
-			}
-			sum.UsedDollar = snapshotDollar(pools, snap)
-			return &sum
-		}
-		all = rest
+	var snap float64
+	if err := f.scope(orm.WithContext(ctx).Model(&models.Channel{})).
+		Select("COALESCE(SUM(cached_used_quota), 0)").Scan(&snap).Error; err != nil {
+		logf("usage summary snapshot: %v", err)
 	}
-	quota, live := usageSummary(ctx, pools, all)
-	sum.Live = live
-	if home := homePool(pools); home != nil && home.QuotaPerUnit > 0 {
-		sum.UsedDollar = float64(quota) / home.QuotaPerUnit
-	}
+	sum.UsedDollar = snapshotDollar(pools, snap)
 	return &sum
 }
 
@@ -359,7 +336,7 @@ func (s Service) Test(ctx context.Context, c Caller, channelID, poolID int, opts
 	ok, msg, secs, err = l.pool.API.TestChannel(ctx, l.p.NewAPIID, opts)
 	if err != nil {
 		if errors.Is(err, dial.ErrUnsupported) { // 方言无渠道测试：是能力边界，不是故障
-			return false, "该号池类型不支持渠道测试，请在上游直接验证", 0, nil
+			return false, "该站点类型不支持渠道测试，请在上游直接验证", 0, nil
 		}
 		return false, "", 0, UpstreamErr(err)
 	}
@@ -448,7 +425,13 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 	sp := ParseSpec(t.m.Spec)
 	wctx := withoutCancel(ctx)
 	pending, err := t.fanOut(func(l live) error {
-		if err := l.pool.API.SetKey(wctx, l.p.NewAPIID, key, t.m.Name, sp.Models, sp.TestModel, sp.BaseURL); err != nil {
+		// 名字必须用站点上的真名（pushName 的 前缀-label-时间戳 形态），不是
+		// 本地 label：传本地名会被把名字当改动而拒绝「名称创建后不可修改」。
+		name := l.c.Name
+		if name == "" {
+			name = t.m.Name
+		}
+		if err := l.pool.API.SetKey(wctx, l.p.NewAPIID, key, name, sp.Models, sp.TestModel, sp.BaseURL); err != nil {
 			return UpstreamErr(err) // UpstreamErr 读 err.Error()：nil 也会进，成功时必须跳过
 		}
 		return nil
@@ -530,71 +513,6 @@ func (s Service) SoftDelete(ctx context.Context, c Caller, channelID int, by int
 	return pending, nil
 }
 
-// Restore undoes a soft delete. The channel stays disabled until someone
-// enables it. The lookup includes deleted rows — the plugin hides them from
-// every normal read, and addressing the deleted record is this endpoint's
-// whole job.
-func (s Service) Restore(ctx context.Context, c Caller, channelID int, by int, byName string) error {
-	orm := runtime.Orm()
-	f := c.scope()
-	f.IncludeDeleted = true
-	m, err := MappingOne(ctx, orm, channelID, f)
-	if errors.Is(err, ErrNotFound) {
-		return errf(http.StatusNotFound, "渠道不存在")
-	}
-	if err != nil {
-		return err
-	}
-	if m.DeletedAt == nil {
-		return errf(http.StatusConflict, "渠道未被删除")
-	}
-	if err := RestoreChannel(ctx, orm, m.ChannelID); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return errf(http.StatusConflict, "渠道未被删除")
-		}
-		return err
-	}
-	s.audit(ctx, by, byName, "channel.restore", m.ChannelID, audit.Detail{"orphan": false})
-	return nil
-}
-
-// Purge removes the record of a channel no pool has any more, with its
-// placements: one still being pushed is deleted again by the push worker. It
-// never calls new-api's DELETE. The lookup includes deleted rows — the record
-// is usually soft-deleted first, and the plugin hides those from every normal
-// read.
-func (s Service) Purge(ctx context.Context, c Caller, channelID int, by int, byName string) error {
-	orm := runtime.Orm()
-	f := c.scope()
-	f.IncludeDeleted = true
-	m, err := MappingOne(ctx, orm, channelID, f)
-	if errors.Is(err, ErrNotFound) {
-		return errf(http.StatusNotFound, "渠道不存在")
-	}
-	if err != nil {
-		return err
-	}
-	pools := runtime.Pools()
-	if pools != nil {
-		found, down := rows([]Mapping{m}, pools)
-		r := resolve(m, found, down, pools)
-		switch {
-		case len(r.lives) > 0:
-			return errf(http.StatusConflict, "渠道仍在 new-api 中，不能清理")
-		case len(r.down) > 0:
-			return errPoolDown
-		}
-	}
-	if err := DeleteMapping(ctx, orm, m.ChannelID); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return errf(http.StatusNotFound, "渠道不存在")
-		}
-		return err
-	}
-	s.audit(ctx, by, byName, "channel.purge", m.ChannelID, nil)
-	return nil
-}
-
 // RetryPlacement starts a failed create again.
 func (s Service) RetryPlacement(ctx context.Context, c Caller, channelID int, poolID int64, by int, byName string) error {
 	orm := runtime.Orm()
@@ -608,22 +526,6 @@ func (s Service) RetryPlacement(ctx context.Context, c Caller, channelID int, po
 		return err
 	}
 	s.audit(ctx, by, byName, "channel.placement_retry", channelID, audit.Detail{"pool_id": poolID})
-	return nil
-}
-
-// CancelPlacement drops a placement that is not created and not being pushed.
-func (s Service) CancelPlacement(ctx context.Context, c Caller, channelID int, poolID int64, by int, byName string) error {
-	orm := runtime.Orm()
-	if _, err := s.lookup(ctx, orm, c, channelID); err != nil {
-		return err
-	}
-	if err := CancelPlacement(ctx, orm, channelID, poolID); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return errf(http.StatusConflict, "该投放已创建或正在推送，无法取消")
-		}
-		return err
-	}
-	s.audit(ctx, by, byName, "channel.placement_cancel", channelID, audit.Detail{"pool_id": poolID})
 	return nil
 }
 
@@ -660,7 +562,7 @@ func (s Service) PoolNames(ctx context.Context) []map[string]any {
 	if pools == nil {
 		return out
 	}
-	// login-mode 号池标记（凭据为 用户名:密码）：其渠道受远端平台管控，
+	// login-mode 站点标记（凭据为 用户名:密码）：其渠道受远端平台管控，
 	// 禁用/删除会被远端拒绝——前端据此在渠道行上提示联系平台。
 	loginPools := connection.LoginModePoolIDs(ctx, runtime.Orm(), runtime.Box())
 	for _, p := range pools.List() {

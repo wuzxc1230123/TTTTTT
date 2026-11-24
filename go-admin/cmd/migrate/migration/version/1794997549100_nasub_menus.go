@@ -36,20 +36,16 @@ type seedApi struct {
 func _1794997549100NasubMenus(db *gorm.DB, version string) error {
 	return db.Transaction(func(tx *gorm.DB) error {
 		apis := []seedApi{
-			// 渠道（共享）
+			// 渠道（共享）。无 UI 入口的 详情/修改/余额/删除/恢复/取消投放
+			// 六条不在此登记（1796700000000 兜底清理已跑过旧迁移的库）：
+			// 渠道不可改不可删——上错了就停用，用量与结算历史必须保全。
 			{nasubApiP2Base + 1, "go-admin/app/nasub/apis.Channels.GetChannelsList", "渠道列表", "/api/v1/nasub/channels", "GET"},
 			{nasubApiP2Base + 2, "go-admin/app/nasub/apis.Channels.InsertChannel", "提交渠道", "/api/v1/nasub/channels", "POST"},
-			{nasubApiP2Base + 3, "go-admin/app/nasub/apis.Channels.GetChannel", "渠道详情", "/api/v1/nasub/channels/:id", "GET"},
-			{nasubApiP2Base + 4, "go-admin/app/nasub/apis.Channels.UpdateChannel", "修改渠道", "/api/v1/nasub/channels/:id", "PUT"},
 			{nasubApiP2Base + 5, "go-admin/app/nasub/apis.Channels.TestChannel", "测试渠道", "/api/v1/nasub/channels/:id/test", "POST"},
 			{nasubApiP2Base + 6, "go-admin/app/nasub/apis.Channels.SetChannelStatus", "渠道启停", "/api/v1/nasub/channels/:id/status", "POST"},
-			{nasubApiP2Base + 7, "go-admin/app/nasub/apis.Channels.ChannelBalance", "刷新渠道余额", "/api/v1/nasub/channels/:id/balance", "POST"},
-			{nasubApiP2Base + 8, "go-admin/app/nasub/apis.Channels.DeleteChannel", "删除渠道", "/api/v1/nasub/channels/:id", "DELETE"},
-			{nasubApiP2Base + 9, "go-admin/app/nasub/apis.Channels.RestoreChannel", "恢复渠道", "/api/v1/nasub/channels/:id/restore", "POST"},
 			{nasubApiP2Base + 10, "go-admin/app/nasub/apis.Channels.RetryPlacement", "重试投放", "/api/v1/nasub/channels/:id/placements/:pool_id/retry", "POST"},
-			{nasubApiP2Base + 11, "go-admin/app/nasub/apis.Channels.CancelPlacement", "取消投放", "/api/v1/nasub/channels/:id/placements/:pool_id", "DELETE"},
 			{nasubApiP2Base + 12, "go-admin/app/nasub/apis.Channels.ChannelTypes", "渠道类型", "/api/v1/nasub/channel-types", "GET"},
-			{nasubApiP2Base + 13, "go-admin/app/nasub/apis.Channels.PoolNames", "号池名称", "/api/v1/nasub/pool-names", "GET"},
+			{nasubApiP2Base + 13, "go-admin/app/nasub/apis.Channels.PoolNames", "站点名称", "/api/v1/nasub/pool-names", "GET"},
 			// 供应商身份（后台）
 			{nasubApiP2Base + 14, "go-admin/app/nasub/apis.Suppliers.ListSuppliers", "供应商列表", "/api/v1/nasub/users", "GET"},
 			{nasubApiP2Base + 15, "go-admin/app/nasub/apis.Suppliers.MakeSupplier", "设为供应商", "/api/v1/nasub/users/:id/supplier", "POST"},
@@ -59,9 +55,7 @@ func _1794997549100NasubMenus(db *gorm.DB, version string) error {
 			// proof 签发（登录即可）
 			{nasubApiP2Base + 19, "go-admin/app/nasub/apis.Security.Proof", "敏感操作验证", "/api/v1/nasub/security/proof", "POST"},
 			// P3 预登：路由随读侧阶段实现
-			{nasubApiP2Base + 20, "go-admin/app/nasub/apis.Logs（P3）", "使用日志", "/api/v1/nasub/logs", "GET"},
 			{nasubApiP2Base + 22, "go-admin/app/nasub/apis.Settlements（P3）", "我的结账", "/api/v1/nasub/settlements", "GET"},
-			{nasubApiP2Base + 26, "go-admin/app/nasub/apis.AuditLogs（P3）", "审计日志", "/api/v1/nasub/auditlogs", "GET"},
 		}
 		allowed := map[string]bool{} // "METHOD path"
 		for _, a := range apis {
@@ -82,11 +76,9 @@ func _1794997549100NasubMenus(db *gorm.DB, version string) error {
 			return err
 		}
 		for _, b := range []adminmodels.SysMenu{
+			// 渠道页唯一的按钮位：修改/启停/测试/删除在 UI 无对应权限点
+			//（9512-9515 已随 1796700000000 撤销——面板的动作按角色白名单放行）。
 			{MenuId: 9511, MenuName: "NaSubChannelsAdd", Title: "上号", MenuType: "F", ParentId: nasubAdminChannelsMenu, Permission: "nasub:channels:add", Sort: 1, Visible: "0", IsFrame: "1"},
-			{MenuId: 9512, MenuName: "NaSubChannelsEdit", Title: "修改", MenuType: "F", ParentId: nasubAdminChannelsMenu, Permission: "nasub:channels:edit", Sort: 2, Visible: "0", IsFrame: "1"},
-			{MenuId: 9513, MenuName: "NaSubChannelsStatus", Title: "启停", MenuType: "F", ParentId: nasubAdminChannelsMenu, Permission: "nasub:channels:status", Sort: 3, Visible: "0", IsFrame: "1"},
-			{MenuId: 9514, MenuName: "NaSubChannelsTest", Title: "测试", MenuType: "F", ParentId: nasubAdminChannelsMenu, Permission: "nasub:channels:test", Sort: 4, Visible: "0", IsFrame: "1"},
-			{MenuId: 9515, MenuName: "NaSubChannelsDelete", Title: "删除", MenuType: "F", ParentId: nasubAdminChannelsMenu, Permission: "nasub:channels:delete", Sort: 5, Visible: "0", IsFrame: "1"},
 		} {
 			b.Paths = "/0/9500/9510/" + strconv.Itoa(b.MenuId)
 			if err := menu(b); err != nil {
@@ -116,7 +108,6 @@ func _1794997549100NasubMenus(db *gorm.DB, version string) error {
 		}
 		for _, m := range []adminmodels.SysMenu{
 			{MenuId: 9601, MenuName: "NaSubPortalChannels", Title: "我的渠道", Icon: "component", Path: "/portal/channels", Component: "/nasub/portal/channels/index", Sort: 1},
-			{MenuId: 9602, MenuName: "NaSubPortalLogs", Title: "使用日志", Icon: "documentation", Path: "/portal/logs", Component: "/nasub/portal/logs/index", Sort: 2},
 			{MenuId: 9605, MenuName: "NaSubSettlements", Title: "结账记录", Icon: "money", Path: "/portal/settlements", Component: "/nasub/settlements/index", Sort: 4},
 			{MenuId: 9607, MenuName: "NaSubAuditLogs", Title: "操作记录", Icon: "log", Path: "/portal/audit-logs", Component: "/nasub/audit-logs/index", Sort: 6},
 		} {
@@ -126,20 +117,13 @@ func _1794997549100NasubMenus(db *gorm.DB, version string) error {
 				return err
 			}
 		}
-		// B4：日志面放开的按钮权限，默认不授任何角色
-		if err := menu(adminmodels.SysMenu{MenuId: 9603, MenuName: "NaSubLogsScopeAll", Title: "查看全部渠道日志",
-			MenuType: "F", ParentId: 9602, Permission: "nasub:logs:scopeAll", Sort: 1, Visible: "0", IsFrame: "1",
-			Paths: "/0/9600/9602/9603"}); err != nil {
-			return err
-		}
 
 		// ---- 授权：菜单给角色，casbin 按接口键集合 ----
 		adminAPIs := map[string]bool{}
 		for _, k := range []string{
-			"GET /api/v1/nasub/channels", "POST /api/v1/nasub/channels", "GET /api/v1/nasub/channels/:id",
-			"PUT /api/v1/nasub/channels/:id", "POST /api/v1/nasub/channels/:id/test", "POST /api/v1/nasub/channels/:id/status",
-			"POST /api/v1/nasub/channels/:id/balance", "DELETE /api/v1/nasub/channels/:id", "POST /api/v1/nasub/channels/:id/restore",
-			"POST /api/v1/nasub/channels/:id/placements/:pool_id/retry", "DELETE /api/v1/nasub/channels/:id/placements/:pool_id",
+			"GET /api/v1/nasub/channels", "POST /api/v1/nasub/channels",
+			"POST /api/v1/nasub/channels/:id/test", "POST /api/v1/nasub/channels/:id/status",
+			"POST /api/v1/nasub/channels/:id/placements/:pool_id/retry",
 			"GET /api/v1/nasub/channel-types", "GET /api/v1/nasub/pool-names",
 			"GET /api/v1/nasub/users", "POST /api/v1/nasub/users/:id/supplier", "DELETE /api/v1/nasub/users/:id/supplier",
 			"POST /api/v1/nasub/users/:id/settlements", "GET /api/v1/nasub/users/:id/settlements",
@@ -147,15 +131,14 @@ func _1794997549100NasubMenus(db *gorm.DB, version string) error {
 		} {
 			adminAPIs[k] = true
 		}
-		// 工作台白名单：渠道的提交与自查，不含 restore/投放管理/结账登记/用户管理
+		// 工作台白名单：渠道的提交与自查，不含结账登记/用户管理
 		portalAPIs := map[string]bool{}
 		for _, k := range []string{
-			"GET /api/v1/nasub/channels", "POST /api/v1/nasub/channels", "GET /api/v1/nasub/channels/:id",
-			"PUT /api/v1/nasub/channels/:id", "POST /api/v1/nasub/channels/:id/test", "POST /api/v1/nasub/channels/:id/status",
-			"POST /api/v1/nasub/channels/:id/balance", "DELETE /api/v1/nasub/channels/:id",
+			"GET /api/v1/nasub/channels", "POST /api/v1/nasub/channels",
+			"POST /api/v1/nasub/channels/:id/test", "POST /api/v1/nasub/channels/:id/status",
 			"GET /api/v1/nasub/channel-types", "GET /api/v1/nasub/pool-names",
-			"GET /api/v1/nasub/logs", "GET /api/v1/nasub/settlements",
-			"GET /api/v1/nasub/auditlogs", "POST /api/v1/nasub/security/proof",
+			"GET /api/v1/nasub/settlements",
+			"GET /api/v1/nasub/security/proof",
 		} {
 			portalAPIs[k] = true
 		}
@@ -191,8 +174,8 @@ func _1794997549100NasubMenus(db *gorm.DB, version string) error {
 			return nil
 		}
 
-		adminMenus := []int{nasubAdminChannelsMenu, 9511, 9512, 9513, 9514, 9515, nasubUsersMenu, 9517, 9518}
-		portalMenus := []int{workspaceDir, 9601, 9602, 9605, 9607} // 9603 (scopeAll) 不授
+		adminMenus := []int{nasubAdminChannelsMenu, 9511, nasubUsersMenu, 9517, 9518}
+		portalMenus := []int{workspaceDir, 9601, 9605, 9607}
 		for _, role := range []struct {
 			key string
 			id  int

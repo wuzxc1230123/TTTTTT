@@ -36,8 +36,8 @@ type UpstreamError struct{ error }
 func (e UpstreamError) Unwrap() error { return e.error }
 
 // Templates is the channel-template CRUD (design doc §4.3)：模板决定供应商
-// 能上哪些类型的渠道、以及推送到哪一个号池（一个模板对应一个号池，
-// 分组从该号池远端 new-api 的分组列表中选择）。
+// 能上哪些类型的渠道、以及推送到哪一个站点（一个模板对应一个站点，
+// 分组从该站点远端 new-api 的分组列表中选择）。
 type Templates struct {
 	service.Service
 }
@@ -81,7 +81,7 @@ func (e *Templates) poolNames(ids []int64) map[int64]string {
 	return m
 }
 
-// GetPage 模板列表（服务端分页 + 名称/号池/供应商/状态过滤，默认仅启用）。
+// GetPage 模板列表（服务端分页 + 名称/站点/供应商/状态过滤，默认仅启用）。
 func (e *Templates) GetPage(c *dto.TemplateGetPageReq, list *[]dto.TemplateView, count *int64) error {
 	var rows []models.Template
 	q := e.Orm.Model(&models.Template{}).Order("id")
@@ -132,7 +132,7 @@ func (e *Templates) Get(id int, out *dto.TemplateView) error {
 }
 
 // validate 模板表单：名称、类型、地址（可用 http 内网，super 填）、模型、
-// 号池存在且在接收新渠道（号池只允许选择启用的）。分组须在该号池远端
+// 站点存在且在接收新渠道（站点只允许选择启用的）。分组须在该站点远端
 // new-api 的分组列表里——渠道的 group 只有命中其中之一才会被路由。
 func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
 	c.Name = strings.TrimSpace(c.Name)
@@ -150,17 +150,17 @@ func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
 		return errors.New("至少配置一个模型")
 	}
 	if c.PoolId <= 0 {
-		return errors.New("必须选择一个号池")
+		return errors.New("必须选择一个站点")
 	}
 	var pool models.Pool
 	if err := e.Orm.First(&pool, "id = ?", c.PoolId).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return errors.New("所选号池不存在")
+			return errors.New("所选站点不存在")
 		}
 		return err
 	}
 	if !pool.AcceptNew {
-		return errors.New("所选号池已停止接收新渠道，请选择启用的号池")
+		return errors.New("所选站点已停止接收新渠道，请选择启用的站点")
 	}
 	group := strings.TrimSpace(c.GroupName)
 	if group == "" || len(group) > 64 || strings.Contains(group, ",") {
@@ -174,14 +174,14 @@ func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
 	if live == nil || live.API == nil {
 		// openPool 失败时返回 API 为 nil 的占位（Reason 已说明原因）：
 		// nil 接口直接调 Groups 会 panic，必须拦成业务错误
-		return UpstreamError{errors.New("号池连接不可用，无法校验分组，请稍后重试")}
+		return UpstreamError{errors.New("站点连接不可用，无法校验分组，请稍后重试")}
 	}
 	groups, err := live.API.Groups(ctx)
 	if err != nil {
-		return UpstreamError{fmt.Errorf("获取号池分组失败（远端暂时不可用，请重试）：%w", err)}
+		return UpstreamError{fmt.Errorf("获取站点分组失败（远端暂时不可用，请重试）：%w", err)}
 	}
 	if !slices.Contains(groups, group) {
-		return fmt.Errorf("分组 %s 不在该号池的 new-api 分组列表中", group)
+		return fmt.Errorf("分组 %s 不在该站点的 new-api 分组列表中", group)
 	}
 	return nil
 }
@@ -243,7 +243,7 @@ func settleRateOf(c dto.TemplateControl) float64 {
 	return c.SettleRate
 }
 
-// Update 改模板；号池变更只影响新投放（设计 B3）。
+// Update 改模板；站点变更只影响新投放（设计 B3）。
 func (e *Templates) Update(ctx context.Context, req dto.TemplateUpdateReq, by int, byName string) error {
 	c := req.TemplateControl
 	c.Name = strings.TrimSpace(c.Name)
@@ -271,7 +271,7 @@ func (e *Templates) Update(ctx context.Context, req dto.TemplateUpdateReq, by in
 	return nil
 }
 
-// SetEnabled 快捷启停（状态开关，参考号池管理）：只动 enabled，
+// SetEnabled 快捷启停（状态开关，参考站点管理）：只动 enabled，
 // 其余字段不校验不改。
 func (e *Templates) SetEnabled(ctx context.Context, req dto.TemplateStatusReq, by int, byName string) error {
 	db := e.Orm.WithContext(ctx).Model(&models.Template{}).Where("id = ?", req.Id).
@@ -287,7 +287,10 @@ func (e *Templates) SetEnabled(ctx context.Context, req dto.TemplateStatusReq, b
 	return nil
 }
 
-// Remove 删模板：渠道的 template_id 置空（SET NULL 语义），投放不受影响。
+// Remove 删模板。被任何存活渠道引用时拒绝：置空引用会让那些渠道的结算
+// 折扣在下一张账静默跳回原价——要删先把渠道指向其他模板。软删渠道不计
+// （与插件过滤一致）。软删行仍占 name 的唯一索引：改名释放，同名模板才能
+// 重建。
 func (e *Templates) Remove(ctx context.Context, id int, by int, byName string) error {
 	var row models.Template
 	if err := e.Orm.First(&row, "id = ?", id).Error; err != nil {
@@ -296,10 +299,15 @@ func (e *Templates) Remove(ctx context.Context, id int, by int, byName string) e
 		}
 		return err
 	}
+	var refs int64
+	if err := e.Orm.WithContext(ctx).Model(&models.Channel{}).
+		Where("template_id = ?", id).Count(&refs).Error; err != nil {
+		return err
+	}
+	if refs > 0 {
+		return ValidationError{fmt.Errorf("该模板被 %d 个渠道引用，请先将这些渠道指向其他模板再删除", refs)}
+	}
 	err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&models.Channel{}).Where("template_id = ?", id).Update("template_id", nil).Error; err != nil {
-			return err
-		}
 		// 软删行仍占 name 的唯一索引：改名释放，同名模板才能重建。
 		if err := tx.Model(&models.Template{}).Where("id = ?", id).
 			Update("name", releaseName(row.Name, id)).Error; err != nil {

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -177,34 +176,6 @@ func (e Suppliers) RecordSettlement(c *gin.Context) {
 	e.OK(nil, "已登记结账")
 }
 
-// GetReconciliation
-//
-//	@Summary      供应商对账（已用/已结/待结/上次结账）
-//	@Description  登记结账弹窗的数据源：已用含软删渠道（对账口径），已结为全部流水合计（增量口径）；与工作台的数字同源
-//	@Tags         nasub-users
-//	@Param        id  path  int  true  "sys_user id"
-//	@Security    Bearer
-//	@Success     200  {object} response.Response
-//	@Router       /api/v1/nasub/users/{id}/reconciliation [get]
-func (e Suppliers) GetReconciliation(c *gin.Context) {
-	s := service.Suppliers{}
-	req := dto.MakeSupplierReq{}
-	out := dto.OwnSettlements{}
-	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
-		e.Errors = err
-		return
-	}
-	if err := c.ShouldBindUri(&req); err != nil {
-		e.Error(400, err, "参数不合法")
-		return
-	}
-	if err := s.Reconciliation(c.Request.Context(), supplierCaller(c), req.Id, &out); err != nil {
-		e.Error(500, err, "操作失败，请稍后再试")
-		return
-	}
-	e.OK(out, "ok")
-}
-
 // ExportStatement
 //
 //	@Summary      导出对账单（CSV）
@@ -250,10 +221,9 @@ func (e Suppliers) ExportStatement(c *gin.Context) {
 	row("供应商", out.Username+" ("+out.NickName+")")
 	row("期间", day(start)+" ~ "+day(end))
 	row("生成时间", day(time.Now().Unix()))
-	row("口径", "已用=日志聚合（含已删除渠道）；金额=美元；已结=流水合计（含冲销）")
 	row("")
 	row("汇总")
-	row("期间消耗（面额）", f6(out.PeriodUsedUsd))
+	row("期间消耗（面额，快照口径）", f6(out.PeriodUsedUsd))
 	row("期间应付（面额×各渠道折扣）", f6(out.PeriodPayableUsd))
 	row("期间结账（净额，含冲销）", f6(out.PeriodSettledUsd))
 	row("全周期已用", f6(out.UsedUsd))
@@ -264,9 +234,6 @@ func (e Suppliers) ExportStatement(c *gin.Context) {
 	}
 	if out.AsOf != nil {
 		row("快照时间", day(*out.AsOf))
-	}
-	if len(out.Degraded) > 0 {
-		row("注意", "以下号池未能读取，期间消耗为部分值: "+strings.Join(out.Degraded, ", "))
 	}
 	row("")
 	row("期间结账明细")
@@ -279,24 +246,32 @@ func (e Suppliers) ExportStatement(c *gin.Context) {
 		row(p.Time, f6(p.AmountUsd), p.Note, rev)
 	}
 	row("")
-	row("期间渠道消耗")
-	row("渠道ID", "名称", "模板", "号池", "面额（美元）", "折扣", "应付（美元）")
+
+	row("期间渠道消耗（快照口径）")
+	row("渠道ID", "名称", "模板", "站点", "面额（美元）", "折扣", "应付（美元）")
 	for _, ch := range out.Channels {
 		row(strconv.Itoa(ch.ChannelId), ch.Name, ch.Template, ch.Pool, f6(ch.UsedUsd), f6(ch.Rate), f6(ch.PayableUsd))
+	}
+	for _, n := range out.Notes {
+		row("注意", n)
 	}
 	cw.Flush()
 	_ = audit.Write(c.Request.Context(), runtime.Orm(), audit.Record{ActorID: int(supplierCaller(c).UserID),
 		ActorName: supplierCaller(c).Username, Action: "settlement.statement", Target: "user",
 		TargetID: strconv.Itoa(req.Id), Success: true,
-		Detail: audit.Detail{"start": start, "end": end, "period_used_usd": out.PeriodUsedUsd}})
+		Detail: audit.Detail{"start": start, "end": end}})
 }
 
 // GetSettleItems
 //
 //	@Summary      按渠道结算行（登记结账弹窗勾选用）
-//	@Param        id     path  int  true  "sys_user id"
-//	@Param        start  query int  false "起始 Unix 秒；0 = 自上次结账（无则全周期）"
-//	@Param        end    query int  false "截止 Unix 秒；0 = 现在"
+//	@Description  快照水位口径：每渠道 当前消耗/自上次结款水位的增量（剩余结款）/折扣；过滤 + 分页
+//	@Param        id          path  int     true  "sys_user id"
+//	@Param        name        query string  false "渠道名模糊"
+//	@Param        pool_id     query int     false "站点 id"
+//	@Param        template_id query int     false "模板 id"
+//	@Param        pageIndex   query int     false "页码，从 1 起"
+//	@Param        pageSize    query int     false "每页条数"
 //	@Security    Bearer
 //	@Success     200  {object} response.Response
 //	@Router       /api/v1/nasub/users/{id}/settle-items [get]

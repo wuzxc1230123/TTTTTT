@@ -56,7 +56,7 @@ func fanOutOK(e *api.Api, pending []int64) {
 		e.OK(nil, "ok")
 		return
 	}
-	e.OK(gin.H{"pending_pools": pending}, "部分号池尚未生效，稍后由推送服务补齐")
+	e.OK(gin.H{"pending_pools": pending}, "部分站点尚未生效，稍后由推送服务补齐")
 }
 
 // GetChannelsList
@@ -65,7 +65,7 @@ func fanOutOK(e *api.Api, pending []int64) {
 //	@Description  合并视图（快照+缓存行+实时消耗）；供应商只见自己的活动渠道；usage 为整个过滤集的消耗汇总（结算口径）
 //	@Tags         nasub-channels
 //	@Param        name         query  string  false  "推送名模糊匹配"
-//	@Param        pool_id      query  int     false  "投放所在号池"
+//	@Param        pool_id      query  int     false  "投放所在站点"
 //	@Param        template_id  query  int     false  "上号所用模板"
 //	@Param        status       query  int     false  "1 启用 / 2 停用"
 //	@Param        owner        query  string  false  "self：仅管理员自上的号"
@@ -102,37 +102,10 @@ func (e Channels) GetChannelsList(c *gin.Context) {
 		"pageSize": req.GetPageSize(), "usage": usage}, "ok")
 }
 
-// GetChannel
-//
-//	@Summary      渠道详情
-//	@Tags         nasub-channels
-//	@Param        id  path  int  true  "渠道本地 id"
-//	@Security    Bearer
-//	@Success      200  {object} response.Response
-//	@Router       /api/v1/nasub/channels/{id} [get]
-func (e Channels) GetChannel(c *gin.Context) {
-	s := channels.Service{}
-	id, err := pathID(c)
-	if err != nil {
-		e.Error(404, err, "渠道不存在")
-		return
-	}
-	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
-		e.Errors = err
-		return
-	}
-	item, err := s.Get(c.Request.Context(), nasubCaller(c), id)
-	if err != nil {
-		clientErr(&e.Api, err, "获取渠道失败")
-		return
-	}
-	e.OK(item, "ok")
-}
-
 // InsertChannel
 //
 //	@Summary      提交渠道（上号）
-//	@Description  按模板校验后落库进推送队列，worker 按号池限速异步推送到号池；batch 一行一个渠道
+//	@Description  按模板校验后落库进推送队列，worker 按站点限速异步推送到站点；batch 一行一个渠道
 //	@Tags         nasub-channels
 //	@Accept       json
 //	@Param        body  body  channels.CreateRequest  true  "上号表单"
@@ -174,7 +147,7 @@ func (e Channels) InsertChannel(c *gin.Context) {
 //	@Summary      测试渠道
 //	@Tags         nasub-channels
 //	@Param        id       path  int     true  "渠道本地 id"
-//	@Param        pool_id  query int     false  "指定号池（默认 lead）"
+//	@Param        pool_id  query int     false  "指定站点（默认 lead）"
 //	@Security    Bearer
 //	@Success      200  {object} response.Response
 //	@Router       /api/v1/nasub/channels/{id}/test [post]
@@ -310,77 +283,12 @@ func (e Channels) SetChannelKey(c *gin.Context) {
 	e.OK(nil, "ok")
 }
 
-// DeleteChannel
-//
-//	@Summary      软删渠道（purge=1 时清理本地记录）
-//	@Description  软删先在所有号池禁用；purge 仅当号池中已不存在
-//	@Tags         nasub-channels
-//	@Param        id     path  int     true  "渠道本地 id"
-//	@Param        purge  query string  false  "1 清理本地记录"
-//	@Security    Bearer
-//	@Success      200  {object} response.Response
-//	@Router       /api/v1/nasub/channels/{id} [delete]
-func (e Channels) DeleteChannel(c *gin.Context) {
-	s := channels.Service{}
-	id, err := pathID(c)
-	if err != nil {
-		e.Error(404, err, "渠道不存在")
-		return
-	}
-	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
-		e.Errors = err
-		return
-	}
-	cl := nasubCaller(c)
-	if c.Query("purge") == "1" {
-		if err := s.Purge(c.Request.Context(), cl, id, int(cl.UserID), cl.Username); err != nil {
-			clientErr(&e.Api, err, "清理渠道失败")
-			return
-		}
-		e.OK(nil, "ok")
-		return
-	}
-	pending, err := s.SoftDelete(c.Request.Context(), cl, id, int(cl.UserID), cl.Username)
-	if err != nil {
-		clientErr(&e.Api, err, "删除渠道失败")
-		return
-	}
-	fanOutOK(&e.Api, pending)
-}
-
-// RestoreChannel
-//
-//	@Summary      恢复软删的渠道
-//	@Tags         nasub-channels
-//	@Param        id  path  int  true  "渠道本地 id"
-//	@Security    Bearer
-//	@Success      200  {object} response.Response
-//	@Router       /api/v1/nasub/channels/{id}/restore [post]
-func (e Channels) RestoreChannel(c *gin.Context) {
-	s := channels.Service{}
-	id, err := pathID(c)
-	if err != nil {
-		e.Error(404, err, "渠道不存在")
-		return
-	}
-	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
-		e.Errors = err
-		return
-	}
-	cl := nasubCaller(c)
-	if err := s.Restore(c.Request.Context(), cl, id, int(cl.UserID), cl.Username); err != nil {
-		clientErr(&e.Api, err, "恢复渠道失败")
-		return
-	}
-	e.OK(nil, "ok")
-}
-
 // RetryPlacement
 //
 //	@Summary      重试失败的投放
 //	@Tags         nasub-channels
 //	@Param        id       path  int  true  "渠道本地 id"
-//	@Param        pool_id  path  int  true  "号池 id"
+//	@Param        pool_id  path  int  true  "站点 id"
 //	@Security    Bearer
 //	@Success      200  {object} response.Response
 //	@Router       /api/v1/nasub/channels/{id}/placements/{pool_id}/retry [post]
@@ -398,34 +306,6 @@ func (e Channels) RetryPlacement(c *gin.Context) {
 	cl := nasubCaller(c)
 	if err := s.RetryPlacement(c.Request.Context(), cl, id, int64(poolID), int(cl.UserID), cl.Username); err != nil {
 		clientErr(&e.Api, err, "重试投放失败")
-		return
-	}
-	e.OK(nil, "ok")
-}
-
-// CancelPlacement
-//
-//	@Summary      取消未创建的投放
-//	@Tags         nasub-channels
-//	@Param        id       path  int  true  "渠道本地 id"
-//	@Param        pool_id  path  int  true  "号池 id"
-//	@Security    Bearer
-//	@Success      200  {object} response.Response
-//	@Router       /api/v1/nasub/channels/{id}/placements/{pool_id} [delete]
-func (e Channels) CancelPlacement(c *gin.Context) {
-	s := channels.Service{}
-	id, poolID, err := idAndPool(c)
-	if err != nil {
-		e.Error(400, err, "参数不合法")
-		return
-	}
-	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
-		e.Errors = err
-		return
-	}
-	cl := nasubCaller(c)
-	if err := s.CancelPlacement(c.Request.Context(), cl, id, int64(poolID), int(cl.UserID), cl.Username); err != nil {
-		clientErr(&e.Api, err, "取消投放失败")
 		return
 	}
 	e.OK(nil, "ok")
@@ -454,7 +334,7 @@ func (e Channels) ChannelTypes(c *gin.Context) {
 
 // PoolNames
 //
-//	@Summary      号池名称列表
+//	@Summary      站点名称列表
 //	@Tags         nasub-channels
 //	@Security    Bearer
 //	@Success      200  {object} response.Response

@@ -25,10 +25,9 @@ func registerUsersRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddlewa
 		r.POST("", api.CreateSupplier)
 		r.POST("/:id/supplier", api.MakeSupplier)
 		r.DELETE("/:id/supplier", api.UnmakeSupplier)
-		// 登记结账动的是钱：与号池/模板/上号同一道 proof（结算分析 P1④）。
+		// 登记结账动的是钱：与站点/模板/上号同一道 proof（结算分析 P1④）。
 		r.POST("/:id/settlements", nasubmw.RequireProof("settlement.save"), api.RecordSettlement)
 		r.GET("/:id/settlements", api.ListSettlements)
-		r.GET("/:id/reconciliation", api.GetReconciliation)
 		r.GET("/:id/settle-items", api.GetSettleItems)
 		r.GET("/:id/statement", api.ExportStatement)
 	}

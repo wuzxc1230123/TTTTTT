@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -200,6 +201,15 @@ func TestSignalChild(t *testing.T) {
 
 func startChild(t *testing.T, stuck bool, extraEnv ...string) (*exec.Cmd, chan string) {
 	t.Helper()
+
+	// Windows has no SIGINT/SIGTERM for another process (Process.Signal
+	// supports only os.Kill there), so every test that must actually
+	// interrupt the child cannot run on it. Skipped rather than failed: the
+	// shutdown sequence itself is platform-independent and exercised by the
+	// shutdown_test.go in-process tests.
+	if runtime.GOOS == "windows" {
+		t.Skip("signals to a child process are not supported on windows")
+	}
 
 	r, w, err := os.Pipe()
 	if err != nil {

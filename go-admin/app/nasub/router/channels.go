@@ -23,17 +23,13 @@ func registerChannelsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddl
 	{
 		r.GET("/channels", api.GetChannelsList)
 		r.POST("/channels", nasubmw.RequireProof("channel.save"), api.InsertChannel)
-		r.GET("/channels/:id", api.GetChannel)
 		r.POST("/channels/:id/test", api.TestChannel)
 		r.POST("/channels/:id/status", nasubmw.RequireProof("channel.save"), api.SetChannelStatus)
 		// 修改渠道密钥：敏感操作，与上号/启停同一道 proof
 		r.PUT("/channels/:id/key", nasubmw.RequireProof("channel.save"), api.SetChannelKey)
 		// 渠道结算折扣（每人每渠道各自定价）：动钱的配置，与上号同一道 proof
 		r.PUT("/channels/:id/settle-rate", nasubmw.RequireProof("channel.save"), api.SetChannelRate)
-		r.DELETE("/channels/:id", api.DeleteChannel)
-		r.POST("/channels/:id/restore", api.RestoreChannel)
 		r.POST("/channels/:id/placements/:pool_id/retry", api.RetryPlacement)
-		r.DELETE("/channels/:id/placements/:pool_id", api.CancelPlacement)
 		r.GET("/channel-types", api.ChannelTypes)
 		r.GET("/pool-names", api.PoolNames)
 	}
