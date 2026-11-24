@@ -394,7 +394,7 @@ func (s Service) SetStatus(ctx context.Context, c Caller, channelID, status int,
 	if t.failed(pending, err) {
 		return nil, err
 	}
-	if err := SetWantStatus(wctx, orm, t.m.ChannelID, status); err != nil {
+	if err := SetWantStatus(wctx, orm, t.m.ChannelID, status, pending); err != nil {
 		return nil, err
 	}
 	s.audit(ctx, by, byName, "channel.status", t.m.ChannelID, audit.Detail{"to": status})
@@ -500,7 +500,7 @@ func (s Service) SoftDelete(ctx context.Context, c Caller, channelID int, by int
 	if t.failed(pending, err) { // hidden while still routed to
 		return nil, err
 	}
-	if err := SetWantStatus(wctx, orm, t.m.ChannelID, 2); err != nil {
+	if err := SetWantStatus(wctx, orm, t.m.ChannelID, 2, pending); err != nil {
 		return nil, err
 	}
 	if err := SoftDeleteChannel(wctx, orm, t.m.ChannelID, by); err != nil {

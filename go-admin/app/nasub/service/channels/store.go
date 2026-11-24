@@ -246,11 +246,25 @@ func MarkDirty(ctx context.Context, orm *gorm.DB, channelID int, poolIDs []int64
 		WHERE channel_id = ?`+cond, args...).Error
 }
 
-// SetWantStatus sets the status every placement is brought to, and flags them
-// all; a create already under way is set right once recorded.
-func SetWantStatus(ctx context.Context, orm *gorm.DB, channelID, status int) error {
-	return updateDirty(ctx, orm, channelID, "status_dirty", func(tx *gorm.DB) error {
-		return affected(tx.Model(&models.Channel{}).Where("id = ?", channelID).Update("want_status", status))
+// SetWantStatus records the status every placement is to have, and flags for
+// the push worker only the pools the call did not reach (pending: down pools
+// and failed fan-outs). The pools applyStatus already changed need no second
+// delivery — flagging them made the worker repeat every status write, which
+// the site's audit log showed as duplicate updates. A create still under way
+// needs no flag either: MarkCreated compares want_status with the status it
+// was sent with and flags itself when they moved apart.
+func SetWantStatus(ctx context.Context, orm *gorm.DB, channelID, status int, pending []int64) error {
+	return orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := affected(tx.Model(&models.Channel{}).Where("id = ?", channelID).Update("want_status", status)); err != nil {
+			return err
+		}
+		if len(pending) == 0 {
+			return nil
+		}
+		return tx.Exec(`
+			UPDATE nasub_channel_placement SET status_dirty = 1,
+			  next_attempt_at = CASE WHEN state = 'created' THEN ? ELSE next_attempt_at END, updated_at = CURRENT_TIMESTAMP
+			WHERE channel_id = ? AND pool_id IN ?`, time.Now().Unix(), channelID, pending).Error
 	})
 }
 
