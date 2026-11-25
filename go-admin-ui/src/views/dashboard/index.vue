@@ -122,8 +122,8 @@ const sysShortcuts: Shortcut[] = [
   { titleKey: 'dashboard.home.scSysUser', descKey: 'dashboard.home.scSysUserDesc', path: '/admin/sys-user', icon: User },
   { titleKey: 'dashboard.home.scSysRole', descKey: 'dashboard.home.scSysRoleDesc', path: '/admin/sys-role', icon: Avatar },
   { titleKey: 'dashboard.home.scSysMenu', descKey: 'dashboard.home.scSysMenuDesc', path: '/admin/sys-menu', icon: Menu },
-  { titleKey: 'dashboard.home.scOperLog', descKey: 'dashboard.home.scOperLogDesc', path: '/admin/sys-oper-log', icon: Document },
-  { titleKey: 'dashboard.home.scLoginLog', descKey: 'dashboard.home.scLoginLogDesc', path: '/admin/sys-login-log', icon: Tickets }
+  { titleKey: 'dashboard.home.scSysApi', descKey: 'dashboard.home.scSysApiDesc', path: '/admin/sys-api', icon: Document },
+  { titleKey: 'dashboard.home.scSysConfig', descKey: 'dashboard.home.scSysConfigDesc', path: '/admin/sys-config/set', icon: Tickets }
 ]
 
 const portalShortcuts: Shortcut[] = [

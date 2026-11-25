@@ -216,60 +216,15 @@
             <span class="form-hint group-hint">{{ $t('nasub.channels.groupFromTemplate') }}</span>
           </el-form-item>
 
-          <!-- 渠道地址：任何一侧都不出现也不可填——地址一律随模板下发（防供应商
-               把渠道指向自己的主机），要改地址去模板管理里改 -->
-          <el-form-item :label="$t('nasub.channels.baseUrl')">
+          <!-- 渠道地址：随模板下发的类型只显示提示（防供应商把渠道指向自己
+               的主机，要改地址去模板管理里改）；Azure 这类 endpoint 逐资源
+               不同的类型走 ProviderFields 的 base_url 字段，随密钥填 -->
+          <el-form-item v-if="!hasChannelBaseUrl" :label="$t('nasub.channels.baseUrl')">
             <div class="form-hint">{{ $t('nasub.channels.baseUrlFromTemplate') }}</div>
           </el-form-item>
 
-          <!-- 类型附加配置 other：Azure 版本 / 讯飞版本 / 知识库ID / CF AccountID / Vertex 区域 / Coze AgentID -->
-          <el-form-item v-if="typeSpec.other" :label="t(typeSpec.other.label)" required>
-            <el-input v-model="form.model.other" :placeholder="t(typeSpec.other.placeholder)" />
-          </el-form-item>
-
-          <!-- OpenAI 组织 -->
-          <el-form-item v-if="typeSpec.organization" :label="t('nasub.channels.tf.openaiOrg')">
-            <el-input v-model="form.model.organization" placeholder="org-..." />
-          </el-form-item>
-
-          <!-- Azure Responses API 版本（可选） -->
-          <el-form-item v-if="typeSpec.azureResponses" :label="t('nasub.channels.tf.azureResponses')">
-            <el-input v-model="form.model.azureResponses" placeholder="preview" />
-          </el-form-item>
-
-          <!-- Vertex AI：密钥格式二选一 + 项目 ID -->
-          <template v-if="typeSpec.vertex">
-            <el-form-item :label="t('nasub.channels.tf.vertexKeyType')" required>
-              <el-radio-group v-model="form.model.vertexKeyType">
-                <el-radio value="json">{{ t('nasub.channels.tf.vertexJson') }}</el-radio>
-                <el-radio value="api_key">{{ t('nasub.channels.tf.vertexApiKey') }}</el-radio>
-              </el-radio-group>
-            </el-form-item>
-            <el-form-item v-if="form.model.vertexKeyType === 'api_key'" :label="t('nasub.channels.tf.vertexProjectId')">
-              <el-input v-model="form.model.vertexProjectId" placeholder="my-project-123" />
-            </el-form-item>
-          </template>
-
-          <!-- AWS：密钥类型 + 调用方式 -->
-          <template v-if="typeSpec.aws">
-            <el-form-item :label="t('nasub.channels.tf.awsKeyType')" required>
-              <el-radio-group v-model="form.model.awsKeyType">
-                <el-radio value="ak_sk">{{ t('nasub.channels.tf.awsAkSk') }}</el-radio>
-                <el-radio value="api_key">{{ t('nasub.channels.tf.awsApiKey') }}</el-radio>
-              </el-radio-group>
-            </el-form-item>
-            <el-form-item :label="t('nasub.channels.tf.awsApiType')" required>
-              <el-radio-group v-model="form.model.awsApiType">
-                <el-radio value="invoke_model">invoke_model</el-radio>
-                <el-radio value="mantle">mantle</el-radio>
-              </el-radio-group>
-            </el-form-item>
-          </template>
-
-          <!-- OpenRouter 企业账号 -->
-          <el-form-item v-if="typeSpec.openrouterEnterprise" :label="t('nasub.channels.tf.enterprise')">
-            <el-switch v-model="form.model.enterprise" />
-          </el-form-item>
+          <!-- 类型附加配置：schema 驱动，渲染随密钥走的字段（other/settings/organization） -->
+          <ProviderFields :fields="channelFields" :model="form.model" @set="onFieldSet" />
 
           <el-form-item :label="$t('nasub.channels.models')">
             <el-input :model-value="templateModels.join(', ')" type="textarea" :rows="2" readonly />
@@ -285,7 +240,24 @@
               :rows="4"
               :placeholder="form.model.mode === 'batch' ? $t('nasub.channels.keyBatchHint') : 'sk-...'"
             />
-            <div v-if="typeSpec.keyHint" class="form-hint">{{ t(typeSpec.keyHint) }}</div>
+            <!-- Vertex JSON 凭据：与 new-api 对齐的虚线上传区，点击选文件 -->
+            <div
+              v-if="currentType.keyUploadAccept && form.model.vertexKeyType !== 'api_key'"
+              class="key-upload-zone"
+              @click="keyFileInput?.click()"
+            >
+              <el-icon><UploadFilled /></el-icon>
+              <span>{{ $t('nasub.channels.tf.keyUploadBtn') }}</span>
+            </div>
+            <input
+              ref="keyFileInput"
+              type="file"
+              :accept="currentType.keyUploadAccept"
+              multiple
+              hidden
+              @change="onKeyFiles"
+            >
+            <div v-if="currentType.keyHintKey" class="form-hint">{{ t(currentType.keyHintKey) }}</div>
           </el-form-item>
           <el-form-item :label="$t('nasub.channels.mode')">
             <el-radio-group v-model="form.model.mode">
@@ -330,13 +302,38 @@
       </template>
     </el-dialog>
 
-    <!-- 修改密钥：远端全部投放同步替换；后台与工作台（归属校验在后端） -->
-    <el-dialog v-model="keyDlg.visible" :title="$t('nasub.channels.keyTitle')" width="480px" :close-on-click-modal="false">
+    <!-- 修改渠道：与上号表单同款布局——站点/模板/标识/类型/模型只读，
+         密钥与上号时填的类型附加配置可改；留空的密钥保持现有凭据。
+         远端全部投放同步替换；后台与工作台（归属校验在后端） -->
+    <el-dialog v-model="keyDlg.visible" :title="$t('nasub.channels.keyTitle')" width="680px" :close-on-click-modal="false">
       <div class="form-hint rate-context">{{ keyDlg.channelName }}</div>
       <el-form label-width="auto" @submit.prevent>
-        <el-form-item :label="$t('nasub.channels.keyLabel')" required>
+        <el-form-item :label="$t('nasub.channels.pool')">
+          <el-input :model-value="keyDlg.poolName" disabled />
+        </el-form-item>
+        <el-form-item :label="$t('nasub.channels.template')">
+          <el-input :model-value="keyDlg.templateName" disabled />
+        </el-form-item>
+        <el-form-item :label="$t('nasub.channels.label')">
+          <el-input :model-value="keyDlg.labelText" disabled />
+        </el-form-item>
+        <el-form-item :label="$t('nasub.channels.type')">
+          <el-tag type="info" disable-transitions>{{ typeName(keyDlg.type) }}</el-tag>
+          <el-tag class="group-tag" type="success" disable-transitions>{{ keyDlg.group }}</el-tag>
+        </el-form-item>
+        <el-form-item :label="$t('nasub.channels.models')">
+          <el-input :model-value="keyDlg.models" type="textarea" :rows="2" readonly />
+          <div class="form-hint">{{ $t('nasub.channels.modelsFromTemplate') }}</div>
+        </el-form-item>
+
+        <template v-if="editFields.length > 0">
+          <el-divider content-position="left">{{ $t('nasub.channels.dynamicTitle') }}</el-divider>
+          <ProviderFields :fields="editFields" :model="keyDlg.model" @set="onEditFieldSet" />
+        </template>
+
+        <el-form-item :label="$t('nasub.channels.key')">
           <el-input
-            v-model="keyDlg.model"
+            v-model="keyDlg.model.key"
             type="textarea"
             :rows="3"
             :placeholder="$t('nasub.channels.keyPlaceholder')"
@@ -346,7 +343,7 @@
       </el-form>
       <template #footer>
         <el-button @click="keyDlg.visible = false">{{ $t('common.dialogCancel') }}</el-button>
-        <el-button type="primary" :loading="keyDlg.loading" :disabled="!keyDlg.model.trim()" @click="keyRun">
+        <el-button type="primary" :loading="keyDlg.loading" @click="keyRun">
           {{ $t('common.dialogConfirm') }}
         </el-button>
       </template>
@@ -375,12 +372,16 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
+import { UploadFilled } from '@element-plus/icons-vue'
 
 import ProTable from '@/components/ProTable/index.vue'
 import { useTable } from '@/composables'
-import { channelTypeOf } from '@/constants/nasubChannelTypes'
+import {
+  blankProviderModel, buildExtra, channelTypeOf, providerFieldsReady, type ProviderField
+} from '@/constants/nasubChannelTypes'
 import { poolOptionsOf, templateOptionsOf, templateKeptAfterPoolChange } from '@/components/nasub/channel-filter-options'
 import ChannelTestDialog from '@/components/nasub/ChannelTestDialog.vue'
+import ProviderFields from '@/components/nasub/ProviderFields.vue'
 import {
   listChannels, addChannel, setChannelStatus, setChannelRate, setChannelKey, retryPlacement,
   listChannelTypes, listPoolNames, listSuppliers, issueProof,
@@ -405,14 +406,18 @@ const suppliers = ref<SupplierView[]>([])
 // ── The list（服务端分页，同站点页；搜索：推送名/站点/模板/状态/归属） ──
 // 消耗汇总随每次列表回答回来（usage 挂在分页信封的同级字段上）。
 const usage = ref<ChannelsUsageSummary | null>(null)
+let usageReqSeq = 0
 const table = useTable<ChannelItem, { name?: string; poolId?: number; templateId?: number; status?: number; ownerId?: number }>({
   api: async q => {
+    // 竞态防护：只有最后一次请求能写 usage（搜索与 30s 自动刷新交叠时，
+    // 过期响应的汇总会压在新过滤集的表上——那数字是结算口径）。
+    const seq = ++usageReqSeq
     const res = await listChannels({
       name: q.name, pool_id: q.poolId, template_id: q.templateId || undefined,
       status: q.status, user_id: q.ownerId || undefined,
       pageIndex: q.pageIndex, pageSize: q.pageSize
     })
-    usage.value = res.data?.usage ?? null
+    if (seq === usageReqSeq) usage.value = res.data?.usage ?? null
     return res
   },
   idKey: 'id',
@@ -440,7 +445,7 @@ const onPoolFilterChange = () => {
 const AUTO_REFRESH_MS = 30000
 let autoTimer: number | undefined
 const anyDialogOpen = () =>
-  [form, proof, rate, test].some(d => d.visible)
+  [form, proof, rate, test, keyDlg].some(d => d.visible)
 onMounted(() => {
   autoTimer = window.setInterval(() => {
     if (anyDialogOpen() || toggling.value) return
@@ -470,14 +475,18 @@ onMounted(async() => {
 const saving = ref(false)
 const form = reactive({ visible: false, model: blank() })
 
-function blank() {
-  return {
-    poolId: 0, templateId: 0, label: '', key: '', mode: 'single',
-    other: '', organization: '', azureResponses: '',
-    vertexKeyType: 'json', vertexProjectId: '',
-    awsKeyType: 'ak_sk', awsApiType: 'invoke_model',
-    enterprise: false
-  }
+/** 固定键之外是随供应商类型变化的动态键（索引签名），由 schema 初始化/重置。 */
+interface ChannelFormModel {
+  poolId: number
+  templateId: number
+  label: string
+  key: string
+  mode: string
+  [dynamicKey: string]: unknown
+}
+
+function blank(): ChannelFormModel {
+  return { poolId: 0, templateId: 0, label: '', key: '', mode: 'single' }
 }
 
 /** 有启用模板的站点才是可选项；停收的站点保留展示但禁选。 */
@@ -511,60 +520,30 @@ const templateModels = computed(() =>
 
 const typeName = (id: number) => channelTypeOf(id).name
 
-// ---- 渠道类型的差异配置（浓缩自 new-api 的供应商配置界面；地址不在其列——
-// 上号表单没有地址输入，任何角色的渠道地址都由模板决定） ──────────────
-interface TypeFieldSpec {
-  other?: { label: string; placeholder: string } // i18n key
-  organization?: boolean
-  azureResponses?: boolean
-  vertex?: boolean
-  aws?: boolean
-  openrouterEnterprise?: boolean
-  keyHint?: string // i18n key
-  singleOnly?: boolean
+// ---- 渠道类型的差异配置：schema 驱动（CHANNEL_TYPE_CATALOG 的注册表），
+// 地址不在其列——上号表单没有地址输入，任何角色的渠道地址都由模板决定 ──
+const currentType = computed(() => channelTypeOf(currentTemplate.value?.type ?? 0))
+
+const channelFields = computed<ProviderField[]>(() => currentType.value.fields)
+/** 该类型的地址是否随密钥走（Azure 的 base_url 字段）：是则不再显示
+ *  「地址随模板」的静态提示，地址输入由 ProviderFields 渲染。 */
+const hasChannelBaseUrl = computed(() => channelFields.value.some(f => f.target === 'base_url'))
+
+const condMet = (c?: { key: string; equals: string }) =>
+  !!c && form.model[c.key] === c.equals
+
+const singleOnly = computed(() => condMet(currentType.value.singleOnlyWhen))
+
+const keySingleLine = computed(() => condMet(currentType.value.keySingleLineWhen))
+
+const onFieldSet = (key: string, value: unknown) => {
+  form.model[key] = value
 }
 
-const TYPE_FIELDS: Record<number, TypeFieldSpec> = {
-  1: { organization: true }, // OpenAI
-  3: { // Azure OpenAI (the endpoint lives in the template)
-    other: { label: 'nasub.channels.tf.azureVersion', placeholder: 'nasub.channels.tf.azureVersionPh' },
-    azureResponses: true
-  },
-  18: { other: { label: 'nasub.channels.tf.sparkVersion', placeholder: 'nasub.channels.tf.sparkVersionPh' }},
-  20: { openrouterEnterprise: true },
-  21: { other: { label: 'nasub.channels.tf.kbId', placeholder: 'nasub.channels.tf.kbIdPh' }},
-  33: { // AWS Bedrock
-    aws: true,
-    keyHint: 'nasub.channels.tf.awsKeyHint'
-  },
-  39: { other: { label: 'nasub.channels.tf.cfAccountId', placeholder: 'nasub.channels.tf.cfAccountIdPh' }},
-  41: { // Vertex AI
-    vertex: true,
-    other: { label: 'nasub.channels.tf.vertexRegion', placeholder: 'nasub.channels.tf.vertexRegionPh' },
-    singleOnly: true
-  },
-  49: { other: { label: 'nasub.channels.tf.cozeAgentId', placeholder: 'nasub.channels.tf.cozeAgentIdPh' }},
-  57: { singleOnly: true } // Codex
-}
-
-const typeSpec = computed<TypeFieldSpec>(() =>
-  TYPE_FIELDS[currentTemplate.value?.type ?? 0] ?? {})
-
-const singleOnly = computed(() =>
-  !!typeSpec.value.singleOnly ||
-  (typeSpec.value.vertex && form.model.vertexKeyType === 'api_key'))
-
-const keySingleLine = computed(() =>
-  typeSpec.value.vertex && form.model.vertexKeyType === 'api_key')
-
-const ready = computed(() => {
-  const m = form.model
-  if (!(m.poolId > 0 && m.templateId > 0 && m.label.trim() !== '' && m.key.trim() !== '')) {
-    return false
-  }
-  if (typeSpec.value.other && m.other.trim() === '') return false
-  return true
-})
+const ready = computed(() =>
+  form.model.poolId > 0 && form.model.templateId > 0 &&
+  form.model.label.trim() !== '' && form.model.key.trim() !== '' &&
+  providerFieldsReady(channelFields.value, form.model))
 
 function onPoolChange() {
   // 和站点一样不留 0：默认选该站点的第一个模板
@@ -573,8 +552,9 @@ function onPoolChange() {
 }
 
 function onTemplateChange() {
-  // 换模板即重置类型相关的配置；模型只读随模板展示（地址无输入，随模板）
-  form.model.other = ''
+  // 换模板即按新类型的 schema 重置动态配置（固定键不动）；模型只读随模板
+  // 展示（地址无输入，随模板）
+  Object.assign(form.model, blankProviderModel(channelFields.value))
   form.model.mode = 'single'
 }
 
@@ -613,8 +593,52 @@ const proofRun = async() => {
   }
 }
 
+// ---- Vertex 服务账号 JSON：文件上传（与 new-api 表单对齐） ────────
+// 单模式取第一个文件；批量模式每文件一行，追加到已有内容之后。
+const keyFileInput = ref<HTMLInputElement>()
+const onKeyFiles = (e: Event) => {
+  const input = e.target as HTMLInputElement
+  const files = [...(input.files ?? [])]
+  input.value = ''
+  if (files.length === 0) return
+  void Promise.all(files.map(f => f.text())).then(texts => {
+    const cleaned = texts.map(t => t.trim()).filter(Boolean)
+    if (cleaned.length === 0) return
+    if (form.model.mode === 'single' || singleOnly.value) {
+      form.model.key = cleaned[0]
+    } else {
+      const lines = form.model.key.trim() ? form.model.key.split(/\r?\n/).filter(Boolean) : []
+      form.model.key = [...lines, ...cleaned].join('\n')
+    }
+    ElMessage.success(t('nasub.channels.tf.keyUploadOk', { n: cleaned.length }))
+  })
+}
+
+/** Vertex JSON 凭据必须是合法 JSON（new-api 同款校验）：返回第一段非法
+ *  文本的序号（1 起），全部合法返回 0。api_key 模式与本类型无关时跳过。 */
+const badVertexJsonAt = (): number => {
+  if (currentType.value.id !== 41 || form.model.vertexKeyType === 'api_key') return 0
+  const parts = (singleOnly.value || form.model.mode === 'single')
+    ? [form.model.key]
+    : form.model.key.split(/\r?\n/)
+  let i = 0
+  for (const p of parts) {
+    const s = p.trim()
+    if (!s) continue
+    i++
+    try {
+      JSON.parse(s)
+    } catch {
+      return i
+    }
+  }
+  return 0
+}
+
 // ---- 保存（异步：落库进推送队列，worker 按站点限速推送） ──────────
-const save = () => withProof(async() => {
+// 供应商（工作台，admin=false）免 proof：后端对供应商豁免同一密码的二次
+// 验证；若后端仍要 proof（管理员误入工作台页），回退弹一次验证框重试。
+const runSave = async() => {
   saving.value = true
   try {
     const res = await addChannel(buildPayload(), proof.token)
@@ -622,10 +646,29 @@ const save = () => withProof(async() => {
     ElMessage.success(t('nasub.channels.addOk', { count: ids.ids.length }))
     form.visible = false
     await table.getList()
+  } catch (e) {
+    if (!props.admin && String((e as Error)?.message || '').includes('需要先验证身份')) {
+      withProof(() => void runSave())
+      return
+    }
+    throw e
   } finally {
     saving.value = false
   }
-})
+}
+
+const save = () => {
+  const bad = badVertexJsonAt()
+  if (bad > 0) {
+    ElMessage.error(t('nasub.channels.tf.keyNotJson', { n: bad }))
+    return
+  }
+  if (props.admin) {
+    withProof(() => void runSave())
+  } else {
+    void runSave()
+  }
+}
 
 // ---- 失败行的重试：回到队列再推（后端 casbin 管 portal/admin 两角色） ──
 const retryPush = async(row: ChannelItem) => {
@@ -636,8 +679,9 @@ const retryPush = async(row: ChannelItem) => {
   await table.getList()
 }
 
-/** extra 按类型组装：other / settings（vertex、aws、openrouter、azure）原样透传 new-api。
- *  不发 base_url：地址一律由服务端取模板值（表单没有地址输入）。 */
+/** extra 按 schema 组装（other / settings / openai_organization 原样透传
+ *  new-api，空值不送）。不发 base_url：地址一律由服务端取模板值（表单
+ *  没有地址输入）。 */
 function buildPayload(): Record<string, unknown> {
   const m = form.model
   const payload: Record<string, unknown> = {
@@ -647,22 +691,8 @@ function buildPayload(): Record<string, unknown> {
     mode: singleOnly.value ? 'single' : m.mode,
     models: templateModels.value.join(',')
   }
-  const extra: Record<string, unknown> = {}
-  if (typeSpec.value.other) extra.other = m.other.trim()
-  if (typeSpec.value.organization && m.organization.trim()) extra.openai_organization = m.organization.trim()
-  const settings: Record<string, unknown> = {}
-  if (typeSpec.value.azureResponses && m.azureResponses.trim()) settings.azure_responses_version = m.azureResponses.trim()
-  if (typeSpec.value.vertex) {
-    settings.vertex_key_type = m.vertexKeyType
-    if (m.vertexKeyType === 'api_key' && m.vertexProjectId.trim()) settings.vertex_project_id = m.vertexProjectId.trim()
-  }
-  if (typeSpec.value.aws) {
-    settings.aws_key_type = m.awsKeyType
-    settings.aws_api_type = m.awsApiType
-  }
-  if (typeSpec.value.openrouterEnterprise && m.enterprise) settings.openrouter_enterprise = true
-  if (Object.keys(settings).length > 0) extra.settings = JSON.stringify(settings)
-  if (Object.keys(extra).length > 0) payload.extra = extra
+  const extra = buildExtra(channelFields.value, m)
+  if (extra) payload.extra = extra
   return payload
 }
 
@@ -672,7 +702,15 @@ const toggling = ref(false)
 /** 启停：先同步 new-api，成功后才落库（后端同一顺序，失败即回滚报错）。 */
 // 禁用失败（远端平台管控拒绝）的持久警示：跨刷新记录，直到禁用成功或渠道消失
 const LS_DISABLE_FAILED = 'nasub-disable-failed'
-const disableFailed = ref<number[]>(JSON.parse(localStorage.getItem(LS_DISABLE_FAILED) || '[]'))
+const loadDisableFailed = (): number[] => {
+  try {
+    const v = JSON.parse(localStorage.getItem(LS_DISABLE_FAILED) || '[]')
+    return Array.isArray(v) ? v : []
+  } catch {
+    return [] // 键值损坏不应挂掉整个面板
+  }
+}
+const disableFailed = ref<number[]>(loadDisableFailed())
 const rememberDisableFailed = (id: number) => {
   if (!disableFailed.value.includes(id)) disableFailed.value = [...disableFailed.value, id]
   localStorage.setItem(LS_DISABLE_FAILED, JSON.stringify(disableFailed.value))
@@ -732,27 +770,89 @@ const rateRun = () => withProof(async() => {
 
 // ---- 修改密钥（远端全部投放同步替换 + 本地密封更新） ─────────────
 const keyDlg = reactive({
-  visible: false, loading: false, channelId: 0, channelName: '', model: ''
+  visible: false, loading: false, channelId: 0, channelName: '',
+  poolName: '', templateName: '', labelText: '', group: '', models: '',
+  type: 0,
+  model: {} as Record<string, unknown>
 })
+
+/** 修改弹窗的类型附加字段：与上号同一份 schema（按渠道类型）。 */
+const editFields = computed<ProviderField[]>(() => channelTypeOf(keyDlg.type).fields)
+
+/** 行数据 → 修改弹窗的初始值：密钥空（留空 = 保持），附加配置按远端现值回填。 */
+const editPrefill = (row: ChannelItem): Record<string, unknown> => {
+  const model: Record<string, unknown> = { key: '' }
+  // 回填源优先 spec 冻结的 edit_extra（完整），远端行字段兜底（旧渠道）
+  const src = row.edit_extra ?? {}
+  let settings: Record<string, unknown> = {}
+  try {
+    const rawSettings = src.settings ?? row.settings
+    settings = rawSettings ? JSON.parse(rawSettings) as Record<string, unknown> : {}
+  } catch { /* settings 非法时按空处理，字段以空起步 */ }
+  for (const f of channelTypeOf(row.type).fields) {
+    if (f.target === 'other') model[f.key] = src.other ?? row.other ?? ''
+    else if (f.target === 'organization') model[f.key] = src.openai_organization ?? row.openai_organization ?? ''
+    else if (f.target === 'base_url') model[f.key] = src.base_url ?? row.base_url ?? ''
+    else if (f.settingKey) model[f.key] = settings[f.settingKey] ?? ''
+  }
+  return model
+}
+
+const onEditFieldSet = (key: string, value: unknown) => {
+  keyDlg.model[key] = value
+}
 
 const openKey = (row: ChannelItem) => {
   keyDlg.channelId = row.id
   keyDlg.channelName = row.name || row.label
-  keyDlg.model = ''
+  keyDlg.poolName = row.pool_name || `#${row.pool_id}`
+  keyDlg.templateName = row.template_name || `#${row.template_id ?? ''}`
+  keyDlg.labelText = row.label
+  keyDlg.group = row.group
+  keyDlg.models = row.models
+  keyDlg.type = row.type
+  keyDlg.model = editPrefill(row)
   keyDlg.visible = true
 }
 
-const keyRun = () => withProof(async() => {
+// 修改（密钥与上号附加配置）：供应商免 proof（与上号同一豁免），后端仍要时回退弹验证框
+const runKey = async() => {
   keyDlg.loading = true
   try {
-    await setChannelKey(keyDlg.channelId, keyDlg.model, proof.token)
+    const extra = buildExtra(editFields.value, keyDlg.model)
+    await setChannelKey(keyDlg.channelId, String(keyDlg.model.key ?? ''), extra, proof.token)
     ElMessage.success(t('nasub.channels.keyOk'))
     keyDlg.visible = false
     await table.getList()
+  } catch (e) {
+    if (!props.admin && String((e as Error)?.message || '').includes('需要先验证身份')) {
+      withProof(() => void runKey())
+      return
+    }
+    throw e
   } finally {
     keyDlg.loading = false
   }
-})
+}
+
+const keyRun = () => {
+  // 修改路径与上号同一道 Vertex JSON 校验（留空 = 保持密钥时跳过）
+  const key = String(keyDlg.model.key ?? '').trim()
+  if (key && channelTypeOf(keyDlg.type).id === 41 && keyDlg.model.vertexKeyType !== 'api_key') {
+    const parts = key.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+    for (let i = 0; i < parts.length; i++) {
+      try { JSON.parse(parts[i]) } catch {
+        ElMessage.error(t('nasub.channels.tf.keyNotJson', { n: i + 1 }))
+        return
+      }
+    }
+  }
+  if (props.admin) {
+    withProof(() => void runKey())
+  } else {
+    void runKey()
+  }
+}
 
 // 渠道测试：行内弹窗（设计 §5.2 的共享面板）
 const test = reactive({ visible: false, channel: null as ChannelItem | null })
@@ -831,4 +931,26 @@ const statusReason = (row: { other_info?: string }) => {
 }
 
 .usage-count { color: var(--el-text-color-secondary); font-size: 12px; }
+
+/* Vertex 服务账号 JSON 的上传区：new-api 同款虚线拖放区观感 */
+.key-upload-zone {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  padding: 10px 0;
+  margin-top: 6px;
+  border: 1px dashed var(--el-border-color);
+  border-radius: 6px;
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color 0.2s, color 0.2s;
+
+  &:hover {
+    border-color: var(--el-color-primary);
+    color: var(--el-color-primary);
+  }
+}
 </style>

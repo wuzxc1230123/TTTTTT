@@ -67,7 +67,12 @@ const KNOWN: Record<string, number> = {
   'src/views/login/index.vue': 2,
   'src/views/profile/userAvatar.vue': 5,
   'src/layout/components/Settings/index.vue': 2,
-  'src/components/Share/DropdownMenu.vue': 1
+  'src/components/Share/DropdownMenu.vue': 1,
+
+  // The frozen dictionary seed labels (正常/停用, 显示/隐藏). They are data,
+  // not copy -- the DB rows they replace were Chinese in every language, and
+  // en-US translates them at render time through lang/backend.ts.
+  'src/composables/useDict.ts': 4
 }
 
 const CJK = /[一-鿿]/

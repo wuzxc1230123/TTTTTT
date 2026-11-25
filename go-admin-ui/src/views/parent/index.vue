@@ -1,8 +1,8 @@
 <template>
   <!--
-    Carries the child routes. It used to be a bare <router-view />, whose leaf
-    pages fall outside keep-alive's reach: every visit to 登录日志 or 操作日志
-    rebuilt the page, losing its filters and page position.
+    Carries the child routes of a user-created nested directory. A bare
+    <router-view /> leaves the leaf pages outside keep-alive's reach: every
+    visit rebuilds the page, losing its filters and scroll position.
   -->
   <!--
     The div is load-bearing: see RouterViewKeepAlive. Rendered as this
@@ -19,5 +19,5 @@ import RouterViewKeepAlive from '@/layout/components/RouterViewKeepAlive.vue'
 
 // keep-alive matches `include` on the component name, and the list it is given
 // holds route names from the backend menu
-defineOptions({ name: 'Log' })
+defineOptions({ name: 'ParentView' })
 </script>

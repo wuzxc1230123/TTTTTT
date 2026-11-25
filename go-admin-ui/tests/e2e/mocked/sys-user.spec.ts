@@ -62,26 +62,6 @@ test.describe('sys-user', () => {
     expect(calls.user.list).toBe(before + 1)
   })
 
-  // The department filter is set by clicking the tree, so it never appears in
-  // the search form. el-form's resetFields() only restores fields carrying a
-  // matching prop, which is why the old page had to clear deptId by hand -- and
-  // why anything else set the same way stayed applied forever.
-  test('reset clears a filter the search form does not own', async({ page }) => {
-    const { calls } = await installApiMocks(page)
-
-    await page.goto('/#/admin/sys-user')
-    await expect(page.locator('.el-table__row')).toHaveCount(2)
-
-    await page.locator('.el-tree-node__label').filter({ hasText: '测试部' }).click()
-    await expect.poll(() => calls.user.listQueries.at(-1)).toContain('deptId=')
-
-    // Scoped to the search bar: `name` matches a substring, so an unscoped
-    // '重置' also matches 重置密码 in the row overflow menus.
-    await page.locator('.pro-table__search').getByRole('button', { name: '重置' }).click()
-
-    await expect.poll(() => calls.user.listQueries.at(-1)).not.toContain('deptId=')
-  })
-
   test('sorting sends the order key the backend reads', async({ page }) => {
     const { calls } = await installApiMocks(page)
 
@@ -136,14 +116,12 @@ test.describe('sys-user', () => {
     await dialog.getByPlaceholder('请输入手机号码').fill('13800000009')
     await dialog.getByPlaceholder('请输入邮箱').fill('newbie@example.com')
 
-    // el-tree-select renders a tree in its dropdown, but each node's label is an
-    // li.el-select-dropdown__item rather than the .el-tree-node__label a plain
-    // el-tree would emit. Scoped to its own popper: the page has several other
-    // selects, and the same department name sits in the tree on the left.
-    await dialog.locator('.el-form-item').filter({ hasText: '归属部门' })
+    // el-select teleports its dropdown to <body>, so the option is picked from
+    // the popper rather than from inside the dialog.
+    await dialog.locator('.el-form-item').filter({ hasText: '角色' })
       .locator('.el-select__wrapper').click()
-    await page.locator('.el-tree-select__popper')
-      .locator('.el-select-dropdown__item').filter({ hasText: '测试部' }).click()
+    await page.locator('.el-select-dropdown:visible .el-select-dropdown__item')
+      .filter({ hasText: '普通角色' }).click()
 
     const confirm = dialog.getByRole('button', { name: '确 定' })
     await confirm.click()

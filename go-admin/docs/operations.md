@@ -11,9 +11,7 @@
 | go-admin API | nasub 后端(JWT + casbin + proof) | 8000 |
 | go-admin UI | 管理台/供应商工作台前端 | 80 |
 | new-api 站点 | 被管理站点(方言 `newapi`) | 3000 |
-| sub2api 站点 | 被管理站点(方言 `sub2api`,PostgreSQL + Redis) | 8080 |
 | MySQL | go-admin 应用库 | 3306 |
-| PostgreSQL / Redis | sub2api 站点依赖 | 5432 / 6379 |
 
 多副本部署时 nasub 的后台 worker 由数据库顾问锁选出单写者,其余副本只
 服务 API;不需要手工指定 leader。
@@ -41,7 +39,6 @@ curl http://<api>/api/v1/health        # 200
 curl http://<api>/api/v1/ready         # {"status":"OK"}:database/cache/schema 三绿
 curl http://<ui>/                      # 200
 curl http://<newapi>/api/status        # 200
-curl http://<sub2api>/                 # 200
 ```
 
 浏览器登录必须走图片验证码;错验证码与无验证码都应被拒绝。

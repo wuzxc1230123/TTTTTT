@@ -67,10 +67,10 @@ test.describe('analytics', () => {
     await installApiMocks(page)
 
     // No token, so the guard answers this with next('/login?redirect=...').
-    // The user never sees sys-post; reporting it would invent a visit to a page
+    // The user never sees sys-role; reporting it would invent a visit to a page
     // that was never rendered, and inflate every protected route by one hit per
     // signed-out arrival -- which is most of them, on a public demo.
-    await page.goto('/#/admin/sys-post')
+    await page.goto('/#/admin/sys-role')
     await page.waitForSelector('form')
 
     await expect.poll(pageViews).toHaveLength(1)
@@ -87,12 +87,12 @@ test.describe('analytics', () => {
     // registering routes and calling next({ ...to, replace: true }). That ends
     // one navigation and starts another over the same route, so anything
     // counting navigations rather than completed ones doubles this page.
-    await page.goto('/#/admin/sys-post')
+    await page.goto('/#/admin/sys-role')
     await page.waitForSelector('.el-table')
 
     await expect.poll(pageViews).toHaveLength(1)
     const [hit] = await pageViews()
-    expect(new URL(hit.page_location).pathname).toBe('/admin/sys-post')
+    expect(new URL(hit.page_location).pathname).toBe('/admin/sys-role')
   })
 
   test('each route change reports its own page', async({ page, context }) => {
@@ -100,18 +100,18 @@ test.describe('analytics', () => {
     await authenticate(context)
     await installApiMocks(page)
 
-    await page.goto('/#/admin/sys-post')
+    await page.goto('/#/admin/sys-role')
     await page.waitForSelector('.el-table')
     await expect.poll(pageViews).toHaveLength(1)
 
     // A tag on its own sees one page load and nothing after it; the whole
     // reason page views are sent from the router is this second navigation.
-    await page.goto('/#/admin/sys-dept')
+    await page.goto('/#/admin/sys-api')
     await page.waitForSelector('.el-table')
 
     await expect.poll(pageViews).toHaveLength(2)
     expect((await pageViews()).map(hit => new URL(hit.page_location).pathname))
-      .toEqual(['/admin/sys-post', '/admin/sys-dept'])
+      .toEqual(['/admin/sys-role', '/admin/sys-api'])
   })
 
   test('clicking the page you are already on is not a second visit', async({ page, context }) => {
@@ -142,9 +142,9 @@ test.describe('analytics', () => {
     const errors: string[] = []
     page.on('pageerror', error => errors.push(error.message))
 
-    await page.goto('/#/admin/sys-post')
+    await page.goto('/#/admin/sys-role')
     await page.waitForSelector('.el-table')
-    await page.goto('/#/admin/sys-dept')
+    await page.goto('/#/admin/sys-api')
     await page.waitForSelector('.el-table')
 
     // Spelled out rather than `window.gtag`: the declaration that adds it to

@@ -30,19 +30,6 @@ export default {
   /** Empty text of the menu tree when the role edited is the super admin. */
   adminNeedsNoMenus: '系统超级管理员无需此操作',
 
-  // ── Data scope ──────────────────────────────────────────────────
-  dataScope: '数据权限',
-  dataScopeTitle: '分配数据权限',
-  scope: '权限范围',
-  scopeOptions: {
-    all: '全部数据权限',
-    custom: '自定数据权限',
-    dept: '本部门数据权限',
-    deptAndBelow: '本部门及以下数据权限',
-    self: '仅本人数据权限'
-  },
-  dataScopeSaved: '数据权限已保存',
-
   // ── The status switch ───────────────────────────────────────────
   enableConfirm: '确认启用角色「{name}」？',
   disableConfirm: '确认停用角色「{name}」？',

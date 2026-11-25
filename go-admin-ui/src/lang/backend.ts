@@ -64,10 +64,6 @@ export const translateDictLabel = (
   return asString(at(at(values, dictType), value)) ?? fallback ?? ''
 }
 
-/** A dictionary type's own name, as shown on the dictionary admin page. */
-export const translateDictTypeName = (dictType: string | undefined, fallback?: string): string =>
-  asString(at(at(messages().dict, 'types'), dictType)) ?? fallback ?? ''
-
 /**
  * The title to render for a route, whether it came from the menu API or from
  * the static route table.

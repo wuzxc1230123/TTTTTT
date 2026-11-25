@@ -13,6 +13,8 @@ export interface PoolDialect {
   id: string
   label: string
   note: string
+  /** 该类型站点的模板可选渠道类型（后端方言注册表下发，站点类型决定模板方式） */
+  channel_types: number[]
 }
 
 export interface PoolView {
@@ -215,6 +217,12 @@ export interface ChannelItem {
   push_state: string
   placements: ChannelPlacementView[]
   status_pending?: boolean
+  /** spec 冻结的类型附加配置（修改弹窗回填用；供应商端不含 base_url）。 */
+  edit_extra?: { other?: string; settings?: string; openai_organization?: string; base_url?: string }
+  other?: string
+  settings?: string
+  openai_organization?: string
+  base_url?: string
   channel_info?: { multi_key_size?: number }
 }
 
@@ -283,9 +291,9 @@ export function setChannelStatus(id: number, status: number, proof: string) {
 }
 
 /** 修改渠道密钥：远端全部投放同步替换 + 本地密封更新；需 proof。 */
-export function setChannelKey(id: number, key: string, proof: string) {
+export function setChannelKey(id: number, key: string, extra: Record<string, unknown> | undefined, proof: string) {
   return request<ApiResponse<unknown>>({
-    url: `/api/v1/nasub/channels/${id}/key`, method: 'put', data: { key },
+    url: `/api/v1/nasub/channels/${id}/key`, method: 'put', data: { key, extra },
     headers: { 'X-NaSub-Proof': proof }
   })
 }

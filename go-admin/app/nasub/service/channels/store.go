@@ -334,7 +334,7 @@ type Mapping struct {
 	TemplateID    *int64
 	WantStatus    int
 	// CachedUsedQuota 是最后一次 Refresh 从站点同步的已使用额度：
-	// 站点读不到时列表用它兜底（Lean 路径不取，恒 nil）。
+	// 站点读不到时列表用它兜底。
 	CachedUsedQuota *float64
 	// SettleRate 本渠道结算折扣覆盖；nil = 随模板（定价查找 渠道>模板>1）。
 	SettleRate  *float64
@@ -420,11 +420,13 @@ func (f Filter) scope(db *gorm.DB) *gorm.DB {
 	// a channel new-api disabled (2, or auto-disabled 3) is OFF whatever the
 	// local want still says — so the filter reads the snapshot first and the
 	// intent only where no snapshot exists yet (a channel just pushed).
+	// cached_status 0 is "unknown", not disabled (new-api statuses start at
+	// 1; light list rows carry none), so it falls back to the intent too.
 	switch f.Status {
 	case 1:
-		db = db.Where("COALESCE(cached_status, want_status) = 1")
+		db = db.Where("COALESCE(NULLIF(cached_status, 0), want_status) = 1")
 	case 2:
-		db = db.Where("COALESCE(cached_status, want_status) IN (2, 3)")
+		db = db.Where("COALESCE(NULLIF(cached_status, 0), want_status) IN (2, 3)")
 	}
 	if f.OwnKeys {
 		db = db.Where("NOT EXISTS (SELECT 1 FROM nasub_portal_profile p WHERE p.user_id = nasub_channel.owner_user_id)")
@@ -446,13 +448,7 @@ func Mappings(ctx context.Context, orm *gorm.DB, f Filter) ([]Mapping, error) {
 	if f.IncludeDeleted {
 		q = q.Unscoped() // see Filter.IncludeDeleted
 	}
-	if f.Lean {
-		// cached_status backs the Status filter's COALESCE and cached_used_quota
-		// the 消耗汇总's snapshot fallback; settle_rate rides along for the
-		// pricing paths. Everything fat (spec, state_json) is left unread.
-		q = q.Select("id, owner_user_id, admin_id, label, name, created_at, deleted_at, template_id, want_status, cached_status, cached_used_quota, settle_rate")
-	}
-	q = f.scope(q)
+q = f.scope(q)
 	if f.Limit > 0 {
 		q = q.Limit(f.Limit)
 		if f.Offset > 0 {
@@ -591,6 +587,25 @@ func SetChannelKey(ctx context.Context, orm *gorm.DB, box *secret.Box, channelID
 	sealed := box.ChannelKey.Seal(KeyField(channelID), []byte(key))
 	return orm.WithContext(ctx).Model(&models.Channel{}).Where("id = ?", channelID).
 		Updates(map[string]any{"key_sealed": sealed, "update_by": by}).Error
+}
+
+// UpdateChannelEdit persists a 修改: the spec always (it carries the extra
+// config the dialog may have changed), the key only when one was given — an
+// empty key means the dialog left the credential alone.
+func UpdateChannelEdit(ctx context.Context, orm *gorm.DB, box *secret.Box, channelID int, spec json.RawMessage, key string, by int) error {
+	upd := map[string]any{"spec": spec, "update_by": by}
+	if key != "" {
+		upd["key_sealed"] = box.ChannelKey.Seal(KeyField(channelID), []byte(key))
+	}
+	db := orm.WithContext(ctx).Model(&models.Channel{}).Where("id = ?", channelID).
+		Updates(upd)
+	if db.Error != nil {
+		return db.Error
+	}
+	if db.RowsAffected == 0 { // lost a race with a soft delete: say so, don't silently drop the edit
+		return ErrNotFound
+	}
+	return nil
 }
 
 // newRemark names the owner for whoever reads new-api's panel. The nonce makes

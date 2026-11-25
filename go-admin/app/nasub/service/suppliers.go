@@ -71,10 +71,7 @@ func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.Suppliers
 	if err := base().
 		Select("u.user_id AS user_id, u.username, u.nick_name, u.status, u.create_by, " +
 			"p.created_at AS made_at, " +
-			"(SELECT COUNT(*) FROM nasub_channel ch WHERE ch.owner_user_id = u.user_id) AS channels, " +
-			// 已结 = 流水合计（增量口径；此前取最新一条的累计语义与结账
-			// 记录弹窗的求和互相矛盾——结算分析 P0①）
-			"(SELECT COALESCE(SUM(s.amount_usd), 0) FROM nasub_settlement s WHERE s.user_id = u.user_id) AS settlement").
+			"(SELECT COUNT(*) FROM nasub_channel ch WHERE ch.owner_user_id = u.user_id) AS channels").
 		Order("u.user_id").
 		Limit(q.GetPageSize()).
 		Offset((q.GetPageIndex() - 1) * q.GetPageSize()).
@@ -88,11 +85,20 @@ func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.Suppliers
 			CreateBy: r.CreateBy, MadeAt: r.MadeAt.Unix(), Channels: r.Channels, Settlement: r.Settlement,
 		})
 	}
-	// 已用/待结按行补齐：与对账同口径（含软删渠道，快照列求和）。
-	for i := range *list {
-		used := usageOf(ctx, e.Orm, (*list)[i].UserId)
-		(*list)[i].Used = used
-		(*list)[i].Pending = used - (*list)[i].Settlement
+	// 已用/已结按行补齐（面额口径，含软删渠道）；待结按折后口径 = Σ各渠道
+	// 剩余消耗×当前折扣——与登记结账弹窗的「剩余结款合计」同一个数。
+	// 一条聚合查询补齐整页（原来每行三组查询，50 行/页 ≈ 150 条）。
+	if len(*list) > 0 {
+		ids := make([]int, len(*list))
+		for i, r := range *list {
+			ids[i] = r.UserId
+		}
+		sums := usageSumsOf(ctx, e.Orm, ids)
+		for i := range *list {
+			(*list)[i].Used = sums[(*list)[i].UserId].used
+			(*list)[i].Settlement = sums[(*list)[i].UserId].settled
+			(*list)[i].Pending = sums[(*list)[i].UserId].pending
+		}
 	}
 	return nil
 }
@@ -117,6 +123,103 @@ func usageOf(ctx context.Context, orm *gorm.DB, userID int) (usd float64) {
 		Where("owner_user_id = ?", userID).
 		Select("COALESCE(SUM(cached_used_quota), 0)").Scan(&sum).Error; err != nil {
 		return 0
+	}
+	return sum * homeUnitUsd()
+}
+
+// usageSumsOf answers the list page three money columns for a whole page
+// of suppliers in ONE round of queries: usage (sum of snapshot columns per
+// owner), settled (sum of watermark bases per owner), pending (sum of each
+// channel unsettled increment at its current rate per owner). The per-row
+// helpers (usageOf/settledOf/pendingOf) remain for one-off reads.
+func usageSumsOf(ctx context.Context, orm *gorm.DB, userIDs []int) map[int]struct{ used, settled, pending float64 } {
+	out := make(map[int]struct{ used, settled, pending float64 }, len(userIDs))
+	unit := homeUnitUsd()
+	// 已用：一条 GROUP BY
+	var usedRows []struct {
+		Owner int
+		Sum   float64
+	}
+	_ = orm.WithContext(ctx).Unscoped().Model(&models.Channel{}).
+		Where("owner_user_id IN ?", userIDs).
+		Select("owner_user_id AS owner, COALESCE(SUM(cached_used_quota), 0) AS sum").
+		Group("owner_user_id").Scan(&usedRows).Error
+	for _, r := range usedRows {
+		out[r.Owner] = struct{ used, settled, pending float64 }{used: r.Sum * unit}
+	}
+	// 已结 + 待结：按渠道逐条（水位的最新覆盖行用相关子查询取，一次拉全页）
+	type chRow struct {
+		Owner  int
+		Quota  float64
+		Base   float64
+		Rate   float64
+	}
+	var chRows []chRow
+	if err := orm.WithContext(ctx).Raw(
+		"SELECT c.owner_user_id AS owner, COALESCE(c.cached_used_quota, 0) AS quota, "+
+			"COALESCE((SELECT i.used_quota FROM nasub_settlement_item i JOIN nasub_settlement s ON s.id = i.settlement_id "+
+				"WHERE s.user_id = c.owner_user_id AND i.channel_id = c.id AND s.reverses_id = 0 AND s.deleted_at = 0 "+
+				"AND EXISTS (SELECT 1 FROM nasub_settlement_item i2 WHERE i2.settlement_id = s.id) AND (COALESCE((SELECT SUM(r.amount_usd) FROM nasub_settlement r WHERE r.reverses_id = s.id), 0) + s.amount_usd) > -0.000000001 "+
+				"ORDER BY i.window_end DESC, i.id DESC LIMIT 1), 0) AS base, "+
+			"CASE WHEN COALESCE(NULLIF(c.settle_rate, NULL), -1) >= 0 THEN COALESCE(c.settle_rate, 1) ELSE COALESCE(t.settle_rate, 1) END AS rate "+
+			"FROM nasub_channel c LEFT JOIN nasub_template t ON t.id = c.template_id "+
+			"WHERE c.owner_user_id IN ? AND c.deleted_at = 0", userIDs).Scan(&chRows).Error; err == nil {
+		for _, r := range chRows {
+			v := out[r.Owner]
+			v.settled += r.Base * unit
+			face := r.Quota - r.Base
+			if face < 0 {
+				face = 0
+			}
+			v.pending += face * r.Rate * unit
+			out[r.Owner] = v
+		}
+	}
+	return out
+}
+
+// settledOf answers one supplier's 已结（美元）on the settled-consumption
+// 口径: the sum of each channel's watermark base — the quota reading its
+// newest still-covering settlement froze — in home units. 已结 is therefore
+// 已结算覆盖的消耗累计（面额），NOT the payments' money sum. What was
+// actually paid stays visible in the payment rows.
+func settledOf(ctx context.Context, orm *gorm.DB, userID int) (usd float64) {
+	var sum float64
+	for _, w := range channelWatermarks(ctx, orm, userID) {
+		sum += w.Base
+	}
+	return sum * homeUnitUsd()
+}
+
+// pendingOf answers one supplier's 待结（美元）on the money 口径: the sum of
+// each channel's unsettled increment (snapshot − watermark) priced at its
+// CURRENT rate — exactly the figure the settle dialog's 剩余结款合计 shows,
+// so the list's 待结 and the dialog can never disagree. 已用/已结 stay face
+// (usage coverage); 待结 is what is still owed in money terms.
+func pendingOf(ctx context.Context, orm *gorm.DB, userID int) (usd float64) {
+	ms, err := channels.Mappings(ctx, orm, channels.Filter{UserID: int64(userID)})
+	if err != nil {
+		return 0
+	}
+	tplRates := map[int64]float64{}
+	if ts, terr := channels.ListTemplates(ctx, orm, false); terr == nil {
+		for _, t := range ts {
+			tplRates[t.ID] = t.SettleRate
+		}
+	}
+	rates := currentRates(ms, tplRates)
+	wm := channelWatermarks(ctx, orm, userID)
+	snap := channelSnapshots(ctx, orm, userID)
+	var sum float64
+	for _, m := range ms {
+		face := snap[m.ChannelID].Quota
+		if w, ok := wm[m.ChannelID]; ok {
+			face -= w.Base
+		}
+		if face < 0 {
+			face = 0 // a site DB reset re-baselines; nothing is owed before zero
+		}
+		sum += face * rates[m.ChannelID]
 	}
 	return sum * homeUnitUsd()
 }
@@ -155,8 +258,9 @@ func channelWatermarks(ctx context.Context, orm *gorm.DB, userID int) map[int]wa
 		SELECT i.* FROM nasub_settlement_item i
 		JOIN nasub_settlement s ON s.id = i.settlement_id
 		WHERE s.user_id = ? AND s.reverses_id = 0 AND s.deleted_at = 0
-		  AND COALESCE((SELECT SUM(r.amount_usd) FROM nasub_settlement r
-		                WHERE r.reverses_id = s.id), 0) + s.amount_usd > 0.000000001
+		  AND EXISTS (SELECT 1 FROM nasub_settlement_item i2 WHERE i2.settlement_id = s.id)
+		  AND (COALESCE((SELECT SUM(r.amount_usd) FROM nasub_settlement r
+		                WHERE r.reverses_id = s.id), 0) + s.amount_usd) > -0.000000001
 		ORDER BY i.channel_id, i.window_end, i.id`, userID).Scan(&rows).Error; err != nil {
 		return map[int]watermark{}
 	}
@@ -249,10 +353,11 @@ type settleLine struct {
 }
 
 // settlementLines prices the given channels (all of ms when ids is empty)
-// off the snapshot watermarks: FaceAllUsd = the counter now, FaceUsd = the
-// increment since the channel's own watermark (its 未结部分), PayableUsd =
-// Face × rate. Zero-increment channels keep their line so the dialog lists
-// ALL channels; the caller decides what to skip.
+// off the snapshot watermarks: FaceAllUsd = the counter now (当前消耗),
+// FaceUsd = the increment since the channel's own watermark (剩余消耗，它的
+// 未结部分), PayableUsd = FaceUsd × rate (剩余结款 —— 应付不等于剩余消耗，
+// 折扣只乘在未结增量上). Zero-increment channels keep their line so the
+// dialog lists ALL channels; the caller decides what to skip.
 func settlementLines(ctx context.Context, orm *gorm.DB, userID int64, ids []int, ms []channels.Mapping, tplRates map[int64]float64) ([]settleLine, float64, error) {
 	wm := channelWatermarks(ctx, orm, int(userID))
 	snap := channelSnapshots(ctx, orm, int(userID))
@@ -761,35 +866,45 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 			return ValidationError{fmt.Errorf("冲销金额超过原记录可冲销余额（剩 %.2f）", remaining)}
 		}
 	}
-	// 渠道明细先行计算（只读，与弹窗预览共用 settlementLines 一条定价路
-	// 径），再与结账行同事务落库：明细由服务端按快照水位冻结，永不更新。
-	var lines []settleLine
-	if len(req.ChannelIds) > 0 {
-		ms, merr := channels.Mappings(ctx, e.Orm, channels.Filter{UserID: int64(req.Id), IncludeDeleted: true})
-		if merr != nil {
-			return merr
-		}
-		tplRates := map[int64]float64{}
-		if ts, terr := channels.ListTemplates(ctx, e.Orm, false); terr == nil {
-			for _, t := range ts {
-				tplRates[t.ID] = t.SettleRate
-			}
-		}
-		all, _, lerr := settlementLines(ctx, e.Orm, int64(req.Id), req.ChannelIds, ms, tplRates)
-		if lerr != nil {
-			return lerr
-		}
-		for _, l := range all {
-			if l.row.FaceUsd > 0 {
-				lines = append(lines, l)
-			}
-		}
-		if len(lines) == 0 {
-			return ValidationError{errors.New("勾选的渠道自上次结账以来没有增量，无明细可记录")}
-		}
-	}
 	var row models.Settlement
 	err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 并发结账串行化：锁住该供应商的用户行，两个管理员同时登记时
+		// 水位只被读一次，不会重复冻结同一段增量。SQLite（测试基座）无
+		// FOR UPDATE，单写连接天然串行。
+		if tx.Dialector.Name() != "sqlite" {
+			var locked int
+			if rerr := tx.Raw("SELECT user_id FROM sys_user WHERE user_id = ? FOR UPDATE", req.Id).Scan(&locked).Error; rerr != nil {
+				return rerr
+			}
+		}
+		// 渠道明细在事务内计算（与弹窗预览共用 settlementLines 一条定价
+		// 路径）：按快照水位冻结，永不更新。旧版在事务外读水位，并发
+		// 登记会读到相同基数、重复冻结同一段增量。
+		var lines []settleLine
+		if len(req.ChannelIds) > 0 {
+			ms, merr := channels.Mappings(ctx, tx, channels.Filter{UserID: int64(req.Id), IncludeDeleted: true})
+			if merr != nil {
+				return merr
+			}
+			tplRates := map[int64]float64{}
+			if ts, terr := channels.ListTemplates(ctx, tx, false); terr == nil {
+				for _, t := range ts {
+					tplRates[t.ID] = t.SettleRate
+				}
+			}
+			all, _, lerr := settlementLines(ctx, tx, int64(req.Id), req.ChannelIds, ms, tplRates)
+			if lerr != nil {
+				return lerr
+			}
+			for _, l := range all {
+				if l.row.FaceUsd > 0 {
+					lines = append(lines, l)
+				}
+			}
+			if len(lines) == 0 {
+				return ValidationError{errors.New("勾选的渠道自上次结账以来没有增量，无明细可记录")}
+			}
+		}
 		row = models.Settlement{UserId: req.Id, AmountUsd: req.AmountUsd, Note: strings.TrimSpace(req.Note), PaidAt: paidAt, ReversesId: req.ReversesId}
 		row.CreateBy = by
 		if err := tx.Create(&row).Error; err != nil {

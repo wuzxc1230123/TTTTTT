@@ -411,17 +411,3 @@ const handleStatusChange = async(row: SysUser) => {
   }
 }
 </script>
-
-<style lang="scss" scoped>
-// The toggle exists only on the narrow layout; on a desktop the tree is a
-// sidebar and needs no lid.
-
-.dept-card {
-  height: 100%;
-}
-
-.dept-filter {
-  margin-bottom: 12px;
-}
-
-</style>

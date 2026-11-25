@@ -248,6 +248,11 @@ func (p *Pusher) create(ctx context.Context, pool *connection.Pool, j channels.J
 	}
 	sp := channels.ParseSpec(j.Spec)
 	ch := sp.ChannelInput
+	// Vertex 的部署区域 new-api 只收 JSON 对象：规范化也放在推送侧，
+	// 让按旧口径（裸区域字符串）存下的 spec 重试时同样能过。
+	if ch.Type == 41 {
+		ch.Other = newapi.NormalizeVertexRegion(ch.Other)
+	}
 	ch.Name, ch.Key, ch.Remark, ch.Status = j.Name, string(key), j.Remark, j.WantStatus
 	if err := write(pool.ID); err != nil {
 		return err
@@ -369,7 +374,13 @@ func (p *Pusher) reconcile(ctx context.Context, pool *connection.Pool, j channel
 		if err := write(pool.ID); err != nil {
 			return err
 		}
-		if err := pool.API.UpdateChannel(ctx, j.NewAPIID, j.Name, sp.Models, sp.TestModel); err != nil {
+		// config_dirty 的语义是「按新 spec 补推」：除名称/模型外，还带密钥
+		// 与附加配置（SetKey 的 patch 形式），密钥轮换对离线站点不再丢失。
+		key, kerr := p.Box.ChannelKey.Open(channels.KeyField(j.ChannelID), j.KeySealed)
+		if kerr != nil {
+			return &jobErr{msg: "本地保存的密钥无法解密", rejected: true}
+		}
+		if err := pool.API.SetKey(ctx, j.NewAPIID, string(key), j.Name, sp.Models, sp.TestModel, sp.Extra); err != nil {
 			return callErr(pool, err)
 		}
 	}

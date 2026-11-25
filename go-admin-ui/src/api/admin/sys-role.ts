@@ -1,7 +1,7 @@
 import request from '@/utils/request'
 import type { ApiResponse, PageQuery, PageResult, Id } from '@/types/api'
 import type { BackendMenu } from '@/stores/permission'
-import type { DeptTreeNode, SysRole, SysRoleQuery } from '@/types/admin'
+import type { SysRole, SysRoleQuery } from '@/types/admin'
 
 /** Role endpoints, plus the menu tree the router is built from. */
 
@@ -37,15 +37,6 @@ export function updateRole(data: SysRole, roleId: number) {
   })
 }
 
-/** Sets which departments a role's holders can see. */
-export function dataScope(data: SysRole) {
-  return request<ApiResponse<null>>({
-    url: '/api/v1/roledatascope',
-    method: 'put',
-    data
-  })
-}
-
 export function changeRoleStatus(roleId: number, status: string) {
   return request<ApiResponse<null>>({
     url: '/api/v1/role-status',
@@ -59,14 +50,6 @@ export function delRole(ids: Id[]) {
     url: '/api/v1/role',
     method: 'delete',
     data: { ids: ids.map(Number) }
-  })
-}
-
-/** Menu tree for a role, with the entries it already holds marked. */
-export function getListrole(id: number) {
-  return request<ApiResponse<{ menus?: DeptTreeNode[], checkedKeys?: number[] }>>({
-    url: '/api/v1/menu/role/' + id,
-    method: 'get'
   })
 }
 

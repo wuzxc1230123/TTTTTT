@@ -97,23 +97,16 @@ func (c ConnConfig) Validate() error {
 	return errors.Join(errs...)
 }
 
-// validateSecret checks the secret's shape: the dialect's business (new-api
-// wants login credentials user:password, a login-flow dialect wants
-// credentials json): the connect probe that runs at save time refuses a wrong
-// one. Only the newly submitted value passes through here.
-func validateSecret(dialect, pat string) error {
-	d := strings.ToLower(strings.TrimSpace(dialect))
-	if d == "" {
-		d = "newapi" // every pool saved before dialects existed speaks new-api
-	}
-	switch d {
-	case "newapi":
-		// newapi 站点凭据 = 登录用户名:密码（登录换 dashboard JWT，自动
-		// 续期）。nap_ PAT 已随远端 scope 令牌模型退役，不再受理。
-		user, pass, ok := strings.Cut(pat, ":")
-		if !ok || strings.TrimSpace(user) == "" || strings.TrimSpace(pass) == "" || strings.Contains(pass, ":") {
-			return errors.New("凭据须为 登录用户名:密码（new-api 管理员账号）")
-		}
+// validateSecret checks the secret's shape: new-api wants login credentials
+// user:password (login swaps for a dashboard JWT, auto-renewed). The connect
+// probe that runs at save time refuses a wrong one. Only the newly submitted
+// value passes through here.
+func validateSecret(pat string) error {
+	// newapi 站点凭据 = 登录用户名:密码（登录换 dashboard JWT，自动
+	// 续期）。nap_ PAT 已随远端 scope 令牌模型退役，不再受理。
+	user, pass, ok := strings.Cut(pat, ":")
+	if !ok || strings.TrimSpace(user) == "" || strings.TrimSpace(pass) == "" || strings.Contains(pass, ":") {
+		return errors.New("凭据须为 登录用户名:密码（new-api 管理员账号）")
 	}
 	return nil
 }
@@ -219,20 +212,14 @@ func openPool(ctx context.Context, orm *gorm.DB, box *secret.Box, row models.Poo
 		return p, nil
 	}
 	qpu, err := api.Status(ctx)
-	switch {
-	case err == nil:
-		p.QuotaPerUnit = qpu
-	case unsupported(err):
-		// 该方言不发布额度单位：消耗的美元换算退回上次缓存值
-	default:
+	if err != nil {
 		p.Reason = reason(err)
 		return p, nil
 	}
+	p.QuotaPerUnit = qpu
 	p.API = api
-	if err == nil {
-		if err := orm.Model(&models.Pool{}).Where("id = ?", row.Id).Update("quota_per_unit", qpu).Error; err != nil {
-			return nil, err
-		}
+	if err := orm.Model(&models.Pool{}).Where("id = ?", row.Id).Update("quota_per_unit", qpu).Error; err != nil {
+		return nil, err
 	}
 	return p, nil
 }
@@ -314,7 +301,7 @@ type Input struct {
 	Name                 string `json:"name"`
 	AcceptNew            *bool  `json:"accept_new"`
 	BaseURL              string `json:"base_url"`
-	PAT                  string `json:"pat"` // 两种方言统一为 登录凭据：newapi 存 用户名:密码，subapi 存 {"username":..,"password":..}
+	PAT                  string `json:"pat"` // 登录凭据：用户名:密码（登录换 dashboard JWT，自动续期）
 	Dialect              string `json:"dialect"`
 	ConfirmAddressChange bool   `json:"confirm_address_change"`
 }
@@ -378,7 +365,7 @@ func Merge(orm *gorm.DB, box *secret.Box, id int64, in Input) (Merged, error) {
 	if in.PAT != "" {
 		// 新凭据才做形态校验：存量凭据（历史遗留的 nap_ PAT 直连站点）不锁死
 		// 改名等其它编辑——它当前直连工作正常，只在本站点下次换凭据时才强制迁移
-		if err := validateSecret(next.DialectName(), in.PAT); err != nil {
+		if err := validateSecret(in.PAT); err != nil {
 			return Merged{}, errf(http.StatusBadRequest, "%s", err.Error())
 		}
 		next.PAT = in.PAT
@@ -398,8 +385,8 @@ func Merge(orm *gorm.DB, box *secret.Box, id int64, in Input) (Merged, error) {
 	}
 	// the dialect must be known: a pool saved with a broken dialect would
 	// fail forever after (fail fast, §12)
-	if _, err := resolveDescriptor(next.DialectName()); err != nil {
-		return Merged{}, errf(http.StatusBadRequest, "%s", err.Error())
+	if !KnownDialect(next.DialectName()) {
+		return Merged{}, errf(http.StatusBadRequest, "未知站点类型 %q（支持：NewAPI）", next.DialectName())
 	}
 	if in.AcceptNew != nil {
 		m.AcceptNew = *in.AcceptNew
@@ -503,20 +490,13 @@ func Check(ctx context.Context, orm *gorm.DB, box *secret.Box, m Merged) (steps 
 		return steps, false
 	}
 	qpu, statusErr := api.Status(ctx)
-	switch {
-	case statusErr == nil:
-		step("状态接口", nil)
-	case unsupported(statusErr):
-		steps = append(steps, Step{Name: "状态接口", OK: true, Message: "该方言不发布额度单位，已跳过"})
-	default:
-		if !step("状态接口", statusErr) {
-			return steps, false
-		}
+	if !step("状态接口", statusErr) {
+		return steps, false
 	}
 	// 额度单位一致性：结算定价统一用 home 池（最小 id）的单位，候选站点单位
 	// 不一致会让该站渠道的账错倍率——上线前拒绝，而不是上线后错账。首站即
-	// 基准（提示一句话）；方言不发布单位、库不可用或候选没读出单位则跳过。
-	if statusErr == nil && qpu > 0 && orm != nil {
+	// 基准（提示一句话）；库不可用或候选没读出单位则跳过。
+	if qpu > 0 && orm != nil {
 		steps = append(steps, unitConsistencyStep(orm, m.ID, qpu))
 		if !steps[len(steps)-1].OK {
 			return steps, false

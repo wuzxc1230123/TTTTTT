@@ -14,4 +14,5 @@ type ChannelsGetPageReq struct {
 	OwnerSelf      string `form:"owner"`       // "self"：仅管理员自上的号
 	OwnerName      string `form:"owner_name"`  // 归属用户名模糊匹配（管理员）
 	UserID         int64  `form:"user_id"`     // 归属供应商（管理员）
+	Self           bool   `form:"self"`        // 工作台口径：只看自己名下的渠道（任何角色）
 }

@@ -24,6 +24,10 @@ type Extra struct {
 	AutoBan            *int   `json:"auto_ban,omitempty"`
 	Tag                string `json:"tag,omitempty"`
 	OpenAIOrganization string `json:"openai_organization,omitempty"`
+	// BaseURL carries the channel's upstream address for the types whose
+	// endpoint differs per resource (Azure): it rides with the key at
+	// onboarding, not in the template. Empty means not set.
+	BaseURL string `json:"base_url,omitempty"`
 }
 
 // ParseExtra checks an extra object; none at all counts as empty. Errors are
@@ -41,6 +45,17 @@ func ParseExtra(raw json.RawMessage) (Extra, error) {
 	if x.AutoBan != nil && *x.AutoBan != 0 && *x.AutoBan != 1 {
 		return x, errors.New("extra.auto_ban 只能为 0 或 1")
 	}
+	if u := strings.TrimSpace(x.BaseURL); u != "" {
+		// 常见写法省略协议（docs-xxx.openai.azure.com）：默认补 https，
+		// 别让一个省略变成报错；带了的协议则只认 http(s)。两种情况都写回
+		// trim 后的值：修改补丁嵌的是 Extra 本体，带空白的地址会原样落库。
+		if !strings.Contains(u, "://") {
+			u = "https://" + u
+		} else if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			return x, errors.New("extra.base_url 须为 http(s) 地址")
+		}
+		x.BaseURL = u
+	}
 	for name, v := range map[string]string{"setting": x.Setting, "settings": x.Settings, "model_mapping": x.ModelMapping,
 		"status_code_mapping": x.StatusCodeMapping, "header_override": x.HeaderOverride, "param_override": x.ParamOverride} {
 		var obj map[string]any
@@ -54,7 +69,25 @@ func ParseExtra(raw json.RawMessage) (Extra, error) {
 // MissingOther reports what new-api's form refuses: a channel type that cannot
 // work without other, and no other (channel-form.ts).
 func (x Extra) MissingOther(channelType int) bool {
-	return slices.Contains([]int{3, 18, 21, 39, 41, 49}, channelType) && strings.TrimSpace(x.Other) == ""
+	return slices.Contains([]int{3, 18, 21, 41, 49}, channelType) && strings.TrimSpace(x.Other) == ""
+}
+
+// NormalizeVertexRegion makes the Vertex deployment region acceptable to
+// new-api's controller, which requires it to be a JSON OBJECT ("Deployment
+// region must be valid JSON"). Users may type a bare region ("us-central1")
+// or a full model-routing map; the bare form is wrapped as {"default":...},
+// anything that already parses as a JSON object passes through untouched.
+func NormalizeVertexRegion(other string) string {
+	o := strings.TrimSpace(other)
+	if o == "" {
+		return o
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(o), &m) == nil && m != nil {
+		return o
+	}
+	b, _ := json.Marshal(map[string]string{"default": o})
+	return string(b)
 }
 
 // PublicExtra is what the form of anyone but a super gets of a template's extra:

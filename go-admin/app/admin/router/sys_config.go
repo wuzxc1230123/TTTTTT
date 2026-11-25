@@ -12,17 +12,10 @@ func init() {
 	routerCheckRole = append(routerCheckRole, registerSysConfigRouter)
 }
 
-// 需认证的路由代码
+// 需认证路由代码：参数的 CRUD 管理页已下线,只留运行时需要的三个端点——
+// 按 key 读(configKey)、品牌(app-config)、参数设置页读写(set-config)。
 func registerSysConfigRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.SysConfig{}
-	r := v1.Group("/config").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole())
-	{
-		r.GET("", api.GetPage)
-		r.GET("/:id", api.Get)
-		r.POST("", api.Insert)
-		r.PUT("/:id", api.Update)
-		r.DELETE("", api.Delete)
-	}
 
 	r1 := v1.Group("/configKey").Use(authMiddleware.MiddlewareFunc())
 	{
@@ -39,5 +32,4 @@ func registerSysConfigRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMidd
 		r3.PUT("", api.Update2Set)
 		r3.GET("", api.Get2Set)
 	}
-
 }

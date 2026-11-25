@@ -179,17 +179,21 @@ func settings(ctx context.Context, orm *gorm.DB, req CreateRequest) (newapi.Chan
 	}
 	extra, err := newapi.ParseExtra(req.Extra)
 	if err != nil {
-		return ch, tpl, err
+		return ch, tpl, errf(http.StatusBadRequest, "%s", err) // 客户端的 extra 问题，按 400 报
 	}
-	if extra.MissingOther(tpl.ChannelType) {
-		return ch, tpl, errf(http.StatusBadRequest, "该渠道类型需要填写版本/区域等配置（extra.other）")
+	base, err2 := extraRules(tpl.ChannelType, extra, tpl.BaseURL)
+	if err2 != nil {
+		return ch, tpl, err2
 	}
-	// 地址只认模板：类型必需地址而模板没配，是模板配置错误，提交即报。
-	if typeNeedsBaseURL(tpl.ChannelType) && strings.TrimSpace(tpl.BaseURL) == "" {
-		return ch, tpl, errf(http.StatusBadRequest, "该模板未配置渠道地址，请联系管理员在模板中配置")
-	}
+	extra = base.extra
+	baseURL := base.baseURL
 	if tpl.ChannelType == typeVertex && extra.Public().VertexKeyType == "api_key" && req.Mode != "" && req.Mode != "single" {
 		return ch, tpl, errf(http.StatusBadRequest, "Vertex AI API 密钥模式只支持单个上号")
+	}
+	// Vertex 的部署区域 new-api 只收 JSON 对象：裸区域（us-central1）包成
+	// {"default":...}，模型映射 JSON 原样通过。
+	if tpl.ChannelType == typeVertex {
+		extra.Other = newapi.NormalizeVertexRegion(extra.Other)
 	}
 	models := strings.Join(ModelList(tpl.Models), ",")
 	if strings.TrimSpace(req.Models) != "" {
@@ -201,22 +205,12 @@ func settings(ctx context.Context, orm *gorm.DB, req CreateRequest) (newapi.Chan
 	if len(selected) == 0 {
 		return ch, tpl, errf(http.StatusBadRequest, "该类型未配置可用模型")
 	}
-	// 分组随模板（模板建时从站点分组列表选定）；地址随模板（请求里的
-	// BaseURL 一律忽略，含管理员），extra 是类型附加配置，原样透传 new-api。
-	ch = newapi.ChannelInput{Type: tpl.ChannelType, BaseURL: tpl.BaseURL, Models: models, Group: tpl.Group,
+	// 分组随模板（模板建时从站点分组列表选定）；地址：Azure 用 extra 里
+	// 随密钥填的 endpoint，其余类型随模板（请求里的 BaseURL 一律忽略，
+	// 含管理员），extra 是类型附加配置，原样透传 new-api。
+	ch = newapi.ChannelInput{Type: tpl.ChannelType, BaseURL: baseURL, Models: models, Group: tpl.Group,
 		Priority: tpl.Priority, Weight: tpl.Weight, Status: 1, TestModel: selected[0], Extra: extra}
 	return ch, tpl, nil
-}
-
-// typeNeedsBaseURL is the set of channel types new-api cannot reach without an
-// explicit upstream address (the TYPE_FIELDS set the onboarding form marks
-// required, mirrored server-side).
-func typeNeedsBaseURL(t int) bool {
-	switch t {
-	case typeAzure, 8, 36, 45: // Azure, 自定义, Suno, 火山方舟
-		return true
-	}
-	return false
 }
 
 // Owner resolves whose the new channel is: a supplier owns theirs; an admin
@@ -226,6 +220,40 @@ func typeNeedsBaseURL(t int) bool {
 type Owner struct {
 	UserID  int64 // the owner sys_user id
 	AdminID int64
+}
+
+// extraOutcome is extraRules' answer: the (possibly normalized) extra and the
+// effective upstream address that goes with it.
+type extraOutcome struct {
+	extra    newapi.Extra
+	baseURL  string
+}
+
+// extraRules validates and normalizes the channel-type rules on extra — the
+// one place 上号 and 修改 both run, so the two entries cannot drift:
+//   - types that cannot work without other must have it;
+//   - Azure's endpoint is channel-level (extra.base_url, required); every
+//     other type's address stays template-governed, so a base_url there is
+//     refused (SSRF: no pointing channels at hosts the operator did not
+//     choose) — changing it goes through template editing;
+//   - Vertex's region is wrapped into the JSON object new-api demands.
+func extraRules(channelType int, extra newapi.Extra, tplBase string) (extraOutcome, error) {
+	if extra.MissingOther(channelType) {
+		return extraOutcome{}, errf(http.StatusBadRequest, "该渠道类型需要填写版本/区域等配置（extra.other）")
+	}
+	base := tplBase
+	if channelType == typeAzure {
+		base = strings.TrimSpace(extra.BaseURL)
+		if base == "" {
+			return extraOutcome{}, errf(http.StatusBadRequest, "Azure 渠道需要填写资源地址（extra.base_url）")
+		}
+	} else if strings.TrimSpace(extra.BaseURL) != "" {
+		return extraOutcome{}, errf(http.StatusBadRequest, "该类型地址随模板下发，不接受上号时填写")
+	}
+	if channelType == typeVertex {
+		extra.Other = newapi.NormalizeVertexRegion(extra.Other)
+	}
+	return extraOutcome{extra: extra, baseURL: base}, nil
 }
 
 // resolveOwner checks the caller (a sys_user id) and, for an admin submitting

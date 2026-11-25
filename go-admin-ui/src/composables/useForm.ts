@@ -70,7 +70,7 @@ export interface UseFormOptions<TModel extends object, TId = unknown> {
    * Dialog titles. Default to 新增 / 修改 in whichever language is current.
    *
    * Each accepts a computed as well as a plain string, for the same reason
-   * `rules` does: a page that passes `t('admin.sysDept.addTitle')` directly
+   * `rules` does: a page that passes `t('admin.sysUser.addTitle')` directly
    * resolves it once, when the page is set up, and the dialog then keeps that
    * language for as long as the page stays alive. Pass
    * `computed(() => t(...))` instead -- the title below unwraps it on every

@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"errors"
 	"log"
 	"time"
 
@@ -11,7 +10,6 @@ import (
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/dataalert"
-	"go-admin/app/nasub/service/dial"
 )
 
 // siteLoop keeps the site side fresh between saves: openPool reads the unit
@@ -37,8 +35,7 @@ func siteLoop(ctx context.Context, orm *gorm.DB) {
 // siteRound probes every live pool's status for its quota-per-unit and
 // compares it with the stored row: a drop (past dataalert.Dropped's
 // tolerance) files an alert, a value back at or above the open row's baseline
-// closes it, and any change is persisted the way openPool persists it. A
-// dialect that publishes no unit (dial.ErrUnsupported) is skipped silently.
+// closes it, and any change is persisted the way openPool persists it.
 func siteRound(ctx context.Context, orm *gorm.DB) {
 	pools := runtime.Pools()
 	if pools == nil {
@@ -79,9 +76,6 @@ func siteRound(ctx context.Context, orm *gorm.DB) {
 		qpu, err := p.API.Status(pctx)
 		cancel()
 		if err != nil {
-			if errors.Is(err, dial.ErrUnsupported) {
-				continue // the dialect publishes no unit: nothing to compare
-			}
 			if ctx.Err() == nil {
 				log.Printf("site pass: read the unit of pool %d: %v", p.ID, err)
 			}

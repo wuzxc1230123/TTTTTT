@@ -5,16 +5,16 @@ import 'vue'
  * (see main.js).
  *
  * Every helper is registered twice — with and without a `$` prefix — because
- * existing code uses both forms. Roughly 155 call sites depend on these:
+ * existing code uses both forms. Roughly 140 call sites depend on these:
  *
- *   msgSuccess 52 · msgError 46 · resetForm 25 · getDicts 14
+ *   msgSuccess 52 · msgError 46 · resetForm 25
  *   selectDictLabel 10
  *
  * WARNING: none of these are available inside `<script setup>` (no `this`).
  * Replacements when migrating a component:
  *
  *   msgSuccess/msgError/msgInfo  -> import { ... } from '@/utils/message'
- *   getDicts/getConfigKey/...    -> import from the corresponding api module
+ *   getConfigKey/...             -> import from the corresponding api module
  *   parseTime/selectDictLabel/…  -> import { ... } from '@/utils/costum'
  *   resetForm                    -> no import equivalent: it relies on
  *                                   `this.$refs`. Under the Composition API,
@@ -25,7 +25,6 @@ import 'vue'
  */
 
 type MessageFn = (msg: string) => void
-type DictFn = (dictType: string) => Promise<unknown>
 type ConfigFn = (configKey: string) => Promise<unknown>
 type ParseTimeFn = (time: unknown, pattern?: string) => string | null
 type ResetFormFn = (refName: string) => void
@@ -37,7 +36,6 @@ interface GoAdminGlobalMethods {
   msgSuccess: MessageFn
   msgError: MessageFn
   msgInfo: MessageFn
-  getDicts: DictFn
   getConfigKey: ConfigFn
   getItems: GetItemsFn
   setItems: SetItemsFn

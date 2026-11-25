@@ -22,11 +22,14 @@ func registerChannelsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddl
 	r := v1.Group("/nasub").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole())
 	{
 		r.GET("/channels", api.GetChannelsList)
-		r.POST("/channels", nasubmw.RequireProof("channel.save"), api.InsertChannel)
+		// 上号：供应商（工作台自己的账号）免 proof——会话已验过同一密码；
+		// 管理员保留二次验证
+		r.POST("/channels", nasubmw.RequireProofUnlessSupplier("channel.save"), api.InsertChannel)
 		r.POST("/channels/:id/test", api.TestChannel)
-		r.POST("/channels/:id/status", nasubmw.RequireProof("channel.save"), api.SetChannelStatus)
-		// 修改渠道密钥：敏感操作，与上号/启停同一道 proof
-		r.PUT("/channels/:id/key", nasubmw.RequireProof("channel.save"), api.SetChannelKey)
+		// 启停：后台侧的开关（工作台只读）；供应商有 casbin 权限，随上号一并豁免
+		r.POST("/channels/:id/status", nasubmw.RequireProofUnlessSupplier("channel.save"), api.SetChannelStatus)
+		// 修改渠道密钥：敏感操作，与上号/启停同一道 proof（供应商随上号一并豁免）
+		r.PUT("/channels/:id/key", nasubmw.RequireProofUnlessSupplier("channel.save"), api.SetChannelKey)
 		// 渠道结算折扣（每人每渠道各自定价）：动钱的配置，与上号同一道 proof
 		r.PUT("/channels/:id/settle-rate", nasubmw.RequireProof("channel.save"), api.SetChannelRate)
 		r.POST("/channels/:id/placements/:pool_id/retry", api.RetryPlacement)

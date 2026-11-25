@@ -2,6 +2,7 @@ package channels
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -15,7 +16,6 @@ import (
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/audit"
 	"go-admin/app/nasub/service/connection"
-	"go-admin/app/nasub/service/dial"
 	"go-admin/app/nasub/service/newapi"
 	"go-admin/app/nasub/service/secret"
 )
@@ -86,6 +86,9 @@ type ListItem struct {
 	// 禁用/删除会被远端平台拒绝（供应商角色策略），前端状态列动态提示
 	// 联系平台。与状态/连通性一样由后端实时计算下发。
 	PlatformManaged bool `json:"platform_managed"`
+	// EditExtra：spec 冻结的类型附加配置（修改弹窗回填用；供应商端不带
+	// base_url）。nil = 该渠道没有附加配置。
+	EditExtra *newapi.Extra `json:"edit_extra,omitempty"`
 }
 
 // placementsView shows everyone the state and pool of each placement, an
@@ -145,6 +148,16 @@ func item(c Caller, pools *connection.Pools, m Mapping, found map[PoolChannel]ne
 	} else {
 		it.BaseURL = nil // the channel's upstream address stays server-side
 	}
+	// 修改弹窗的回填源：spec 里冻结的 extra（上号时的口径）。远端轻量读
+	// 不带 other/settings，只有 spec 是完整的。供应商端不含 base_url（与
+	// BaseURL 的隐藏同规则：留空即「不动」，编辑提交时不会带出去）。
+	if sp := ParseSpec(m.Spec); sp.Extra != (newapi.Extra{}) {
+		e := sp.Extra
+		if c.Supplier {
+			e.BaseURL = ""
+		}
+		it.EditExtra = &e
+	}
 	return it
 }
 
@@ -169,8 +182,9 @@ type ListQuery struct {
 // every matching channel (all pages, not just the one shown), summed on the
 // snapshot columns (cached_used_quota).
 type UsageSummary struct {
-	Count      int64   `json:"count"`       // channels behind the sum
-	UsedDollar float64 `json:"used_dollar"` // the sum in dollars (÷主站点 quota_per_unit)
+	Count      int64   `json:"count"`        // channels behind the sum
+	UsedDollar float64 `json:"used_dollar"`  // the sum in dollars (÷主站点 quota_per_unit)
+	Stale      bool    `json:"stale,omitempty"` // true when the SUM failed: the figure is unknown, not zero
 }
 
 // List answers one page of the channels in the caller's scope, the merged
@@ -238,7 +252,10 @@ func usageSummaryOf(ctx context.Context, orm *gorm.DB, pools *connection.Pools, 
 	var snap float64
 	if err := f.scope(orm.WithContext(ctx).Model(&models.Channel{})).
 		Select("COALESCE(SUM(cached_used_quota), 0)").Scan(&snap).Error; err != nil {
+		// SUM 失败时计 stale 而非静默 0——这是结算读的数，0 会被当成「没有消耗」。
 		logf("usage summary snapshot: %v", err)
+		sum.Stale = true
+		return &sum
 	}
 	sum.UsedDollar = snapshotDollar(pools, snap)
 	return &sum
@@ -335,9 +352,6 @@ func (s Service) Test(ctx context.Context, c Caller, channelID, poolID int, opts
 	}
 	ok, msg, secs, err = l.pool.API.TestChannel(ctx, l.p.NewAPIID, opts)
 	if err != nil {
-		if errors.Is(err, dial.ErrUnsupported) { // 方言无渠道测试：是能力边界，不是故障
-			return false, "该站点类型不支持渠道测试，请在上游直接验证", 0, nil
-		}
 		return false, "", 0, UpstreamErr(err)
 	}
 	s.audit(ctx, by, byName, "channel.test", t.m.ChannelID, audit.Detail{
@@ -388,14 +402,13 @@ func (s Service) SetStatus(ctx context.Context, c Caller, channelID, status int,
 	}
 	wctx := withoutCancel(ctx)
 	pending, err := t.fanOut(func(l live) error { return applyStatus(wctx, orm, l, status, t.m.ChannelID) })
+	// 部分失败也落 want_status + status_dirty：未送达的站点由 worker 补推，
+	// 而不是让意图丢失（旧行为直接返回错误，want_status 不落库）。
+	if werr := SetWantStatus(wctx, orm, t.m.ChannelID, status, pending); werr != nil {
+		log.Printf("channel %d: persist want_status after fan-out: %v", t.m.ChannelID, werr)
+	}
 	if err != nil {
 		return nil, translateRemotePolicy(err)
-	}
-	if t.failed(pending, err) {
-		return nil, err
-	}
-	if err := SetWantStatus(wctx, orm, t.m.ChannelID, status, pending); err != nil {
-		return nil, err
 	}
 	s.audit(ctx, by, byName, "channel.status", t.m.ChannelID, audit.Detail{"to": status})
 	return pending, nil
@@ -406,23 +419,46 @@ func (s Service) SetStatus(ctx context.Context, c Caller, channelID, status int,
 // a failure leaves the old key sealed and the caller free to retry. Pending
 // placements need no work here: the push worker reads the sealed column when
 // it creates, so the new key rides the next attempt.
-func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey string, by int, byName string) error {
+// SetKey is the 修改：the key when one was given (empty = keep the sealed
+// credential), and the type-additional config (extra) when the request
+// carried any — the same rules the 上号 form enforces, via extraRules, so a
+// channel edited later cannot drift past what onboarding allowed.
+func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey string, rawExtra json.RawMessage, by int, byName string) ([]int64, error) {
 	key := CleanKey(rawKey)
-	if key == "" {
-		return errf(http.StatusBadRequest, "密钥不能为空")
+	if key == "" && len(rawExtra) == 0 {
+		return nil, errf(http.StatusBadRequest, "没有可修改的内容（密钥与上号配置均为空）")
 	}
-	if len(key) > 8192 {
-		return errf(http.StatusBadRequest, "密钥过长（最多 8192 字符）")
+	if len(key) > maxKeyBytes { // 与上号同一上限：多密钥渠道的 key 是整段多行文本
+		return nil, errf(http.StatusBadRequest, "密钥过长（最多 64KB）")
 	}
 	orm := runtime.Orm()
 	t, err := s.operable(ctx, orm, c, channelID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if t.gone() {
-		return errGone
+		return nil, errGone
 	}
 	sp := ParseSpec(t.m.Spec)
+	extra := sp.Extra // 未提交 extra 时沿用 spec 里的现值（patch 重放无害）
+	if len(rawExtra) > 0 {
+		parsed, perr := newapi.ParseExtra(rawExtra)
+		if perr != nil {
+			return nil, errf(http.StatusBadRequest, "%s", perr)
+		}
+		// Azure 的地址对供应商端是隐藏的（EditExtra 不回传），留空提交时
+		// 回填 spec 里的现值——「留空 = 不动」；管理员清空则按必填报错。
+		if sp.Type == typeAzure && strings.TrimSpace(parsed.BaseURL) == "" {
+			parsed.BaseURL = sp.BaseURL
+		}
+		out, oerr := extraRules(sp.Type, parsed, sp.BaseURL)
+		if oerr != nil {
+			return nil, oerr
+		}
+		extra = out.extra
+		sp.BaseURL = out.baseURL
+		sp.Extra = extra
+	}
 	wctx := withoutCancel(ctx)
 	pending, err := t.fanOut(func(l live) error {
 		// 名字必须用站点上的真名（pushName 的 前缀-label-时间戳 形态），不是
@@ -431,22 +467,34 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 		if name == "" {
 			name = t.m.Name
 		}
-		if err := l.pool.API.SetKey(wctx, l.p.NewAPIID, key, name, sp.Models, sp.TestModel, sp.BaseURL); err != nil {
+		// key 为空串时 new-api 的 patch 不带 key 字段：只改附加配置。
+		if err := l.pool.API.SetKey(wctx, l.p.NewAPIID, key, name, sp.Models, sp.TestModel, extra); err != nil {
 			return UpstreamErr(err) // UpstreamErr 读 err.Error()：nil 也会进，成功时必须跳过
 		}
 		return nil
 	})
 	if err != nil {
-		return translateRemotePolicy(err)
+		return nil, translateRemotePolicy(err)
 	}
-	if t.failed(pending, err) {
-		return err
+	spec, merr := json.Marshal(sp)
+	if merr != nil {
+		return nil, merr
 	}
-	if err := SetChannelKey(wctx, orm, runtime.Box(), t.m.ChannelID, key, by); err != nil {
-		return err
+	if err := UpdateChannelEdit(wctx, orm, runtime.Box(), t.m.ChannelID, spec, key, by); err != nil {
+		return nil, err
 	}
-	s.audit(ctx, by, byName, "channel.key", t.m.ChannelID, audit.Detail{"pools": len(t.lives)})
-	return nil
+	// 未能送达的站点标 config_dirty：reconcile 会按新 spec（密钥+附加配置）
+	// 重推——密钥轮换不再静默丢失于离线站点。
+	if len(pending) > 0 {
+		if derr := MarkDirty(wctx, orm, t.m.ChannelID, pending, false, true, false); derr != nil {
+			log.Printf("channel %d: mark config_dirty for %v: %v", t.m.ChannelID, pending, derr)
+		}
+	}
+	s.audit(ctx, by, byName, "channel.edit", t.m.ChannelID,
+		audit.Detail{"pools": len(t.lives), "pending": pending, "key_changed": key != "", "extra_changed": len(rawExtra) > 0})
+	// pending：未能送达的站点（down 或缓存未及），如实带回给 API 层上报，
+	// 不再静默成功——密钥轮换对离线站点未生效时操作者必须知道。
+	return pending, nil
 }
 
 // translateRemotePolicy maps the remote platform's supplier-policy rejection
@@ -494,14 +542,13 @@ func (s Service) SoftDelete(ctx context.Context, c Caller, channelID int, by int
 		}
 		return applyStatus(wctx, orm, l, 2, t.m.ChannelID)
 	})
+	// 同 SetStatus：部分失败也先落 want_status=2 + status_dirty（未送达站点
+	// 由 worker 补禁用——软删的渠道绝不能继续在远端路由）。
+	if werr := SetWantStatus(wctx, orm, t.m.ChannelID, 2, pending); werr != nil {
+		log.Printf("channel %d: persist want_status=2 after fan-out: %v", t.m.ChannelID, werr)
+	}
 	if err != nil {
 		return nil, translateRemotePolicy(err)
-	}
-	if t.failed(pending, err) { // hidden while still routed to
-		return nil, err
-	}
-	if err := SetWantStatus(wctx, orm, t.m.ChannelID, 2, pending); err != nil {
-		return nil, err
 	}
 	if err := SoftDeleteChannel(wctx, orm, t.m.ChannelID, by); err != nil {
 		if errors.Is(err, ErrNotFound) { // lost a race with another delete

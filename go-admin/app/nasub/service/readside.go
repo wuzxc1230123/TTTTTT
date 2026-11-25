@@ -13,10 +13,9 @@ import (
 )
 
 // Settlements answers a supplier's own reconciliation page: what their
-// channels used, what was paid, what is pending (used minus the payments'
-// sum — negative means paid ahead). used is the log store's live per-channel
-// sums (消耗实时更新, as fresh as the pool's sync interval), the snapshot
-// columns the fallback when the log store is down.
+// channels used, what part of that usage has been settled (the watermark
+// bases' sum, face 口径), and what is pending (used minus settled — the
+// unsettled consumption). The money actually paid stays in the payment rows.
 type Settlements struct {
 	service.Service
 }
@@ -31,8 +30,10 @@ func (e *Settlements) Own(ctx context.Context, c channels.Caller, out *dto.OwnSe
 // reconciliationOf answers one supplier's settlement figures. Both the
 // supplier's own page and the admin-side dialog run on it, so the two can
 // never disagree. 已用 includes soft-deleted channels (their usage still
-// owes); 已结 is the SUM of the payment rows — each row is one payment's
-// amount (增量口径), so sums and period filters stay meaningful.
+// owes); 已结 is the settled-consumption 口径 — the sum of the channels'
+// watermark bases (已结算覆盖的消耗累计, face), not the payments' money sum,
+// 待结 is the money 口径 — Σ per-channel unsettled increment at
+// its current rate, the same figure the settle dialog shows.
 func reconciliationOf(ctx context.Context, orm *gorm.DB, userID int64, out *dto.OwnSettlements) error {
 	var rows []models.Channel
 	if err := orm.WithContext(ctx).Unscoped().Where("owner_user_id = ?", userID).Find(&rows).Error; err != nil {
@@ -45,20 +46,19 @@ func reconciliationOf(ctx context.Context, orm *gorm.DB, userID int64, out *dto.
 		}
 	}
 	out.UsedUsd = used * homeUnitUsd()
+	out.SettledUsd = settledOf(ctx, orm, int(userID))
 	var agg struct {
-		Sum  float64
 		Last *time.Time
 	}
 	if err := orm.WithContext(ctx).Model(&models.Settlement{}).Where("user_id = ?", userID).
-		Select("COALESCE(SUM(amount_usd), 0) AS sum, MAX(created_at) AS last").Scan(&agg).Error; err != nil {
+		Select("MAX(created_at) AS last").Scan(&agg).Error; err != nil {
 		return err
 	}
-	out.SettledUsd = agg.Sum
 	if agg.Last != nil {
 		t := agg.Last.Unix()
 		out.LastSettledAt = &t
 	}
-	out.PendingUsd = out.UsedUsd - out.SettledUsd
+	out.PendingUsd = pendingOf(ctx, orm, int(userID))
 	var asOf *int64
 	for _, ch := range rows {
 		if ch.CachedUpdatedAt != nil && (asOf == nil || *ch.CachedUpdatedAt > *asOf) {

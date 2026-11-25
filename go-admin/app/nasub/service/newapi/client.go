@@ -446,17 +446,20 @@ func (c *Client) UpdateChannel(ctx context.Context, id int, name, models, testMo
 	return err
 }
 
-// SetKey replaces the channel's key. new-api's update is whole-channel, so
-// the current name/models/test_model ride along — only with all of them can
-// the PUT carry a key without zeroing what it does not mention.
-func (c *Client) SetKey(ctx context.Context, id int, key, name, models, testModel, _ string) error {
+// SetKey patches a channel: the key only when non-empty, the extra fields
+// (other/settings/openai_organization/base_url) only when their strings are
+// non-empty — new-api's update is a patch (absent fields keep their values),
+// so a key-only edit cannot wipe the type config and vice versa. The current
+// name/models/test_model ride along as before.
+func (c *Client) SetKey(ctx context.Context, id int, key, name, models, testModel string, extra Extra) error {
 	_, err := c.do(ctx, http.MethodPut, "/api/channel/", struct {
 		ID        int    `json:"id"`
 		Name      string `json:"name"`
 		Models    string `json:"models"`
 		TestModel string `json:"test_model,omitempty"`
-		Key       string `json:"key"`
-	}{id, name, models, testModel, key})
+		Key       string `json:"key,omitempty"`
+		Extra
+	}{id, name, models, testModel, key, extra})
 	return err
 }
 

@@ -1,6 +1,7 @@
 package apis
 
 import (
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -265,7 +266,8 @@ func (e Channels) SetChannelKey(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Key string `json:"key"`
+		Key   string          `json:"key"`
+		Extra json.RawMessage `json:"extra"`
 	}
 	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
 		e.Errors = err
@@ -276,11 +278,13 @@ func (e Channels) SetChannelKey(c *gin.Context) {
 		return
 	}
 	cl := nasubCaller(c)
-	if err := s.SetKey(c.Request.Context(), cl, id, req.Key, int(cl.UserID), cl.Username); err != nil {
-		clientErr(&e.Api, err, "修改渠道密钥失败")
+	pending, err := s.SetKey(c.Request.Context(), cl, id, req.Key, req.Extra, int(cl.UserID), cl.Username)
+	if err != nil {
+		clientErr(&e.Api, err, "修改渠道失败")
 		return
 	}
-	e.OK(nil, "ok")
+	// 未能送达的站点如实上报（旧实现静默 ok，密钥轮换对离线站点未生效时无人知晓）
+	fanOutOK(&e.Api, pending)
 }
 
 // RetryPlacement

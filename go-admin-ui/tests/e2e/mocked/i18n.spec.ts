@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
-import { authenticate, installApiMocks } from './fixtures'
+import { authenticate, installApiMocks, userInfo } from './fixtures'
 import { readWorkbook, values } from './support/workbook'
 
 /**
@@ -73,21 +73,21 @@ test.describe('switching language', () => {
   })
 
   test('translates dictionary labels on a page already on screen', async({ page }) => {
-    // sys-post rather than sys-user: this is the page that renders a dictionary
-    // label into a column (dictLabel(sys_normal_disable, row.status)), where
+    // sys-menu rather than sys-user: this is the page that renders a dictionary
+    // label into a column (dictLabel(sys_show_hide, row.visible)), where
     // sys-user only uses its dictionaries inside dropdowns that are not open.
     //
-    // useDict caches per type and used to hand out a ref assigned once, when
-    // the request landed. These rows are already on screen when the language
-    // changes and nothing refetches -- the labels have to be recomputed.
-    await page.goto('/#/admin/sys-post')
+    // useDict used to hand out a ref assigned once, when the request landed;
+    // the lists are constants now, but the labels still have to be recomputed
+    // per locale. These rows are already on screen when the language changes.
+    await page.goto('/#/admin/sys-menu')
     const table = page.locator('.el-table').first()
     await expect(table).toBeVisible({ timeout: 15000 })
-    await expect(table).toContainText('正常')
+    await expect(table).toContainText('显示')
 
     await switchTo(page, 'English')
-    await expect(table).toContainText('Normal')
-    await expect(table).not.toContainText('正常')
+    await expect(table).toContainText('Show')
+    await expect(table).not.toContainText('显示')
   })
 
   test('translates a validation message that is already on screen', async({ page }) => {
@@ -253,15 +253,25 @@ test.describe('switching language', () => {
    * the body could be overridden, so a migrated page reached English there
    * while '提示' / '确定' / '取消' stayed written into the composable -- an
    * English question inside a Chinese box, on every list page in the
-   * application. sys-config is used because it takes the default body too, so
-   * this covers all four at once.
+   * application. sys-role is used because it takes the default body too, so
+   * this covers all four at once; its remove permission is granted only here,
+   * because the shared fixtures omit it for the app-shell hiding assertion.
    */
   test('asks to delete in English, box and buttons included', async({ page }) => {
-    await page.goto('/#/admin/sys-config')
+    await page.route('**/api/v1/getinfo*', route => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        code: 200,
+        data: { ...userInfo.data, permissions: [...userInfo.data.permissions, 'admin:sysRole:remove'] }
+      })
+    }))
+
+    await page.goto('/#/admin/sys-role')
     await expect(page.locator('.el-table').first()).toBeVisible({ timeout: 15000 })
 
     await switchTo(page, 'English')
-    await page.getByRole('row', { name: /应用名称/ }).getByRole('button', { name: 'Delete' }).click()
+    await page.getByRole('row', { name: /普通角色/ }).getByRole('button', { name: 'Delete' }).click()
 
     const box = page.locator('.el-message-box')
     await expect(box).toBeVisible()
@@ -279,7 +289,7 @@ test.describe('switching language', () => {
   })
 
   test('renames the picker root that no API sends', async({ page }) => {
-    // Every branch in the parent picker comes from the department endpoint and
+    // Every branch in the parent picker comes from the menu endpoint and
     // is Chinese in either language. The root above them is the one node this
     // repository writes, so it is the one node a switch has to repaint -- and
     // useTreePicker read it once, when the page was set up, which pinned it to
@@ -288,14 +298,14 @@ test.describe('switching language', () => {
     // The tree behind it is fetched once and cached, and reopening the dialog
     // does not re-run setup, so nothing here refetches or rebuilds: the label
     // has to follow on its own.
-    await page.goto('/#/admin/sys-dept')
+    await page.goto('/#/admin/sys-menu')
     await expect(page.locator('.el-table').first()).toBeVisible({ timeout: 15000 })
 
     const dialog = page.locator('.el-dialog:visible')
     const root = () => dialog.locator('.el-form-item').first().locator('.el-select__wrapper')
 
     await page.getByRole('button', { name: '新增', exact: true }).first().click()
-    await expect(dialog).toContainText('添加部门')
+    await expect(dialog).toContainText('添加菜单')
     await expect(root()).toHaveText('主类目')
 
     await dialog.getByRole('button', { name: '取 消' }).click()
@@ -304,7 +314,7 @@ test.describe('switching language', () => {
     await switchTo(page, 'English')
     await page.getByRole('button', { name: 'Add', exact: true }).first().click()
 
-    await expect(dialog).toContainText('Add Department')
+    await expect(dialog).toContainText('Add Menu')
     await expect(root()).toHaveText('Root')
   })
 
@@ -328,7 +338,7 @@ test.describe('switching language', () => {
   /**
    * The same freeze as the sys-user test above, on the batch that followed.
    *
-   * Five of the seven pages in it declared `const rules: FormRules = { ... }`
+   * The pages in it declared `const rules: FormRules = { ... }`
    * at setup, which runs once -- so a message built from t() there keeps the
    * language the page was opened in, and nothing reports it: validation goes on
    * working, the dialog goes on rejecting, the sentence under the field is just
@@ -337,17 +347,17 @@ test.describe('switching language', () => {
    * repaints the error either way.
    */
   test('translates a validation message already on screen, on a page that is not sys-user', async({ page }) => {
-    await page.goto('/#/admin/sys-post')
+    await page.goto('/#/admin/sys-role')
     await expect(page.locator('.el-table').first()).toBeVisible({ timeout: 15000 })
 
     await page.locator('.pro-table__toolbar').getByRole('button', { name: '新增' }).click()
 
     const dialog = page.locator('.el-dialog:visible')
-    await expect(dialog).toContainText('添加岗位')
+    await expect(dialog).toContainText('添加角色')
     await dialog.getByRole('button', { name: '确 定' }).click()
 
     const errors = dialog.locator('.el-form-item__error')
-    await expect(errors.filter({ hasText: '岗位名称不能为空' })).toHaveCount(1)
+    await expect(errors.filter({ hasText: '角色名称不能为空' })).toHaveCount(1)
 
     // Dispatched rather than clicked: the dialog's overlay covers the navbar,
     // so the switcher is genuinely unreachable by mouse while it is open. The
@@ -355,10 +365,10 @@ test.describe('switching language', () => {
     await page.locator('#lang-select').dispatchEvent('click')
     await page.getByRole('menuitem', { name: 'English', exact: true }).click()
 
-    await expect(errors.filter({ hasText: 'Position name is required' })).toHaveCount(1)
-    await expect(errors.filter({ hasText: '岗位名称不能为空' })).toHaveCount(0)
+    await expect(errors.filter({ hasText: 'Role name is required' })).toHaveCount(1)
+    await expect(errors.filter({ hasText: '角色名称不能为空' })).toHaveCount(0)
     // The title is read on every render, so it has to follow the same switch.
-    await expect(dialog.locator('.el-dialog__title')).toHaveText('Add Position')
+    await expect(dialog.locator('.el-dialog__title')).toHaveText('Add Role')
   })
 
   /**
@@ -384,39 +394,6 @@ test.describe('switching language', () => {
   })
 
   /**
-   * The one confirm box in the batch that useRemove does not own.
-   *
-   * Emptying the log asks separately, through an ElMessageBox the page builds
-   * itself -- four strings that the composables' translation never touched, so
-   * they had to be read at click time here for the same reason useRemove reads
-   * its own inside the call.
-   */
-  test('empties the operation log in English, box and buttons included', async({ page }) => {
-    const { calls } = await installApiMocks(page)
-
-    await page.goto('/#/admin/sys-oper-log')
-    await expect(page.locator('.el-table').first()).toBeVisible({ timeout: 15000 })
-
-    await switchTo(page, 'English')
-    await page.locator('.pro-table__toolbar').getByRole('button', { name: 'Clear' }).click()
-
-    const box = page.locator('.el-message-box')
-    await expect(box).toBeVisible()
-    await expect(box.locator('.el-message-box__title')).toHaveText('Notice')
-    await expect(box.locator('.el-message-box__message'))
-      .toHaveText('Clear every operation log? This cannot be undone.')
-    await expect(box.getByRole('button', { name: 'OK' })).toBeVisible()
-    await expect(box.getByRole('button', { name: 'Cancel' })).toBeVisible()
-    // The four assertions above name the parts that were Chinese; this one
-    // catches whichever part is next.
-    expect(await box.innerText(), 'Chinese left in the dialog').not.toMatch(/[一-龥]/)
-
-    await box.getByRole('button', { name: 'OK' }).click()
-    await expect.poll(() => calls.extra.operLogClean).toBe(1)
-    await expect(page.locator('.el-message--success')).toContainText('Cleared')
-  })
-
-  /**
    * The exported sheet, which is written rather than rendered.
    *
    * Its headings and its file name are the one piece of copy that leaves the
@@ -426,7 +403,7 @@ test.describe('switching language', () => {
    * the screen is correct.
    */
   test('writes the exported sheet in the language the reader asked in', async({ page }) => {
-    await page.goto('/#/admin/sys-post')
+    await page.goto('/#/admin/sys-role')
     await expect(page.locator('.el-table').first()).toBeVisible({ timeout: 15000 })
 
     await switchTo(page, 'English')
@@ -440,18 +417,18 @@ test.describe('switching language', () => {
     await confirm.locator('.el-message-box__btns .el-button--primary').click()
 
     const download = await downloaded
-    expect(download.suggestedFilename()).toBe('Position Management.xlsx')
+    expect(download.suggestedFilename()).toBe('Role Management.xlsx')
 
     const workbook = await readWorkbook(download)
     const [header] = values(workbook)
-    expect(header).toEqual(['Position ID', 'Position Code', 'Position Name', 'Order', 'Created At'])
+    expect(header).toEqual(['Role ID', 'Role Name', 'Role Key', 'Display Order', 'Status', 'Created At'])
   })
 
   test('asks to export in English, box and buttons included', async({ page }) => {
     // useExport was missed when the other composables were translated, so this
     // dialog stayed Chinese on an English page in exactly the way useRemove's
     // did: an English page, a Chinese question, Chinese buttons.
-    await page.goto('/#/admin/sys-post')
+    await page.goto('/#/admin/sys-role')
     await expect(page.locator('.el-table').first()).toBeVisible({ timeout: 15000 })
     await page.locator('#loader-wrapper').waitFor({ state: 'detached', timeout: 10000 })
       .catch(() => { /* already gone */ })
@@ -495,13 +472,13 @@ test.describe('switching language', () => {
   /**
    * Dictionary columns in the exported sheet, which the screen gets right.
    *
-   * The table renders status through dictLabel and shows 正常 / 关闭; the export
-   * projected the same field straight out of the row and wrote 2 and 1. Nobody
-   * looking at the page could tell -- the sheet is the half that leaves the
-   * browser, and it was the half that was wrong.
+   * The table renders status through a switch; the export projects it through
+   * dictLabel and shows Normal / Disabled rather than 2 and 1. Nobody looking
+   * at the page could tell -- the sheet is the half that leaves the browser,
+   * and it was the half that was wrong.
    */
   test('writes dictionary labels into the sheet, not the codes behind them', async({ page }) => {
-    await page.goto('/#/admin/sys-oper-log')
+    await page.goto('/#/admin/sys-role')
     await expect(page.locator('.el-table').first()).toBeVisible({ timeout: 15000 })
 
     await switchTo(page, 'English')
@@ -515,16 +492,13 @@ test.describe('switching language', () => {
     const workbook = await readWorkbook(await downloaded)
     const [, first, second] = values(workbook)
 
-    // Column order is fields: id, title, businessType, ..., status, operTime
-    expect(first[2], 'operation type written as a code').toBe('Add')
-    expect(first[8], 'status written as a code').toBe('Normal')
-    expect(second[2]).toBe('Delete')
-    expect(second[8]).toBe('Closed')
+    // Column order is fields: roleId, roleName, roleKey, roleSort, status, createdAt
+    expect(first[4], 'status written as a code').toBe('Normal')
+    expect(second[4], 'status written as a code').toBe('Disabled')
 
     // And nothing anywhere in the sheet is still a bare status code.
     for (const row of [first, second]) {
-      expect(row[2], 'businessType is still a raw code').not.toMatch(/^\d+$/)
-      expect(row[8], 'status is still a raw code').not.toMatch(/^\d+$/)
+      expect(row[4], 'status is still a raw code').not.toMatch(/^\d+$/)
     }
   })
 
@@ -546,9 +520,9 @@ test.describe('switching language', () => {
  * playwright.config.ts pins the suite to zh-CN, because every other spec
  * describes the Chinese interface. These override it -- this is the only place
  * the detection itself is exercised, and it is not a detail: with the config
- * unpinned, Playwright's default en-US made the dictionary assertion in
- * sys-post.spec.ts fail, which is exactly what a real user with an
- * English-language browser would have seen after upgrading.
+ * unpinned, Playwright's default en-US made the dictionary assertions fail,
+ * which is exactly what a real user with an English-language browser would
+ * have seen after upgrading.
  */
 test.describe('the login page', () => {
   // No authenticate() here: this is the one screen a visitor reaches before

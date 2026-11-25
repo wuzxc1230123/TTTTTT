@@ -21,18 +21,6 @@ export default {
   treeLoading: 'Loading, please wait',
   adminNeedsNoMenus: 'The super administrator already holds every permission',
 
-  dataScope: 'Data Scope',
-  dataScopeTitle: 'Assign Data Scope',
-  scope: 'Scope',
-  scopeOptions: {
-    all: 'All data',
-    custom: 'Custom data',
-    dept: 'This department',
-    deptAndBelow: 'This department and below',
-    self: 'Own data only'
-  },
-  dataScopeSaved: 'Data scope saved',
-
   enableConfirm: 'Enable role "{name}"?',
   disableConfirm: 'Disable role "{name}"?',
   enableOk: 'Enabled successfully',

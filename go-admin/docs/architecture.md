@@ -77,7 +77,7 @@ nasub 的功能演进史可以直接按迁移文件名读:`1794997549xxx` 系列
 
 ### 站点是 sync-only 的
 
-一个站点 = 一套被管理的 new-api / Sub2API 实例,**只有管理 API 地址 + 凭据,
+一个站点 = 一套被管理的 new-api 实例,**只有管理 API 地址 + 凭据,
 没有任何站点数据库连接**。用量口径是站点管理 API 的渠道快照。
 这是刻意的设计决策(迁移史上的 D6):直连站点库在版本升级、方言差异、
 只读副本上都会静默出错,管理 API 是站点唯一承诺稳定的面。
@@ -85,24 +85,26 @@ nasub 的功能演进史可以直接按迁移文件名读:`1794997549xxx` 系列
 保存站点前的连通性预检(Check)分四步:站点类型 / 管理接口 / 状态接口
 (日志导出与重复检测两步随日志同步下线)。改地址必须同时交新凭据并显式确认;保存走乐观锁 `Version`。
 
-### 方言层:描述符 + 通用驱动
+### 方言层:PoolAPI 接口 + 注册表
 
-站点方言只有两种,都是 `service/dial/presets/*.json` 里的**声明式描述符**:
-认证方式(静态 Bearer 或登录流)、响应信封、单位探针、各模块的路径与字段映射
-(codecs DSL:JSON path / 类型 / 枚举 / scale 换算…)。`driver.go` 是解释描述符
-的无状态通用 HTTP 驱动,`bridge.go` 把它适配到业务层依赖的 `PoolAPI` 接口面。
+站点方言只有一种:**newapi**,由传统客户端 `service/newapi/Client` 实现
+(`connection/dialect.go` 分发),业务层只面向 `newapi.PoolAPI` 接口面
+(渠道 CRUD / 测试 / 多密钥 / 分组 / 状态)。凭据 = `用户名:密码`,
+登录换 dashboard JWT 自动续期。
 
-- **newapi**(完整能力:渠道 CRUD / 测试 / ndjson 日志导出 / 多密钥)
-- **sub2api**(登录流 JWT;渠道=订阅账号;美元原生计费;分页日志,无时间过滤,
-  全页扫描靠 (pool_id, log_id) 唯一键幂等,保险丝 maxPages=400)
+**站点类型决定模板方式**:`connection/dialect.go` 的方言注册表每条携带
+`channel_types`(该类型站点的模板可选渠道类型),模板表单据此自动给出
+供应商清单与渠道目标(本站点 + 其远端分组),service 侧模板校验同源。
 
-**newapi 例外**:出于行为逐字节兼容的保守考虑,newapi 方言仍走传统客户端
-`service/newapi/Client`(`connection/dialect.go` 分发)。描述符路径与传统路径
-的等价性由 `conformance_test.go` 锁定:两边对同一假站点必须同答。
-**新增方言 = 写一个 JSON + 过一致性测试,不写新 client。**
+**扩展插口(新增站点类型的完整步骤)**:
+1. 实现 `newapi.PoolAPI`(业务层唯一面向的接口面);
+2. 在 `connection/dialect.go` 的 `dialectRegistry` 注册(表单下拉 + 模板可选渠道类型);
+3. 在 `buildPoolAPI` 分派;
+4. 前端在 `CHANNEL_TYPE_CATALOG` 补该类型的渠道 schema(go-admin-ui)。
 
-登录流方言的会话令牌:secret 是 `{"username","password"}` JSON,首次调用登录
-换 token 缓存(互斥锁保护),401 时作废重登重试一次。
+sub2api 方言与描述符框架(声明式 JSON + 通用驱动 + bridge 适配)已整体退役:
+存量 sub2api 站点行保留(渠道历史与结算引用),重启后以「未知站点类型」
+显示不可用,其模板由迁移停用。
 
 ### 渠道推送状态机
 

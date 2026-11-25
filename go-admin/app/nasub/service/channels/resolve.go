@@ -148,13 +148,17 @@ type Snapshot struct {
 
 // WriteSnapshot stores the merged status/used quota of a channel in its row
 // (D16): the list page reads only local columns, at most five minutes behind.
-// Failures are logged, not returned: a stale list beats a failed write over a
-// value the next refresh corrects anyway.
+// Status 0 means the read could not tell (light list rows carry no status):
+// persisting it would flip a just-pushed channel out of the 已启用 filter
+// until the next full read, so 0 keeps the last known status instead.
+// Failures are logged, not returned: a stale list beats a failed write over
+// a value the next refresh corrects anyway.
 func WriteSnapshot(ctx context.Context, orm *gorm.DB, channelID int, s Snapshot) {
-	if err := orm.WithContext(ctx).Model(&models.Channel{}).Where("id = ?", channelID).Updates(map[string]any{
-		"cached_status": s.Status, "cached_used_quota": s.UsedQuota,
-		"cached_updated_at": time.Now().Unix(),
-	}).Error; err != nil {
+	upd := map[string]any{"cached_used_quota": s.UsedQuota, "cached_updated_at": time.Now().Unix()}
+	if s.Status > 0 {
+		upd["cached_status"] = s.Status
+	}
+	if err := orm.WithContext(ctx).Model(&models.Channel{}).Where("id = ?", channelID).Updates(upd).Error; err != nil {
 		log.Printf("snapshot channel %d: %v", channelID, err)
 	}
 }

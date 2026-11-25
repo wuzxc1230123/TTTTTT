@@ -97,16 +97,12 @@
           <div class="form-hint">{{ $t('nasub.templates.poolHint') }}</div>
         </el-form-item>
         <el-form-item :label="$t('nasub.templates.supplier')" required>
-          <el-select v-model="form.model.channelType" filterable style="width: 100%" @change="onTypeChange">
+          <el-select v-model="form.model.channelType" filterable style="width: 100%" :disabled="dialectBlocked" @change="onTypeChange">
             <el-option-group v-for="g in typeGroups" :key="g.label" :label="g.label">
-              <el-option
-                v-for="t in g.items"
-                :key="t.id"
-                :value="t.id"
-                :label="t.deprecated ? `${t.name}（${$t('nasub.templates.deprecated')}）` : t.name"
-              />
+              <el-option v-for="t in g.items" :key="t.id" :value="t.id" :label="t.name" />
             </el-option-group>
           </el-select>
+          <div v-if="dialectBlocked" class="form-hint">{{ $t('nasub.templates.dialectNoTemplate') }}</div>
         </el-form-item>
 
         <!-- 动态配置：选了站点和供应商才有 -->
@@ -118,9 +114,13 @@
             </el-select>
             <div class="form-hint">{{ $t('nasub.templates.groupHint') }}</div>
           </el-form-item>
-          <el-form-item :label="$t('nasub.templates.baseUrl')">
+          <!-- 地址：Azure 的 endpoint 逐资源不同，走上号层随密钥填（baseUrlInChannel） -->
+          <el-form-item v-if="!currentType.baseUrlInChannel" :label="$t('nasub.templates.baseUrl')">
             <el-input v-model="form.model.baseUrl" placeholder="https://api.example.com" />
             <div class="form-hint">{{ $t('nasub.templates.baseUrlHint') }}</div>
+          </el-form-item>
+          <el-form-item v-else :label="$t('nasub.templates.baseUrl')">
+            <div class="form-hint">{{ $t('nasub.templates.baseUrlInChannelHint') }}</div>
           </el-form-item>
           <el-form-item :label="$t('nasub.templates.models')" required>
             <el-input v-model="form.model.models" type="textarea" :rows="2" placeholder="gpt-4o,gpt-4o-mini" />
@@ -166,10 +166,10 @@ import { ElMessage } from 'element-plus'
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
 import { useTable } from '@/composables'
-import { CHANNEL_TYPE_CATALOG, channelTypeOf } from '@/constants/nasubChannelTypes'
+import { CHANNEL_TYPE_CATALOG, PROVIDER_CATEGORY_ORDER, channelTypeOf } from '@/constants/nasubChannelTypes'
 import {
-  listTemplates, listPools, listPoolGroups, addTemplate, updateTemplate, setTemplateStatus, delTemplate, issueProof,
-  type TemplateItem, type TemplateControl, type PoolView
+  listTemplates, listPools, listPoolGroups, listPoolDialects, addTemplate, updateTemplate, setTemplateStatus, delTemplate, issueProof,
+  type TemplateItem, type TemplateControl, type PoolDialect, type PoolView
 } from '@/api/nasub'
 
 // Must match the menu_name the backend serves, or keep-alive silently misses
@@ -205,14 +205,25 @@ const poolOptions = computed(() => {
   return enabled
 })
 
-// ── 供应商目录（按 new-api 选择器的分类分组） ────────────────────
+// ── 站点类型 → 模板方式：方言注册表下发各类型可选的渠道类型 ────────
+const dialects = ref<PoolDialect[]>([])
+let dialectsOnce: Promise<void> | null = null
+
+/** 方言清单只取一次（站点类型决定模板方式的唯一数据源）。 */
+function ensureDialects() {
+  // 失败可重试
+  dialectsOnce ??= listPoolDialects()
+    .then(res => { dialects.value = (res.data as unknown as PoolDialect[]) ?? [] })
+    .catch(() => { dialectsOnce = null })
+  return dialectsOnce
+}
+onMounted(ensureDialects)
+
+// ── 供应商目录（按站点类型过滤，国外/国内大厂分组） ────────────────
 const typeName = (id: number) => channelTypeOf(id).name
 
-const CATEGORY_ORDER = ['builtin', 'gateway', 'custom', 'plugin'] as const
-const typeGroups = computed(() => CATEGORY_ORDER.map(key => ({
-  label: t(`nasub.templates.category.${key}`),
-  items: CHANNEL_TYPE_CATALOG.filter(ty => ty.category === key && !ty.deprecated)
-})))
+/** 当前所选供应商的 schema：地址必填性与占位随类型（如 Azure 必填）。 */
+const currentType = computed(() => channelTypeOf(form.model.channelType))
 
 // ── 表单 ──────────────────────────────────────────────────────────
 const saving = ref(false)
@@ -232,8 +243,36 @@ function blank() {
   }
 }
 
+/** 当前站点的方言（方言列存在之前的存量站点说 newapi）。 */
+const poolDialect = computed(() =>
+  pools.value.find(p => p.id === form.model.poolId)?.dialect || 'newapi')
+
+const dialectPolicy = computed(() => dialects.value.find(d => d.id === poolDialect.value))
+
+/** 已退役/未知站点类型（清单已加载但无策略）：不可建模板。 */
+const dialectBlocked = computed(() => dialects.value.length > 0 && !dialectPolicy.value)
+
+/** 该站点类型允许的渠道类型；未加载完成前不过滤。 */
+const allowedTypes = computed(() => dialectPolicy.value?.channel_types)
+
+const typeGroups = computed(() => PROVIDER_CATEGORY_ORDER.map(key => ({
+  label: t(`nasub.templates.category.${key}`),
+  items: CHANNEL_TYPE_CATALOG.filter(ty =>
+    ty.category === key && (allowedTypes.value === undefined || allowedTypes.value.includes(ty.id)))
+})))
+
+// 站点或方言清单变化后，已选供应商不在允许列表里就重置，避免提交被后端拒
+watch([poolDialect, allowedTypes], () => {
+  const allowed = allowedTypes.value
+  if (allowed && form.model.channelType > 0 && !allowed.includes(form.model.channelType)) {
+    form.model.channelType = allowed[0] ?? 0
+  }
+})
+
 const ready = computed(() =>
-  form.model.poolId > 0 && form.model.channelType > 0 && form.model.name.trim() !== '' && form.model.groupName !== '')
+  form.model.poolId > 0 && form.model.channelType > 0 && !dialectBlocked.value &&
+  form.model.name.trim() !== '' &&
+  form.model.groupName !== '')
 
 // ── 远端分组：换站点即重取该站点 new-api 的分组列表 ────────────────
 const groups = ref<string[]>([])
@@ -269,7 +308,7 @@ function onTypeChange() {
 
 const openCreate = async() => {
   // 站点默认选第一个启用的；列表未就绪先等它，没有可选的直接报错，不留 0 值
-  await ensurePools()
+  await Promise.all([ensurePools(), ensureDialects()])
   const first = pools.value.find(p => p.accept_new)
   if (!first) {
     ElMessage.error(t('nasub.templates.noPools'))
@@ -278,11 +317,8 @@ const openCreate = async() => {
   form.id = 0
   form.model = blank()
   form.model.poolId = first.id // watch 会取该站点的远端分组并默认第一个
-  // 供应商默认第一个未废弃类型（同下拉顺序），不留 0 值；地址留空待用户输入
-  const firstType = CHANNEL_TYPE_CATALOG.find(ty => !ty.deprecated)
-  if (firstType) {
-    form.model.channelType = firstType.id
-  }
+  // 供应商默认该站点类型允许的第一个（同下拉顺序），不留 0 值；地址留空待用户输入
+  form.model.channelType = allowedTypes.value?.[0] ?? CHANNEL_TYPE_CATALOG[0]?.id ?? 0
   form.visible = true
 }
 
@@ -326,7 +362,7 @@ function toControl(): TemplateControl {
   return {
     name: m.name, channelType: m.channelType, baseUrl: m.baseUrl,
     models: m.models, groupName: m.groupName, poolId: m.poolId,
-    priority: m.priority, weight: m.weight
+    priority: m.priority, weight: m.weight, settleRate: m.settleRate
   }
 }
 

@@ -66,8 +66,13 @@ service.interceptors.request.use(
   }
 )
 
-/** Offers the user a way back to the login page, then reloads. */
+/** Offers the user a way back to the login page, then reloads.
+ * 防重入：过期瞬间后台刷新的多个请求会同时 401，各自弹一个框叠罗汉；
+ * 已有一个在等用户时就不再弹（拒绝重登录后允许下一次过期再提示）。 */
+let reloginPrompting = false
 const promptRelogin = () => {
+  if (reloginPrompting) return
+  reloginPrompting = true
   useUserStore().resetToken()
   ElMessageBox.confirm(
     i18n.global.t('common.sessionExpiredPrompt'),
@@ -79,6 +84,8 @@ const promptRelogin = () => {
     }
   ).then(() => {
     location.reload() // 为了重新实例化vue-router对象 避免bug
+  }).finally(() => {
+    reloginPrompting = false
   })
 }
 

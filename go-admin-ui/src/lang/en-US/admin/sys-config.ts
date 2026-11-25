@@ -1,49 +1,6 @@
+// sys-config/set.vue -- the settings form, the only page left in this
+// directory since the parameter CRUD list was retired.
 export default {
-  name: 'Name',
-  namePlaceholder: 'Enter parameter name',
-  key: 'Key',
-  keyPlaceholder: 'Enter parameter key',
-  builtIn: 'Built-in',
-  builtInPlaceholder: 'System built-in',
-
-  configId: 'ID',
-  remark: 'Remark',
-  peekValue: 'Value: {value}',
-  // No trailing space: the Chinese full-width colon carries its own, English
-  // takes the one the template already puts before the tag.
-  peekFrontend: 'UI parameter:',
-  yes: 'Yes',
-  no: 'No',
-
-  addTitle: 'Add Parameter',
-  editTitle: 'Edit Parameter',
-  configName: 'Parameter Name',
-  configKey: 'Parameter Key',
-  configValue: 'Parameter Value',
-  configValuePlaceholder: 'Enter parameter value',
-  configType: 'System Built-in',
-  isFrontend: 'Show in Frontend',
-  isFrontendPlaceholder: 'Show in frontend?',
-  remarkPlaceholder: 'Enter content',
-
-  // 'Settings' per the glossary, which reserves 'Parameters' for the menu entry.
-  exportFilename: 'Settings',
-  exportHeader: {
-    configId: 'Parameter ID',
-    configName: 'Parameter Name',
-    configKey: 'Parameter Key',
-    configValue: 'Parameter Value',
-    remark: 'Remark',
-    createdAt: 'Created At'
-  },
-
-  rules: {
-    configName: 'Parameter name is required',
-    configKey: 'Parameter key is required',
-    configValue: 'Parameter value is required',
-    isFrontend: 'Show in frontend is required'
-  },
-
   set: {
     sidebarTitle: 'System Settings',
     sidebarSub: 'Basic information and appearance',

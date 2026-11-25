@@ -79,14 +79,13 @@ export default {
      * of the same container tore the container down and rebuilt it -- and under
      * `mode="out-in"` that navigation never finished: the old page stayed on
      * screen while the url, the sidebar and the breadcrumb had already moved on,
-     * with no error anywhere. The seed menu has exactly one directory nested in
-     * another (Log, holding sys-login-log and sys-oper-log), which is why those
+     * with no error anywhere. The seed menu once had exactly one directory
+     * nested in another (Log, holding the two log pages), which is why those
      * two pages were the only ones that froze.
      *
      * So a container is keyed on its own record's path, which does not change
      * while its children swap. The leaf keeps the resolved path: two ids of one
-     * parameterised route (/admin/dict/data/:dictId) are two pages and must not
-     * share a cached instance.
+     * parameterised route are two pages and must not share a cached instance.
      */
     viewKey(Component, route) {
       const type = Component && Component.type

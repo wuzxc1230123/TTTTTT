@@ -1,9 +1,10 @@
 import { test, expect } from '@playwright/test'
-import { authenticate, installApiMocks } from './fixtures'
+import { authenticate, installApiMocks, userInfo } from './fixtures'
 
 /**
- * The role page: two dialogs on one screen, which is what the composable layer
- * was built for and what the Options API version could not express.
+ * The role page. The data-scope dialog these tests once covered is gone with
+ * the department tree it picked from -- what is left is the list, the one
+ * edit dialog, and the switch.
  */
 test.describe('sys-role', () => {
   test.beforeEach(async({ context }) => {
@@ -33,6 +34,18 @@ test.describe('sys-role', () => {
   })
 
   test('deleting a row asks first, then reloads', async({ page }) => {
+    // The remove permission is granted only here: the shared fixtures omit it
+    // because the app-shell spec proves v-permisaction hides the button
+    // without it.
+    await page.route('**/api/v1/getinfo*', route => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        code: 200,
+        data: { ...userInfo.data, permissions: [...userInfo.data.permissions, 'admin:sysRole:remove'] }
+      })
+    }))
+
     const { calls } = await installApiMocks(page)
 
     await page.goto('/#/admin/sys-role')
@@ -59,77 +72,6 @@ test.describe('sys-role', () => {
 
     await expect.poll(() => calls.role.update).toBe(1)
     await expect(dialog).toBeHidden()
-  })
-
-  // Before the migration this opened nothing at all: the dialog was gated on
-  // `openDataScope` while its visibility was bound to the edit dialog's `open`,
-  // which that path never set. Verified against the old page -- zero dialogs
-  // reached the DOM on click.
-  test('the data-scope dialog opens', async({ page }) => {
-    await installApiMocks(page)
-
-    await page.goto('/#/admin/sys-role')
-    await page.waitForSelector('.el-table')
-
-    await page.getByRole('row', { name: /普通角色/ }).getByRole('button', { name: '数据权限' }).click()
-
-    const dialog = page.getByRole('dialog').filter({ hasText: '分配数据权限' })
-    await expect(dialog).toBeVisible()
-    await expect(dialog.locator('.el-form-item').filter({ hasText: '角色名称' })
-      .locator('input')).toHaveValue('普通角色')
-  })
-
-  test('the department tree shows only for the custom scope', async({ page }) => {
-    await installApiMocks(page)
-
-    await page.goto('/#/admin/sys-role')
-    await page.waitForSelector('.el-table')
-
-    // 普通角色 is seeded with dataScope '2' -- the custom one
-    await page.getByRole('row', { name: /普通角色/ }).getByRole('button', { name: '数据权限' }).click()
-    const dialog = page.getByRole('dialog').filter({ hasText: '分配数据权限' })
-    await expect(dialog.locator('.el-tree')).toBeVisible()
-
-    // 系统管理员 is '1' -- all data, so there is nothing to pick
-    await dialog.getByRole('button', { name: '取 消' }).click()
-    await page.getByRole('row', { name: /系统管理员/ }).getByRole('button', { name: '数据权限' }).click()
-    await expect(dialog.locator('.el-tree')).toBeHidden()
-  })
-
-  test('saving the data scope sends the ticked departments', async({ page }) => {
-    const { calls } = await installApiMocks(page)
-
-    await page.goto('/#/admin/sys-role')
-    await page.waitForSelector('.el-table')
-
-    await page.getByRole('row', { name: /普通角色/ }).getByRole('button', { name: '数据权限' }).click()
-    const dialog = page.getByRole('dialog').filter({ hasText: '分配数据权限' })
-    await expect(dialog).toBeVisible()
-    await dialog.getByRole('button', { name: '确 定' }).click()
-
-    await expect.poll(() => calls.extra.roleDataScope).toBe(1)
-    await expect(dialog).toBeHidden()
-  })
-
-  // Two forms, two sets of state. Under the old structure they shared one.
-  test('the two dialogs keep their own state', async({ page }) => {
-    await installApiMocks(page)
-
-    await page.goto('/#/admin/sys-role')
-    await page.waitForSelector('.el-table')
-
-    await page.getByRole('row', { name: /普通角色/ }).getByRole('button', { name: '数据权限' }).click()
-    const scope = page.getByRole('dialog').filter({ hasText: '分配数据权限' })
-    await expect(scope).toBeVisible()
-    await scope.getByRole('button', { name: '取 消' }).click()
-    await expect(scope).toBeHidden()
-
-    await page.locator('.pro-table__toolbar').getByRole('button', { name: '新增' }).click()
-    const edit = page.getByRole('dialog').filter({ hasText: '添加角色' })
-    await expect(edit).toBeVisible()
-    await expect(edit.getByPlaceholder('请输入角色名称')).toHaveValue('')
-    // The other dialog stays shut
-    await expect(scope).toBeHidden()
   })
 
   test('editing loads the record and locks the identity fields', async({ page }) => {

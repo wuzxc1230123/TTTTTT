@@ -28,17 +28,17 @@
           <el-table-column :label="$t('nasub.users.channels')" prop="channels" min-width="90" />
           <!-- 已用/待结与对账同口径（含软删渠道）：在列表上就能排序盯住欠款 -->
           <el-table-column :label="$t('nasub.users.used')" min-width="110">
-            <template #default="{ row }">{{ Number(row.used ?? 0).toFixed(4) }}</template>
+            <template #default="{ row }">{{ Number(row.used ?? 0).toFixed(5) }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.settlement')" min-width="110">
-            <template #default="{ row }">{{ Number(row.settlement ?? 0).toFixed(4) }}</template>
+            <template #default="{ row }">{{ Number(row.settlement ?? 0).toFixed(5) }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.pending')" min-width="110">
             <template #default="{ row }">
               <el-tooltip v-if="row.pending < 0" :content="$t('nasub.users.paidAhead')" placement="top">
-                <span class="pend-negative">{{ row.pending.toFixed(4) }}</span>
+                <span class="pend-negative">{{ row.pending.toFixed(5) }}</span>
               </el-tooltip>
-              <span v-else :class="{ 'pend-due': row.pending > 0 }">{{ row.pending.toFixed(4) }}</span>
+              <span v-else :class="{ 'pend-due': row.pending > 0 }">{{ row.pending.toFixed(5) }}</span>
             </template>
           </el-table-column>
 
@@ -96,17 +96,17 @@
             class="filter-name"
             @change="searchItems"
           />
-          <el-select v-model="itemQuery.poolId" clearable filterable :placeholder="$t('nasub.channels.pool')" class="filter-select" @change="searchItems">
-            <el-option v-for="p in poolFilter" :key="p.id" :value="p.id" :label="p.name ? `${p.name} (#${p.id})` : `#${p.id}`" />
+          <el-select v-model="itemQuery.poolId" clearable filterable :placeholder="$t('nasub.channels.pool')" class="filter-select" @change="onItemsPoolChange">
+            <el-option v-for="p in poolOptions" :key="p.id" :value="p.id" :label="p.name ? `${p.name} (#${p.id})` : `#${p.id}`" />
           </el-select>
           <el-select v-model="itemQuery.templateId" clearable filterable :placeholder="$t('nasub.channels.template')" class="filter-select" @change="searchItems">
-            <el-option v-for="tp in templateFilter" :key="tp.id" :value="tp.id" :label="tp.name" />
+            <el-option v-for="tp in templateOptions" :key="tp.id" :value="tp.id" :label="tp.name" />
           </el-select>
         </div>
         <div class="items-toolbar">
           <span class="form-hint">
             {{ $t('nasub.users.checkedOf', { checked: checkedRows.length, total: settleItems?.count ?? 0 }) }}
-            · {{ $t('nasub.users.remaining') }} {{ checkedRemaining.toFixed(4) }}
+            · {{ $t('nasub.users.remaining') }} {{ checkedRemaining.toFixed(5) }}
           </span>
         </div>
         <el-table
@@ -125,13 +125,17 @@
             <template #default="{ row }">{{ row.watermark ? fmtMinute(row.watermark * 1000) : '—' }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.currentUsage')" width="105">
-            <template #default="{ row }">{{ Number(row.faceAllUsd ?? 0).toFixed(4) }}</template>
+            <template #default="{ row }">{{ Number(row.faceAllUsd ?? 0).toFixed(5) }}</template>
+          </el-table-column>
+          <!-- 剩余消耗：水位以来的未结增量；剩余结款 = 剩余消耗 × 折扣，两列分开看 -->
+          <el-table-column :label="$t('nasub.users.remainingUsage')" width="105">
+            <template #default="{ row }">{{ Number(row.faceUsd ?? 0).toFixed(5) }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.channels.rateCol')" width="75">
             <template #default="{ row }">{{ row.rate }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.remaining')" width="105">
-            <template #default="{ row }">{{ row.payableUsd.toFixed(4) }}</template>
+            <template #default="{ row }">{{ row.payableUsd.toFixed(5) }}</template>
           </el-table-column>
         </el-table>
         <Pagination
@@ -145,7 +149,7 @@
       <template #footer>
         <span class="form-hint settle-footer-hint">
           {{ $t('nasub.users.checkedOf', { checked: checkedRows.length, total: settleItems?.count ?? 0 }) }}
-          · {{ $t('nasub.users.remaining') }} {{ checkedRemaining.toFixed(4) }}
+          · {{ $t('nasub.users.remaining') }} {{ checkedRemaining.toFixed(5) }}
         </span>
         <el-button @click="settle.visible = false">{{ $t('common.dialogCancel') }}</el-button>
         <el-button
@@ -163,13 +167,13 @@
           {{ settleConfirm.channelCount }}
         </el-descriptions-item>
         <el-descriptions-item :label="$t('nasub.users.selectedPayable')">
-          {{ settleConfirm.autoAmount.toFixed(4) }}
+          {{ settleConfirm.autoAmount.toFixed(5) }}
         </el-descriptions-item>
       </el-descriptions>
       <el-form :model="settle.model" label-width="auto">
         <el-form-item :label="$t('nasub.users.payAmount')" required>
-          <el-input-number v-model="settle.model.amountUsd" :min="0" :max="1e12" :precision="6" :step="100" />
-          <el-button link type="primary" @click="settle.model.amountUsd = Number(settleConfirm.autoAmount.toFixed(6))">
+          <el-input-number v-model="settle.model.amountUsd" :min="0" :max="1e12" :precision="5" :step="100" />
+          <el-button link type="primary" @click="settle.model.amountUsd = Number(settleConfirm.autoAmount.toFixed(5))">
             {{ $t('nasub.users.resetAuto') }}
           </el-button>
           <div class="form-hint">{{ $t('nasub.users.amountHint') }}</div>
@@ -235,13 +239,13 @@
                 <el-table-column :label="$t('nasub.channels.pool')" prop="pool" min-width="100" show-overflow-tooltip />
                 <el-table-column :label="$t('nasub.channels.template')" prop="template" min-width="120" show-overflow-tooltip />
                 <el-table-column :label="$t('nasub.users.face')" width="95">
-                  <template #default="{ row }">{{ Number(row.faceUsd ?? 0).toFixed(4) }}</template>
+                  <template #default="{ row }">{{ Number(row.faceUsd ?? 0).toFixed(5) }}</template>
                 </el-table-column>
                 <el-table-column :label="$t('nasub.channels.rateCol')" width="75">
                   <template #default="{ row }">{{ row.rate }}</template>
                 </el-table-column>
                 <el-table-column :label="$t('nasub.users.payable')" width="100">
-                  <template #default="{ row }">{{ Number(row.payableUsd ?? 0).toFixed(4) }}</template>
+                  <template #default="{ row }">{{ Number(row.payableUsd ?? 0).toFixed(5) }}</template>
                 </el-table-column>
                 <el-table-column :label="$t('nasub.settlementLog.window')" min-width="200">
                   <template #default="{ row }">
@@ -262,7 +266,7 @@
         <el-table-column :label="$t('nasub.users.amount')" min-width="160">
           <template #default="{ row }">
             <div class="amt-stack">
-              <span :class="{ 'amt-reversal': row.reversesId > 0 }">{{ netOf(row).toFixed(4) }}</span>
+              <span :class="{ 'amt-reversal': row.reversesId > 0 }">{{ netOf(row).toFixed(5) }}</span>
               <el-tag v-if="row.reversesId > 0" size="small" type="danger" disable-transitions class="rev-tag">
                 {{ $t('nasub.users.reversedTag') }}#{{ row.reversesId }}
               </el-tag>
@@ -296,7 +300,7 @@
         @pagination="onPaymentsPage"
       />
       <div class="payments-total">
-        {{ $t('nasub.users.paymentsTotal') }}: {{ payments.sumUsd.toFixed(4) }}
+        {{ $t('nasub.users.paymentsTotal') }}: {{ payments.sumUsd.toFixed(5) }}
         <span class="form-hint">（{{ $t('nasub.settlementLog.windowSumHint') }}）</span>
       </div>
     </el-dialog>
@@ -308,7 +312,7 @@
       </div>
       <el-form :model="reverse.model" label-width="auto">
         <el-form-item :label="$t('nasub.users.amount')" required>
-          <el-input-number v-model="reverse.model.amountUsd" :max="0" :min="-1e12" :precision="6" :step="10" />
+          <el-input-number v-model="reverse.model.amountUsd" :max="0" :min="-1e12" :precision="5" :step="10" />
           <div class="form-hint">{{ $t('nasub.users.reverseHint') }}</div>
         </el-form-item>
         <el-form-item :label="$t('nasub.users.note')">
@@ -404,8 +408,17 @@ const checkedPayable = computed(() =>
   checkedRows.value.reduce((s, r) => s + Number(r.payableUsd || 0), 0))
 const checkedRemaining = checkedPayable
 const onItemsSel = (rows: SettlementItemRow[]) => { checkedRows.value = rows }
+/** 清空勾选：el-dialog 不销毁内容 + reserve-selection 会把上一轮勾选留到
+ *  下次打开/过滤之后，计数与可见行对不上；每次打开、每次改过滤都从干净
+ *  状态开始（翻页保留勾选不受影响，那是用户自己的选择）。 */
+const clearItemsSelection = async() => {
+  await nextTick()
+  checkedRows.value = []
+  itemsTable.value?.clearSelection()
+}
 const searchItems = () => {
   itemQuery.page = 1
+  void clearItemsSelection()
   void loadItems()
 }
 const onItemsPage = ({ page, limit }: { page: number; limit: number }) => {
@@ -427,6 +440,35 @@ const loadItems = async(): Promise<SettleItemsResp | null> => {
 // 过滤下拉数据：站点 + 模板（模板接口管理员可用；失败静默退化）
 const poolFilter = ref<{ id: number; name: string }[]>([])
 const templateFilter = ref<TemplateItem[]>([])
+
+/** 站点↔模板联动（与渠道页同规则，见 channel-filter-options）：模板只属于
+ *  一个站点——选了站点，模板选项收窄到该站点的模板；选了模板，站点选项
+ *  收窄到它所在的站点。模板按 id 去重（接口每页百条足够覆盖）。 */
+const templateOptions = computed(() => {
+  const poolId = itemQuery.poolId
+  const list = poolId ? templateFilter.value.filter(tp => tp.poolId === poolId) : templateFilter.value
+  const seen = new Map<number, string>()
+  for (const tp of list) if (!seen.has(tp.id)) seen.set(tp.id, tp.name)
+  return [...seen.entries()].map(([id, name]) => ({ id, name }))
+})
+const poolOptions = computed(() => {
+  const tpl = itemQuery.templateId
+    ? templateFilter.value.find(tp => tp.id === itemQuery.templateId)
+    : undefined
+  return tpl ? poolFilter.value.filter(p => p.id === tpl.poolId) : poolFilter.value
+})
+
+/** 换站点后已选模板不属于它就清掉（清空站点不动模板，模板可单独筛）；
+ *  换模板由 searchItems 直接重查——站点选项随 poolOptions 自己收窄。 */
+const onItemsPoolChange = () => {
+  const poolId = itemQuery.poolId
+  if (poolId && itemQuery.templateId &&
+    !templateFilter.value.some(tp => tp.id === itemQuery.templateId && tp.poolId === poolId)) {
+    itemQuery.templateId = undefined
+  }
+  searchItems()
+}
+
 onMounted(async() => {
   try {
     const [poolsRes, tplRes] = await Promise.all([listPoolNames(), listTemplates({ pageIndex: 1, pageSize: 100 })])
@@ -449,13 +491,11 @@ const openSettle = async(row: SupplierView) => {
   itemQuery.templateId = undefined
   itemQuery.page = 1
   try {
-    // 渠道表（第一页）：该供应商的全部渠道，每渠道带各自水位与剩余结款
-    const loaded = await loadItems()
-    if ((loaded?.channels?.length ?? 0) > 0) {
-      await nextTick()
-      // 默认全选（本页）
-      itemsTable.value?.toggleAllSelection()
-    }
+    // 渠道表（第一页）：该供应商的全部渠道，每渠道带各自水位与剩余结款。
+    // 打开即清空全部勾选：内容不随弹窗销毁且 reserve-selection 会留下上一
+    // 轮的选择，旧的"默认全选"在重开时会把它反选掉（全选状态来回翻转）。
+    await loadItems()
+    await clearItemsSelection()
   } catch {
     // interceptor 已提示；弹窗仍可手工录金额
   }
@@ -468,8 +508,9 @@ const settleConfirm = reactive({
 })
 const openSettleConfirm = () => {
   settleConfirm.channelCount = checkedRows.value.length
-  settleConfirm.autoAmount = Number(checkedRemaining.value.toFixed(6))
-  settle.model.amountUsd = Number(checkedRemaining.value.toFixed(6))
+  // 口径：支付金额 = 所选渠道剩余结款合计（剩余消耗×折扣），与列/合计同为 4 位精度
+  settleConfirm.autoAmount = Number(checkedRemaining.value.toFixed(5))
+  settle.model.amountUsd = Number(checkedRemaining.value.toFixed(5))
   settleConfirm.visible = true
 }
 
@@ -506,6 +547,8 @@ const settleRun = () => withProof(async() => {
       channelIds: checkedRows.value.map(r => r.channelId)
     }, proof.token)
     ElMessage.success(t('common.addSuccess'))
+    // 结算完成：两步弹窗都关掉（确认页不关会叠在列表上）
+    settleConfirm.visible = false
     settle.visible = false
     await table.getList()
   } finally {
@@ -571,6 +614,7 @@ const loadPayments = async() => {
     })
     payments.rows = res.data?.list ?? []
     payments.total = res.data?.count ?? 0
+    payments.sumUsd = Number(res.data?.sumUsd ?? 0)
   } catch {
     // reported by the interceptor; show the empty table
     payments.rows = []

@@ -328,7 +328,7 @@ const handleExport = () => exportExcel({
   ],
   fields: ['roleId', 'roleName', 'roleKey', 'roleSort', 'status', 'createdAt'],
   // The switch in the status column reads 2 as on and 1 as off; the sheet used
-  // to write those digits. See sys-oper-log for the same fix.
+  // to write those digits.
   rows: table.rows.map(row => ({
     ...row,
     status: dictLabel(sys_normal_disable.value, row.status)

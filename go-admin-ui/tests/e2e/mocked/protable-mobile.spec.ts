@@ -188,15 +188,8 @@ test.describe('list pages on a narrow screen', () => {
 const LIST_PAGES = [
   '/#/admin/sys-user',
   '/#/admin/sys-role',
-  '/#/admin/sys-post',
-  '/#/admin/sys-dept',
   '/#/admin/sys-menu',
-  '/#/admin/sys-api',
-  '/#/admin/sys-config',
-  '/#/admin/dict',
-  '/#/admin/sys-login-log',
-  '/#/admin/sys-oper-log',
-  '/#/admin/sys-role'
+  '/#/admin/sys-api'
 ]
 
 test.describe('every list page as cards', () => {

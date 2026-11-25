@@ -50,6 +50,21 @@ func RequireProof(purpose string) gin.HandlerFunc {
 	}
 }
 
+// RequireProofUnlessSupplier is RequireProof with the supplier exemption:
+// the workspace's own accounts skip the second password check for the
+// actions they perform on their own channels (上号/改Key) — their session
+// already authenticated them, and the proof would ask the same password
+// again. Admins keep the full proof flow.
+func RequireProofUnlessSupplier(purpose string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if supplier, err := IsSupplier(c, user.GetUserId(c)); err == nil && supplier {
+			c.Next()
+			return
+		}
+		RequireProof(purpose)(c)
+	}
+}
+
 // IssueProof checks the caller's password and hands out a one-time proof for
 // purpose. The password check re-uses the framework's hash compare; a wrong
 // password is audited without saying whose. Repeated wrong passwords lock the

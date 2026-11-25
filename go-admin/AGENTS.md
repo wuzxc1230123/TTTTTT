@@ -234,10 +234,11 @@ go run -tags sqlite3 . server  -c config/settings.sqlite.yml
 - **渠道推送是异步的**:上号只落库 + 写 placement(`service/channels/store.go`
   的状态机 pending→pushing→created/failed),推送由 worker 按站点限速执行。
   不要在 Api 里同步调站点写接口。
-- **新方言走描述符,不写新 client**:站点方言(newapi / sub2api)是
-  `service/dial/presets/*.json` 声明式描述符 + 通用驱动解释执行;新增/改方言
-  改 JSON,并过 `conformance_test.go` 一致性套件。只有 newapi 保留传统客户端
-  直连实现(`service/newapi/`),行为逐字节兼容由测试锁定。
+- **站点类型只有 newapi,扩展走 PoolAPI**:业务层只面向 `newapi.PoolAPI`
+  接口面。新增站点类型 = 实现 PoolAPI + 在 `connection/dialect.go` 的
+  `dialectRegistry`/`buildPoolAPI` 注册(注册表同时决定该类型模板可选的
+  渠道类型)+ 前端 `CHANNEL_TYPE_CATALOG` 补 schema。描述符框架与 sub2api
+  方言已退役,不要再引入"改 JSON 加方言"的路径。
 - **结算 append-only**:`nasub_settlement` 只有插入,没有更新/删除路径;冲正
   写负数行(`ReversesId` 指向原行);明细在结账时冻结当时折扣。不要给结算加
   "编辑"能力。

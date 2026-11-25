@@ -29,3 +29,10 @@ type Template struct {
 
 func (*Template) TableName() string   { return "nasub_template" }
 func (e *Template) GetId() interface{} { return e.Id }
+
+// AllowedChannelTypes 是模板可选的供应商白名单：大厂官方渠道（国外大厂
+// + 智谱）。对应 new-api 渠道号 OpenAI=1、Azure=3、Anthropic=14、
+// OpenRouter=20、Gemini=24、Zhipu GLM v4=26、AWS=33、VertexAI=41。
+// 校验（service）与存量迁移（cmd/migrate）共用这一份，
+// 别处不要另抄一份号段。
+var AllowedChannelTypes = []int{1, 3, 14, 20, 24, 26, 33, 41}

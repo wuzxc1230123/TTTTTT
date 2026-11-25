@@ -155,7 +155,7 @@ describe('useTreePicker', () => {
       // branch under it comes from the API and changes on its own.
       const parent = picker(
         answers(tree),
-        computed(() => i18n.global.t('admin.sysDept.rootCategory'))
+        computed(() => i18n.global.t('admin.sysMenu.rootCategory'))
       )
       expect(parent.options[0].deptName).toBe('主类目')
 

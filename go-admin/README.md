@@ -46,9 +46,8 @@ go-admin/
 | `models/` | GORM 模型,一表一文件(channel/pool/template/settlement/…) |
 | `service/` | 业务层;pools/suppliers/templates/readside + 子包 |
 | `service/channels/` | 渠道域:创建、解析、placement 状态机、日志、推送名 |
-| `service/connection/` | 站点连接:开池/保存/合并/五步预检/重试 |
-| `service/dial/` | 站点方言层:描述符 + 通用 HTTP 驱动 + 内置预设(newapi/sub2api) |
-| `service/newapi/` | new-api 类型层与管理 API 客户端(传统直连实现) |
+| `service/connection/` | 站点连接:开池/保存/合并/预检/重试 + 方言注册表(站点类型→模板方式) |
+| `service/newapi/` | new-api 类型层与管理 API 客户端(PoolAPI 接口的唯一实现) |
 | `service/secret/` | 主密钥 AES-GCM 盒(HKDF 派生三个子键,密文绑定 AAD) |
 | `service/audit/` | 领域事件写审计表(自动脱敏,不落密钥) |
 | `middleware/` | proof 一次性令牌、SupplierGuard |

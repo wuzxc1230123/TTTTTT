@@ -29,7 +29,7 @@ test.describe('the page header', () => {
     await authenticate(context)
     await installApiMocks(page)
     await page.setViewportSize({ width: 1280, height: 800 })
-    await page.goto('/#/admin/sys-oper-log')
+    await page.goto('/#/admin/sys-api')
     await page.waitForSelector('.el-tabs__item')
     await page.waitForTimeout(600)
   })

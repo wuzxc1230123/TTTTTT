@@ -1,54 +1,14 @@
 import request from '@/utils/request'
-import type { ApiResponse, PageQuery, PageResult, Id } from '@/types/api'
-import type { SysConfig, SysConfigQuery } from '@/types/admin'
+import type { ApiResponse } from '@/types/api'
 
-/** Configuration endpoints. */
-
-export function listConfig(query: SysConfigQuery & Partial<PageQuery>) {
-  return request<ApiResponse<PageResult<SysConfig>>>({
-    url: '/api/v1/config',
-    method: 'get',
-    params: query
-  })
-}
-
-export function getConfig(configId: number) {
-  return request<ApiResponse<SysConfig>>({
-    url: '/api/v1/config/' + configId,
-    method: 'get'
-  })
-}
+/** Configuration endpoints. The CRUD list page is gone; what is left is the
+ * by-key runtime read and the settings form's read/write pair. */
 
 /** Looks up a single value by key -- how pages read a setting. */
 export function getConfigKey(configKey: string) {
   return request<ApiResponse<{ configValue: string }>>({
     url: '/api/v1/configKey/' + configKey,
     method: 'get'
-  })
-}
-
-export function addConfig(data: SysConfig) {
-  return request<ApiResponse<SysConfig>>({
-    url: '/api/v1/config',
-    method: 'post',
-    data
-  })
-}
-
-/** Reads the id off the body, unlike its siblings which take it separately. */
-export function updateConfig(data: SysConfig & { id?: number }) {
-  return request<ApiResponse<SysConfig>>({
-    url: '/api/v1/config/' + data.id,
-    method: 'put',
-    data
-  })
-}
-
-export function delConfig(ids: Id[]) {
-  return request<ApiResponse<null>>({
-    url: '/api/v1/config',
-    method: 'delete',
-    data: { ids: ids.map(Number) }
   })
 }
 

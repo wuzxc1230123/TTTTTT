@@ -4,8 +4,8 @@ import { buildSheet, cellWidth, toCell } from '@/utils/workbook'
 /**
  * The part of an export with a right answer.
  *
- * The end-to-end side of this lives in tests/e2e/mocked/sys-post.spec.ts, which
- * clicks 导出 and opens the workbook that comes back. That run costs a browser
+ * The end-to-end side of this lives in the i18n spec's export tests, which
+ * click 导出 and open the workbook that comes back. That run costs a browser
  * and a dev server, so it checks one grid; the cases that only differ in the
  * values -- empty cells, wide glyphs, a number that is not a number -- are
  * cheaper to pin down here.

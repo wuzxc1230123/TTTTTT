@@ -1,15 +1,20 @@
 /**
- * Checks the menu and dictionary language packs against the backend's seed data.
+ * Checks the menu language pack against the backend's seed data.
  *
- * These two files are the only ones whose keys are not chosen by this
- * repository: they are `sys_menu.menu_name` and `dict_type`/`dict_value` as the
- * Go project seeds them. A typo in a key is invisible at runtime -- the lookup
- * misses and the interface falls back to Chinese, which is also what a menu the
- * user created does, so nothing looks wrong.
+ * menu.ts is the one file whose keys are not chosen by this repository: they
+ * are `sys_menu.menu_name` values as the Go project seeds them. A typo in a key
+ * is invisible at runtime -- the lookup misses and the interface falls back to
+ * Chinese, which is also what a menu the user created does, so nothing looks
+ * wrong.
  *
- * tests/unit/lang/parity.spec.ts deliberately skips these files because their
- * correct shape is asymmetric (en-US has them, zh-CN does not). This is the
- * check that covers them instead.
+ * (The dictionary pack used to be checked here too. The sys_dict_* tables are
+ * gone and the two surviving option lists are constants in
+ * composables/useDict.ts, translated by the ordinary language pack -- nothing
+ * left to reconcile against the seed.)
+ *
+ * tests/unit/lang/parity.spec.ts deliberately skips this file because its
+ * correct shape is asymmetric (en-US has it, zh-CN does not). This is the check
+ * that covers it instead.
  *
  * A key with no row behind it is an error: it is either a typo or a menu the
  * backend dropped. A row with no key is only a notice -- that is an
@@ -81,15 +86,11 @@ const rowsOf = table => [
 
 // Column order is positional in these inserts; the indexes are the seed's own.
 const MENU_NAME = 1; const MENU_TITLE = 2; const MENU_TYPE = 6
-const DICT_LABEL = 2; const DICT_VALUE = 3; const DICT_TYPE = 4
-const TYPE_NAME = 1; const TYPE_KEY = 2
 
 // menu_type 'F' is a button: a permission point that never renders a title.
 const menus = rowsOf('sys_menu').filter(row => row[MENU_TYPE] !== 'F')
-const dictData = rowsOf('sys_dict_data')
-const dictTypes = rowsOf('sys_dict_type')
 
-if (!menus.length || !dictData.length || !dictTypes.length) {
+if (!menus.length) {
   console.error('parsed no rows out of db.sql -- the insert format has changed, and this check would pass vacuously')
   process.exit(1)
 }
@@ -128,7 +129,6 @@ let failed = false
 
 for (const language of languages) {
   const menu = await load(join(LANG_DIR, language, 'menu.ts'))
-  const dict = await load(join(LANG_DIR, language, 'dict.ts'))
 
   const report = (label, keys, rows, describe) => {
     const known = new Set(rows.map(describe))
@@ -148,14 +148,6 @@ for (const language of languages) {
   }
 
   report('menu', Object.keys(menu), menus, row => row[MENU_NAME])
-  report('dict.types', Object.keys(dict.types ?? {}), dictTypes, row => row[TYPE_KEY])
-  report(
-    'dict.values',
-    Object.entries(dict.values ?? {}).flatMap(([type, values]) =>
-      Object.keys(values).map(value => `${type}.${value}`)),
-    dictData,
-    row => `${row[DICT_TYPE]}.${row[DICT_VALUE]}`
-  )
 
   /**
    * A translation identical to the Chinese is almost always a copy-paste that
@@ -165,17 +157,9 @@ for (const language of languages) {
    * an English word, so an entry here is not automatically wrong. See
    * 术语表.md.
    */
-  const echoes = [
-    ...menus
-      .filter(row => menu[row[MENU_NAME]] === row[MENU_TITLE])
-      .map(row => `menu.${row[MENU_NAME]}`),
-    ...dictTypes
-      .filter(row => dict.types?.[row[TYPE_KEY]] === row[TYPE_NAME])
-      .map(row => `dict.types.${row[TYPE_KEY]}`),
-    ...dictData
-      .filter(row => dict.values?.[row[DICT_TYPE]]?.[row[DICT_VALUE]] === row[DICT_LABEL])
-      .map(row => `dict.values.${row[DICT_TYPE]}.${row[DICT_VALUE]}`)
-  ]
+  const echoes = menus
+    .filter(row => menu[row[MENU_NAME]] === row[MENU_TITLE])
+    .map(row => `menu.${row[MENU_NAME]}`)
   if (echoes.length) {
     console.log(`${language}: ${echoes.length} translation(s) identical to the Chinese -- ${echoes.join(', ')}`)
   }

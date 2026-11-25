@@ -17,6 +17,7 @@ import (
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/audit"
 	"go-admin/app/nasub/service/channels"
+	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/dto"
 )
 
@@ -140,9 +141,6 @@ func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
 	if n < 1 || n > 128 || strings.ContainsFunc(c.Name, unicode.IsControl) {
 		return errors.New("模板名称须为 1–128 个字符且不含控制字符")
 	}
-	if c.ChannelType <= 0 {
-		return errors.New("渠道类型无效")
-	}
 	if c.BaseURL != "" && !channels.ValidURL(c.BaseURL) {
 		return errors.New("base_url 须为 http(s) 完整地址且不含用户信息")
 	}
@@ -161,6 +159,20 @@ func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
 	}
 	if !pool.AcceptNew {
 		return errors.New("所选站点已停止接收新渠道，请选择启用的站点")
+	}
+	// 站点类型决定模板方式：该方言策略给出的渠道类型才可选（渠道目标 =
+	// 本站点 + 其远端分组，随下方 Groups 校验，方言无关）。存量已退役
+	// 方言（如 sub2api）的站点不再支持模板。
+	dialect := strings.ToLower(strings.TrimSpace(pool.Dialect))
+	if dialect == "" {
+		dialect = "newapi" // 方言列存在之前保存的站点都说 new-api
+	}
+	types, ok := connection.TemplateTypesOf(dialect)
+	if !ok {
+		return errors.New("该站点类型不支持模板")
+	}
+	if !slices.Contains(types, c.ChannelType) {
+		return errors.New("不支持的供应商类型（该站点类型仅支持 OpenAI/Azure/Anthropic/OpenRouter/Gemini/Zhipu/AWS/VertexAI）")
 	}
 	group := strings.TrimSpace(c.GroupName)
 	if group == "" || len(group) > 64 || strings.Contains(group, ",") {

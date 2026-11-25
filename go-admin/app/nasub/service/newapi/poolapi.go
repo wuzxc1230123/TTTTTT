@@ -19,7 +19,7 @@ type PoolAPI interface {
 	Channel(ctx context.Context, id int) (Channel, error)
 	CreateChannel(ctx context.Context, req CreateRequest) ([]int, error)
 	UpdateChannel(ctx context.Context, id int, name, models, testModel string) error
-	SetKey(ctx context.Context, id int, key, name, models, testModel, baseURL string) error
+	SetKey(ctx context.Context, id int, key, name, models, testModel string, extra Extra) error
 	DeleteChannel(ctx context.Context, id int) error
 	SetStatus(ctx context.Context, id, status int) (changed bool, err error)
 

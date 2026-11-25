@@ -5,6 +5,7 @@
     top="8vh"
     @update:model-value="emit('update:visible', $event)"
     @open="reset"
+    @close="onClosed"
   >
     <template #header>
       <span class="test-title">
@@ -272,6 +273,11 @@ const runBatch = async(list: string[]) => {
     batchRunning.value = false
     batchStopping.value = false
   }
+}
+
+// 关闭弹窗即停：批测不再对旧渠道发请求，避免结果串进下一个弹窗
+const onClosed = () => {
+  stopBatch = true
 }
 
 const stopBatchRun = () => {

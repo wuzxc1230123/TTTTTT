@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterAll } from 'vitest'
 import { i18n, setLocale } from '@/lang'
 import {
-  translateMenuTitle, translateDictLabel, translateDictTypeName, routeTitle
+  translateMenuTitle, translateDictLabel, routeTitle
 } from '@/lang/backend'
 
 /**
@@ -19,8 +19,7 @@ describe('with the interface in Chinese', () => {
     // falls through. This is what keeps the Chinese interface byte-for-byte
     // what it was before the migration -- PRD R5 and the 309 e2e assertions.
     expect(translateMenuTitle('SysUserManage', '用户管理')).toBe('用户管理')
-    expect(translateDictLabel('sys_user_sex', '0', '男')).toBe('男')
-    expect(translateDictTypeName('sys_user_sex', '用户性别')).toBe('用户性别')
+    expect(translateDictLabel('sys_normal_disable', '2', '正常')).toBe('正常')
   })
 })
 
@@ -30,7 +29,7 @@ describe('with the interface in English', () => {
 
   it('translates a menu by its menu_name', () => {
     expect(translateMenuTitle('SysUserManage', '用户管理')).toBe('User Management')
-    expect(translateMenuTitle('SysPostManage', '岗位管理')).toBe('Position Management')
+    expect(translateMenuTitle('SysApiManage', '接口管理')).toBe('API Management')
   })
 
   it('falls back to the Chinese for a menu the user created', () => {
@@ -42,28 +41,19 @@ describe('with the interface in English', () => {
   })
 
   it('translates a dictionary label by type and value', () => {
-    expect(translateDictLabel('sys_user_sex', '0', '男')).toBe('Male')
-    // The number the table actually stores, rather than the string the dict API
-    // sends. Several pages hold the same field as a number.
-    expect(translateDictLabel('sys_user_sex', 0, '男')).toBe('Male')
-  })
-
-  it('keeps the three ways Chinese says "not normal" apart', () => {
-    // 停用 / 关闭 / 禁用 are three words for one idea in three dict types.
-    // Unifying the English while the Chinese stays split would make the two
-    // sides stop corresponding -- see 术语表.md.
     expect(translateDictLabel('sys_normal_disable', '1', '停用')).toBe('Disabled')
-    expect(translateDictLabel('sys_common_status', '1', '关闭')).toBe('Closed')
-    expect(translateDictLabel('sys_content_status', '2', '禁用')).toBe('Banned')
+    // The number the table actually stores, rather than the string the option
+    // list carries. Several pages hold the same field as a number.
+    expect(translateDictLabel('sys_normal_disable', 2, '正常')).toBe('Normal')
+    expect(translateDictLabel('sys_show_hide', '0', '显示')).toBe('Show')
   })
 
   it('falls back for a dictionary the user created', () => {
     expect(translateDictLabel('our_own_type', 'X', '自定义')).toBe('自定义')
-    expect(translateDictTypeName('our_own_type', '自定义类型')).toBe('自定义类型')
   })
 
   it('looks up a dict_value containing a dot', () => {
-    // The seed data has none, but a user-created dictionary can hold anything.
+    // The frozen option lists have none, but a caller can pass anything.
     // Had this gone through vue-i18n's t(), the dots would be split into a path
     // and the lookup would silently miss -- which is why these functions do
     // plain object access instead.
@@ -98,8 +88,8 @@ describe('routeTitle', () => {
 
   it('sends a menu route through its menu_name', async() => {
     await setLocale('en-US')
-    expect(routeTitle({ name: 'SysDeptManage', meta: { title: '部门管理' }}))
-      .toBe('Department Management')
+    expect(routeTitle({ name: 'SysConfigSet', meta: { title: '参数设置' }}))
+      .toBe('Settings')
   })
 
   it('survives a route with no meta at all', () => {

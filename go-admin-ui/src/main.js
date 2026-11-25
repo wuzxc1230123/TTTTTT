@@ -27,7 +27,6 @@ import pinia from './stores'
 import router from './router'
 import permission from './directive/permission'
 
-import { getDicts } from '@/api/admin/dict/data'
 import { getItems, setItems } from '@/api/table'
 import { getConfigKey } from '@/api/admin/sys-config'
 import { parseTime, resetForm, selectDictLabel, /* download,*/ selectItemsLabel } from '@/utils/costum'
@@ -56,14 +55,14 @@ const app = createApp(App)
 // Message helpers now live in @/utils/message; this only registers them.
 // New code should import them directly instead.
 const globalMethods = {
-  getDicts, getItems, setItems, getConfigKey,
+  getItems, setItems, getConfigKey,
   parseTime, resetForm, selectDictLabel, selectItemsLabel,
   msgSuccess, msgError, msgInfo
 }
 
 Object.entries(globalMethods).forEach(([key, fn]) => {
-  app.config.globalProperties[key] = fn // this.getDicts(...)
-  app.config.globalProperties['$' + key] = fn // this.$getDicts(...)
+  app.config.globalProperties[key] = fn // this.getItems(...)
+  app.config.globalProperties['$' + key] = fn // this.$getItems(...)
 })
 
 // 全局过滤器改为全局方法

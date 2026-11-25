@@ -148,9 +148,22 @@ const formTagsOf = dtoFile => {
  * declares, so a page joining the composable layer is covered without anyone
  * remembering to add it here.
  */
-const MODEL_ALIASES = {
-  ConfigRow: 'SysConfig' // a local intersection type in sys-config
-}
+const MODEL_ALIASES = {}
+
+/**
+ * Row types a nasub page declares that no Go struct produces: views the page
+ * assembles client-side from several endpoints (a pool with its connection
+ * state, a supplier with their channel aggregate). There is no contract to
+ * check against a single struct, and saying so here is the honest answer
+ * rather than an alias to whatever struct looks nearest.
+ */
+const COMPOSED_ROW_TYPES = new Set([
+  'AlertRow',
+  'PoolView',
+  'SettlementLogRow',
+  'SupplierView',
+  'TemplateItem'
+])
 
 /** Where a resource's DTO may live. */
 const DTO_DIRS = [
@@ -176,6 +189,7 @@ const migratedPages = () => {
     const declared = text.match(/useTable<\s*(\w+)\s*,/)
     if (!declared) continue
     const name = declared[1]
+    if (COMPOSED_ROW_TYPES.has(name)) continue
     found[path.slice(join(UI, 'src/views').length + 1)] = MODEL_ALIASES[name] ?? name
   }
   return found
@@ -197,13 +211,8 @@ const OPTIONS_PAGES = {}
 /** fixture export -> model. */
 const FIXTURES = {
   userRows: 'SysUser',
-  deptRows: 'SysDept',
   menuRows: 'SysMenu',
-  roleRows: 'SysRole',
-  postRows: 'SysPost',
-  configRows: 'SysConfig',
-  loginLogRows: 'SysLoginLog',
-  operLogRows: 'SysOperaLog'
+  roleRows: 'SysRole'
 }
 
 /**

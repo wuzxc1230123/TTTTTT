@@ -64,6 +64,7 @@ type SettlementsAllGetPageReq struct {
 	NickName       string `form:"nick_name"` // 昵称模糊匹配
 	Start          int64  `form:"start"`     // Unix 秒，含
 	End            int64  `form:"end"`       // Unix 秒，不含
+	Self           bool   `form:"self"`      // 工作台口径：只看给自己的结算（任何角色）
 }
 
 // SettlementAllRow 结账日志的一行：金额之外还带供应商是谁。
