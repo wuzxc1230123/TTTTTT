@@ -1,5 +1,5 @@
 export default {
-  title: '供应商管理系统',
+  title: 'AI 供应商系统',
 
   /**
    * @type {boolean} true | false

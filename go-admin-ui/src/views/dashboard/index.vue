@@ -2,7 +2,7 @@
   <div class="dashboard-container">
     <el-card shadow="never" class="welcome-card">
       <div class="welcome-header">
-        <el-avatar :size="56" class="welcome-avatar">{{ avatarText }}</el-avatar>
+        <user-avatar :size="56" class="welcome-avatar" />
         <div class="welcome-text">
           <h2 class="welcome-title">{{ greeting }}，{{ displayName }}</h2>
           <p class="welcome-desc">{{ $t(isSupplier ? 'dashboard.home.welcomeSupplier' : 'dashboard.home.welcomeAdmin') }}</p>
@@ -71,6 +71,7 @@ import {
 } from '@element-plus/icons-vue'
 
 import { useUserStore } from '@/stores/user'
+import UserAvatar from '@/components/UserAvatar.vue'
 
 /**
  * The home page, by role: an admin gets the module's and the system's
@@ -88,10 +89,6 @@ const isAdmin = computed(() => (store.roles || []).some(r => ADMIN_ROLES.include
 const isSupplier = computed(() => !isAdmin.value && (store.roles || []).includes('nasub_portal'))
 
 const displayName = computed(() => store.name || 'User')
-const avatarText = computed(() => {
-  const name = displayName.value
-  return name ? name.slice(0, 1).toUpperCase() : 'U'
-})
 const greeting = computed(() => t(`dashboard.home.g${greetHour()}`))
 
 function greetHour() {
@@ -152,10 +149,6 @@ const portalShortcuts: Shortcut[] = [
 }
 
 .welcome-avatar {
-  background: linear-gradient(135deg, #1c4e80, #2a6db5);
-  color: #fff;
-  font-size: 22px;
-  font-weight: 600;
   flex-shrink: 0;
 }
 

@@ -10,7 +10,7 @@
   <meta name="renderer" content="webkit">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <link rel="icon" href="/favicon.ico">
-  <title>供应商管理系统</title>
+  <title>AI 供应商系统</title>
   <!-- ============ 配色方案 ============
        在解析任何 CSS 之前决定明暗，否则存了 dark 偏好的用户会先看到一帧亮色。
        只能写在这里：模块脚本一律是 defer 的，跑起来时首屏已经画完了。
@@ -26,9 +26,9 @@
       } catch (e) { /* 隐私模式下 localStorage 会抛，主题不值得为此让页面挂掉 */ }
     })()
   </script>
-  <meta name="keywords" content="供应商管理系统,权限管理">
+  <meta name="keywords" content="AI 供应商系统,供应商管理">
   <meta name="description"
-    content="供应商管理系统">
+    content="AI 供应商系统">
   <style>
     /* 这两个值必须与 styles/tokens.css 的 --ga-bg-body 一致。写在这里是因为
        首屏在样式表加载之前就要有底色；改 token 时要一起改。
@@ -149,7 +149,7 @@
   <div id="app"></div>
   <!-- 置于 #app 之外，避免 Vue 挂载时被直接替换掉，从而能播放淡出过渡 -->
   <div id="loader-wrapper">
-    <div class="brand">go<em>-</em>admin</div>
+    <div class="brand"><em>AI</em> 供应商系统</div>
     <div class="bar"></div>
     <div class="tip">正在加载系统资源</div>
   </div>

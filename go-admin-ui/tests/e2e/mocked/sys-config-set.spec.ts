@@ -16,7 +16,7 @@ test.describe('sys-config set', () => {
     await page.goto('/#/admin/sys-config/set')
     await page.waitForSelector('.config-section')
 
-    await expect(page.getByPlaceholder('请输入系统名称')).toHaveValue('go-admin')
+    await expect(page.getByPlaceholder('请输入系统名称')).toHaveValue('AI 供应商系统')
     await expect(page.getByPlaceholder('请输入初始密码')).toHaveValue('Init@123')
   })
 
@@ -63,7 +63,7 @@ test.describe('sys-config set', () => {
 
     await expect(page.locator('.theme-card.is-active')).toHaveCount(0)
     await page.locator('.nav-item').filter({ hasText: '基础信息' }).click()
-    await expect(name).toHaveValue('go-admin')
+    await expect(name).toHaveValue('AI 供应商系统')
   })
 
   test('saving sends every key as a configKey/configValue pair', async({ page }) => {
@@ -72,14 +72,14 @@ test.describe('sys-config set', () => {
     await page.goto('/#/admin/sys-config/set')
     await page.waitForSelector('.config-section')
 
-    await page.getByPlaceholder('请输入系统名称').fill('go-admin pro')
+    await page.getByPlaceholder('请输入系统名称').fill('AI 供应商系统 pro')
     await page.getByRole('button', { name: '保存设置' }).click()
 
     await expect.poll(() => calls.extra.setConfigSaves).toBe(1)
 
     const sent = JSON.parse(calls.extra.setConfigBody || '[]')
     expect(Array.isArray(sent)).toBe(true)
-    expect(sent).toContainEqual({ configKey: 'sys_app_name', configValue: 'go-admin pro' })
+    expect(sent).toContainEqual({ configKey: 'sys_app_name', configValue: 'AI 供应商系统 pro' })
     // Every key the page owns goes out, including the one the server omitted.
     // Assigning the response straight over the model drops it here, silently:
     // the setting simply stops being saved.

@@ -376,6 +376,7 @@ type Filter struct {
 	Name           string // 推送名（标识是其前缀）模糊匹配
 	PoolID         int64  // 投放所在站点
 	TemplateID     int64  // 上号所用模板
+	Type           int    // 渠道类型：经模板过滤（一个模板一个类型；工作台按类型筛）
 	Status         int    // 1 启用 / 2 禁用，按实际展示状态（快照优先，意向兜底）
 	Limit          int    // paging of the channel rows; 0 = all
 	Offset         int
@@ -415,6 +416,12 @@ func (f Filter) scope(db *gorm.DB) *gorm.DB {
 	}
 	if f.TemplateID > 0 {
 		db = db.Where("template_id = ?", f.TemplateID)
+	}
+	if f.Type > 0 {
+		// 类型不是渠道的列：提交时随模板冻结（一个模板一个类型），经模板
+		// 过滤与读侧 templateInfo 同源。模板被软删的存量渠道不参与该筛选
+		// （下拉里也选不到它）。
+		db = db.Where("EXISTS (SELECT 1 FROM nasub_template t WHERE t.id = nasub_channel.template_id AND t.channel_type = ? AND t.deleted_at = 0)", f.Type)
 	}
 	// The switch column shows the merged status of the cached new-api rows —
 	// a channel new-api disabled (2, or auto-disabled 3) is OFF whatever the
@@ -579,6 +586,13 @@ type NewChannel struct {
 
 // KeyField is what a channel's key is sealed to.
 func KeyField(channelID int) string { return fmt.Sprintf("channel:%d:key", channelID) }
+
+// ProxyField is what a template's egress proxy is sealed to — a fixed label,
+// not per id: the sealed bytes are snapshotted into the channel's spec as
+// they are, and every proxy under it is operator-set, so id binding buys
+// nothing (the label still keeps it from standing in for a key or a pool
+// secret).
+const ProxyField = "template:proxy"
 
 // SetChannelKey reseals the channel's key. Pending placements need no extra
 // work: the push worker reads the sealed column when it creates the remote

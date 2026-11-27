@@ -204,15 +204,15 @@ func channelsCreate(c *gin.Context, id Identity) {
 		fail(c, adapt(err))
 		return
 	}
-	ids := make([]int, len(made))
-	newapiIDs := make([]int, len(made))
-	for i, m := range made {
+	ids := make([]int, len(made.Channels))
+	newapiIDs := make([]int, len(made.Channels))
+	for i, m := range made.Channels {
 		ids[i], newapiIDs[i] = m.ID, m.NewAPIID
 	}
 	_ = audit.Write(c.Request.Context(), orm, audit.Record{ActorID: int(id.UserID), ActorName: id.Username,
 		Action: "channel.create", Target: "channel", TargetID: "token", Success: true,
-		Detail: audit.Detail{"count": len(made), "mode": req.Mode, "via": "token"}})
-	ok(c, gin.H{"ids": ids, "newapi_ids": newapiIDs})
+		Detail: audit.Detail{"count": len(made.Channels), "deduped": made.Deduped, "mode": req.Mode, "via": "token"}})
+	ok(c, gin.H{"ids": ids, "newapi_ids": newapiIDs, "label": made.Label, "deduped": made.Deduped})
 }
 
 func channelGet(c *gin.Context, id Identity) {

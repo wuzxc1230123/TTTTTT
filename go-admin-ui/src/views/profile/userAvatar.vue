@@ -1,6 +1,20 @@
 <template>
   <div>
-    <img :src="options.img" :title="$t('profile.avatar.hint')" class="img-circle img-lg" @click="editCropper()">
+    <!-- No avatar yet: the shared initial badge instead of a broken <img>. -->
+    <user-avatar
+      v-if="!options.img"
+      :size="120"
+      :title="$t('profile.avatar.hint')"
+      class="img-lg"
+      @click="editCropper()"
+    />
+    <img
+      v-else
+      :src="options.img"
+      :title="$t('profile.avatar.hint')"
+      class="img-circle img-lg"
+      @click="editCropper()"
+    >
     <el-dialog v-model="open" :title="title" width="800px" :close-on-click-modal="false">
       <el-row>
         <el-col :xs="24" :md="12" :style="{height: '350px'}">
@@ -55,9 +69,10 @@
 import { useUserStore } from '@/stores/user'
 import { VueCropper } from 'vue-cropper'
 import { uploadAvatar } from '@/api/admin/sys-user'
+import UserAvatar from '@/components/UserAvatar.vue'
 
 export default {
-  components: { VueCropper },
+  components: { VueCropper, UserAvatar },
   props: {
     // eslint-disable-next-line vue/require-default-prop
     user: { type: Object }

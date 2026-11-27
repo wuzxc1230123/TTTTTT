@@ -200,8 +200,8 @@
             {{ $t('nasub.channels.noTemplates') }}
           </div>
         </el-form-item>
-        <el-form-item :label="$t('nasub.channels.label')" required>
-          <el-input v-model="form.model.label" maxlength="40" />
+        <el-form-item :label="$t('nasub.channels.label')">
+          <el-input v-model="form.model.label" maxlength="40" :placeholder="$t('nasub.channels.labelPh')" />
           <div class="form-hint">{{ $t('nasub.channels.labelHint') }}</div>
         </el-form-item>
 
@@ -302,65 +302,17 @@
       </template>
     </el-dialog>
 
-    <!-- 修改渠道：与上号表单同款布局——站点/模板/标识/类型/模型只读，
-         密钥与上号时填的类型附加配置可改；留空的密钥保持现有凭据。
-         远端全部投放同步替换；后台与工作台（归属校验在后端） -->
-    <el-dialog v-model="keyDlg.visible" :title="$t('nasub.channels.keyTitle')" width="680px" :close-on-click-modal="false">
-      <div class="form-hint rate-context">{{ keyDlg.channelName }}</div>
-      <el-form label-width="auto" @submit.prevent>
-        <el-form-item :label="$t('nasub.channels.pool')">
-          <el-input :model-value="keyDlg.poolName" disabled />
-        </el-form-item>
-        <el-form-item :label="$t('nasub.channels.template')">
-          <el-input :model-value="keyDlg.templateName" disabled />
-        </el-form-item>
-        <el-form-item :label="$t('nasub.channels.label')">
-          <el-input :model-value="keyDlg.labelText" disabled />
-        </el-form-item>
-        <el-form-item :label="$t('nasub.channels.type')">
-          <el-tag type="info" disable-transitions>{{ typeName(keyDlg.type) }}</el-tag>
-          <el-tag class="group-tag" type="success" disable-transitions>{{ keyDlg.group }}</el-tag>
-        </el-form-item>
-        <el-form-item :label="$t('nasub.channels.models')">
-          <el-input :model-value="keyDlg.models" type="textarea" :rows="2" readonly />
-          <div class="form-hint">{{ $t('nasub.channels.modelsFromTemplate') }}</div>
-        </el-form-item>
+    <!-- 修改渠道：共享弹窗（ChannelEditDialog，工作台与后台同源）——
+         密钥与类型附加配置可改，管理员另带高级基线覆盖 -->
+    <ChannelEditDialog
+      ref="editRef"
+      v-model:visible="editVisible"
+      :admin="props.admin"
+      @saved="refreshList"
+    />
 
-        <template v-if="editFields.length > 0">
-          <el-divider content-position="left">{{ $t('nasub.channels.dynamicTitle') }}</el-divider>
-          <ProviderFields :fields="editFields" :model="keyDlg.model" @set="onEditFieldSet" />
-        </template>
-
-        <el-form-item :label="$t('nasub.channels.key')">
-          <el-input
-            v-model="keyDlg.model.key"
-            type="textarea"
-            :rows="3"
-            :placeholder="$t('nasub.channels.keyPlaceholder')"
-          />
-          <div class="form-hint">{{ $t('nasub.channels.keyHint') }}</div>
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="keyDlg.visible = false">{{ $t('common.dialogCancel') }}</el-button>
-        <el-button type="primary" :loading="keyDlg.loading" @click="keyRun">
-          {{ $t('common.dialogConfirm') }}
-        </el-button>
-      </template>
-    </el-dialog>
-
-    <!-- proof 弹窗（上号/启停/折扣前） -->
-    <el-dialog v-model="proof.visible" :title="$t('nasub.proof.dialogTitle')" width="400px" :close-on-click-modal="false">
-      <el-form @submit.prevent>
-        <el-form-item :label="$t('nasub.proof.password')">
-          <el-input v-model="proof.password" type="password" show-password @keyup.enter="proofRun" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="proof.visible = false">{{ $t('common.dialogCancel') }}</el-button>
-        <el-button type="primary" :loading="proof.loading" @click="proofRun">{{ $t('nasub.proof.confirm') }}</el-button>
-      </template>
-    </el-dialog>
+    <!-- proof 弹窗（上号/启停/折扣前）：会话窗口内复用，见 composables/useProof -->
+    <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
 
     <!-- 渠道测试：选模型，跑 new-api 的测试并展示结果（弹窗内完成） -->
     <ChannelTestDialog v-model:visible="test.visible" :channel="test.channel" />
@@ -375,16 +327,18 @@ import { ElMessage } from 'element-plus'
 import { UploadFilled } from '@element-plus/icons-vue'
 
 import ProTable from '@/components/ProTable/index.vue'
-import { useTable } from '@/composables'
+import { useTable, useProof } from '@/composables'
 import {
   blankProviderModel, buildExtra, channelTypeOf, providerFieldsReady, type ProviderField
 } from '@/constants/nasubChannelTypes'
 import { poolOptionsOf, templateOptionsOf, templateKeptAfterPoolChange } from '@/components/nasub/channel-filter-options'
 import ChannelTestDialog from '@/components/nasub/ChannelTestDialog.vue'
+import ChannelEditDialog from '@/components/nasub/ChannelEditDialog.vue'
 import ProviderFields from '@/components/nasub/ProviderFields.vue'
+import ProofDialog from '@/components/nasub/ProofDialog.vue'
 import {
-  listChannels, addChannel, setChannelStatus, setChannelRate, setChannelKey, retryPlacement,
-  listChannelTypes, listPoolNames, listSuppliers, issueProof,
+  listChannels, addChannel, setChannelStatus, setChannelRate, retryPlacement,
+  listChannelTypes, listPoolNames, listSuppliers,
   type ChannelItem, type ChannelTypeView, type ChannelsUsageSummary, type SupplierView
 } from '@/api/nasub'
 
@@ -445,7 +399,7 @@ const onPoolFilterChange = () => {
 const AUTO_REFRESH_MS = 30000
 let autoTimer: number | undefined
 const anyDialogOpen = () =>
-  [form, proof, rate, test, keyDlg].some(d => d.visible)
+  editVisible.value || [form, proof, rate, test].some(d => d.visible)
 onMounted(() => {
   autoTimer = window.setInterval(() => {
     if (anyDialogOpen() || toggling.value) return
@@ -524,7 +478,16 @@ const typeName = (id: number) => channelTypeOf(id).name
 // 地址不在其列——上号表单没有地址输入，任何角色的渠道地址都由模板决定 ──
 const currentType = computed(() => channelTypeOf(currentTemplate.value?.type ?? 0))
 
-const channelFields = computed<ProviderField[]>(() => currentType.value.fields)
+const channelFields = computed<ProviderField[]>(() => {
+  const fields = currentType.value.fields
+  // 模板已提供区域/版本（extra.other 基线，服务端按「请求值优先」合并）：
+  // Vertex 部署地区 / Azure API 版本从必填降为选填——留空即用模板值，
+  // 填了则覆盖模板值。
+  if (currentTemplate.value?.other) {
+    return fields.map(f => (f.key === 'other' && f.required ? { ...f, required: false } : f))
+  }
+  return fields
+})
 /** 该类型的地址是否随密钥走（Azure 的 base_url 字段）：是则不再显示
  *  「地址随模板」的静态提示，地址输入由 ProviderFields 渲染。 */
 const hasChannelBaseUrl = computed(() => channelFields.value.some(f => f.target === 'base_url'))
@@ -540,9 +503,10 @@ const onFieldSet = (key: string, value: unknown) => {
   form.model[key] = value
 }
 
+// 标识不参与校验：留空时后端自动生成 auto- 前缀批次标识（同批共享）
 const ready = computed(() =>
   form.model.poolId > 0 && form.model.templateId > 0 &&
-  form.model.label.trim() !== '' && form.model.key.trim() !== '' &&
+  form.model.key.trim() !== '' &&
   providerFieldsReady(channelFields.value, form.model))
 
 function onPoolChange() {
@@ -568,30 +532,8 @@ const openCreate = () => {
   form.visible = true
 }
 
-// ---- proof ───────────────────────────────────────────────────────
-const proof = reactive({
-  visible: false, password: '', loading: false, token: '',
-  after: null as null | (() => void)
-})
-
-const withProof = (run: () => void) => {
-  proof.password = ''
-  proof.token = ''
-  proof.after = run
-  proof.visible = true
-}
-
-const proofRun = async() => {
-  proof.loading = true
-  try {
-    const res = await issueProof({ purpose: 'channel.save', password: proof.password })
-    proof.token = (res.data as unknown as { proof: string }).proof
-    proof.visible = false
-    proof.after?.()
-  } finally {
-    proof.loading = false
-  }
-}
+// ---- proof（channel.save）：会话窗口内复用，连续上号/启停/调折扣只输一次密码 ----
+const { proof, withProof, proofRun } = useProof('channel.save')
 
 // ---- Vertex 服务账号 JSON：文件上传（与 new-api 表单对齐） ────────
 // 单模式取第一个文件；批量模式每文件一行，追加到已有内容之后。
@@ -638,17 +580,21 @@ const badVertexJsonAt = (): number => {
 // ---- 保存（异步：落库进推送队列，worker 按站点限速推送） ──────────
 // 供应商（工作台，admin=false）免 proof：后端对供应商豁免同一密码的二次
 // 验证；若后端仍要 proof（管理员误入工作台页），回退弹一次验证框重试。
-const runSave = async() => {
+const runSave = async(token: string) => {
   saving.value = true
   try {
-    const res = await addChannel(buildPayload(), proof.token)
-    const ids = res.data as unknown as { ids: number[] }
-    ElMessage.success(t('nasub.channels.addOk', { count: ids.ids.length }))
+    const res = await addChannel(buildPayload(), token)
+    const data = (res.data ?? {}) as { ids: number[]; deduped?: number }
+    // 批量重复行后端只留一条：提示带上"去重了几行"，避免用户疑惑数量对不上
+    const deduped = data.deduped ?? 0
+    ElMessage.success(deduped > 0
+      ? t('nasub.channels.addOkDedup', { count: data.ids.length, deduped })
+      : t('nasub.channels.addOk', { count: data.ids.length }))
     form.visible = false
     await table.getList()
-  } catch (e) {
+  } catch(e) {
     if (!props.admin && String((e as Error)?.message || '').includes('需要先验证身份')) {
-      withProof(() => void runSave())
+      withProof(retryToken => void runSave(retryToken))
       return
     }
     throw e
@@ -664,9 +610,9 @@ const save = () => {
     return
   }
   if (props.admin) {
-    withProof(() => void runSave())
+    withProof(token => void runSave(token))
   } else {
-    void runSave()
+    void runSave('')
   }
 }
 
@@ -720,10 +666,10 @@ const forgetDisableFailed = (id: number) => {
   localStorage.setItem(LS_DISABLE_FAILED, JSON.stringify(disableFailed.value))
 }
 
-const toggleStatus = (row: ChannelItem, enable: boolean) => withProof(async() => {
+const toggleStatus = (row: ChannelItem, enable: boolean) => withProof(async token => {
   toggling.value = true
   try {
-    await setChannelStatus(row.id, enable ? 1 : 2, proof.token)
+    await setChannelStatus(row.id, enable ? 1 : 2, token)
     ElMessage.success(enable ? t('nasub.channels.enableOk') : t('nasub.channels.disableOk'))
     // 禁用成功 → 该渠道的禁用失败警示解除；启用成功不涉及
     if (!enable) forgetDisableFailed(row.id)
@@ -756,10 +702,10 @@ const openRate = (row: ChannelItem) => {
   rate.visible = true
 }
 
-const rateRun = () => withProof(async() => {
+const rateRun = () => withProof(async token => {
   rate.loading = true
   try {
-    await setChannelRate(rate.channelId, rate.model ?? null, proof.token)
+    await setChannelRate(rate.channelId, rate.model ?? null, token)
     ElMessage.success(t('nasub.channels.rateOk'))
     rate.visible = false
     await table.getList()
@@ -768,90 +714,16 @@ const rateRun = () => withProof(async() => {
   }
 })
 
-// ---- 修改密钥（远端全部投放同步替换 + 本地密封更新） ─────────────
-const keyDlg = reactive({
-  visible: false, loading: false, channelId: 0, channelName: '',
-  poolName: '', templateName: '', labelText: '', group: '', models: '',
-  type: 0,
-  model: {} as Record<string, unknown>
-})
-
-/** 修改弹窗的类型附加字段：与上号同一份 schema（按渠道类型）。 */
-const editFields = computed<ProviderField[]>(() => channelTypeOf(keyDlg.type).fields)
-
-/** 行数据 → 修改弹窗的初始值：密钥空（留空 = 保持），附加配置按远端现值回填。 */
-const editPrefill = (row: ChannelItem): Record<string, unknown> => {
-  const model: Record<string, unknown> = { key: '' }
-  // 回填源优先 spec 冻结的 edit_extra（完整），远端行字段兜底（旧渠道）
-  const src = row.edit_extra ?? {}
-  let settings: Record<string, unknown> = {}
-  try {
-    const rawSettings = src.settings ?? row.settings
-    settings = rawSettings ? JSON.parse(rawSettings) as Record<string, unknown> : {}
-  } catch { /* settings 非法时按空处理，字段以空起步 */ }
-  for (const f of channelTypeOf(row.type).fields) {
-    if (f.target === 'other') model[f.key] = src.other ?? row.other ?? ''
-    else if (f.target === 'organization') model[f.key] = src.openai_organization ?? row.openai_organization ?? ''
-    else if (f.target === 'base_url') model[f.key] = src.base_url ?? row.base_url ?? ''
-    else if (f.settingKey) model[f.key] = settings[f.settingKey] ?? ''
-  }
-  return model
-}
-
-const onEditFieldSet = (key: string, value: unknown) => {
-  keyDlg.model[key] = value
-}
+// ---- 修改密钥：共享弹窗 ChannelEditDialog（工作台与后台同源） ──────
+const editVisible = ref(false)
+const editRef = ref<{ open: (row: ChannelItem) => void } | null>(null)
 
 const openKey = (row: ChannelItem) => {
-  keyDlg.channelId = row.id
-  keyDlg.channelName = row.name || row.label
-  keyDlg.poolName = row.pool_name || `#${row.pool_id}`
-  keyDlg.templateName = row.template_name || `#${row.template_id ?? ''}`
-  keyDlg.labelText = row.label
-  keyDlg.group = row.group
-  keyDlg.models = row.models
-  keyDlg.type = row.type
-  keyDlg.model = editPrefill(row)
-  keyDlg.visible = true
+  editRef.value?.open(row)
 }
 
-// 修改（密钥与上号附加配置）：供应商免 proof（与上号同一豁免），后端仍要时回退弹验证框
-const runKey = async() => {
-  keyDlg.loading = true
-  try {
-    const extra = buildExtra(editFields.value, keyDlg.model)
-    await setChannelKey(keyDlg.channelId, String(keyDlg.model.key ?? ''), extra, proof.token)
-    ElMessage.success(t('nasub.channels.keyOk'))
-    keyDlg.visible = false
-    await table.getList()
-  } catch (e) {
-    if (!props.admin && String((e as Error)?.message || '').includes('需要先验证身份')) {
-      withProof(() => void runKey())
-      return
-    }
-    throw e
-  } finally {
-    keyDlg.loading = false
-  }
-}
-
-const keyRun = () => {
-  // 修改路径与上号同一道 Vertex JSON 校验（留空 = 保持密钥时跳过）
-  const key = String(keyDlg.model.key ?? '').trim()
-  if (key && channelTypeOf(keyDlg.type).id === 41 && keyDlg.model.vertexKeyType !== 'api_key') {
-    const parts = key.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
-    for (let i = 0; i < parts.length; i++) {
-      try { JSON.parse(parts[i]) } catch {
-        ElMessage.error(t('nasub.channels.tf.keyNotJson', { n: i + 1 }))
-        return
-      }
-    }
-  }
-  if (props.admin) {
-    withProof(() => void runKey())
-  } else {
-    void runKey()
-  }
+function refreshList() {
+  void table.getList()
 }
 
 // 渠道测试：行内弹窗（设计 §5.2 的共享面板）
@@ -888,6 +760,27 @@ const statusReason = (row: { other_info?: string }) => {
 .group-tag { margin-left: 8px; }
 .group-hint { margin-left: 8px; }
 .status-tag { margin-left: 4px; }
+
+// 高级选项折叠区（同 TemplatesPanel 的口径）：等宽 JSON + 格式化按钮
+.advanced-collapse {
+  width: 100%;
+  margin-top: 4px;
+
+  :deep(.el-collapse-item__content) { padding-bottom: 8px; }
+}
+
+.mono-input :deep(.el-textarea__inner) {
+  font-family: Consolas, 'JetBrains Mono', Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.fmt-row {
+  display: flex;
+  justify-content: flex-end;
+  width: 100%;
+  margin-top: 2px;
+}
 
 // 渠道ID列的远端 id 次行：弱化小字
 .remote-id { color: var(--el-text-color-secondary); font-size: 12px; }

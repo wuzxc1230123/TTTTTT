@@ -87,8 +87,11 @@ type ListItem struct {
 	// 联系平台。与状态/连通性一样由后端实时计算下发。
 	PlatformManaged bool `json:"platform_managed"`
 	// EditExtra：spec 冻结的类型附加配置（修改弹窗回填用；供应商端不带
-	// base_url）。nil = 该渠道没有附加配置。
+	// base_url 与模板基线字段）。nil = 该渠道没有附加配置。
 	EditExtra *newapi.Extra `json:"edit_extra,omitempty"`
+	// SpecTestModel：spec 冻结的测试模型（修改弹窗回填、测试弹窗标记用）。
+	// 远端行存在时 test_model 与它一致；pending 渠道只有它有值。
+	SpecTestModel string `json:"spec_test_model,omitempty"`
 }
 
 // placementsView shows everyone the state and pool of each placement, an
@@ -148,24 +151,97 @@ func item(c Caller, pools *connection.Pools, m Mapping, found map[PoolChannel]ne
 	} else {
 		it.BaseURL = nil // the channel's upstream address stays server-side
 	}
-	// 修改弹窗的回填源：spec 里冻结的 extra（上号时的口径）。远端轻量读
-	// 不带 other/settings，只有 spec 是完整的。供应商端不含 base_url（与
-	// BaseURL 的隐藏同规则：留空即「不动」，编辑提交时不会带出去）。
-	if sp := ParseSpec(m.Spec); sp.Extra != (newapi.Extra{}) {
+	// 修改弹窗的回填源：spec 里冻结的 extra 与测试模型（上号时的口径）。
+	// 远端轻量读不带 other/settings，只有 spec 是完整的。供应商端不含
+	// base_url（与 BaseURL 的隐藏同规则：留空即「不动」，编辑提交时不会
+	// 带出去），也不含模板基线的映射/覆盖/标签——那是管理员配置
+	// （header_override 可能含上游凭据），不随编辑回显泄漏。
+	if sp := ParseSpec(m.Spec); sp.Extra != (newapi.Extra{}) || sp.TestModel != "" {
 		e := sp.Extra
 		if c.Supplier {
-			e.BaseURL = ""
+			e = supplierEditExtra(e)
 		}
-		it.EditExtra = &e
+		if sp.Extra != (newapi.Extra{}) {
+			it.EditExtra = &e
+		}
+		it.SpecTestModel = sp.TestModel
 	}
 	return it
 }
 
-// ListQuery narrows the list: Name a fuzzy push-name match; PoolID the pool
-// its placement sits in; TemplateID the shape it was submitted with; Status
-// 1/2 the wanted state; UserID one supplier's channels (an admin filter,
-// 归属). The list is one active page (PageIndex/PageSize) — the page shows no
-// deleted view.
+// supplierEditExtra narrows the edit prefill to the fields the supplier's
+// form can set (other/settings/organization/base_url was already hidden):
+// the template baseline — model and status-code mappings, param/header
+// overrides, tag, auto_ban — is operator-side and never echoes to a
+// supplier, whatever submitted the channel.
+func supplierEditExtra(e newapi.Extra) newapi.Extra {
+	return newapi.Extra{Other: e.Other, Settings: e.Settings, OpenAIOrganization: e.OpenAIOrganization}
+}
+
+// overlayEditExtra merges an edit form's extra over the channel's frozen
+// spec: the form owns the dynamic fields (other/settings/organization and
+// Azure's base_url — it may clear them), everything else stays as the spec
+// froze it. The spec carries the merged template baseline, so one key edit
+// must not wipe the mappings and overrides the template configured.
+func overlayEditExtra(spec, form newapi.Extra) newapi.Extra {
+	form.ModelMapping = spec.ModelMapping
+	form.StatusCodeMapping = spec.StatusCodeMapping
+	form.HeaderOverride = spec.HeaderOverride
+	form.ParamOverride = spec.ParamOverride
+	form.AutoBan = spec.AutoBan
+	form.Tag = spec.Tag
+	return form
+}
+
+// editExtraKeys lists the top-level keys an edit request actually carried.
+// An admin's form carries every managed field (prefilled, possibly empty to
+// clear); a key's absence means "not the form's business this time" — keep
+// the spec's frozen value.
+func editExtraKeys(raw json.RawMessage) map[string]struct{} {
+	var probe map[string]json.RawMessage
+	if json.Unmarshal(raw, &probe) != nil {
+		return nil
+	}
+	keys := make(map[string]struct{}, len(probe))
+	for k := range probe {
+		keys[k] = struct{}{}
+	}
+	return keys
+}
+
+// mergeEditExtra is the admin edit: a baseline field present in the request
+// replaces the spec value (an empty string clears it), one absent keeps it.
+// The supplier path is overlayEditExtra — a supplier's baseline is always the
+// spec's, whatever they post.
+func mergeEditExtra(spec, form newapi.Extra, keys map[string]struct{}) newapi.Extra {
+	if _, ok := keys["model_mapping"]; !ok {
+		form.ModelMapping = spec.ModelMapping
+	}
+	if _, ok := keys["status_code_mapping"]; !ok {
+		form.StatusCodeMapping = spec.StatusCodeMapping
+	}
+	if _, ok := keys["header_override"]; !ok {
+		form.HeaderOverride = spec.HeaderOverride
+	}
+	if _, ok := keys["param_override"]; !ok {
+		form.ParamOverride = spec.ParamOverride
+	}
+	if _, ok := keys["auto_ban"]; !ok {
+		form.AutoBan = spec.AutoBan
+	}
+	if _, ok := keys["tag"]; !ok {
+		form.Tag = spec.Tag
+	}
+	return form
+}
+
+// ListQuery narrows the list: Name a fuzzy push-name match (a batch's 标识
+// is every pushed name's prefix, so it searches labels too); PoolID the pool
+// its placement sits in; TemplateID the shape it was submitted with; Type the
+// channel type via its template (the workspace filters by type, not template);
+// Status 1/2 the wanted state; UserID one supplier's channels (an admin
+// filter, 归属). The list is one active page (PageIndex/PageSize) — the page
+// shows no deleted view.
 type ListQuery struct {
 	OwnerSelf  bool
 	UserID     int64
@@ -173,6 +249,7 @@ type ListQuery struct {
 	Name       string
 	PoolID     int64
 	TemplateID int64
+	Type       int
 	Status     int
 	PageIndex  int
 	PageSize   int
@@ -195,6 +272,7 @@ func (s Service) List(ctx context.Context, c Caller, q ListQuery) ([]ListItem, i
 	f.Name, f.ActiveOnly = strings.TrimSpace(q.Name), true
 	f.PoolID = q.PoolID
 	f.TemplateID = q.TemplateID
+	f.Type = q.Type
 	f.Status = q.Status
 	if !c.Supplier {
 		if q.OwnerSelf {
@@ -339,7 +417,9 @@ func (s Service) Get(ctx context.Context, c Caller, channelID int) (ListItem, er
 	return item(c, pools, t.m, found, down, tplNames, tplRates), nil
 }
 
-// Test runs new-api's channel test on the lead pool.
+// Test runs new-api's channel test on the lead pool. When the channel's spec
+// carries a template egress proxy, the test rides it too — the operator then
+// tests through the same route the traffic will take.
 func (s Service) Test(ctx context.Context, c Caller, channelID, poolID int, opts newapi.TestOptions, by int, byName string) (ok bool, msg string, secs float64, err error) {
 	orm := runtime.Orm()
 	t, err := s.operable(ctx, orm, c, channelID)
@@ -349,6 +429,15 @@ func (s Service) Test(ctx context.Context, c Caller, channelID, poolID int, opts
 	l, err := lead(t, int64(poolID))
 	if err != nil {
 		return false, "", 0, err
+	}
+	if sp := parseSpec(t.m.Spec); len(sp.ProxySealed) > 0 && runtime.Box() != nil {
+		if plain, perr := runtime.Box().ChannelKey.Open(ProxyField, sp.ProxySealed); perr == nil {
+			if withCtx, werr := newapi.WithProxy(ctx, string(plain)); werr == nil {
+				ctx = withCtx
+			}
+		}
+		// 解密或解析失败不拦测试：代理只是路由偏好，测试本身照常直连，
+		// 出口有问题时结果会自己说话。
 	}
 	ok, msg, secs, err = l.pool.API.TestChannel(ctx, l.p.NewAPIID, opts)
 	if err != nil {
@@ -420,12 +509,16 @@ func (s Service) SetStatus(ctx context.Context, c Caller, channelID, status int,
 // placements need no work here: the push worker reads the sealed column when
 // it creates, so the new key rides the next attempt.
 // SetKey is the 修改：the key when one was given (empty = keep the sealed
-// credential), and the type-additional config (extra) when the request
-// carried any — the same rules the 上号 form enforces, via extraRules, so a
-// channel edited later cannot drift past what onboarding allowed.
-func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey string, rawExtra json.RawMessage, by int, byName string) ([]int64, error) {
+// credential), the type-additional config (extra) when the request carried
+// any, and the test model for admins — the same rules the 上号 form
+// enforces, via extraRules, so a channel edited later cannot drift past what
+// onboarding allowed. An admin's edit form carries the whole extra (baseline
+// fields included: present replaces, empty clears, absent keeps); a
+// supplier's carries the dynamic fields only, the baseline staying whatever
+// the spec froze — role is the rule, not the posted keys.
+func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey string, rawExtra json.RawMessage, testModel string, by int, byName string) ([]int64, error) {
 	key := CleanKey(rawKey)
-	if key == "" && len(rawExtra) == 0 {
+	if key == "" && len(rawExtra) == 0 && strings.TrimSpace(testModel) == "" {
 		return nil, errf(http.StatusBadRequest, "没有可修改的内容（密钥与上号配置均为空）")
 	}
 	if len(key) > maxKeyBytes { // 与上号同一上限：多密钥渠道的 key 是整段多行文本
@@ -440,6 +533,14 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 		return nil, errGone
 	}
 	sp := ParseSpec(t.m.Spec)
+	// 测试模型：空 = 保持；非空须在渠道模型清单内（new-api 定时测试用它，
+	// 指到渠道没有的模型只会白白失败）。
+	if tm := strings.TrimSpace(testModel); tm != "" {
+		if !slices.Contains(ModelList(sp.Models), tm) {
+			return nil, errf(http.StatusBadRequest, "测试模型须在渠道的模型清单内")
+		}
+		sp.TestModel = tm
+	}
 	extra := sp.Extra // 未提交 extra 时沿用 spec 里的现值（patch 重放无害）
 	if len(rawExtra) > 0 {
 		parsed, perr := newapi.ParseExtra(rawExtra)
@@ -451,7 +552,14 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 		if sp.Type == typeAzure && strings.TrimSpace(parsed.BaseURL) == "" {
 			parsed.BaseURL = sp.BaseURL
 		}
-		out, oerr := extraRules(sp.Type, parsed, sp.BaseURL)
+		// 动态字段（other/settings/组织/地址）以提交为准（可清空）；
+		// 基线字段（映射/覆盖/标签）——管理员按请求键替换，供应商一律保留
+		// spec 冻结值（模板基线不能被供应商改掉或抹掉）。
+		merged := overlayEditExtra(sp.Extra, parsed)
+		if !c.Supplier {
+			merged = mergeEditExtra(sp.Extra, parsed, editExtraKeys(rawExtra))
+		}
+		out, oerr := extraRules(sp.Type, merged, sp.BaseURL)
 		if oerr != nil {
 			return nil, oerr
 		}
@@ -491,7 +599,8 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 		}
 	}
 	s.audit(ctx, by, byName, "channel.edit", t.m.ChannelID,
-		audit.Detail{"pools": len(t.lives), "pending": pending, "key_changed": key != "", "extra_changed": len(rawExtra) > 0})
+		audit.Detail{"pools": len(t.lives), "pending": pending, "key_changed": key != "",
+			"extra_changed": len(rawExtra) > 0, "test_model_changed": strings.TrimSpace(testModel) != ""})
 	// pending：未能送达的站点（down 或缓存未及），如实带回给 API 层上报，
 	// 不再静默成功——密钥轮换对离线站点未生效时操作者必须知道。
 	return pending, nil
@@ -592,6 +701,11 @@ func (s Service) Types(ctx context.Context, c Caller) ([]map[string]any, error) 
 		row := map[string]any{"type": t.ChannelType, "template_id": t.ID, "template_name": t.Name,
 			"models": t.Models, "pool_id": t.PoolID,
 			"group": t.Group, "priority": t.Priority, "weight": t.Weight}
+		if t.Extra != nil {
+			// 区域/版本不是机密，供应商需要它判断「模板已提供 other，区域
+			// 可以不填」；其余 extra（请求头覆盖等）不出去。
+			row["other"] = t.Extra.Other
+		}
 		if !c.Supplier {
 			row["base_url"] = t.BaseURL
 		}

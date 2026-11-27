@@ -4,7 +4,7 @@
  */
 export default {
   home: {
-    welcomeAdmin: '欢迎使用供应商管理系统',
+    welcomeAdmin: '欢迎使用 AI 供应商系统',
     welcomeSupplier: '欢迎使用供应商工作台',
     sectionNasub: '上号管理',
     sectionSystem: '系统管理',

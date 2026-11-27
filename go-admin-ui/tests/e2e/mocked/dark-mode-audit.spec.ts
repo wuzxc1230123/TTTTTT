@@ -97,7 +97,7 @@ test.describe('dark scheme', () => {
     await installApiMocks(page)
     await page.addInitScript(() => {
       localStorage.setItem('color-scheme', 'dark')
-      localStorage.setItem('app_info', JSON.stringify({ sys_app_name: 'go-admin管理系统' }))
+      localStorage.setItem('app_info', JSON.stringify({ sys_app_name: 'AI 供应商系统' }))
     })
     await page.setViewportSize({ width: 1280, height: 800 })
 

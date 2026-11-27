@@ -26,6 +26,8 @@ func registerChannelsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddl
 		// 管理员保留二次验证
 		r.POST("/channels", nasubmw.RequireProofUnlessSupplier("channel.save"), api.InsertChannel)
 		r.POST("/channels/:id/test", api.TestChannel)
+		// 请求日志（实时账单）：只读代理查询，无需 proof；门户/后台共用
+		r.GET("/channels/:id/logs", api.GetChannelRequestLogs)
 		// 启停：后台侧的开关（工作台只读）；供应商有 casbin 权限，随上号一并豁免
 		r.POST("/channels/:id/status", nasubmw.RequireProofUnlessSupplier("channel.save"), api.SetChannelStatus)
 		// 修改渠道密钥：敏感操作，与上号/启停同一道 proof（供应商随上号一并豁免）

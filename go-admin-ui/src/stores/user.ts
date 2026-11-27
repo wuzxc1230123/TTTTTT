@@ -89,7 +89,13 @@ export const useUserStore = defineStore('user', {
     /** Relative paths are resolved against the API base url; absolute ones pass through. */
     setAvatar(avatar: string) {
       // A scheme check, not a substring: `javascript:...//http` passed indexOf.
-      this.avatar = avatar && /^https?:\/\//i.test(avatar)
+      // Empty stays empty: prefixing '' produced a constant-404 "avatar" url
+      // that the navbar rendered as a broken image.
+      if (!avatar) {
+        this.avatar = ''
+        return
+      }
+      this.avatar = /^https?:\/\//i.test(avatar)
         ? avatar
         : process.env.VUE_APP_BASE_API + avatar
     },

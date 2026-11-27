@@ -223,6 +223,7 @@ func (b ShutdownBudget) Overrun() int {
 //	      channelevery: 300        # 渠道快照同步间隔（秒），60–3600，默认 300
 //	      siteevery: 300           # 站点巡检间隔（秒），60–3600，默认 300
 //	      auditkeepdays: 90        # 审计保留期（天），7–1095，默认 90
+//	      proofttl: 300            # proof 会话窗口（秒），60–1800，默认 300
 //
 // The master key encrypts pool PATs and supplier channel keys (HKDF-derived
 // subkeys, field-bound AAD) and is not rotatable: losing it loses every
@@ -235,6 +236,9 @@ type NaSub struct {
 	ChannelEvery  int // 渠道快照同步间隔（秒）
 	SiteEvery     int // 站点巡检间隔（秒）
 	AuditKeepDays int // 审计保留期（天）
+	// proof 会话窗口（秒）：一次验证后同 purpose 令牌在窗口内可复用，
+	// 免去管理员连续配置时逐动作重输密码。上限 1800 秒兜底重放面。
+	ProofTTL int
 }
 
 // MasterKeyEnv overrides extend.nasub.masterkey, so a deployment can keep the
@@ -250,6 +254,7 @@ type ResolvedNaSub struct {
 	ChannelEvery  int // 秒
 	SiteEvery     int // 秒
 	AuditKeepDays int // 天
+	ProofTTL      int // 秒
 }
 
 // The tunables' defaults and bounds. The bounds keep a typo from quietly
@@ -259,6 +264,7 @@ const (
 	defaultChannelEvery  = 300
 	defaultSiteEvery     = 300
 	defaultAuditKeepDays = 90
+	defaultProofTTL      = 300
 )
 
 // Resolve applies the env override and validates the result. Every problem is
@@ -267,7 +273,8 @@ const (
 // doc §4.7).
 func (n NaSub) Resolve() (ResolvedNaSub, error) {
 	out := ResolvedNaSub{MasterKey: []byte(n.MasterKey), TrustedProxies: n.TrustedProxies,
-		ChannelEvery: n.ChannelEvery, SiteEvery: n.SiteEvery, AuditKeepDays: n.AuditKeepDays}
+		ChannelEvery: n.ChannelEvery, SiteEvery: n.SiteEvery, AuditKeepDays: n.AuditKeepDays,
+		ProofTTL: n.ProofTTL}
 	if v := os.Getenv(MasterKeyEnv); v != "" {
 		out.MasterKey = []byte(v)
 	}
@@ -286,6 +293,9 @@ func (n NaSub) Resolve() (ResolvedNaSub, error) {
 	if n.AuditKeepDays != 0 && (n.AuditKeepDays < 7 || n.AuditKeepDays > 1095) {
 		problems = append(problems, "settings.extend.nasub.auditkeepdays 须在 7–1095 天之间（留空默认 90）")
 	}
+	if n.ProofTTL != 0 && (n.ProofTTL < 60 || n.ProofTTL > 1800) {
+		problems = append(problems, "settings.extend.nasub.proofttl 须在 60–1800 秒之间（留空默认 300）")
+	}
 	if len(problems) > 0 {
 		return ResolvedNaSub{}, fmt.Errorf("nasub 配置不完整：%s", strings.Join(problems, "；"))
 	}
@@ -297,6 +307,9 @@ func (n NaSub) Resolve() (ResolvedNaSub, error) {
 	}
 	if out.AuditKeepDays == 0 {
 		out.AuditKeepDays = defaultAuditKeepDays
+	}
+	if out.ProofTTL == 0 {
+		out.ProofTTL = defaultProofTTL
 	}
 	return out, nil
 }

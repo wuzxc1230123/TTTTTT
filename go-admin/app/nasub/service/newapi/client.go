@@ -64,10 +64,29 @@ func splitCredential(pat string) (user, pass string, loginMode bool) {
 	return user, pass, true
 }
 
+// proxyCtxKey carries a per-call egress proxy inside a request context: the
+// shared pool client's transport reads it and dials through that SOCKS5
+// instead of the environment default, so one pool's login session serves
+// per-channel egress without a client per proxy.
+type proxyCtxKey struct{}
+
+// WithProxy attaches a SOCKS5 egress address to the context of one call (or
+// a batch of them). socks5h (resolve DNS through the proxy) is accepted too,
+// as is the plain socks5://host:port with or without credentials.
+func WithProxy(ctx context.Context, raw string) (context.Context, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "socks5" && u.Scheme != "socks5h") || u.Host == "" {
+		return ctx, errors.New("代理地址须为 socks5://host:port（可含账号密码）")
+	}
+	return context.WithValue(ctx, proxyCtxKey{}, u), nil
+}
+
 // NewClient keeps a connection pool sized for concurrent work against one
 // new-api: the transport's defaults (MaxIdleConnsPerHost 2) would otherwise
 // tear down and re-handshake most connections the moment several calls of a
-// pool run side by side.
+// pool run side by side. The transport honors a per-request proxy from the
+// context (WithProxy) — the environment default applies when a call carries
+// none.
 func NewClient(baseURL, pat string) *Client {
 	user, pass, loginMode := splitCredential(pat)
 	return &Client{base: strings.TrimRight(baseURL, "/"), pat: pat,
@@ -75,7 +94,12 @@ func NewClient(baseURL, pat string) *Client {
 		http: &http.Client{
 			Timeout: clientTimeout,
 			Transport: &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
+				Proxy: func(req *http.Request) (*url.URL, error) {
+					if p, ok := req.Context().Value(proxyCtxKey{}).(*url.URL); ok && p != nil {
+						return p, nil
+					}
+					return http.ProxyFromEnvironment(req)
+				},
 				MaxIdleConns:          256,
 				MaxIdleConnsPerHost:   64,
 				IdleConnTimeout:       90 * time.Second,

@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/dto"
+	"go-admin/app/nasub/service/newapi"
 )
 
 // ValidationError marks the caller's own mistake (a form the template rules
@@ -52,9 +55,82 @@ func templateViews(rows []models.Template, pools map[int64]string) []dto.Templat
 		}
 		out[i] = dto.TemplateView{ID: int64(t.Id), Name: t.Name, ChannelType: t.ChannelType,
 			BaseURL: t.BaseUrl, Models: t.Models, GroupName: t.GroupName, PoolId: t.PoolId,
-			PoolName: pools[t.PoolId], Priority: t.Priority, Weight: t.Weight, SettleRate: rate, Enabled: t.Enabled}
+			PoolName: pools[t.PoolId], Priority: t.Priority, Weight: t.Weight, SettleRate: rate, Enabled: t.Enabled,
+			TestModel: t.TestModel, Extra: extraView(t.Extra), HasProxy: len(t.ProxySealed) > 0}
 	}
 	return out
+}
+
+// extraView maps the stored extra to its API shape (auto_ban becomes a bool
+// for the switch); a nil stays nil (no baseline at all).
+func extraView(x *models.TemplateExtra) *dto.TemplateExtra {
+	if x == nil {
+		return nil
+	}
+	var autoBan *bool
+	if x.AutoBan != nil {
+		v := *x.AutoBan == 1
+		autoBan = &v
+	}
+	return &dto.TemplateExtra{Other: x.Other, ModelMapping: x.ModelMapping, StatusCodeMapping: x.StatusCodeMapping,
+		HeaderOverride: x.HeaderOverride, ParamOverride: x.ParamOverride, AutoBan: autoBan,
+		Tag: x.Tag, OpenAIOrganization: x.OpenAIOrganization}
+}
+
+// extraModel maps the control's extra to its stored shape; Vertex's region is
+// normalized here (the submission path normalizes at settings(), the template
+// path at save — both before anything reaches new-api).
+func extraModel(channelType int, x *dto.TemplateExtra) *models.TemplateExtra {
+	if x == nil {
+		return nil
+	}
+	var autoBan *int
+	if x.AutoBan != nil {
+		v := 0
+		if *x.AutoBan {
+			v = 1
+		}
+		autoBan = &v
+	}
+	other := strings.TrimSpace(x.Other)
+	if channelType == 41 { // Vertex 部署地区：new-api 只收 JSON 对象
+		other = newapi.NormalizeVertexRegion(other)
+	}
+	return &models.TemplateExtra{Other: other, ModelMapping: strings.TrimSpace(x.ModelMapping),
+		StatusCodeMapping: strings.TrimSpace(x.StatusCodeMapping), HeaderOverride: strings.TrimSpace(x.HeaderOverride),
+		ParamOverride: strings.TrimSpace(x.ParamOverride), AutoBan: autoBan,
+		Tag: strings.TrimSpace(x.Tag), OpenAIOrganization: strings.TrimSpace(x.OpenAIOrganization)}
+}
+
+// validateExtra mirrors newapi.ParseExtra's rules for the template baseline:
+// the JSON-carrying strings must hold JSON objects (new-api refuses anything
+// else), the tag fits its column, auto_ban is a bool here so 0/1 comes free.
+func validateExtra(x dto.TemplateExtra) error {
+	for name, v := range map[string]string{
+		"model_mapping":      x.ModelMapping,
+		"status_code_mapping": x.StatusCodeMapping,
+		"header_override":     x.HeaderOverride,
+		"param_override":      x.ParamOverride,
+	} {
+		var obj map[string]any
+		if strings.TrimSpace(v) != "" && (json.Unmarshal([]byte(v), &obj) != nil || obj == nil) {
+			return fmt.Errorf("extra.%s 须为内容是 JSON 对象的字符串", name)
+		}
+	}
+	if n := utf8.RuneCountInString(strings.TrimSpace(x.Tag)); n > 64 {
+		return errors.New("extra.tag 不能超过 64 个字符")
+	}
+	return nil
+}
+
+// validProxyURL checks the egress address before it is sealed: socks5 only,
+// host required (credentials allowed — they ride inside the ciphertext).
+func validProxyURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "socks5" && u.Scheme != "socks5h") || u.Host == "" {
+		return errors.New("出口代理须为 socks5:// 地址，如 socks5://user:pass@host:1080")
+	}
+	return nil
 }
 
 // poolNames maps the pool ids the rows carry to their current names, so the
@@ -147,6 +223,10 @@ func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
 	if strings.TrimSpace(c.Models) == "" {
 		return errors.New("至少配置一个模型")
 	}
+	// 类型可选模型清单（「可选模型」页配置）：有配置的越界拒；无配置不限制
+	if err := checkTypeModels(e.Orm, c.ChannelType, c.Models); err != nil {
+		return err
+	}
 	if c.PoolId <= 0 {
 		return errors.New("必须选择一个站点")
 	}
@@ -178,6 +258,19 @@ func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
 	if group == "" || len(group) > 64 || strings.Contains(group, ",") {
 		return errors.New("必须选择一个分组（单个，不超过 64 字符）")
 	}
+	if c.Extra != nil {
+		if err := validateExtra(*c.Extra); err != nil {
+			return err
+		}
+	}
+	if tm := strings.TrimSpace(c.TestModel); tm != "" && !slices.Contains(channels.ModelList(c.Models), tm) {
+		return errors.New("测试模型须在模板的模型列表内")
+	}
+	if raw := strings.TrimSpace(c.ProxyUrl); raw != "" {
+		if err := validProxyURL(raw); err != nil {
+			return err
+		}
+	}
 	// 结算折扣：0 视为缺省（面额 1.0）；负数或离谱倍数直接拒
 	if c.SettleRate < 0 || c.SettleRate > 1000 {
 		return errors.New("结算折扣须在 0 至 1000 之间（1 = 按面额结算）")
@@ -201,15 +294,35 @@ func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
 // fields are the shared columns of insert and update; group_name is the
 // remote group picked from the bound pool's list. enabled is not here —
 // the list's status switch owns it. settle_rate 0 写 1（面额口径缺省）。
+// extra/test_model 随表单全量替换（nil 清空）；代理是密文列，不在此处
+// ——Insert/Update 按 ProxyUrl/ProxyClear 单独处理（留空保持、勾选清除）。
 func fields(c dto.TemplateControl, by int) map[string]any {
 	rate := c.SettleRate
 	if rate <= 0 {
 		rate = 1
 	}
+	var extra any
+	if m := extraModel(c.ChannelType, c.Extra); m != nil {
+		b, err := json.Marshal(m)
+		if err != nil {
+			return nil // unreachable: the struct is plain strings and *int
+		}
+		extra = string(b)
+	}
 	return map[string]any{"name": c.Name, "channel_type": c.ChannelType, "base_url": strings.TrimSpace(c.BaseURL),
 		"models": c.Models, "group_name": strings.TrimSpace(c.GroupName),
 		"pool_id": c.PoolId, "priority": c.Priority, "weight": c.Weight,
-		"settle_rate": rate, "update_by": by}
+		"settle_rate": rate, "test_model": strings.TrimSpace(c.TestModel),
+		"extra": extra, "update_by": by}
+}
+
+// sealProxy encrypts a validated egress address under the channel-key subkey
+// with a fixed field label: the ciphertext rides the template row and the
+// channel's spec snapshot unchanged (the label binds it to "a template
+// proxy", which is all the swap resistance this needs — the operator sets
+// every proxy there is).
+func sealProxy(raw string) []byte {
+	return runtime.Box().ChannelKey.Seal(channels.ProxyField, []byte(raw))
 }
 
 // Insert 建模板（唯一名称）。
@@ -225,9 +338,15 @@ func (e *Templates) Insert(ctx context.Context, c dto.TemplateControl, by int, b
 	if dup > 0 {
 		return 0, ValidationError{errors.New("模板名称已存在")}
 	}
+	var proxySealed []byte
+	if raw := strings.TrimSpace(c.ProxyUrl); raw != "" {
+		proxySealed = sealProxy(raw)
+	}
 	row := models.Template{Name: c.Name, ChannelType: c.ChannelType, BaseUrl: strings.TrimSpace(c.BaseURL),
 		Models: c.Models, GroupName: strings.TrimSpace(c.GroupName), PoolId: c.PoolId,
-		Priority: c.Priority, Weight: c.Weight, SettleRate: settleRateOf(c), Enabled: true}
+		Priority: c.Priority, Weight: c.Weight, SettleRate: settleRateOf(c), Enabled: true,
+		Extra: extraModel(c.ChannelType, c.Extra), TestModel: strings.TrimSpace(c.TestModel),
+		ProxySealed: proxySealed}
 	row.CreateBy = by
 	if err := e.Orm.WithContext(ctx).Create(&row).Error; err != nil {
 		// 软删的模板行仍占 name 的唯一索引：这里撞上的 1062 是"名字被一个
@@ -255,10 +374,22 @@ func settleRateOf(c dto.TemplateControl) float64 {
 	return c.SettleRate
 }
 
-// Update 改模板；站点变更只影响新投放（设计 B3）。
+// Update 改模板；站点钉死（设计 B3 修订）：模板建后不改站点——已上号渠道
+// 按原站点投放与结算，同一模板的渠道换站点会分家（旧渠道留原站点的
+// placement，新投放进新站点，对账口径随之错位）。要换站点就新建模板。
 func (e *Templates) Update(ctx context.Context, req dto.TemplateUpdateReq, by int, byName string) error {
 	c := req.TemplateControl
 	c.Name = strings.TrimSpace(c.Name)
+	var row models.Template
+	if err := e.Orm.Select("id", "pool_id").First(&row, "id = ?", req.Id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ValidationError{errors.New("模板不存在")}
+		}
+		return err
+	}
+	if c.PoolId != row.PoolId {
+		return ValidationError{errors.New("模板站点不可修改，请保持原站点或新建模板")}
+	}
 	if err := e.validate(ctx, c); err != nil {
 		return ValidationError{err}
 	}
@@ -268,6 +399,18 @@ func (e *Templates) Update(ctx context.Context, req dto.TemplateUpdateReq, by in
 	}
 	if dup > 0 {
 		return ValidationError{errors.New("模板名称已被使用")}
+	}
+	// 代理是密文列且不回显：填了换新（重新加密），留空保持，勾选清除。
+	if raw := strings.TrimSpace(c.ProxyUrl); raw != "" {
+		if err := e.Orm.WithContext(ctx).Model(&models.Template{}).Where("id = ?", req.Id).
+			Update("proxy_sealed", sealProxy(raw)).Error; err != nil {
+			return err
+		}
+	} else if c.ProxyClear {
+		if err := e.Orm.WithContext(ctx).Model(&models.Template{}).Where("id = ?", req.Id).
+			Update("proxy_sealed", gorm.Expr("NULL")).Error; err != nil {
+			return err
+		}
 	}
 	db := e.Orm.WithContext(ctx).Model(&models.Template{}).Where("id = ?", req.Id).Updates(fields(c, by))
 	if db.Error != nil {
@@ -345,10 +488,33 @@ func releaseName(name string, id int) string {
 }
 
 func (e *Templates) audit(ctx context.Context, by int, byName, action string, id int, c dto.TemplateControl) {
+	// 审计只记"有没有"，不记值：extra 里可能是请求头覆盖这类敏感内容，
+	// 代理地址则干脆全程密文（这里连密文都不落）。
+	d := audit.Detail{"name": c.Name, "channel_type": c.ChannelType,
+		"pool_id": c.PoolId, "group_name": c.GroupName,
+		"test_model": strings.TrimSpace(c.TestModel) != ""}
+	if c.Extra != nil {
+		keys := make([]string, 0, 8)
+		for k, set := range map[string]bool{
+			"other": c.Extra.Other != "", "model_mapping": c.Extra.ModelMapping != "",
+			"status_code_mapping": c.Extra.StatusCodeMapping != "", "header_override": c.Extra.HeaderOverride != "",
+			"param_override": c.Extra.ParamOverride != "", "auto_ban": c.Extra.AutoBan != nil,
+			"tag": c.Extra.Tag != "", "openai_organization": c.Extra.OpenAIOrganization != ""} {
+			if set {
+				keys = append(keys, k)
+			}
+		}
+		slices.Sort(keys)
+		d["extra_keys"] = keys
+	}
+	switch {
+	case strings.TrimSpace(c.ProxyUrl) != "":
+		d["proxy"] = "set"
+	case c.ProxyClear:
+		d["proxy"] = "clear"
+	}
 	_ = audit.Write(ctx, e.Orm, audit.Record{ActorID: by, ActorName: byName, Action: action,
-		Target: "template", TargetID: itoa(id), Success: true, Detail: audit.Detail{
-			"name": c.Name, "channel_type": c.ChannelType,
-			"pool_id": c.PoolId, "group_name": c.GroupName}})
+		Target: "template", TargetID: itoa(id), Success: true, Detail: d})
 }
 
 func (e *Templates) auditDetail(ctx context.Context, by int, byName, action string, id int, d audit.Detail) {

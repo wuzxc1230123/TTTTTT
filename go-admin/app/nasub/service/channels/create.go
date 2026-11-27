@@ -2,12 +2,15 @@ package channels
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -54,15 +57,49 @@ func errf(status int, format string, args ...any) error {
 }
 
 // validLabel trims and checks a channel 标识: 1-40 characters, no control
-// characters. The pushed name appends 21 more (17-digit timestamp + 4 random),
-// well inside new-api's 128.
+// characters. Empty is allowed — Create fills it with an auto- label, so a
+// supplier never has to invent one (the batch shares it, which makes it the
+// batch key in the grouped view). The pushed name appends 21 more (17-digit
+// timestamp + 4 random), well inside new-api's 128.
 func validLabel(label string) (string, error) {
 	label = strings.TrimSpace(label)
+	if label == "" {
+		return "", nil
+	}
 	n := utf8.RuneCountInString(label)
-	if n < 1 || n > 40 || !utf8.ValidString(label) || strings.ContainsFunc(label, unicode.IsControl) {
+	if n > 40 || !utf8.ValidString(label) || strings.ContainsFunc(label, unicode.IsControl) {
 		return "", errf(http.StatusBadRequest, "渠道标识须为 1–40 个字符且不含控制字符")
 	}
 	return label, nil
+}
+
+// autoLabel replaces a blank 标识: auto-YYYYMMDD-HHMMSS-xxxx. The four random
+// chars (PushName's alphabet) keep two submissions in the same second apart;
+// the pushed name stays unique regardless, so no uniqueness is claimed here.
+func autoLabel() string {
+	now := time.Now()
+	suffix := make([]byte, 4)
+	for i := range suffix {
+		n, _ := rand.Int(rand.Reader, big.NewInt(int64(len(nameAlphabet))))
+		suffix[i] = nameAlphabet[n.Int64()]
+	}
+	return fmt.Sprintf("auto-%s-%s", now.Format("20060102-150405"), string(suffix))
+}
+
+// dedupKeys drops later duplicates, keeping order and the first occurrence,
+// and reports how many lines went. Only the current batch: across batches a
+// repeat is its own channel (the label rule).
+func dedupKeys(keys []string) ([]string, int) {
+	before := len(keys)
+	seen := make(map[string]struct{}, before)
+	out := slices.DeleteFunc(keys, func(k string) bool {
+		if _, ok := seen[k]; ok {
+			return true
+		}
+		seen[k] = struct{}{}
+		return false
+	})
+	return out, before - len(out)
 }
 
 // CleanKey trims every line and drops the empty ones, in every mode: a pasted
@@ -151,16 +188,55 @@ func pickTemplate(enabled []Template, id int64) (Template, error) {
 	return enabled[0], nil
 }
 
+// applyTemplateExtra merges the template's new-api passthrough baseline under
+// the caller's own extra: the caller's value wins, the template fills what
+// the caller left out. The baseline carries no setting/settings/base_url, so
+// nothing here can touch the key-format or the address rules.
+func applyTemplateExtra(extra newapi.Extra, tpl Template) newapi.Extra {
+	if tpl.Extra == nil {
+		return extra
+	}
+	t := tpl.Extra
+	if strings.TrimSpace(extra.Other) == "" {
+		extra.Other = t.Other
+	}
+	if extra.ModelMapping == "" {
+		extra.ModelMapping = t.ModelMapping
+	}
+	if extra.StatusCodeMapping == "" {
+		extra.StatusCodeMapping = t.StatusCodeMapping
+	}
+	if extra.HeaderOverride == "" {
+		extra.HeaderOverride = t.HeaderOverride
+	}
+	if extra.ParamOverride == "" {
+		extra.ParamOverride = t.ParamOverride
+	}
+	if extra.AutoBan == nil {
+		extra.AutoBan = t.AutoBan
+	}
+	if extra.Tag == "" {
+		extra.Tag = t.Tag
+	}
+	if extra.OpenAIOrganization == "" {
+		extra.OpenAIOrganization = t.OpenAIOrganization
+	}
+	return extra
+}
+
 // settings decides the channel's fields and template. A chosen template
 // (TemplateID) decides its own type; without one the type must have exactly
 // one enabled template. Only the models, as a subset of the template's own,
 // are the caller's; so is Extra (Azure's API version, Vertex AI's key format
-// and region). The channel's upstream address is the template's, for every
-// caller — a submission cannot name one, whatever the role: an address the
-// operator did not choose is an attack surface (SSRF toward hosts new-api
-// would then call). No models means all. The test model is the first of the
-// selection — new-api's scheduled test would otherwise go on testing a model
-// the channel gave up.
+// and region) — the template's extra baseline is merged under it, so the
+// operator can own model mappings and request overrides once per template
+// while a submission can still override any of them. The channel's upstream
+// address is the template's, for every caller — a submission cannot name
+// one, whatever the role: an address the operator did not choose is an
+// attack surface (SSRF toward hosts new-api would then call). No models
+// means all. The test model is the template's own when it survives the
+// selection, else the first of it — new-api's scheduled test would otherwise
+// go on testing a model the channel gave up.
 func settings(ctx context.Context, orm *gorm.DB, req CreateRequest) (newapi.ChannelInput, Template, error) {
 	var ch newapi.ChannelInput
 	var enabled []Template
@@ -181,6 +257,9 @@ func settings(ctx context.Context, orm *gorm.DB, req CreateRequest) (newapi.Chan
 	if err != nil {
 		return ch, tpl, errf(http.StatusBadRequest, "%s", err) // 客户端的 extra 问题，按 400 报
 	}
+	// 模板基线先垫底再过类型规则：Vertex 的区域由请求或模板任一提供即可，
+	// 其余透传字段同理（请求覆盖、模板补缺）。
+	extra = applyTemplateExtra(extra, tpl)
 	base, err2 := extraRules(tpl.ChannelType, extra, tpl.BaseURL)
 	if err2 != nil {
 		return ch, tpl, err2
@@ -205,11 +284,15 @@ func settings(ctx context.Context, orm *gorm.DB, req CreateRequest) (newapi.Chan
 	if len(selected) == 0 {
 		return ch, tpl, errf(http.StatusBadRequest, "该类型未配置可用模型")
 	}
+	testModel := tpl.TestModel
+	if !slices.Contains(selected, testModel) { // 空/被裁剪掉：退回所选第一个
+		testModel = selected[0]
+	}
 	// 分组随模板（模板建时从站点分组列表选定）；地址：Azure 用 extra 里
 	// 随密钥填的 endpoint，其余类型随模板（请求里的 BaseURL 一律忽略，
 	// 含管理员），extra 是类型附加配置，原样透传 new-api。
 	ch = newapi.ChannelInput{Type: tpl.ChannelType, BaseURL: baseURL, Models: models, Group: tpl.Group,
-		Priority: tpl.Priority, Weight: tpl.Weight, Status: 1, TestModel: selected[0], Extra: extra}
+		Priority: tpl.Priority, Weight: tpl.Weight, Status: 1, TestModel: testModel, Extra: extra}
 	return ch, tpl, nil
 }
 
@@ -231,7 +314,9 @@ type extraOutcome struct {
 
 // extraRules validates and normalizes the channel-type rules on extra — the
 // one place 上号 and 修改 both run, so the two entries cannot drift:
-//   - types that cannot work without other must have it;
+//   - types that cannot work without other must have it (at submission the
+//     template's baseline is already merged in, so other may come from the
+//     template when the caller left it out);
 //   - Azure's endpoint is channel-level (extra.base_url, required); every
 //     other type's address stays template-governed, so a base_url there is
 //     refused (SSRF: no pointing channels at hosts the operator did not
@@ -318,63 +403,82 @@ type Created struct {
 	NewAPIID int
 }
 
+// CreateResult is what a submission produced: the channels recorded (one per
+// key line), the 标识 they share (the submitted one or the generated
+// auto-…), and how many duplicate lines a batch dropped.
+type CreateResult struct {
+	Channels []Created
+	Label    string
+	Deduped  int
+}
+
 // maxBatchKeys caps a batch submission. The push is asynchronous: the request
 // only validates and records, the worker paces the remote calls per pool, so
 // the cap guards the queue and the list, not the request duration.
 const maxBatchKeys = 50
 
-// Create validates a submission and records it: a channel per key line, each
-// under its own generated name, whose placement lands pending in the push
-// queue (nothing touches new-api here). The worker pushes each channel at the
-// pool's pace and fills in the remote id; a channel whose push fails keeps
-// its row with push_state failed, retryable without resubmitting the key.
-func Create(ctx context.Context, orm *gorm.DB, box *secret.Box, caller int64, allData bool, req CreateRequest) ([]Created, error) {
+// Create validates a submission and records it: a channel per key line (a
+// batch keeps the first of duplicate lines), each under its own generated
+// name, whose placement lands pending in the push queue (nothing touches
+// new-api here). The worker pushes each channel at the pool's pace and fills
+// in the remote id; a channel whose push fails keeps its row with push_state
+// failed, retryable without resubmitting the key. A blank 标识 becomes an
+// auto- label shared by the whole submission.
+func Create(ctx context.Context, orm *gorm.DB, box *secret.Box, caller int64, allData bool, req CreateRequest) (CreateResult, error) {
 	label, err := validLabel(req.Label)
 	if err != nil {
-		return nil, err
+		return CreateResult{}, err
+	}
+	if label == "" {
+		label = autoLabel()
 	}
 	key := CleanKey(req.Key)
 	if key == "" || len(key) > maxKeyBytes {
-		return nil, errf(http.StatusBadRequest, "密钥不能为空且不超过 64KB")
+		return CreateResult{}, errf(http.StatusBadRequest, "密钥不能为空且不超过 64KB")
 	}
 	if err := checkMode(req, key); err != nil {
-		return nil, err
+		return CreateResult{}, err
 	}
 	owner, err := resolveOwner(ctx, orm, caller, allData, req.UserID)
 	if err != nil {
-		return nil, err
+		return CreateResult{}, err
 	}
 	ch, tpl, err := settings(ctx, orm, req)
 	if err != nil {
-		return nil, err
+		return CreateResult{}, err
 	}
 
-	sp := Spec{ChannelInput: ch, Mode: req.Mode}
+	sp := Spec{ChannelInput: ch, Mode: req.Mode, ProxySealed: tpl.ProxySealed}
 	keys := []string{key}
+	deduped := 0
 	switch req.Mode {
 	case "batch":
 		sp.Mode, keys = "single", strings.Split(key, "\n")
+		// 本批重复只留一条（保序，首个出现者胜）：重复行原样落库只会
+		// 推成同密钥的并行渠道，对结账没有任何增益。跨批次不去重——
+		// 同标识每次上号仍是独立渠道（领域规则不变）。
+		keys, deduped = dedupKeys(keys)
 	case "multi_to_single":
 		sp.MultiKeyMode = req.MultiKeyMode
 	}
 	if len(keys) > maxBatchKeys {
-		return nil, errf(http.StatusBadRequest, "批量上号一次最多 %d 个密钥，请分批提交", maxBatchKeys)
+		return CreateResult{}, errf(http.StatusBadRequest, "批量上号一次最多 %d 个密钥，请分批提交", maxBatchKeys)
 	}
 	raw, err := json.Marshal(sp)
 	if err != nil {
-		return nil, err
+		return CreateResult{}, err
 	}
 	pools := runtime.Pools()
 	pool := pools.Get(tpl.PoolID)
 	if pool == nil || pool.Reason != "" {
-		return nil, errf(http.StatusServiceUnavailable, "站点暂时不可用，请稍后再试")
+		return CreateResult{}, errf(http.StatusServiceUnavailable, "站点暂时不可用，请稍后再试")
 	}
 	var takesNew int64
 	if err := orm.WithContext(ctx).Model(&models.Pool{}).Where("id = ? AND accept_new = ?", tpl.PoolID, true).Count(&takesNew).Error; err != nil {
-		return nil, err
+		return CreateResult{}, err
 	}
 	if takesNew == 0 {
-		return nil, errf(http.StatusBadRequest, "该模板的站点已停止接收新渠道，请联系管理员")
+		return CreateResult{}, errf(http.StatusBadRequest, "该模板的站点已停止接收新渠道，请联系管理员")
 	}
 
 	// 上号是异步的（设计变更）：请求只做校验和落库，渠道行带 pending 的
@@ -389,13 +493,13 @@ func Create(ctx context.Context, orm *gorm.DB, box *secret.Box, caller int64, al
 	}
 	ids, err := CreateChannels(ctx, orm, box, chs)
 	if err != nil {
-		return nil, err // nothing recorded, nothing was pushed: nothing to compensate
+		return CreateResult{}, err // nothing recorded, nothing was pushed: nothing to compensate
 	}
 	out := make([]Created, len(ids))
 	for i, id := range ids {
 		out[i] = Created{ID: id}
 	}
-	return out, nil
+	return CreateResult{Channels: out, Label: label, Deduped: deduped}, nil
 }
 
 var _ = gorm.ErrRecordNotFound

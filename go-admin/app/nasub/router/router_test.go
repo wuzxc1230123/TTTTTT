@@ -30,6 +30,7 @@ func TestPathShapesRegister(t *testing.T) {
 		{"POST", "/api/v1/nasub/channels/:id/placements/:pool_id/retry"},
 		{"DELETE", "/api/v1/nasub/channels/:id/placements/:pool_id"},
 		{"GET", "/api/v1/nasub/channel-types"}, {"GET", "/api/v1/nasub/pool-names"},
+		{"GET", "/api/v1/nasub/type-models"}, {"PUT", "/api/v1/nasub/type-models/:channel_type"},
 		{"GET", "/api/v1/nasub/ping"},
 	}
 	for _, s := range shapes {

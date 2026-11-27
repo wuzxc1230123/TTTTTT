@@ -2,7 +2,7 @@
   <PageContainer>
     <el-row :gutter="16">
       <el-col :span="24" :xs="24">
-        <ProTable :table="table" row-key="id" :actions-width="200">
+        <ProTable :table="table" row-key="id" :actions-width="260">
           <template #search>
             <el-form-item :label="$t('nasub.pools.name')">
               <el-input v-model="table.query.name" clearable />
@@ -64,6 +64,8 @@
           <template #actions="{ row }">
             <el-button link type="primary" @click="openTest(row)">{{ $t('nasub.pools.test') }}</el-button>
             <el-button link type="primary" @click="openEdit(row)">{{ $t('common.edit') }}</el-button>
+            <!-- 模板入口收敛到站点行：菜单已隐藏，模板管理在这里的弹窗完成 -->
+            <el-button link type="primary" @click="openTemplates(row)">{{ $t('nasub.pools.templates') }}</el-button>
           </template>
         </ProTable>
       </el-col>
@@ -78,9 +80,11 @@
     >
       <el-form :model="form.model" label-width="auto">
         <el-form-item :label="$t('nasub.pools.dialect')" required>
-          <el-select v-model="form.model.dialect" style="width: 100%">
+          <!-- 仅一种方言时折叠为 tag：当前只有 newapi，选择能力保留、视觉降级 -->
+          <el-select v-if="dialects.length > 1" v-model="form.model.dialect" style="width: 100%">
             <el-option v-for="d in dialects" :key="d.id" :label="d.label" :value="d.id" />
           </el-select>
+          <el-tag v-else type="info" disable-transitions>{{ dialectLabel(form.model.dialect) }}</el-tag>
           <div class="form-hint">{{ selectedDialectNote }}</div>
         </el-form-item>
         <el-form-item :label="$t('nasub.pools.name')" required>
@@ -88,7 +92,7 @@
         </el-form-item>
         <el-form-item :label="$t('nasub.pools.baseUrl')" required>
           <el-input v-model="form.model.base_url" placeholder="http://newapi:3000" />
-          <div v-if="form.id" class="form-hint">{{ $t('nasub.pools.addressConfirm') }}</div>
+          <!-- 改地址改为保存时弹确认（原底部复选框易被忽略），见 save() -->
         </el-form-item>
         <!-- 登录凭据（统一）：所有方言均为 账号密码 登录流 -->
         <el-form-item :label="$t('nasub.pools.loginUser')" :required="!form.id">
@@ -96,10 +100,6 @@
         </el-form-item>
         <el-form-item :label="$t('nasub.pools.loginPass')" :required="!form.id">
           <el-input v-model="form.model.patPass" type="password" show-password autocomplete="new-password" :placeholder="$t('nasub.pools.unchanged')" />
-          <div class="form-hint">{{ selectedSecretHint }}</div>
-        </el-form-item>
-        <el-form-item v-if="form.id && addressChanged">
-          <el-checkbox v-model="form.model.confirm_address_change">{{ $t('common.confirm') }}</el-checkbox>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -126,17 +126,19 @@
       </template>
     </el-dialog>
 
-    <!-- proof 弹窗（保存/开关前） -->
-    <el-dialog v-model="proof.visible" :title="$t('nasub.proof.dialogTitle')" width="400px" :close-on-click-modal="false">
-      <el-form @submit.prevent>
-        <el-form-item :label="$t('nasub.proof.password')">
-          <el-input v-model="proof.password" type="password" show-password @keyup.enter="proofRun" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="proof.visible = false">{{ $t('common.dialogCancel') }}</el-button>
-        <el-button type="primary" :loading="proof.loading" @click="proofRun">{{ $t('nasub.proof.confirm') }}</el-button>
-      </template>
+    <!-- proof 弹窗（保存/开关前）：会话窗口内复用，见 composables/useProof -->
+    <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
+
+    <!-- 渠道模板：本站点模板的就地管理（列表/新建/启停/删除全在弹窗里）。
+         v-if 每次打开重建面板——换站点即换过滤，状态不串。 -->
+    <el-dialog
+      v-model="tpl.visible"
+      :title="$t('nasub.pools.templatesOf', { pool: tpl.poolName })"
+      width="960px"
+      top="6vh"
+      :close-on-click-modal="false"
+    >
+      <TemplatesPanel v-if="tpl.visible" :pool-id="tpl.poolId" />
     </el-dialog>
   </PageContainer>
 </template>
@@ -144,14 +146,16 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { CircleCheckFilled, CircleCloseFilled } from '@element-plus/icons-vue'
 
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
-import { useTable } from '@/composables'
+import ProofDialog from '@/components/nasub/ProofDialog.vue'
+import TemplatesPanel from '@/components/nasub/TemplatesPanel.vue'
+import { useTable, useProof } from '@/composables'
 import {
-  listPools, listPoolDialects, getPool, addPool, updatePool, testPool, issueProof,
+  listPools, listPoolDialects, getPool, addPool, updatePool, testPool,
   type PoolView, type PoolControl, type PoolTestStep, type PoolDialect
 } from '@/api/nasub'
 
@@ -170,30 +174,8 @@ const table = useTable<PoolView, { name?: string; all?: string }>({
   defaultQuery: () => ({ name: undefined, all: 'enabled' })
 })
 
-// ── proof ─────────────────────────────────────────────────────────
-const proof = reactive({
-  visible: false, password: '', loading: false, token: '',
-  after: null as null | (() => void)
-})
-
-const withProof = (run: () => void) => {
-  proof.password = ''
-  proof.token = ''
-  proof.after = run
-  proof.visible = true
-}
-
-const proofRun = async() => {
-  proof.loading = true
-  try {
-    const res = await issueProof({ purpose: 'pool.save', password: proof.password })
-    proof.token = (res.data as unknown as { proof: string }).proof
-    proof.visible = false
-    proof.after?.()
-  } finally {
-    proof.loading = false
-  }
-}
+// ── proof（pool.save）：会话窗口内复用，连续开关/保存只输一次密码 ──
+const { proof, withProof, proofRun } = useProof('pool.save')
 
 // ── 方言清单（后端注册表下发，前端不写死类型） ──────────────────
 const dialects = ref<PoolDialect[]>([])
@@ -209,8 +191,6 @@ const loadDialects = async() => {
 loadDialects()
 
 const selectedDialectNote = computed(() =>
-  dialects.value.find(d => d.id === form.model.dialect)?.note || '')
-const selectedSecretHint = computed(() =>
   dialects.value.find(d => d.id === form.model.dialect)?.note || '')
 
 const dialectLabel = (id?: string) =>
@@ -246,18 +226,32 @@ const addressChanged = computed(() => {
   return !!saved && form.model.base_url.replace(/\/$/, '') !== saved.base_url.replace(/\/$/, '')
 })
 
-const save = () => withProof(async() => {
+const save = () => withProof(async token => {
+  // 改地址先当面确认（原表单底部复选框太容易漏看，保存被拒才知道）：
+  // 取消则留在表单，确认后带上 confirm_address_change 再提交
+  if (form.id && addressChanged.value) {
+    try {
+      await ElMessageBox.confirm(t('nasub.pools.addressConfirm'), {
+        confirmButtonText: t('common.dialogConfirm'),
+        cancelButtonText: t('common.dialogCancel'),
+        type: 'warning'
+      })
+    } catch {
+      return
+    }
+  }
   saving.value = true
   try {
     const model = { ...form.model }
+    model.confirm_address_change = form.id > 0 && addressChanged.value
     // 登录凭据（统一账号密码）：两框都填 → user:pass；编辑时留空 → 保持现有凭据
     model.pat = model.patUser && model.patPass
       ? `${model.patUser}:${model.patPass}`
       : ''
     if (form.id) {
-      await updatePool(form.id, model, proof.token)
+      await updatePool(form.id, model, token)
     } else {
-      await addPool(model, proof.token)
+      await addPool(model, token)
     }
     ElMessage.success(form.id ? t('common.editSuccess') : t('common.addSuccess'))
     form.visible = false
@@ -270,10 +264,10 @@ const save = () => withProof(async() => {
 // ── 启用/禁用（先过 proof；期间禁用开关，失败/取消都回读不错位） ──
 const toggling = ref(false)
 
-const toggleAccept = (row: PoolView, acceptNew: boolean) => withProof(async() => {
+const toggleAccept = (row: PoolView, acceptNew: boolean) => withProof(async token => {
   toggling.value = true
   try {
-    await updatePool(row.id, { name: row.name, accept_new: acceptNew, base_url: row.base_url, pat: '' }, proof.token)
+    await updatePool(row.id, { name: row.name, accept_new: acceptNew, base_url: row.base_url, pat: '' }, token)
     ElMessage.success(acceptNew ? t('nasub.pools.enableOk') : t('nasub.pools.disableOk'))
   } finally {
     toggling.value = false
@@ -283,6 +277,14 @@ const toggleAccept = (row: PoolView, acceptNew: boolean) => withProof(async() =>
 
 // ── 测试连接 ──────────────────────────────────────────────────────
 const test = reactive<{ visible: boolean; steps: PoolTestStep[] }>({ visible: false, steps: [] })
+
+// ── 渠道模板就地管理（模板菜单已隐藏，入口在这里的弹窗） ──────────
+const tpl = reactive({ visible: false, poolId: 0, poolName: '' })
+const openTemplates = (row: PoolView) => {
+  tpl.poolId = row.id
+  tpl.poolName = row.name
+  tpl.visible = true
+}
 
 const openTest = async(row: PoolView) => {
   testing.value = true

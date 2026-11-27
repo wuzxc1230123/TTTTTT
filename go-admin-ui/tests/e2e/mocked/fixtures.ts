@@ -352,7 +352,7 @@ export async function installApiMocks(page: Page) {
     await route.fulfill(json({
       code: 200,
       data: {
-        sys_app_name: 'go-admin',
+        sys_app_name: 'AI 供应商系统',
         sys_app_logo: '',
         sys_user_initPassword: 'Init@123',
         sys_index_skinName: 'skin-blue'
@@ -443,7 +443,7 @@ export async function installLoginMocks(page: Page) {
   await page.route('**/api/v1/app-config*', async route => {
     await route.fulfill(json({
       code: 200,
-      data: { sys_app_name: 'go-admin', sys_app_logo: '' }
+      data: { sys_app_name: 'AI 供应商系统', sys_app_logo: '' }
     }))
   })
 

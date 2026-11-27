@@ -209,6 +209,14 @@ export interface ChannelItem {
   test_model?: string
   group: string
   used_quota: number
+  /** UsedQuota 换算的美元（÷主站点 quota_per_unit），列表接口下发。 */
+  used_dollar?: number
+  /** 远端行字段：调度与连通性（详情抽屉/状态列用）。 */
+  priority?: number
+  weight?: number
+  test_time?: number
+  /** 远端回填的杂项 JSON（status_reason 状态原因在其中）。 */
+  other_info?: string
   response_time: number
   created_time: number
   exists: boolean
@@ -217,8 +225,26 @@ export interface ChannelItem {
   push_state: string
   placements: ChannelPlacementView[]
   status_pending?: boolean
-  /** spec 冻结的类型附加配置（修改弹窗回填用；供应商端不含 base_url）。 */
-  edit_extra?: { other?: string; settings?: string; openai_organization?: string; base_url?: string }
+  /** 所属站点为登录凭据接入：禁用/删除会被远端平台拒绝（动态下发）。 */
+  platform_managed?: boolean
+  /** spec 冻结的类型附加配置（修改弹窗回填用；供应商端不含 base_url 与
+   *  模板基线字段——映射/覆盖/标签是管理员配置不回显）。编辑表单只消费
+   *  other/settings/openai_organization/base_url 四个动态字段。 */
+  edit_extra?: {
+    other?: string
+    settings?: string
+    openai_organization?: string
+    base_url?: string
+    model_mapping?: string
+    status_code_mapping?: string
+    header_override?: string
+    param_override?: string
+    tag?: string
+    /** 远端行口径 0/1；null = 未设置。管理员回填用。 */
+    auto_ban?: number | null
+  }
+  /** spec 冻结的测试模型（修改弹窗回填/测试弹窗标记；pending 渠道也有值）。 */
+  spec_test_model?: string
   other?: string
   settings?: string
   openai_organization?: string
@@ -235,6 +261,12 @@ export interface ChannelTypeView {
   models: string
   pool_id: number
   group: string
+  /** 模板冻结的调度参数（上号时随模板下发；方案芯片悬浮展示）。 */
+  priority?: number
+  weight?: number
+  /** 模板已提供的区域/版本（extra.other，非机密）：供应商据此可免填
+   *  Vertex 部署地区（自己填的值仍会覆盖模板）。 */
+  other?: string
 }
 
 /** 消耗汇总：当前过滤集（全部页，非仅本页）的消耗合计，结算口径。
@@ -260,9 +292,60 @@ export function listChannels(params?: Record<string, unknown>) {
   return request<ApiResponse<ChannelsPage>>({ url: '/api/v1/nasub/channels', method: 'get', params })
 }
 
-/** 上号：校验后落库进推送队列，返回本地 id；worker 异步推送并回填远程 id。 */
+// ---- 实时账单（渠道请求日志） ----
+
+/** 一次请求的明细行：后端从渠道所在站点实时代理读取（不落库）。 */
+export interface RequestLogRow {
+  id: number
+  created_at: number
+  model_name: string
+  is_stream: boolean
+  /** 流式吐字速度 tokens/s（仅流式行下发）。 */
+  stream_speed?: number
+  prompt_tokens: number
+  completion_tokens: number
+  /** 站点写入 other 的缓存计数；0 = 未写，页面省略。 */
+  cache_tokens?: number
+  cache_creation_tokens?: number
+  /** 首字时延 ms（站点写入才有）。 */
+  frt_ms?: number
+  use_time: number
+  /** 消耗（估算）＝quota ÷ 站点额度单位折算的美元。 */
+  usd: number
+  /** new-api 日志类型：2 消费（成功），5 错误，其余系统类。 */
+  type: number
+  /** 失败原因或系统内容；成功行为空。 */
+  content: string
+  token_name?: string
+}
+
+/** 请求日志页响应：分页 + 全窗口汇总（消耗=消费口径）与实际应答站点。 */
+export interface RequestLogsPage {
+  list: RequestLogRow[]
+  count: number
+  pageIndex?: number
+  pageSize?: number
+  sum_usd: number
+  pool_id: number
+  pool_name: string
+  queried_at: number
+}
+
+/**
+ * 渠道请求日志（实时代理查询）。窗口由服务层钳制（单次 ≤24 小时、
+ * 回溯 ≤7 天）；站点日志查询可能较慢，放宽全局 10s 超时。
+ */
+export function listChannelRequestLogs(id: number, params?: Record<string, unknown>) {
+  return request<ApiResponse<RequestLogsPage>>({
+    url: `/api/v1/nasub/channels/${id}/logs`, method: 'get', params,
+    timeout: 30000
+  })
+}
+
+/** 上号：校验后落库进推送队列，返回本地 id；worker 异步推送并回填远程 id。
+ *  标识留空时后端自动生成（label 回显），批量重复行去重（deduped）。 */
 export function addChannel(data: Record<string, unknown>, proof: string) {
-  return request<ApiResponse<{ ids: number[] }>>({
+  return request<ApiResponse<{ ids: number[]; label?: string; deduped?: number }>>({
     url: '/api/v1/nasub/channels', method: 'post', data,
     headers: { 'X-NaSub-Proof': proof }
   })
@@ -291,9 +374,12 @@ export function setChannelStatus(id: number, status: number, proof: string) {
 }
 
 /** 修改渠道密钥：远端全部投放同步替换 + 本地密封更新；需 proof。 */
-export function setChannelKey(id: number, key: string, extra: Record<string, unknown> | undefined, proof: string) {
+/** 修改渠道：key 留空保持密钥；extra 只带编辑表单管理的键（管理员带
+ *  全量基线键：出现的替换/空串清空，缺的保留）；testModel 留空保持。
+ *  供应商的 extra 只含动态字段，基线由服务端强制保留。 */
+export function setChannelKey(id: number, key: string, extra: Record<string, unknown> | undefined, proof: string, testModel?: string) {
   return request<ApiResponse<unknown>>({
-    url: `/api/v1/nasub/channels/${id}/key`, method: 'put', data: { key, extra },
+    url: `/api/v1/nasub/channels/${id}/key`, method: 'put', data: { key, extra, test_model: testModel },
     headers: { 'X-NaSub-Proof': proof }
   })
 }
@@ -441,6 +527,20 @@ export function issueProof(data: { purpose: string; password: string }) {
 
 // ---- 模板 ----
 
+/** 模板的 new-api 透传基线：上号请求 extra 逐字段覆盖，缺的由模板补底。
+ *  other 的语义随类型（Azure=API 版本、Vertex=部署地区）；JSON 字段
+ *  （modelMapping 等）的内容须是 JSON 对象。 */
+export interface TemplateExtra {
+  other?: string
+  modelMapping?: string
+  statusCodeMapping?: string
+  headerOverride?: string
+  paramOverride?: string
+  autoBan?: boolean
+  tag?: string
+  openaiOrganization?: string
+}
+
 export interface TemplateItem {
   id: number
   name: string
@@ -455,6 +555,11 @@ export interface TemplateItem {
   /** 结算折扣：应付 = 面额消耗 × 折扣（1 = 按面额）。 */
   settleRate: number
   enabled: boolean
+  /** 测试模型：空 = 上号时取所选第一个模型。 */
+  testModel?: string
+  extra?: TemplateExtra
+  /** 出口代理已配置（地址不回显）。 */
+  hasProxy?: boolean
 }
 
 export interface TemplateControl {
@@ -467,6 +572,11 @@ export interface TemplateControl {
   priority: number
   weight: number
   settleRate?: number
+  testModel?: string
+  extra?: TemplateExtra
+  /** 出口代理 socks5:// 地址：编辑时留空保持原值，proxyClear 才清除。 */
+  proxyUrl?: string
+  proxyClear?: boolean
 }
 
 export interface TemplateQuery {
@@ -512,5 +622,26 @@ export function delTemplate(id: number) {
 /** 站点远端 new-api 的分组列表（模板表单的分组下拉数据源）。 */
 export function listPoolGroups(poolId: number) {
   return request<ApiResponse<string[]>>({ url: `/api/v1/nasub/pools/${poolId}/groups`, method: 'get' })
+}
+
+// ---- 可选模型（按供应商类型） ----
+
+/** One supplier type's selectable-model whitelist row; models is comma-joined. */
+export interface TypeModelsItem {
+  channelType: number
+  models: string
+}
+
+/** 已配置的类型清单（未配置的类型不在列表中 = 不限制）。 */
+export function listTypeModels() {
+  return request<ApiResponse<TypeModelsItem[]>>({ url: '/api/v1/nasub/type-models', method: 'get' })
+}
+
+/** 保存一个类型的模型清单；models 为空即解除限制（该类型恢复自由填写）；需 proof。 */
+export function saveTypeModels(channelType: number, data: { models: string }, proof: string) {
+  return request<ApiResponse<unknown>>({
+    url: `/api/v1/nasub/type-models/${channelType}`, method: 'put', data,
+    headers: { 'X-NaSub-Proof': proof }
+  })
 }
 

@@ -24,7 +24,7 @@
 
       <el-dropdown class="avatar-container right-menu-item hover-effect" trigger="hover">
         <div class="avatar-wrapper">
-          <img :src="avatar+'?imageView2/1/w/80/h/80'" class="user-avatar">
+          <user-avatar :size="32" class="user-avatar" />
           <i class="ri-arrow-down-s-fill" />
         </div>
         <template #dropdown>
@@ -54,6 +54,7 @@ import Screenfull from '@/components/Screenfull'
 import HeaderSearch from '@/components/HeaderSearch'
 import SettingsTrigger from '@/components/SettingsTrigger'
 import LangSelect from '@/components/LangSelect'
+import UserAvatar from '@/components/UserAvatar.vue'
 
 export default {
   components: {
@@ -63,12 +64,12 @@ export default {
     Screenfull,
     HeaderSearch,
     SettingsTrigger,
-    LangSelect
+    LangSelect,
+    UserAvatar
   },
   // The layout owns the drawer's open state; the navbar only asks for it
   emits: ['open-settings'],
   computed: {
-    ...mapState(useUserStore, ['avatar']),
     ...mapState(useAppStore, ['sidebar', 'device']),
     ...mapState(useSettingsStore, ['topNav', 'showSettings']),
     setting: {
@@ -180,9 +181,6 @@ export default {
 
         .user-avatar {
           cursor: pointer;
-          width: 32px;
-          height: 32px;
-          border-radius: 50%;
           border: 2px solid var(--el-color-primary-light-7);
           box-shadow: 0 0 0 2px var(--ga-bg-container);
         }

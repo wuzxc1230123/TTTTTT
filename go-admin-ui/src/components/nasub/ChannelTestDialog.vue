@@ -50,7 +50,7 @@
         <template #default="{ row }">
           <span>{{ row.model }}</span>
           <el-tag
-            v-if="row.model === (channel?.test_model || '')"
+            v-if="row.model === (channel?.test_model || channel?.spec_test_model || '')"
             type="primary"
             size="small"
             disable-transitions

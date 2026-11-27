@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,7 +11,69 @@ import (
 	"gorm.io/gorm"
 
 	"go-admin/app/nasub/models"
+	"go-admin/app/nasub/service/dto"
 )
+
+// validateExtra 镜像 newapi.ParseExtra 的规则：JSON 字段必须是 JSON 对象。
+func TestTemplateExtraValidation(t *testing.T) {
+	ok := dto.TemplateExtra{ModelMapping: `{"m":"t"}`, ParamOverride: `{"a":1}`}
+	if err := validateExtra(ok); err != nil {
+		t.Fatalf("合法 extra 被拒: %v", err)
+	}
+	bad := []dto.TemplateExtra{
+		{ModelMapping: `[1,2]`},       // 数组不是对象
+		{ParamOverride: "not json"},   // 非 JSON
+		{HeaderOverride: `"str"`},     // JSON 字符串不是对象
+		{StatusCodeMapping: "12"},     // JSON 数字不是对象
+		{Tag: "超过六十四个字符的标签" + string(make([]byte, 64))}, // tag 超长
+	}
+	for i, x := range bad {
+		if err := validateExtra(x); err == nil {
+			t.Errorf("case %d 应被拒绝: %+v", i, x)
+		}
+	}
+}
+
+// extraModel：Vertex 区域规范化、auto_ban 布尔转 0/1、字符串裁剪、nil 直通。
+func TestTemplateExtraModel(t *testing.T) {
+	if got := extraModel(1, nil); got != nil {
+		t.Errorf("nil extra: %+v", got)
+	}
+	v := true
+	got := extraModel(41, &dto.TemplateExtra{Other: " us-central1 ", AutoBan: &v,
+		ModelMapping: ` {"m":"t"} `, Tag: " vip "})
+	if got.Other != `{"default":"us-central1"}` { // 裸区域包成对象
+		t.Errorf("vertex other: %q", got.Other)
+	}
+	if got.ModelMapping != `{"m":"t"}` || got.Tag != "vip" { // 裁剪
+		t.Errorf("trim: %+v", got)
+	}
+	if got.AutoBan == nil || *got.AutoBan != 1 {
+		t.Errorf("auto_ban true: %v", got.AutoBan)
+	}
+	f := false
+	if m := extraModel(3, &dto.TemplateExtra{AutoBan: &f}); m.AutoBan == nil || *m.AutoBan != 0 {
+		t.Errorf("auto_ban false: %v", m.AutoBan)
+	}
+	// 非 Vertex 的 other 不动:Azure 的 API 版本原样保留
+	if m := extraModel(3, &dto.TemplateExtra{Other: "2025-04-01-preview"}); m.Other != "2025-04-01-preview" {
+		t.Errorf("azure other: %q", m.Other)
+	}
+}
+
+// validProxyURL：只认 socks5/socks5h,必须有 host,凭据允许。
+func TestValidProxyURL(t *testing.T) {
+	for _, s := range []string{"socks5://h:1080", "socks5h://h:1080", "socks5://u:p@10.0.0.1:1080"} {
+		if err := validProxyURL(s); err != nil {
+			t.Errorf("%q 应通过: %v", s, err)
+		}
+	}
+	for _, s := range []string{"", "http://h:80", "socks5://", "socks5:", "not a url"} {
+		if err := validProxyURL(s); err == nil {
+			t.Errorf("%q 应被拒绝", s)
+		}
+	}
+}
 
 // Remove 的引用守卫：被存活渠道引用的模板拒绝删除（引用置空会让那些渠道的
 // 结算折扣在下一张账静默跳回原价），无引用的正常删除；软删渠道不计数。
@@ -61,5 +124,33 @@ func TestTemplateRemoveRefuseReferenced(t *testing.T) {
 	}
 	if row.DeletedAt == 0 {
 		t.Fatalf("模板应已打软删标记")
+	}
+}
+
+// 站点钉死（设计 B3 修订）：改模板带不同 pool_id 直接被拒；同 pool_id 的
+// 请求越过钉死检查继续常规校验（测试库无站点行，报「所选站点不存在」，
+// 恰好证明钉死检查先于业务校验）。
+func TestTemplateUpdatePoolImmutable(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if err := db.AutoMigrate(&models.Template{}, &models.Channel{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	s := Templates{Service: sdkservice.Service{Orm: db}}
+	tpl := models.Template{Name: "tpl", ChannelType: 1, PoolId: 7, GroupName: "g", Models: "m"}
+	if err := db.Create(&tpl).Error; err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	moved := dto.TemplateUpdateReq{Id: tpl.Id, TemplateControl: dto.TemplateControl{PoolId: 8}}
+	err = s.Update(context.Background(), moved, 1, "tester")
+	if err == nil || !strings.Contains(err.Error(), "站点不可修改") {
+		t.Fatalf("换站点必须被拒: %v", err)
+	}
+	same := dto.TemplateUpdateReq{Id: tpl.Id, TemplateControl: dto.TemplateControl{PoolId: 7}}
+	err = s.Update(context.Background(), same, 1, "tester")
+	if err == nil || strings.Contains(err.Error(), "站点不可修改") {
+		t.Fatalf("同站点不应触发钉死检查: %v", err)
 	}
 }

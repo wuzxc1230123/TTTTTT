@@ -46,7 +46,7 @@ import BasicLayout from '@/layout/BasicLayout'
 
 import 'remixicon/fonts/remixicon.css'
 
-console.info('供应商管理系统')
+console.info('AI 供应商系统')
 
 // 创建 Vue 应用实例
 const app = createApp(App)

@@ -49,10 +49,16 @@ const KNOWN: Record<string, number> = {
   'src/components/Breadcrumb/index.vue': 1,
 
   // Trailing `//` comments after code -- the stripper only removes whole-line
-  // comments, and these lines are code first, note second.
-  'src/components/nasub/ChannelsPanel.vue': 1,
+  // comments, and these lines are code first, note second. ChannelsPanel also
+  // carries one copy of the proof-rejection matcher string -- the backend's
+  // fixed error text ('需要先验证身份'), data rather than copy; the shared
+  // exportable constant lives in composables/useProof.ts (the 修改 dialog
+  // moved to ChannelEditDialog, whose fallback imports it instead).
+  'src/components/nasub/ChannelsPanel.vue': 3,
   'src/layout/components/Sidebar/Logo.vue': 1,
-  'src/views/nasub/templates/index.vue': 2,
+  // The template management moved wholesale into this shared panel (the route
+  // page became a thin wrapper); the two trailing `//` notes came with it.
+  'src/components/nasub/TemplatesPanel.vue': 3,
 
   // Not user-facing: a console banner, a developer-facing throw, and comments
   // the stripper below does not reach (see its note).
@@ -64,7 +70,7 @@ const KNOWN: Record<string, number> = {
   // Trailing `//` comments, mostly: SCSS design notes on the login page and
   // Chinese notes after code elsewhere. Overcounted rather than missed, which
   // is the safe direction for a ratchet.
-  'src/views/login/index.vue': 2,
+  'src/views/login/index.vue': 1,
   'src/views/profile/userAvatar.vue': 5,
   'src/layout/components/Settings/index.vue': 2,
   'src/components/Share/DropdownMenu.vue': 1,
@@ -72,7 +78,12 @@ const KNOWN: Record<string, number> = {
   // The frozen dictionary seed labels (正常/停用, 显示/隐藏). They are data,
   // not copy -- the DB rows they replace were Chinese in every language, and
   // en-US translates them at render time through lang/backend.ts.
-  'src/composables/useDict.ts': 4
+  'src/composables/useDict.ts': 4,
+
+  // The backend's proof-rejection message this composable matches to re-prompt
+  // after a stale session token. Data, not copy: the server error text is the
+  // only discriminator the response envelope carries.
+  'src/composables/useProof.ts': 1
 }
 
 const CJK = /[一-鿿]/

@@ -36,7 +36,7 @@ const surfaces = (page: Page) => page.evaluate(() => ({
 
 const open = async(page: Page, stored?: string) => {
   await page.addInitScript(value => {
-    localStorage.setItem('app_info', JSON.stringify({ sys_app_name: 'go-admin管理系统' }))
+    localStorage.setItem('app_info', JSON.stringify({ sys_app_name: 'AI 供应商系统' }))
     if (value) localStorage.setItem('color-scheme', value)
   }, stored ?? '')
   await page.goto('/#/admin/sys-role')

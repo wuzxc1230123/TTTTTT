@@ -1,5 +1,7 @@
 .DS_Store
 node_modules/
+# corepack 落在本地的 pnpm 启动脚本，属机器产物
+node-corepack-bin/
 dist/
 
 # Synced application views -- what scripts/sync-apps.mjs writes.

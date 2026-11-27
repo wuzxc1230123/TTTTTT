@@ -75,7 +75,7 @@ const open = async(page: Page) => {
   // The name comes from the login page and is cached; seeding it means the
   // header has something to render.
   await page.addInitScript(() => {
-    localStorage.setItem('app_info', JSON.stringify({ sys_app_name: 'go-admin管理系统' }))
+    localStorage.setItem('app_info', JSON.stringify({ sys_app_name: 'AI 供应商系统' }))
   })
   await page.goto('/#/admin/sys-role')
   await page.waitForSelector('.el-menu')

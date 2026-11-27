@@ -68,6 +68,7 @@ func fanOutOK(e *api.Api, pending []int64) {
 //	@Param        name         query  string  false  "推送名模糊匹配"
 //	@Param        pool_id      query  int     false  "投放所在站点"
 //	@Param        template_id  query  int     false  "上号所用模板"
+//	@Param        type         query  int     false  "渠道类型（经模板过滤）"
 //	@Param        status       query  int     false  "1 启用 / 2 停用"
 //	@Param        owner        query  string  false  "self：仅管理员自上的号"
 //	@Param        owner_name   query  string  false  "归属用户名模糊匹配（管理员）"
@@ -90,7 +91,7 @@ func (e Channels) GetChannelsList(c *gin.Context) {
 	}
 	list, count, usage, err := s.List(c.Request.Context(), nasubCaller(c), channels.ListQuery{
 		OwnerSelf: req.OwnerSelf == "self", UserID: req.UserID, OwnerName: req.OwnerName,
-		Name: req.Name, PoolID: req.PoolID, TemplateID: req.TemplateID, Status: req.Status,
+		Name: req.Name, PoolID: req.PoolID, TemplateID: req.TemplateID, Type: req.Type, Status: req.Status,
 		PageIndex: req.GetPageIndex(), PageSize: req.GetPageSize(),
 	})
 	if err != nil {
@@ -106,7 +107,7 @@ func (e Channels) GetChannelsList(c *gin.Context) {
 // InsertChannel
 //
 //	@Summary      提交渠道（上号）
-//	@Description  按模板校验后落库进推送队列，worker 按站点限速异步推送到站点；batch 一行一个渠道
+//	@Description  按模板校验后落库进推送队列，worker 按站点限速异步推送到站点；batch 一行一个渠道（本批重复行去重）；标识留空自动生成 auto- 前缀批次标识
 //	@Tags         nasub-channels
 //	@Accept       json
 //	@Param        body  body  channels.CreateRequest  true  "上号表单"
@@ -130,17 +131,17 @@ func (e Channels) InsertChannel(c *gin.Context) {
 		clientErr(&e.Api, err, "提交渠道失败")
 		return
 	}
-	ids := make([]int, len(made))
-	idStrs := make([]string, len(made))
-	for i, m := range made {
+	ids := make([]int, len(made.Channels))
+	idStrs := make([]string, len(made.Channels))
+	for i, m := range made.Channels {
 		ids[i] = m.ID
 		idStrs[i] = strconv.Itoa(m.ID)
 	}
 	// The supplier reads their own audit log: it names no owner or template.
 	_ = audit.Write(c.Request.Context(), runtime.Orm(), audit.Record{ActorID: int(cl.UserID), ActorName: cl.Username,
 		Action: "channel.create", Target: "channel", TargetID: strings.Join(idStrs, ","), Success: true,
-		Detail: audit.Detail{"count": len(made), "type": req.Type, "mode": req.Mode}})
-	e.OK(gin.H{"ids": ids}, "提交成功，后台推送中")
+		Detail: audit.Detail{"count": len(made.Channels), "deduped": made.Deduped, "type": req.Type, "mode": req.Mode}})
+	e.OK(gin.H{"ids": ids, "label": made.Label, "deduped": made.Deduped}, "提交成功，后台推送中")
 }
 
 // TestChannel
@@ -172,6 +173,51 @@ func (e Channels) TestChannel(c *gin.Context) {
 		return
 	}
 	e.OK(gin.H{"success": ok, "message": msg, "time": secs}, "ok")
+}
+
+// GetChannelRequestLogs
+//
+//	@Summary      渠道请求日志（实时账单，按需读站点）
+//	@Description  实时代理查询渠道所在 new-api 的 /api/log/（不落库）；窗口由
+//	@Description  服务层钳制（单次 ≤24 小时，回溯 ≤7 天）。sum_usd 是消耗口径
+//	@Description  （type=2，失败请求不计金额）按站点额度单位折算的估算值。
+//	@Description  供应商限自己的渠道，管理员按 data_scope。
+//	@Tags         nasub-channels
+//	@Param        id          path  int     true  "渠道本地 id"
+//	@Param        pool_id     query int     false "投放所在站点（0 = 主投放）"
+//	@Param        start       query int     false "起始 Unix 秒（含；0 = 终点前 1 小时）"
+//	@Param        end         query int     false "截止 Unix 秒（0 = 现在）"
+//	@Param        model_name  query string  false "模型过滤"
+//	@Param        pageIndex   query int     false "页码，从 1 起"
+//	@Param        pageSize    query int     false "每页条数"
+//	@Security    Bearer
+//	@Success     200  {object} response.Response
+//	@Router       /api/v1/nasub/channels/{id}/logs [get]
+func (e Channels) GetChannelRequestLogs(c *gin.Context) {
+	s := channels.Service{}
+	id, err := pathID(c)
+	if err != nil {
+		e.Error(404, err, "渠道不存在")
+		return
+	}
+	req := dto.ChannelLogsGetReq{}
+	if err := e.MakeContext(c).MakeOrm().Bind(&req, binding.Query).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	res, err := s.RequestLogs(c.Request.Context(), nasubCaller(c), id, channels.RequestLogQuery{
+		PoolID:    req.PoolID,
+		Start:     req.Start,
+		End:       req.End,
+		ModelName: req.ModelName,
+		PageIndex: req.GetPageIndex(),
+		PageSize:  req.GetPageSize(),
+	})
+	if err != nil {
+		clientErr(&e.Api, err, "查询请求日志失败")
+		return
+	}
+	e.OK(res, "ok")
 }
 
 // SetChannelRate
@@ -266,8 +312,9 @@ func (e Channels) SetChannelKey(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Key   string          `json:"key"`
-		Extra json.RawMessage `json:"extra"`
+		Key       string          `json:"key"`
+		Extra     json.RawMessage `json:"extra"`
+		TestModel string          `json:"test_model"`
 	}
 	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
 		e.Errors = err
@@ -278,7 +325,7 @@ func (e Channels) SetChannelKey(c *gin.Context) {
 		return
 	}
 	cl := nasubCaller(c)
-	pending, err := s.SetKey(c.Request.Context(), cl, id, req.Key, req.Extra, int(cl.UserID), cl.Username)
+	pending, err := s.SetKey(c.Request.Context(), cl, id, req.Key, req.Extra, req.TestModel, int(cl.UserID), cl.Username)
 	if err != nil {
 		clientErr(&e.Api, err, "修改渠道失败")
 		return

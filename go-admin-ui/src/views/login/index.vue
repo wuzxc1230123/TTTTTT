@@ -4,8 +4,8 @@
 
     <div class="login-card">
       <div class="brand">
-        <div class="brand-logo">供</div>
-        <h1 class="brand-title">供应商管理系统</h1>
+        <div class="brand-logo">AI</div>
+        <h1 class="brand-title">AI 供应商系统</h1>
         <p class="brand-subtitle">{{ $t('login.subtitle') }}</p>
       </div>
 

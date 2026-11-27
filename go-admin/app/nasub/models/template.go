@@ -4,10 +4,27 @@ import (
 	"go-admin/common/models"
 )
 
+// TemplateExtra is the template's new-api passthrough baseline: fields the
+// channel types understand, merged under the submission's own extra (the
+// caller's value wins, the template fills what the caller left out). json
+// tags match newapi.Extra's on purpose so the merge is a field copy; the
+// key-format settings and the per-resource base_url stay submission-side,
+// so they are deliberately absent here.
+type TemplateExtra struct {
+	Other              string `json:"other,omitempty"`
+	ModelMapping       string `json:"model_mapping,omitempty"`
+	StatusCodeMapping  string `json:"status_code_mapping,omitempty"`
+	HeaderOverride     string `json:"header_override,omitempty"`
+	ParamOverride      string `json:"param_override,omitempty"`
+	AutoBan            *int   `json:"auto_ban,omitempty"`
+	Tag                string `json:"tag,omitempty"`
+	OpenAIOrganization string `json:"openai_organization,omitempty"`
+}
+
 // Template is what a supplier picks to submit a channel: the channel type,
 // the model set they may narrow, and the one pool the channel is pushed to.
 // GroupName is the remote group picked from the pool's new-api list
-// (设计 B3：一个模板对应一个站点，分组随站点选择)。
+// (设计 B3：一个模板对应一个站点，分组随站点选择）。
 type Template struct {
 	models.Model
 	Name        string `gorm:"size:128;uniqueIndex"`
@@ -19,6 +36,13 @@ type Template struct {
 	Priority    int
 	Weight      int
 	Enabled     bool
+	// Extra 是上 new-api 的透传基线（见 TemplateExtra）；TestModel 空则渠道
+	// 用所选第一个模型（现状口径）；ProxySealed 是 secret.Box 加密的
+	// socks5:// 出口地址，创建/测试该模板渠道时作为 HTTP 出口——快照进
+	// 渠道 Spec，模板后续修改不影响已建渠道。
+	Extra       *TemplateExtra `gorm:"type:json"`
+	TestModel   string         `gorm:"size:128"`
+	ProxySealed []byte         `gorm:"type:blob"`
 	// SettleRate 结算折扣（应付 = 面额消耗 × 折扣）：面额是唯一事实源
 	// （日志口径永不改写），折扣只在其上做出账口径——对账单与签字都会
 	// 冻结当时的折扣，所以改折扣只影响下一张账，不会重写历史账。

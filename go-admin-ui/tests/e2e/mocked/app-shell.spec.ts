@@ -65,7 +65,7 @@ test.describe('app shell', () => {
 
     await page.addInitScript(([name, src]) => {
       localStorage.setItem('app_info', JSON.stringify({ sys_app_name: name, sys_app_logo: src }))
-    }, ['go-admin管理系统', logo])
+    }, ['AI 供应商系统', logo])
 
     await page.goto('/#/admin/sys-role')
     await page.waitForSelector('.el-menu')

@@ -5,7 +5,7 @@
  */
 export default {
   home: {
-    welcomeAdmin: 'Welcome to the supplier management system',
+    welcomeAdmin: 'Welcome to AI Supplier System',
     welcomeSupplier: 'Welcome to the supplier workspace',
     sectionNasub: 'Channel onboarding',
     sectionSystem: 'System',

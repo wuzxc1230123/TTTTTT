@@ -22,27 +22,31 @@ import (
 // ProofHeader carries a proof of a sensitive action.
 const ProofHeader = "X-NaSub-Proof"
 
-// proofTTL is how long a proof lives: a minute covers filling in the rest of
-// a form without leaving a window open for long.
-const proofTTL = 60
-
 // ErrNoProof is the middleware's refusal, in the envelope's shape.
 var errNoProof = errors.New("需要先验证身份（重新输入密码）再执行该操作")
 
-// RequireProof answers only with a valid, unused proof for purpose, fresh
-// from this caller (design doc §4.4: one-time, CAS-consumed on check).
+// RequireProof answers with a valid proof for purpose, fresh from this
+// caller. A proof is a session window rather than a single use (原 §4.4 的
+// 一次性消费改为窗口复用)：一次密码确认覆盖同一 purpose 的连续操作——
+// 管理员一轮模板调整不必逐动作重输密码。重放面由签发时的 TTL 封顶
+// （extend.nasub.proofttl，默认 300 秒，上限 1800）；每个受保护动作仍
+// 各自写审计行，proof 只为密码作证。
 func RequireProof(purpose string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		token := c.GetHeader(ProofHeader)
 		if token != "" {
 			sum := sha256.Sum256([]byte(token))
 			hash := hex.EncodeToString(sum[:])
-			db := runtime.Orm().WithContext(c.Request.Context()).
-				Where("token_hash = ? AND kind = ? AND purpose = ? AND account_id = ? AND expires_at > ?",
-					hash, "proof", purpose, user.GetUserId(c), time.Now().Unix()).
-				Delete(&models.AuthFlow{})
-			if db.Error == nil && db.RowsAffected > 0 {
-				c.Next() // consumed: a second use of the same token fails here
+			db := runtime.Orm().WithContext(c.Request.Context())
+			var flow models.AuthFlow
+			err := db.Where("token_hash = ? AND kind = ? AND purpose = ? AND account_id = ? AND expires_at > ?",
+				hash, "proof", purpose, user.GetUserId(c), time.Now().Unix()).First(&flow).Error
+			if err == nil {
+				// 顺手回收本人已过期的流：窗口模型不再即时消费行，过期
+				// 残留由下一次校验清扫，表不会无限增长。
+				db.Where("account_id = ? AND kind = ? AND expires_at <= ?",
+					user.GetUserId(c), "proof", time.Now().Unix()).Delete(&models.AuthFlow{})
+				c.Next()
 				return
 			}
 		}
@@ -65,11 +69,11 @@ func RequireProofUnlessSupplier(purpose string) gin.HandlerFunc {
 	}
 }
 
-// IssueProof checks the caller's password and hands out a one-time proof for
-// purpose. The password check re-uses the framework's hash compare; a wrong
-// password is audited without saying whose. Repeated wrong passwords lock the
-// caller out for a while — the compare is bcrypt, and online guessing must
-// not get unlimited tries at it.
+// IssueProof checks the caller's password and hands out a proof for purpose,
+// valid for the session window (runtime Tune). The password check re-uses
+// the framework's hash compare; a wrong password is audited without saying
+// whose. Repeated wrong passwords lock the caller out for a while — the
+// compare is bcrypt, and online guessing must not get unlimited tries at it.
 func IssueProof(ctx context.Context, callerID int, password, purpose string) (string, error) {
 	if msg, locked := proofLocked(callerID); locked {
 		return "", errors.New(msg)
@@ -85,7 +89,7 @@ func IssueProof(ctx context.Context, callerID int, password, purpose string) (st
 	sum := sha256.Sum256([]byte(token))
 	now := time.Now().Unix()
 	flow := models.AuthFlow{TokenHash: hex.EncodeToString(sum[:]), Kind: "proof", AccountID: callerID,
-		Purpose: purpose, ExpiresAt: now + proofTTL, CreatedAt: now}
+		Purpose: purpose, ExpiresAt: now + int64(runtime.Tune().ProofTTL.Seconds()), CreatedAt: now}
 	if err := runtime.Orm().Create(&flow).Error; err != nil {
 		return "", err
 	}

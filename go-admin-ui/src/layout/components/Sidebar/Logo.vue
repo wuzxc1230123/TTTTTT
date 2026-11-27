@@ -42,7 +42,7 @@ export default {
   computed: {
     ...mapState(useSystemStore, { appInfo: 'info' }),
     appName() {
-      return (this.appInfo && this.appInfo.sys_app_name) || '供应商管理系统'
+      return (this.appInfo && this.appInfo.sys_app_name) || 'AI 供应商系统'
     },
     monogram() {
       return this.appName.trim().charAt(0).toUpperCase()

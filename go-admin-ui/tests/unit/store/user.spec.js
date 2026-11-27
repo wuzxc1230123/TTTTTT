@@ -130,6 +130,16 @@ describe('stores/user', () => {
       expect(store.avatar).toBe('http://cdn/a.png')
     })
 
+    it('keeps an empty avatar empty instead of prefixing the API base url', async() => {
+      api.getInfo.mockResolvedValue({ data: profile({ avatar: '' }) })
+
+      await store.getInfo()
+
+      // Prefixing '' minted a constant-404 url the navbar rendered as a
+      // broken image on every page.
+      expect(store.avatar).toBe('')
+    })
+
     it('rejects when roles come back empty', async() => {
       api.getInfo.mockResolvedValue({ data: profile({ roles: [] }) })
 

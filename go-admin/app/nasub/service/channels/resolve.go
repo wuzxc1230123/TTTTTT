@@ -257,11 +257,15 @@ func (t target) failed(pending []int64, err error) bool {
 }
 
 // Spec is what every pool gets of a channel: its key, name, remark and status
-// are added when it is pushed.
+// are added when it is pushed. ProxySealed is the template's egress proxy
+// snapshotted at submission ([]byte marshals as base64): the pusher opens it
+// and routes this channel's create/test calls through it. It never leaves
+// this system — CreateRequest carries only the ChannelInput.
 type Spec struct {
 	newapi.ChannelInput
 	Mode         string `json:"mode"` // single or multi_to_single
 	MultiKeyMode string `json:"multi_key_mode,omitempty"`
+	ProxySealed  []byte `json:"proxy_sealed,omitempty"`
 }
 
 // parseSpec reads a channel's spec; unreadable logs and answers as an empty

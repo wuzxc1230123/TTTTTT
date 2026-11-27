@@ -25,6 +25,11 @@ type PoolAPI interface {
 
 	TestChannel(ctx context.Context, id int, opts TestOptions) (ok bool, msg string, secs float64, err error)
 
+	// Logs / LogStat 按需读取一个渠道的请求日志与消耗汇总（「实时账单」
+	// 页；不落库，见 service/newapi/logs.go）。
+	Logs(ctx context.Context, channelID int, q LogQuery) (LogsPage, error)
+	LogStat(ctx context.Context, channelID int, q LogQuery) (LogStat, error)
+
 	KeyStatuses(ctx context.Context, channelID int) ([]KeyStatus, error)
 	SetKeyEnabled(ctx context.Context, channelID, index int, enabled bool) error
 

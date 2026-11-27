@@ -253,6 +253,17 @@ func (p *Pusher) create(ctx context.Context, pool *connection.Pool, j channels.J
 	if ch.Type == 41 {
 		ch.Other = newapi.NormalizeVertexRegion(ch.Other)
 	}
+	// 模板配置的出口代理（提交时快照进 spec）：这条渠道的创建请求经
+	// 它发出。解密失败按不可重试处理——密文坏掉重试也一样坏。
+	if len(sp.ProxySealed) > 0 {
+		proxy, perr := p.Box.ChannelKey.Open(channels.ProxyField, sp.ProxySealed)
+		if perr != nil {
+			return &jobErr{msg: "模板出口代理无法解密", rejected: true}
+		}
+		if ctx, err = newapi.WithProxy(ctx, string(proxy)); err != nil {
+			return &jobErr{msg: err.Error(), rejected: true}
+		}
+	}
 	ch.Name, ch.Key, ch.Remark, ch.Status = j.Name, string(key), j.Remark, j.WantStatus
 	if err := write(pool.ID); err != nil {
 		return err

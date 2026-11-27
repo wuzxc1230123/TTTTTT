@@ -58,7 +58,7 @@ test.describe('go-admin-ui Navigation and Content Rendering Validation', () => {
     console.log('Body length:', bodyLen, 'chars')
 
     expect(url).toContain('login')
-    expect(title).toContain('go-admin')
+    expect(title).toContain('AI 供应商系统')
     expect(bodyLen).toBeGreaterThan(10000)
 
     const jsErrors = errors.filter(e =>

@@ -15,38 +15,62 @@ type TemplateGetPageReq struct {
 
 func (m *TemplateGetPageReq) GetNeedSearch() interface{} { return *m }
 
+// TemplateExtra 模板的 new-api 透传基线（对齐 newapi.Extra 子集）：
+// 上号时请求 extra 逐字段覆盖模板值，请求缺的字段由模板补底。区域 other
+// 按渠道类型换语义（Azure=API 版本、Vertex=部署地区）；密钥格式的
+// setting/settings 与随资源的 base_url 仍属上号域，不在模板上。
+type TemplateExtra struct {
+	Other              string `json:"other"`
+	ModelMapping       string `json:"modelMapping"`
+	StatusCodeMapping  string `json:"statusCodeMapping"`
+	HeaderOverride     string `json:"headerOverride"`
+	ParamOverride      string `json:"paramOverride"`
+	AutoBan            *bool  `json:"autoBan"`
+	Tag                string `json:"tag"`
+	OpenAIOrganization string `json:"openaiOrganization"`
+}
+
 // TemplateView 模板对外的全部：pool_id 是它唯一的站点，group_name 是从该
 // 站点远端 new-api 分组列表里选定的分组；settleRate 为结算折扣（应付 =
-// 面额消耗 × 折扣，1 = 按面额）。
+// 面额消耗 × 折扣，1 = 按面额）。extra 是 new-api 透传基线；testModel 空
+// 则渠道用所选第一个模型；hasProxy 只报有没有配出口代理，地址不回显。
 type TemplateView struct {
-	ID          int64   `json:"id"`
-	Name        string  `json:"name"`
-	ChannelType int     `json:"channelType"`
-	BaseURL     string  `json:"baseUrl"`
-	Models      string  `json:"models"`
-	GroupName   string  `json:"groupName"`
-	PoolId      int64   `json:"poolId"`
-	PoolName    string  `json:"poolName"`
-	Priority    int     `json:"priority"`
-	Weight      int     `json:"weight"`
-	SettleRate  float64 `json:"settleRate"`
-	Enabled     bool    `json:"enabled"`
+	ID          int64          `json:"id"`
+	Name        string         `json:"name"`
+	ChannelType int            `json:"channelType"`
+	BaseURL     string         `json:"baseUrl"`
+	Models      string         `json:"models"`
+	GroupName   string         `json:"groupName"`
+	PoolId      int64          `json:"poolId"`
+	PoolName    string         `json:"poolName"`
+	Priority    int            `json:"priority"`
+	Weight      int            `json:"weight"`
+	SettleRate  float64        `json:"settleRate"`
+	Enabled     bool           `json:"enabled"`
+	TestModel   string         `json:"testModel"`
+	Extra       *TemplateExtra `json:"extra"`
+	HasProxy    bool           `json:"hasProxy"`
 }
 
 // TemplateControl 增改共用的表单体；站点只能选启用的，分组从该站点远端
-// new-api 的分组列表中选择（设计 §4.3）。测试模型、extra、允许自定义地址
-// 已从产品移除：测试模型自动取所选第一个模型，渠道恒用模板地址。
-// SettleRate 缺省（0）按 1 处理：旧调用方不带该字段即面额口径。
+// new-api 的分组列表中选择（设计 §4.3）。渠道恒用模板地址（SSRF 口径
+// 不变）。SettleRate 缺省（0）按 1 处理：旧调用方不带该字段即面额口径。
+// ProxyUrl 不回显：编辑时留空保持原值，ProxyClear 才清除（对齐上 Key
+// 工具「地址加密保存，之后不回显」的语义）。
 type TemplateControl struct {
-	Name        string  `json:"name"`
-	ChannelType int     `json:"channelType"`
-	BaseURL     string  `json:"baseUrl"`
-	Models      string  `json:"models"`
-	GroupName   string  `json:"groupName"`
-	PoolId      int64   `json:"poolId"`
-	Priority    int     `json:"priority"`
-	Weight      int     `json:"weight"`
-	SettleRate  float64 `json:"settleRate"`
+	Name        string         `json:"name"`
+	ChannelType int            `json:"channelType"`
+	BaseURL     string         `json:"baseUrl"`
+	Models      string         `json:"models"`
+	GroupName   string         `json:"groupName"`
+	PoolId      int64          `json:"poolId"`
+	Priority    int            `json:"priority"`
+	Weight      int            `json:"weight"`
+	SettleRate  float64        `json:"settleRate"`
+	TestModel   string         `json:"testModel"`
+	Extra       *TemplateExtra `json:"extra"`
+	ProxyUrl    string         `json:"proxyUrl"`
+	ProxyClear  bool           `json:"proxyClear"`
 }
 
 type TemplateGetReq struct {

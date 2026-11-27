@@ -211,18 +211,18 @@ func TestNaSubTunablesDefaultsAndBounds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("zero tunables: %v", err)
 	}
-	if got.ChannelEvery != 300 || got.SiteEvery != 300 || got.AuditKeepDays != 90 {
-		t.Errorf("zero tunables = %d/%d/%d, want defaults 300/300/90",
-			got.ChannelEvery, got.SiteEvery, got.AuditKeepDays)
+	if got.ChannelEvery != 300 || got.SiteEvery != 300 || got.AuditKeepDays != 90 || got.ProofTTL != 300 {
+		t.Errorf("zero tunables = %d/%d/%d/%d, want defaults 300/300/90/300",
+			got.ChannelEvery, got.SiteEvery, got.AuditKeepDays, got.ProofTTL)
 	}
 
-	got, err = base(func(n *NaSub) { n.ChannelEvery, n.SiteEvery, n.AuditKeepDays = 120, 600, 30 }).Resolve()
+	got, err = base(func(n *NaSub) { n.ChannelEvery, n.SiteEvery, n.AuditKeepDays, n.ProofTTL = 120, 600, 30, 1200 }).Resolve()
 	if err != nil {
 		t.Fatalf("explicit tunables: %v", err)
 	}
-	if got.ChannelEvery != 120 || got.SiteEvery != 600 || got.AuditKeepDays != 30 {
-		t.Errorf("explicit tunables = %d/%d/%d, want 120/600/30",
-			got.ChannelEvery, got.SiteEvery, got.AuditKeepDays)
+	if got.ChannelEvery != 120 || got.SiteEvery != 600 || got.AuditKeepDays != 30 || got.ProofTTL != 1200 {
+		t.Errorf("explicit tunables = %d/%d/%d/%d, want 120/600/30/1200",
+			got.ChannelEvery, got.SiteEvery, got.AuditKeepDays, got.ProofTTL)
 	}
 
 	for _, tc := range []struct {
@@ -236,6 +236,8 @@ func TestNaSubTunablesDefaultsAndBounds(t *testing.T) {
 		{"siteevery too slow", func(n *NaSub) { n.SiteEvery = 7200 }, "siteevery"},
 		{"auditkeepdays too short", func(n *NaSub) { n.AuditKeepDays = 6 }, "auditkeepdays"},
 		{"auditkeepdays too long", func(n *NaSub) { n.AuditKeepDays = 1096 }, "auditkeepdays"},
+		{"proofttl too short", func(n *NaSub) { n.ProofTTL = 59 }, "proofttl"},
+		{"proofttl too long", func(n *NaSub) { n.ProofTTL = 1801 }, "proofttl"},
 	} {
 		if _, err := base(tc.mod).Resolve(); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: error = %v, want it to name %s", tc.name, err, tc.want)

@@ -1,0 +1,363 @@
+# nasub 页面与交互设计文档
+
+> 本文是 nasub 模块的**页面与按钮级**设计总账:每个页面长什么样、每个按钮
+> 做什么(文案 key/动作/权限/API)、谁可见。回答「为什么这样设计」见
+> `architecture.md`,对外契约见 `contract.md`,运维见 `operations.md`。
+> 素材口径:2026-11 代码现状(含模板 extra/代理快照与渠道级高级编辑)。
+
+---
+
+## 1. 系统一句话与角色
+
+nasub = **供应商上号 + 结算系统**:管理员在「站点(new-api 实例)」上配置
+「渠道模板」,供应商按模板提交密钥,系统异步推送渠道到远端 new-api,并按
+面额 × 折扣结算。
+
+| 角色(role_key) | DataScope | 侧 | 能做什么 |
+|---|---|---|---|
+| `nasub_super` 上号管理员·全部数据 | 1 | 后台 | 全部管理:站点/模板/模型配置/供应商/结算/所有渠道 |
+| `nasub_admin` 上号管理员·仅名下 | 5 | 后台 | 渠道/供应商/结算/预警,数据限名下(**无**站点/模板/模型配置菜单) |
+| `nasub_portal` 供应商 | 5 | 工作台 | 上号、看/改/测自己的渠道、看自己的结账;后台管理 API 被 SupplierGuard 硬拒 |
+
+三层防线:**菜单过滤(可配错)→ Casbin(可配错)→ SupplierGuard(代码,
+不可绕过)**(`middleware/supplier_guard.go:26-51`)。路由全部由后端菜单
+动态下发(前端 `permission.ts` 按 component 字段 glob 加载);菜单标题
+存库为中文,英文界面菜单仍显示中文(en-US/menu.ts 无 nasub 条目,有意
+为之)。
+
+**Dashboard 快捷卡**:admin 系角色显示 站点管理/渠道管理/供应商管理/
+结账日志 四卡;供应商显示 我的渠道/结账记录 两卡。
+
+---
+
+## 2. 页面地图
+
+| MenuId | 菜单 | 路径 | 组件 | 角色 |
+|---|---|---|---|---|
+| 9500 | 上号管理 | /nasub | 目录 | super/admin |
+| 9501 | 站点管理 | /nasub/pools | views/nasub/pools/index.vue | super/admin(按钮权限 super) |
+| 9510 | 渠道管理 | /nasub/admin/channels | → ChannelsPanel(**admin**) | super/admin |
+| 9516 | 供应商管理 | /nasub/users | views/nasub/users/index.vue | super/admin |
+| 9520 | 结账日志 | /nasub/settlement-log | views/nasub/settlement-log/index.vue | super/admin |
+| 9522 | 渠道模板 | /nasub/templates | → TemplatesPanel | super(**菜单已隐藏** 1797500000000,入口=站点行「渠道模板」弹窗;直连路由兜底) |
+| 9526 | 数据预警 | /nasub/alerts | views/nasub/alerts/index.vue | super/admin |
+| 9528 | 模型配置 | /nasub/type-models | views/nasub/type-models/index.vue | super |
+| 9530 | 实时账单 | /nasub/admin/request-logs | → RequestLogsPanel(**admin**) | super/admin |
+| 9600 | 供应商工作台 | /portal | 目录 | portal |
+| 9601 | 我的渠道 | /portal/channels | → ChannelsPanel(非 admin) | portal |
+| 9605 | 结账记录 | /portal/settlements | views/nasub/settlements/index.vue | portal |
+| 9612 | 实时账单 | /portal/request-logs | → RequestLogsPanel(非 admin) | portal |
+
+**按钮权限点(F 级,= v-permisaction 值)**:
+`nasub:pools:add/edit/delete/test`(9502-9505)、
+`nasub:channels:add`(9511,portal 侧 9608 同串)、
+`nasub:users:supplier/settle`(9517/9518)、
+`nasub:templates:add/edit/delete`(9523-9525)、
+`nasub:type-models:edit`(9529)。
+渠道 CRUD 六条按钮位已删(1796700000000)——「渠道不可改不可删,上错就停用」。
+
+渠道页后台/工作台是**同一组件** `ChannelsPanel.vue`(`props.admin` 分叉),
+两侧交互不漂移。
+
+---
+
+## 3. 安全骨架(按钮背后的三道闸)
+
+1. **按钮显隐**:`v-permisaction`——只是 UI 收敛。
+2. **Casbin**:API 按 role_key+path+method 授权。
+3. **SupplierGuard**:pools/templates/type-models/users 四族后台 API 对有
+   `nasub_portal_profile` 的调用者一律 403 + 审计 `user.backend_forbidden`。
+4. **proof 密码二验**(`middleware/proof.go`):敏感操作前弹 ProofDialog
+   输登录密码 → `POST /nasub/security/proof` 签发 `X-NaSub-Proof` 令牌
+   (**会话窗口复用**,TTL 默认 300s 上限 1800s;错 5 次锁 15 分钟)。
+   purpose 分布:pools/index=`pool.save`、TemplatesPanel=`template.save`、
+   ChannelsPanel=`channel.save`、users=`settlement.save`、
+   type-models=`typemodels.save`。
+   **供应商在渠道族豁免**(`RequireProofUnlessSupplier`):上号/启停/改
+   Key 后端直放;`settle-rate`(定价)用 `RequireProof` 不豁免。
+   前端配合:portal 的 save/runKey 以空 token 直发,被拒时自动补弹
+   proof(fallback)。
+5. **密文**(secret.Box AES-256-GCM,AAD 绑字段,页面永不回显):渠道密钥
+   `channel:<id>:key`、站点 PAT `pool:<id>:pat`、模板出口代理
+   `template:proxy`。
+
+---
+
+## 4. 逐页面设计(每按钮:文案 key → 动作 → 权限 → API)
+
+> 所有列表页共用 ProTable 内建按钮:搜索面板「重置 common.reset」「查询
+> common.search」、卡片模式折叠切换、刷新 common.refresh、移动端 FAB 刷新。
+
+### 4.1 站点管理(pools)
+
+**数据源**:`listPools`。搜索:名称、状态(enabled/disabled/all)。
+
+| 按钮 | i18n key | 动作 | 权限 | API |
+|---|---|---|---|---|
+| 新建 | common.add | `openCreate` 弹表单 | nasub:pools:add | addPool(+proof) |
+| 行内接收新渠道开关 | nasub.pools.enabled | `toggleAccept` | — | updatePool(+proof) |
+| 测试连接 | nasub.pools.test | `openTest`(el-steps 结果弹窗) | — | testPool(只试不存) |
+| 修改 | common.edit | `openEdit`(getPool 回填) | nasub:pools:edit | updatePool(+proof) |
+| 渠道模板 | nasub.pools.templates | `openTemplates`:弹窗内嵌 `TemplatesPanel :pool-id`(站点钉死,v-if 重建) | — | (模板族 API) |
+
+表单:方言下拉(>1 种才显示;清单来自免鉴权 `GET /nasub/pool-dialects`,
+当前仅 newapi)、名称(uniq)、地址 http(s)、**登录用户名/密码**(编辑
+留空=保持;PAT 密封)。**改地址需 ElMessageBox 二次确认**
+(nasub.pools.addressConfirm)。
+
+### 4.2 渠道模板(TemplatesPanel)
+
+**数据源**:`listTemplates`(SupplierGuard 后仅管理员)。搜索:名称、站点
+(非钉死场景)、状态(默认仅启用)。
+
+| 按钮/控件 | i18n key | 动作 | 权限 | API |
+|---|---|---|---|---|
+| 新建 | common.add | `openCreate`(等 pools/dialects/typeModels 就绪;自动选第一个接收新渠道的站点并拉远端分组) | nasub:templates:add | — |
+| 行内启停开关 | nasub.templates.enabled | `toggleEnabled`→withProof | — | setTemplateStatus(+proof) |
+| 修改 | common.edit | `openEdit`(回填+loadGroups) | nasub:templates:edit | — |
+| 删除(popconfirm) | nasub.templates.deleteConfirm | `remove`;被存活渠道引用后端拒(报引用数) | nasub:templates:delete | delTemplate(**无 proof**) |
+| 折扣快捷值 ×4 | (0.5/0.8/0.9/1) | 直填 settleRate | — | — |
+| autoBan 开关 | nasub.templates.autoBan | v-model | — | — |
+| 「格式化」×4 | nasub.templates.formatJson | `formatJson`(非法就地报错) | — | — |
+| 清除代理 checkbox | nasub.templates.proxyClear | 仅 hasProxy 时显示 | — | — |
+| 保存 | common.dialogConfirm(:disabled=!ready) | `save`:JSON 就地校验→withProof→add/update | — | addTemplate/updateTemplate(+proof) |
+
+**表单结构**(720px):基础字段(名称≤128 唯一含软删/**站点:自动选定后
+锁定不可改(添加自动选第一个接收新渠道的站点,服务端同样拒绝改站点——
+换站点=新建模板,设计 B3 修订)**/类型 8 种
+分组下拉按方言过滤/分组=**远端真实分组下拉**换站点重取/地址:Azure 显示
+「上号时随密钥填」/模型:配置白名单→多选否则 textarea/优先级/权重/折扣+
+实时预览)+ **高级选项折叠区**(el-collapse 默认收起):
+区域 other **按类型换装**(Azure→API 版本、Vertex→部署地区,纯区域名包
+`{"default":…}`)、测试模型(留空=上号取所选第一个)、自动禁用开关、
+标签、四个 JSON 字段(等宽+格式化+保存前校验先于 proof)、**出口代理**
+(password 输入,密封不回显;留空=保持,勾选=清除)。
+
+**合并语义**(上号时 `settings()`):模板基线垫底、请求 extra 逐字段
+覆盖;Vertex/Azure 的 other「请求或模板任一提供即可」。代理**快照**进
+渠道 Spec。
+
+### 4.3 渠道管理(ChannelsPanel,admin/portal 共用)
+
+**数据源**:`listChannels`(含消耗汇总 usage;30s 自动刷新,弹窗打开或
+toggling 时跳过)。搜索:名称、站点、模板、状态、**归属(仅 admin)**。
+
+| 按钮/控件 | i18n key | 动作 | 可见 | API |
+|---|---|---|---|---|
+| 顶部消耗汇总条 | nasub.channels.usageSummary | 只读 | 全部 | — |
+| 上号 | nasub.channels.addTitle | `openCreate` | nasub:channels:add | — |
+| 行内启停开关 | nasub.channels.enabled | `toggleStatus`→withProof;平台管控站点被远端拒→警示 tag 并 localStorage 记忆 | **仅 admin**(portal 只读 tag;status=3 附「!」tooltip 状态原因) | setChannelStatus(+proof 供应商豁免) |
+| 重试投放 | nasub.channels.retry(v-if push_state=failed) | `retryPush` | 全部 | retryPlacement |
+| 折扣 | nasub.channels.rateAction | `openRate` 弹窗(数字+「清除回随模板」link) | **仅 admin** | setChannelRate(+proof 不豁免) |
+| 修改 | nasub.channels.keyAction | `openKey`(§4.5) | 全部 | — |
+| 测试 | nasub.channels.test | `openTest`(§4.4) | 全部 | — |
+
+列:本地 ID+远端 ID 次行、名称、站点、模板、模型摘要、推送状态 tag
+(done/failed/partial/pushing/pending)+平台管控/禁用失败警示、消耗美元、
+归属、折扣(渠道覆盖 vs 模板继承)。
+
+**上号表单**(680px):站点(仅接收新渠道,选定过滤模板并默认第一个)→
+模板分组下拉(数据 `listChannelTypes`:供应商不见 base_url;带 `other` —
+**模板已提供区域时 Vertex 地区/Azure 版本降为选填**,填了覆盖模板)→
+标识 label(1–40,留空自动 `auto-…` 同批共享)→ ProviderFields 动态配置
+(schema 驱动:Azure Endpoint 必填+API 版本+responses 版本、OpenRouter
+企业开关、AWS 密钥类型/调用方式 radio、Vertex 密钥类型+**JSON 凭证文件
+上传拖放区**+项目 ID+区域必填、OpenAI 组织)→ 模型只读随模板 → 密钥
+(多行=批量≤50 批内去重;Vertex JSON 逐段校验)→ 模式(单个/批量/多密
+钥聚合 random|polling;Vertex api_key 模式只允许单个)→ 保存
+(`badVertexJsonAt` 校验→admin withProof/portal 直发)→ `addChannel`。
+
+### 4.4 渠道测试弹窗(ChannelTestDialog)
+
+| 按钮 | i18n key | 动作 |
+|---|---|---|
+| 模型筛选输入 | nasub.channels.testFilter | 过滤+回第一页 |
+| 批量测试 | nasub.channels.testMatching/testAll(带数量) | `runBatch`:并发 5、间隔 100ms,逐行 testChannel |
+| 停止测试 | nasub.channels.testStop/testStopping | `stopBatchRun`;**弹窗关闭即停** |
+| 行内测试 icon | nasub.channels.test | `runOne` |
+| 失败行「详情」 | nasub.channels.testDetails | 打开抽屉展示完整报错 |
+| 抽屉「复制」 | nasub.channels.testCopy | 剪贴板复制 |
+| 分页器 30/50/100 | — | — |
+
+「默认」tag 标记行 = `channel.test_model || channel.spec_test_model`
+(pending 渠道也有值)。行状态 tag success/error/testing/info+耗时。
+API:`testChannel`(`POST /:id/test?pool_id`,timeout 100s;**带模板代理
+的渠道,测试请求同走该 SOCKS5 出口**)。
+
+### 4.5 修改渠道弹窗(keyDlg,680px)
+
+站点/模板/标识/类型/模型**只读**(领域红线:渠道不可改名改模型)。可改:
+
+| 区块 | 内容 | 说明 |
+|---|---|---|
+| 动态配置 | 同上号 schema,回填 spec 冻结值(EditExtra) | 可清空;Azure 地址对供应商隐藏,留空=不动(服务端回填) |
+| **高级选项(仅 admin)** | 测试模型(留空保持,须在模型清单内)/autoBan/tag/四个 JSON 覆盖(格式化+校验) | **键感知合并**:请求出现的键替换(空串=清除)、缺的保留;改的是本渠道 spec 快照 |
+| 密钥 | textarea 留空=保持密封密钥 | Vertex JSON 同上号校验 |
+
+提交 `keyRun`:Vertex JSON+advJsonError 校验 → admin withProof/portal
+直发 → `setChannelKey`(admin 带全量基线键+test_model;portal 只带动态
+字段)。**服务端角色即规则**:供应商提交的基线字段一律以 spec 冻结值
+覆盖(`overlayEditExtra`),管理员走 `mergeEditExtra`;供应商回填只含
+other/settings/组织三字段(基线含 header_override 凭据不回显)。修改
+同步全部投放,离线站点标 config_dirty 由 worker 重推。
+
+### 4.6 proof 弹窗(ProofDialog)
+
+密码输入(enter=确认,打开即清空)→ `nasub.proof.confirm`「验证并继续」;
+`nasub.proof.dialogTitle`/`password`。useProof:令牌缓存
+(expires_in−5s)复用;被拒「需要先验证身份」时 clear 重弹。
+
+### 4.7 供应商管理与结算(users)
+
+**数据源**:`listSuppliers`。列:用户名/昵称/设为供应商时间/渠道数/已用
+(面额)/已结/待结。提示条 `nasub.users.makeHint`。
+
+| 按钮 | i18n key | 权限 | 动作 |
+|---|---|---|---|
+| 创建供应商 | nasub.users.createTitle | nasub:users:supplier | 一步建账号+工作台角色+profile(用户名/密码/昵称;`createSupplier` **免 proof**——不触碰既有账号) |
+| 登记结账 | nasub.users.settle | nasub:users:settle | 两步弹窗 |
+| 结账记录 | nasub.users.payments | nasub:users:settle | 支付记录弹窗 |
+
+**登记结账两步弹窗**:
+1. 勾选渠道:过滤(名称/站点/模板下拉联动)、勾选表格(reserve-selection
+   +分页),行=渠道/上次结算/当前消耗/剩余/折扣;
+   数据 `listSettleItems`;「结算所选」(:disabled=无勾选)。
+2. 确认:descriptions(渠道数/剩余结款合计)+金额
+   (`nasub.users.resetAuto`「恢复自动值」link)+支付时间(可补记过去)
+   +备注≤200 → withProof(settlement.save)→ `recordSettlement`(带
+   channelIds)。事务内冻结 SettlementItem(面额/折扣/应付/水位窗口)。
+
+**结账记录弹窗**:时间范围+搜索;行**可展开**看冻结渠道明细;合计条;
+「导出对账单」(blob 下载 CSV `statement-谁-时间戳.csv`,三段:汇总/结账
+明细含冲销/渠道消耗;审计 settlement.statement)。
+
+**冲销弹窗**(行内「冲销」link,v-if 非冲销行且金额>0):负数金额全额
+预填+备注 → withProof → `recordSettlement`(reversesId)。后端校验:同
+供应商、非冲销行、累计不超原额(容差 1e-9)。
+
+### 4.8 结账日志(settlement-log,后台只读)
+
+筛选:供应商下拉/昵称/时间范围;行**展开**显示该笔冻结渠道明细
+(渠道 ID/名称/模板/站点/面额/折扣/应付);窗口合计条。
+数据:`listAllSettlements`(super=全部,admin=名下)。
+
+### 4.9 数据预警(alerts,后台只读)
+
+筛选:状态(open/recovered)/类型(渠道/站点)/时间范围;顶部未恢复计数。
+worker 检测 used_quota_drop / quota_per_unit_drop,含旧→新值、跌幅、
+次数、首末发现、恢复时间。数据:`listAlerts`。
+
+### 4.10 模型配置(type-models,super)
+
+按 8 个渠道类型维护**可选模型白名单**(约束模板模型取值;未配置=不限;
+种子 1797400000000 可重置 1797700000000)。母表选类型(**dirty 切换需
+确认**);每类型卡片:模型输入(回车/「添加」,逗号分隔批量)、筛选框、
+行内「移除」、「保存」(:disabled=!dirty‖空)→ withProof
+(typemodels.save)→ `saveTypeModels`。
+
+### 4.11 结账记录(portal/settlements,只读)
+
+时间范围筛选;顶部 descriptions 汇总(已用/已结/待结/最近结账/快照时间
+= `getOwnSettlements`);行展开明细+最近 200 笔支付含冲销标记
+(`listAllSettlements` 服务端过滤本人)。
+
+### 4.12 实时账单(RequestLogsPanel,后台/工作台共用,只读)
+
+渠道请求日志页(对齐上游门户的「实时账单」):**不落库**,每次查询由
+`RequestLogs` 实时代理渠道所在 new-api 的 `/api/log/` 与 `/api/log/stat`
+(窗口服务层钳制:单次 ≤24 小时,回溯 ≤7 天)。筛选:渠道下拉(活动渠道
+一页;admin 附归属人)/时间(最近 1 小时·6 小时·自定义)/模型(选中渠道
+的 models 拆分)/站点(多投放渠道才出现,默认主投放)。顶部汇总条:消耗
+(估算)= 消费口径(type=2,失败不计)按站点额度单位折算 + 请求次数 +
+厂商/状态行。表格列:时间/模型(副行 流式·N t/s 或 非流式)/Tokens
+(提示/补全,副行缓存读/写)/耗时/消耗(估算)/结果(成功=绿 tag,失败=
+红字 content 带 tooltip)。底部「查询于」。多投放渠道换站点下拉即换
+远端口径;行内容含站点原文,Key 已按 `MaskKeys` 脱敏。
+API:`GET /nasub/channels/:id/logs`(9566,三角色共授,范围由 Caller 定);
+菜单:后台 9530 / 工作台 9612,同一组件 `props.admin` 分叉(1798200000000)。
+
+---
+
+## 5. 关键业务流程
+
+```
+上号:表单校验 → settings()(模板基线+请求 extra 合并,TestModel/代理快照
+      进 Spec)→ 渠道行+pending placement 落库 → 返回 ids
+      → worker 5s Drain:ClaimJob(租约 5min)→ 解密密钥(+解密代理走
+      WithProxy)→ CreateChannel(按 remark 幂等查重)→ record 回填远端 id
+      → 失败:拒收/10 次放弃(审计 channel.push),否则指数退避 30s→1h
+修改:PUT /:id/key → overlay/merge 合并 → 同步全部投放(离线标 dirty)
+      → UpdateChannelEdit 重写 spec(代理快照保留)
+结算:勾选渠道 → 冻结 SettlementItem(水位窗口)→ append-only,
+      冲销=负数行(reversesId);对账单 CSV 冻结当时折扣
+测试:POST /:id/test → 远端渠道测试;带代理的渠道测试同走出口
+状态同步:worker 5min Refresh 拉远端列表 diff 快照 → 金额回落→数据预警
+```
+
+## 6. 前端 API 映射表(api/nasub/index.ts)
+
+| 函数 | 方法+URL | 页面 |
+|---|---|---|
+| listPoolDialects | GET /nasub/pool-dialects(免鉴权) | pools、TemplatesPanel |
+| listPools / getPool / addPool / updatePool / testPool | /nasub/pools…(+proof) | pools |
+| listTemplates / addTemplate / updateTemplate / setTemplateStatus / delTemplate | /nasub/templates…(+proof,删除无) | TemplatesPanel、users 过滤 |
+| listPoolGroups | GET /nasub/pools/:id/groups | TemplatesPanel |
+| listTypeModels / saveTypeModels | /nasub/type-models…(+proof) | type-models、TemplatesPanel |
+| listChannels / addChannel | GET、POST /nasub/channels(+proof) | ChannelsPanel |
+| testChannel | POST /:id/test?pool_id | ChannelTestDialog |
+| setChannelStatus / setChannelKey / setChannelRate / retryPlacement | /nasub/channels/:id…(+proof) | ChannelsPanel |
+| listChannelTypes / listPoolNames | GET /nasub/channel-types、/pool-names | ChannelsPanel、users |
+| listSuppliers / createSupplier | GET、POST /nasub/users | users、ChannelsPanel 归属、settlement-log |
+| listSettleItems / listSettlements / recordSettlement / downloadStatement | /nasub/users/:id…(+proof) | users |
+| listAllSettlements / getOwnSettlements | GET /nasub/settlements/all、/settlements | settlement-log、settlements |
+| listAlerts | GET /nasub/alerts | alerts |
+| issueProof | POST /nasub/security/proof | useProof(全部敏感操作) |
+
+## 7. 数据模型速览(nasub_ 前缀)
+
+`channel`(spec json+key_sealed+快照列+settle_rate)、
+`channel_placement`(state 机+dirty 标志+租约)、`template`(extra json+
+test_model+proxy_sealed+settle_rate)、`pool`(pat 密封+dialect)、
+`portal_profile`(供应商唯一判据)、`settlement`/`settlement_item`
+(append-only+水位窗口)、`api_token`(ptl_ SHA-256,programapi 用)、
+`audit_log`(只写)、`auth_flow`(proof 令牌)、`data_alert`、
+`type_models`。渠道本地 id 从 10000 起(与远端 id 不混淆)。
+
+## 8. worker 与审计
+
+单写者锁(nasub_worker)下:Pusher(5s Drain:推送/调和/补偿删孤儿)、
+Refresh(5min 快照+预警)、retryLoop(30s 重开站点)、siteLoop(5min
+单位巡检)、auditPurgeLoop(90 天保留期)。指标
+`nasub_placement_pending/push_failures_total/pool_up`。
+
+审计 Action 全集:pool.create/update、template.create/update/delete/
+status、channel.create(v1/token)/test/rate/status/edit/delete/
+placement_retry/push/create_compensate、user.*(supplier/create_supplier/
+unsupplier/backend_forbidden/supplier_role_mismatch)、
+settlement.create/statement、auth.proof(失败)、type_models.save。
+**只记键名不记值**(extra_keys/proxy set-clear)。
+
+## 9. 设计原则(红线)
+
+1. **渠道不可改不可删**——上错就停用;改名/改模型不提供(CRUD 死接口已拆)。
+2. **地址永远模板说了算**(SSRF):提交的 base_url 一律忽略(Azure 逐
+   资源地址例外,随密钥)。
+3. **基线归管理员**:模板 extra 与渠道高级覆盖只对管理员可见可改;供应
+   商提交的基线字段服务端强制以冻结值覆盖。
+4. **快照语义**:代理/extra/折扣在提交时冻结,改模板只影响下一批;账单
+   冻结当时折扣,改折扣只影响下一张账。
+5. **面额是唯一事实源**:日志口径永不改写,折扣只做账口径。
+6. **密文不回显**:渠道密钥/站点 PAT/模板代理;留空=保持,勾选=清除。
+7. **敏感动作三闸**:按钮权限 → casbin → proof;动钱(settlement)与动
+   配置(template/pool/channel/type-models)必须二验;供应商渠道族豁免
+   (同一密码会话已验)。
+8. **异步可观测**:上号即返回,推送状态/失败原因/离线补偿对操作者可见。
+9. **门户/后台同源**:ChannelsPanel 一组件两态,交互不漂移;工作台数据
+   服务端过滤,不靠前端藏。
+
+## 10. i18n 命名空间(zh/en 镜像,check:i18n 强制)
+
+`nasub.pools / users / channels(+channels.tf 类型动态字段)/
+settlements / settlementLog / alerts / templates(+templates.category)/
+typeModels / proof`。公共按钮文案走 `common.*`(add/edit/delete/
+dialogCancel/dialogConfirm/dialogBack/search/save/refresh/close…)。

@@ -197,18 +197,8 @@
       </template>
     </el-dialog>
 
-    <!-- proof 弹窗：登记结账动的是钱，与上号同一道密码二次验证 -->
-    <el-dialog v-model="proof.visible" :title="$t('nasub.proof.dialogTitle')" width="400px" :close-on-click-modal="false">
-      <el-form @submit.prevent>
-        <el-form-item :label="$t('nasub.proof.password')">
-          <el-input v-model="proof.password" type="password" show-password @keyup.enter="proofRun" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="proof.visible = false">{{ $t('common.dialogCancel') }}</el-button>
-        <el-button type="primary" :loading="proof.loading" @click="proofRun">{{ $t('nasub.proof.confirm') }}</el-button>
-      </template>
-    </el-dialog>
+    <!-- proof 弹窗：登记结账动的是钱，与上号同一道密码二次验证（会话窗口内复用） -->
+    <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
 
     <!-- All recorded payments of one supplier, newest first, with a date
          filter and paging; the total follows the filter. -->
@@ -335,10 +325,11 @@ import { ElMessage } from 'element-plus'
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
 import Pagination from '@/components/Pagination/index.vue'
-import { useTable } from '@/composables'
+import ProofDialog from '@/components/nasub/ProofDialog.vue'
+import { useTable, useProof } from '@/composables'
 import {
   listSuppliers, createSupplier, recordSettlement, listSettlements,
-  issueProof, downloadStatement, listSettleItems, listPoolNames, listTemplates,
+  downloadStatement, listSettleItems, listPoolNames, listTemplates,
   type SettlementRow, type SettlementItemRow, type SupplierView,
   type SettleItemsResp, type TemplateItem
 } from '@/api/nasub'
@@ -514,30 +505,10 @@ const openSettleConfirm = () => {
   settleConfirm.visible = true
 }
 
-// proof：与上号同一套一次性凭证（后端 settlement.save）
-const proof = reactive({
-  visible: false, password: '', loading: false, token: '',
-  after: null as null | (() => void)
-})
-const withProof = (run: () => void) => {
-  proof.password = ''
-  proof.token = ''
-  proof.after = run
-  proof.visible = true
-}
-const proofRun = async() => {
-  proof.loading = true
-  try {
-    const res = await issueProof({ purpose: 'settlement.save', password: proof.password })
-    proof.token = (res.data as unknown as { proof: string }).proof
-    proof.visible = false
-    proof.after?.()
-  } finally {
-    proof.loading = false
-  }
-}
+// proof：与上号同一套凭证（后端 settlement.save），会话窗口内复用
+const { proof, withProof, proofRun } = useProof('settlement.save')
 
-const settleRun = () => withProof(async() => {
+const settleRun = () => withProof(async token => {
   settle.loading = true
   try {
     await recordSettlement(settle.userId, {
@@ -545,7 +516,7 @@ const settleRun = () => withProof(async() => {
       note: settle.model.note,
       paidAt: settle.model.paidAt ? Number(settle.model.paidAt) : undefined,
       channelIds: checkedRows.value.map(r => r.channelId)
-    }, proof.token)
+    }, token)
     ElMessage.success(t('common.addSuccess'))
     // 结算完成：两步弹窗都关掉（确认页不关会叠在列表上）
     settleConfirm.visible = false
@@ -659,14 +630,14 @@ const openReverse = (row: SettlementRow) => {
   reverse.model = { amountUsd: -reverse.ofAmount, note: `${t('nasub.users.reversedTag')} #${row.id}` }
   reverse.visible = true
 }
-const reverseRun = () => withProof(async() => {
+const reverseRun = () => withProof(async token => {
   reverse.loading = true
   try {
     await recordSettlement(reverse.userId, {
       amountUsd: reverse.model.amountUsd,
       note: reverse.model.note,
       reversesId: reverse.ofId
-    }, proof.token)
+    }, token)
     ElMessage.success(t('common.addSuccess'))
     reverse.visible = false
     await Promise.all([loadPayments(), table.getList()])
