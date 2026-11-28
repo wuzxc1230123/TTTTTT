@@ -25,7 +25,6 @@ type Channel struct {
 	CreatedTime        int64           `json:"created_time"`
 	BaseURL            *string         `json:"base_url"`
 	Tag                *string         `json:"tag"`
-	TestModel          *string         `json:"test_model"`
 	AutoBan            *int64          `json:"auto_ban"`
 	ChannelInfo        json.RawMessage `json:"channel_info"`
 	OtherInfo          string          `json:"other_info"`

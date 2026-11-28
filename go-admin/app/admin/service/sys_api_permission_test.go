@@ -1,7 +1,9 @@
 package service
 
 import (
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -19,8 +21,12 @@ import (
 // way that does not tell the caller whether the row exists. First reports both
 // cases the same way - no rows - so the message has to come from there rather
 // than from a RowsAffected check the error return has already skipped past.
+// -count=N 重跑时共享内存库按名字复用会撞上第一遍的数据：包级序号让每次
+// 开库（含重跑）都拿一份全新库。
+var sysApiPermDBRun atomic.Int64
+
 func TestSysApiUpdateRefusesARowOutsideTheDataPermission(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open("file:sysapi-perm?mode=memory&cache=shared"), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:sysapi-perm-%d?mode=memory&cache=shared", sysApiPermDBRun.Add(1))), &gorm.Config{})
 	if err != nil {
 		t.Skipf("sqlite unavailable: %v", err)
 	}

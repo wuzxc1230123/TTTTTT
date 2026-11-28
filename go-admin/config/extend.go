@@ -222,6 +222,7 @@ func (b ShutdownBudget) Overrun() int {
 //	      trustedproxies: ""       # CIDRs comma separated, for audit client IPs
 //	      channelevery: 300        # 渠道快照同步间隔（秒），60–3600，默认 300
 //	      siteevery: 300           # 站点巡检间隔（秒），60–3600，默认 300
+//	      boardevery: 60           # 平台看板数据包同步间隔（秒），60–3600，默认 60
 //	      auditkeepdays: 90        # 审计保留期（天），7–1095，默认 90
 //	      proofttl: 300            # proof 会话窗口（秒），60–1800，默认 300
 //
@@ -235,6 +236,7 @@ type NaSub struct {
 	// 免得一个手滑的间隔把同步拖垮或把审计清光。
 	ChannelEvery  int // 渠道快照同步间隔（秒）
 	SiteEvery     int // 站点巡检间隔（秒）
+	BoardEvery    int // 平台看板数据包同步间隔（秒）
 	AuditKeepDays int // 审计保留期（天）
 	// proof 会话窗口（秒）：一次验证后同 purpose 令牌在窗口内可复用，
 	// 免去管理员连续配置时逐动作重输密码。上限 1800 秒兜底重放面。
@@ -253,6 +255,7 @@ type ResolvedNaSub struct {
 	// 节奏与保留期，默认值已填（配置零值时）。
 	ChannelEvery  int // 秒
 	SiteEvery     int // 秒
+	BoardEvery    int // 秒
 	AuditKeepDays int // 天
 	ProofTTL      int // 秒
 }
@@ -263,6 +266,7 @@ type ResolvedNaSub struct {
 const (
 	defaultChannelEvery  = 300
 	defaultSiteEvery     = 300
+	defaultBoardEvery    = 60
 	defaultAuditKeepDays = 90
 	defaultProofTTL      = 300
 )
@@ -273,8 +277,8 @@ const (
 // doc §4.7).
 func (n NaSub) Resolve() (ResolvedNaSub, error) {
 	out := ResolvedNaSub{MasterKey: []byte(n.MasterKey), TrustedProxies: n.TrustedProxies,
-		ChannelEvery: n.ChannelEvery, SiteEvery: n.SiteEvery, AuditKeepDays: n.AuditKeepDays,
-		ProofTTL: n.ProofTTL}
+		ChannelEvery: n.ChannelEvery, SiteEvery: n.SiteEvery, BoardEvery: n.BoardEvery,
+		AuditKeepDays: n.AuditKeepDays, ProofTTL: n.ProofTTL}
 	if v := os.Getenv(MasterKeyEnv); v != "" {
 		out.MasterKey = []byte(v)
 	}
@@ -290,6 +294,9 @@ func (n NaSub) Resolve() (ResolvedNaSub, error) {
 	if n.SiteEvery != 0 && (n.SiteEvery < 60 || n.SiteEvery > 3600) {
 		problems = append(problems, "settings.extend.nasub.siteevery 须在 60–3600 秒之间（留空默认 300）")
 	}
+	if n.BoardEvery != 0 && (n.BoardEvery < 60 || n.BoardEvery > 3600) {
+		problems = append(problems, "settings.extend.nasub.boardevery 须在 60–3600 秒之间（留空默认 60）")
+	}
 	if n.AuditKeepDays != 0 && (n.AuditKeepDays < 7 || n.AuditKeepDays > 1095) {
 		problems = append(problems, "settings.extend.nasub.auditkeepdays 须在 7–1095 天之间（留空默认 90）")
 	}
@@ -304,6 +311,9 @@ func (n NaSub) Resolve() (ResolvedNaSub, error) {
 	}
 	if out.SiteEvery == 0 {
 		out.SiteEvery = defaultSiteEvery
+	}
+	if out.BoardEvery == 0 {
+		out.BoardEvery = defaultBoardEvery
 	}
 	if out.AuditKeepDays == 0 {
 		out.AuditKeepDays = defaultAuditKeepDays

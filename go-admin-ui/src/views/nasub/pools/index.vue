@@ -240,6 +240,12 @@ const save = () => withProof(async token => {
       return
     }
   }
+  // 凭据不回显（库里是密文），留空 = 保持现有凭据；但只填其一会被静默
+  // 忽略——当面拦下，避免误以为改成功了
+  if ((form.model.patUser || form.model.patPass) && !(form.model.patUser && form.model.patPass)) {
+    ElMessage.warning(t('nasub.pools.credHalf'))
+    return
+  }
   saving.value = true
   try {
     const model = { ...form.model }

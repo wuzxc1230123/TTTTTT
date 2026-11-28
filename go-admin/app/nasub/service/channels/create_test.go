@@ -210,29 +210,36 @@ func TestSpecProxySealedRoundTrip(t *testing.T) {
 	}
 }
 
-// overlayEditExtra：编辑表单字段（other/settings/组织/地址）以提交为准
-// （可清空——表单回填会带回现值，清掉是提交方的明确选择），表单外的
-// 字段保留 spec 冻结值——模板基线（映射/覆盖/标签）不随一次改密钥被抹掉。
+// overlayEditExtra：编辑表单字段（other/settings/组织/地址）与模型映射以
+// 提交为准（可清空——表单回填会带回现值，清掉是提交方的明确选择），其余
+// 字段保留 spec 冻结值——模板基线（覆盖/标签）不随一次改密钥被抹掉。
 func TestOverlayEditExtra(t *testing.T) {
 	spec := newapi.Extra{Other: "us-central1", Settings: `{"aws_key_type":"ak_sk"}`,
 		ModelMapping: `{"m":"t"}`, HeaderOverride: `{"X-Up":"key"}`, Tag: "vip"}
-	form := newapi.Extra{Other: "us-east5", Settings: `{"aws_key_type":"api_key"}`, OpenAIOrganization: "org"}
+	form := newapi.Extra{Other: "us-east5", Settings: `{"aws_key_type":"api_key"}`,
+		OpenAIOrganization: "org", ModelMapping: `{"m":"t2"}`}
 	got := overlayEditExtra(spec, form)
 	if got.Other != "us-east5" || got.Settings != `{"aws_key_type":"api_key"}` {
 		t.Errorf("表单字段应以提交为准: %+v", got)
 	}
-	if got.ModelMapping != `{"m":"t"}` || got.HeaderOverride != `{"X-Up":"key"}` || got.Tag != "vip" {
+	if got.ModelMapping != `{"m":"t2"}` {
+		t.Errorf("模型映射应以表单为准: %+v", got)
+	}
+	if got.HeaderOverride != `{"X-Up":"key"}` || got.Tag != "vip" {
 		t.Errorf("基线字段被抹掉: %+v", got)
 	}
-	// 表单清空动态字段：可清（必填类型由 extraRules 拦截），基线仍保留。
+	// 表单清空动态字段与模型映射：可清（必填类型由 extraRules 拦截），其余基线仍保留。
 	empty := overlayEditExtra(spec, newapi.Extra{})
-	if empty.Other != "" || empty.Settings != "" || empty.ModelMapping != `{"m":"t"}` {
+	if empty.Other != "" || empty.Settings != "" || empty.ModelMapping != "" {
 		t.Errorf("清空语义: %+v", empty)
+	}
+	if empty.HeaderOverride != `{"X-Up":"key"}` || empty.Tag != "vip" {
+		t.Errorf("清空误伤基线: %+v", empty)
 	}
 }
 
-// supplierEditExtra：供应商的编辑回填只含自己会填的动态字段——模板基线
-// （含可能带凭据的 header_override）不随渠道列表回显泄漏。
+// supplierEditExtra：供应商的编辑回含动态字段与模型映射（可看可改）——
+// 其余模板基线（含可能带凭据的 header_override）不随渠道列表回显泄漏。
 func TestSupplierEditExtra(t *testing.T) {
 	e := newapi.Extra{Other: "us-central1", Settings: `{"vertex_key_type":"json"}`,
 		OpenAIOrganization: "org", ModelMapping: `{"m":"t"}`, HeaderOverride: `{"X-Up":"key"}`,
@@ -241,7 +248,10 @@ func TestSupplierEditExtra(t *testing.T) {
 	if got.Other != "us-central1" || got.Settings != `{"vertex_key_type":"json"}` || got.OpenAIOrganization != "org" {
 		t.Errorf("表单字段丢失: %+v", got)
 	}
-	if got.ModelMapping != "" || got.HeaderOverride != "" || got.ParamOverride != "" ||
+	if got.ModelMapping != `{"m":"t"}` {
+		t.Errorf("模型映射应回显: %+v", got)
+	}
+	if got.HeaderOverride != "" || got.ParamOverride != "" ||
 		got.Tag != "" || got.BaseURL != "" {
 		t.Errorf("基线字段泄漏给供应商: %+v", got)
 	}

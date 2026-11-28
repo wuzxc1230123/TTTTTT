@@ -50,7 +50,7 @@ const maxTypeModels = 200
 // 移同源，别处不要另抄一份）。
 func (e *TypeModels) Save(ctx context.Context, req dto.TypeModelsSaveReq, by int, byName string) error {
 	if !slices.Contains(models.AllowedChannelTypes, req.ChannelType) {
-		return ValidationError{errors.New("不支持的供应商类型（仅 OpenAI/Azure/Anthropic/OpenRouter/Gemini/Zhipu/AWS/VertexAI）")}
+		return ValidationError{errors.New("不支持的供应商类型（仅 OpenAI/Azure/Anthropic/OpenRouter/Gemini/AWS/VertexAI）")}
 	}
 	names := channels.ModelList(req.Models)
 	for _, n := range names {

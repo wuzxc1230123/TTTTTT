@@ -7,6 +7,9 @@ go-admin-ui/.pnpm-store/
 # 本地构建产物
 go-admin/main
 
+# 页面截图等本地调试产物（验证/复现用完即弃，不入库）
+go-admin-ui/artifacts/
+
 # 参考用的第三方源码树（new-api / sub2api），只读参考不修改、不随本仓库分发
 new-api-main/
 new-api-deploy/

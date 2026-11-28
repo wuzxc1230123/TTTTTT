@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -67,12 +68,16 @@ type probeKey struct {
 func (s *probeKey) Bind(c *gin.Context) error { return c.ShouldBindUri(s) }
 func (s *probeKey) GetId() interface{}        { return s.Key }
 
+// probeDBRun 让每次开库（含 -count=N 的重跑）都拿一份全新的共享内存库：
+// 名字固定时第二遍会撞上第一遍插入的行。
+var probeDBRun atomic.Int64
+
 func probeDB(t *testing.T, name string, l gormlogger.Interface) *gorm.DB {
 	t.Helper()
 	if l == nil {
 		l = gormlogger.Default.LogMode(gormlogger.Silent)
 	}
-	db, err := gorm.Open(sqlite.Open("file:"+name+"?mode=memory&cache=shared"), &gorm.Config{Logger: l})
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s-%d?mode=memory&cache=shared", name, probeDBRun.Add(1))), &gorm.Config{Logger: l})
 	if err != nil {
 		t.Fatal(err)
 	}

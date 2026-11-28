@@ -1,281 +1,224 @@
 <template>
   <div class="channels-panel">
-    <!-- 消耗汇总：当前过滤集（全部页）的消耗合计，结算读这个数 -->
-    <div v-if="usage" class="usage-strip">
-      <span class="usage-label">{{ $t('nasub.channels.usageSummary') }}</span>
-      <span class="usage-usd">${{ usage.used_dollar.toFixed(2) }}</span>
-      <span class="usage-count">{{ $t('nasub.channels.usageChannels', { count: usage.count }) }}</span>
+    <!-- 统计卡（工作台同款）：渠道总数与累计消耗随当前筛选（usage，全部页
+         合计——结算读这个数）；后台没有「名下结算」概念，结算卡不传不渲染 -->
+    <ChannelsStats
+      :count="usage?.count ?? 0"
+      :used-dollar="usage?.used_dollar ?? 0"
+      :stale="usage?.stale"
+    />
+
+    <div class="list-head">
+      <h2 class="list-title">{{ $t('nasub.channels.panelTitle') }}</h2>
+      <div class="list-actions">
+        <!-- 上号：后台与工作台都开放，按钮随权限（nasub:channels:add）显隐 -->
+        <el-button
+          v-permisaction="['nasub:channels:add']"
+          type="primary"
+          @click="openCreate"
+        >{{ $t('nasub.channels.addTitle') }}</el-button>
+        <el-button :loading="table.loading" @click="refresh">
+          {{ $t('nasub.portal.refresh') }}
+        </el-button>
+      </div>
     </div>
 
-    <el-row :gutter="16">
-      <el-col :span="24" :xs="24">
-        <ProTable :table="table" row-key="id" :actions-width="320">
-          <template #search>
-            <el-form-item :label="$t('nasub.channels.name')">
-              <el-input v-model="table.query.name" clearable />
-            </el-form-item>
-            <el-form-item :label="$t('nasub.channels.pool')">
-              <el-select v-model="table.query.poolId" clearable filterable @change="onPoolFilterChange">
-                <el-option
-                  v-for="p in searchPoolOptions"
-                  :key="p.id"
-                  :value="p.id"
-                  :label="p.name ? `${p.name} (#${p.id})` : `#${p.id}`"
-                />
-              </el-select>
-            </el-form-item>
-            <el-form-item :label="$t('nasub.channels.template')">
-              <el-select v-model="table.query.templateId" clearable filterable>
-                <el-option
-                  v-for="tp in templateOptions"
-                  :key="tp.id"
-                  :value="tp.id"
-                  :label="tp.name ? `${tp.name} (#${tp.id})` : `#${tp.id}`"
-                />
-              </el-select>
-            </el-form-item>
-            <el-form-item :label="$t('nasub.channels.status')">
-              <el-select v-model="table.query.status">
-                <el-option :label="$t('nasub.channels.enabled')" :value="1" />
-                <el-option :label="$t('nasub.channels.disabled')" :value="2" />
-                <el-option :label="$t('nasub.channels.allStatus')" :value="0" />
-              </el-select>
-            </el-form-item>
-            <!-- 归属：供应商下拉（user_id 精确过滤；结算场景
-                 最常用的"选供应商看总额"不再手打名字） -->
-            <el-form-item v-if="admin" :label="$t('nasub.channels.owner')">
-              <el-select v-model="table.query.ownerId" clearable filterable>
-                <el-option
-                  v-for="s in suppliers"
-                  :key="s.userId"
-                  :value="s.userId"
-                  :label="s.username"
-                />
-              </el-select>
-            </el-form-item>
-          </template>
+    <!-- 筛选（工作台同款横排）：关键字（推送名/标签）/ 渠道类型 / 站点 /
+         模板 / 状态 / 归属（后台独有）；站点与模板联动规则见
+         channel-filter-options -->
+    <div class="filter-row">
+      <el-input
+        v-model="table.query.name"
+        clearable
+        :placeholder="$t('nasub.portal.keywordPh')"
+        class="filter-keyword"
+        @keyup.enter="table.search()"
+      />
+      <el-select v-model="table.query.type" clearable :placeholder="$t('nasub.portal.filterType')" class="filter-select">
+        <el-option v-for="tp in typeOptions" :key="tp.value" :label="tp.label" :value="tp.value" />
+      </el-select>
+      <el-select
+        v-model="table.query.poolId"
+        clearable
+        filterable
+        :placeholder="$t('nasub.channels.pool')"
+        class="filter-select"
+        @change="onPoolFilterChange"
+      >
+        <el-option
+          v-for="p in searchPoolOptions"
+          :key="p.id"
+          :value="p.id"
+          :label="p.name ? `${p.name} (#${p.id})` : `#${p.id}`"
+        />
+      </el-select>
+      <el-select
+        v-model="table.query.templateId"
+        clearable
+        filterable
+        :placeholder="$t('nasub.channels.template')"
+        class="filter-select"
+      >
+        <el-option
+          v-for="tp in templateOptions"
+          :key="tp.id"
+          :value="tp.id"
+          :label="tp.name ? `${tp.name} (#${tp.id})` : `#${tp.id}`"
+        />
+      </el-select>
+      <el-select v-model="table.query.status" class="filter-select">
+        <el-option :label="$t('nasub.channels.enabled')" :value="1" />
+        <el-option :label="$t('nasub.channels.disabled')" :value="2" />
+        <el-option :label="$t('nasub.channels.allStatus')" :value="0" />
+      </el-select>
+      <!-- 归属：供应商下拉（user_id 精确过滤；结算场景
+           最常用的"选供应商看总额"不再手打名字） -->
+      <el-select
+        v-model="table.query.ownerId"
+        clearable
+        filterable
+        :placeholder="$t('nasub.channels.owner')"
+        class="filter-select"
+      >
+        <el-option v-for="s in suppliers" :key="s.userId" :label="s.username" :value="s.userId" />
+      </el-select>
+      <el-button link @click="clearFilters">{{ $t('nasub.portal.clearFilters') }}</el-button>
+    </div>
 
-          <!-- 上号：后台与工作台都开放，按钮随权限（nasub:channels:add）显隐 -->
-          <template #toolbar>
-            <el-button
-              v-permisaction="['nasub:channels:add']"
-              type="primary"
-              @click="openCreate"
-            >{{ $t('nasub.channels.addTitle') }}</el-button>
-          </template>
+    <!-- 批量条：勾选后出现，批量测试（前端并发循环现有测试接口）与批量启停 -->
+    <div v-if="table.selection.length > 0" class="batch-bar">
+      <span class="batch-count">{{ $t('nasub.portal.selectedOf', { count: table.selection.length }) }}</span>
+      <el-button
+        size="small"
+        type="primary"
+        :loading="batchRunning"
+        @click="runBatchTest"
+      >{{ $t('nasub.portal.batchTest') }}</el-button>
+      <el-button
+        size="small"
+        type="success"
+        :loading="batchStatusRunning"
+        @click="batchSetStatus(true)"
+      >{{ $t('nasub.portal.batchEnable') }}</el-button>
+      <el-button
+        size="small"
+        type="danger"
+        :loading="batchStatusRunning"
+        @click="batchSetStatus(false)"
+      >{{ $t('nasub.portal.batchDisable') }}</el-button>
+    </div>
 
-          <!-- 渠道ID：本地 id 主显（系统内沟通/筛选都用它），远端 new-api 的
-               id 次行小字——在远端平台操作时才需要它 -->
-          <el-table-column :label="$t('nasub.channels.channelId')" min-width="110">
-            <template #default="{ row }">
-              <div>{{ row.id }}</div>
-              <div v-if="row.newapi_channel_id" class="remote-id">
-                {{ $t('nasub.channels.remoteId') }} {{ row.newapi_channel_id }}
-              </div>
-            </template>
-          </el-table-column>
-          <el-table-column :label="$t('nasub.channels.name')" prop="name" min-width="230" show-overflow-tooltip />
-          <el-table-column :label="$t('nasub.channels.pool')" min-width="110">
-            <template #default="{ row }">{{ row.pool_name || (row.pool_id ? '#' + row.pool_id : '—') }}</template>
-          </el-table-column>
-          <el-table-column :label="$t('nasub.channels.template')" min-width="130" show-overflow-tooltip>
-            <template #default="{ row }">{{ row.template_name || '—' }}</template>
-          </el-table-column>
-          <el-table-column :label="$t('nasub.channels.models')" min-width="160" show-overflow-tooltip>
-            <template #default="{ row }">{{ modelSummary(row.models) }}</template>
-          </el-table-column>
-          <el-table-column :label="$t('nasub.channels.status')" min-width="90">
-            <template #default="{ row }">
-              <!-- 后台可切换；工作台只读，仅显示状态 -->
-              <template v-if="admin">
-                <el-switch
-                  :model-value="row.status === 1"
-                  :disabled="toggling"
-                  @change="toggleStatus(row, $event as boolean)"
-                />
-                <el-tooltip v-if="row.status === 3" :content="statusReason(row)" placement="top">
-                  <el-tag class="status-tag" type="warning" size="small" disable-transitions>!</el-tag>
-                </el-tooltip>
-              </template>
-              <template v-else>
-                <el-tag
-                  :type="row.status === 1 ? 'success' : 'info'"
-                  disable-transitions
-                >{{ row.status === 1 ? $t('nasub.channels.enabled') : $t('nasub.channels.disabled') }}</el-tag>
-                <el-tooltip v-if="row.status === 3" :content="statusReason(row)" placement="top">
-                  <el-tag class="status-tag" type="warning" size="small" disable-transitions>!</el-tag>
-                </el-tooltip>
-              </template>
-            </template>
-          </el-table-column>
-          <el-table-column :label="$t('nasub.channels.usedQuota')" min-width="110">
-            <template #default="{ row }">{{ Number(row.used_dollar ?? 0).toFixed(2) }}</template>
-          </el-table-column>
-          <el-table-column :label="$t('nasub.channels.pushState')" min-width="90">
-            <template #default="{ row }">
-              <div class="push-stack">
-                <el-tag :type="pushType(row.push_state)" disable-transitions>{{ pushLabel(row.push_state) }}</el-tag>
-                <!-- 平台管控：登录凭据接入的站点，渠道禁用/删除由远端平台拒绝 -->
-                <el-tooltip
-                  v-if="row.platform_managed"
-                  :content="$t('nasub.channels.platformManagedHint')"
-                  placement="top"
-                >
-                  <el-tag size="small" type="warning" disable-transitions class="managed-tag">
-                    {{ $t('nasub.channels.platformManaged') }}
-                  </el-tag>
-                </el-tooltip>
-                <!-- 禁用失败：远端平台拒绝，渠道仍在运行——持久警示直至成功 -->
-                <el-tooltip
-                  v-if="disableFailed.includes(row.id)"
-                  :content="$t('nasub.channels.disableFailedHint')"
-                  placement="top"
-                >
-                  <el-tag size="small" type="danger" disable-transitions class="fail-tag">
-                    {{ $t('nasub.channels.disableFailed') }}
-                  </el-tag>
-                </el-tooltip>
-              </div>
-            </template>
-          </el-table-column>
-          <el-table-column v-if="admin" :label="$t('nasub.channels.owner')" min-width="130">
-            <template #default="{ row }">
-              <span v-if="row.owner">{{ row.owner.username || row.owner.admin_username }}</span>
-            </template>
-          </el-table-column>
-          <!-- 折扣（后台）：本渠道覆盖价加粗标「渠道」，否则显示随模板的基准价 -->
-          <el-table-column v-if="admin" :label="$t('nasub.channels.rateCol')" min-width="110">
-            <template #default="{ row }">
-              <template v-if="row.settle_rate != null">
-                <span class="rate-own">{{ row.settle_rate }}</span>
-                <el-tag size="small" type="warning" disable-transitions class="rate-tag">
-                  {{ $t('nasub.channels.rateOwn') }}
-                </el-tag>
-              </template>
-              <span v-else class="rate-inherit">{{ row.template_rate ?? 1 }}</span>
-            </template>
-          </el-table-column>
-
-          <template #actions="{ row }">
-            <el-button v-if="row.push_state === 'failed'" link type="warning" @click="retryPush(row)">
-              {{ $t('nasub.channels.retry') }}
-            </el-button>
-            <el-button v-if="admin" link type="primary" @click="openRate(row)">
-              {{ $t('nasub.channels.rateAction') }}
-            </el-button>
-            <el-button link type="primary" @click="openKey(row)">{{ $t('nasub.channels.keyAction') }}</el-button>
-            <el-button link type="primary" @click="openTest(row)">{{ $t('nasub.channels.test') }}</el-button>
-          </template>
-        </ProTable>
-      </el-col>
-    </el-row>
-
-    <!-- 上号表单：先选站点，再按类型分组选模板，然后按类型动态加载上号配置 -->
-    <el-dialog v-model="form.visible" :title="$t('nasub.channels.addTitle')" width="680px" :close-on-click-modal="false">
-      <el-form :model="form.model" label-width="auto">
-        <el-form-item :label="$t('nasub.channels.pool')" required>
-          <el-select v-model="form.model.poolId" style="width: 100%" @change="onPoolChange">
-            <el-option
-              v-for="p in poolOptions"
-              :key="p.id"
-              :value="p.id"
-              :label="p.name ? `${p.name} (#${p.id})` : `#${p.id}`"
-              :disabled="!p.accept_new"
-            />
-          </el-select>
-        </el-form-item>
-        <el-form-item :label="$t('nasub.channels.template')" required>
-          <el-select v-model="form.model.templateId" style="width: 100%" :disabled="!form.model.poolId" @change="onTemplateChange">
-            <el-option-group v-for="g in templateGroups" :key="g.label" :label="g.label">
-              <el-option
-                v-for="tp in g.items"
-                :key="tp.template_id"
-                :label="tp.template_name"
-                :value="tp.template_id"
-              />
-
-            </el-option-group>
-          </el-select>
-          <div v-if="form.model.poolId && poolTemplates.length === 0" class="form-hint">
-            {{ $t('nasub.channels.noTemplates') }}
+    <ProTable :table="table" row-key="id" selection :actions-width="280">
+      <!-- 渠道ID：本地 id 主显（系统内沟通/筛选都用它），远端 new-api 的
+           id 次行小字——在远端平台操作时才需要它 -->
+      <el-table-column :label="$t('nasub.channels.channelId')" min-width="110">
+        <template #default="{ row }">
+          <div>{{ row.id }}</div>
+          <div v-if="row.newapi_channel_id" class="remote-id">
+            {{ $t('nasub.channels.remoteId') }} {{ row.newapi_channel_id }}
           </div>
-        </el-form-item>
-        <el-form-item :label="$t('nasub.channels.label')">
-          <el-input v-model="form.model.label" maxlength="40" :placeholder="$t('nasub.channels.labelPh')" />
-          <div class="form-hint">{{ $t('nasub.channels.labelHint') }}</div>
-        </el-form-item>
-
-        <!-- 动态上号配置：选了站点和模板才有；字段随渠道类型（new-api 供应商配置） -->
-        <template v-if="currentTemplate">
-          <el-divider content-position="left">{{ $t('nasub.channels.dynamicTitle') }}</el-divider>
-          <el-form-item :label="$t('nasub.channels.type')">
-            <el-tag type="info" disable-transitions>{{ typeName(currentTemplate.type) }}</el-tag>
-            <el-tag v-if="currentTemplate.group" class="group-tag" type="success" disable-transitions>
-              {{ currentTemplate.group }}
-            </el-tag>
-            <span class="form-hint group-hint">{{ $t('nasub.channels.groupFromTemplate') }}</span>
-          </el-form-item>
-
-          <!-- 渠道地址：随模板下发的类型只显示提示（防供应商把渠道指向自己
-               的主机，要改地址去模板管理里改）；Azure 这类 endpoint 逐资源
-               不同的类型走 ProviderFields 的 base_url 字段，随密钥填 -->
-          <el-form-item v-if="!hasChannelBaseUrl" :label="$t('nasub.channels.baseUrl')">
-            <div class="form-hint">{{ $t('nasub.channels.baseUrlFromTemplate') }}</div>
-          </el-form-item>
-
-          <!-- 类型附加配置：schema 驱动，渲染随密钥走的字段（other/settings/organization） -->
-          <ProviderFields :fields="channelFields" :model="form.model" @set="onFieldSet" />
-
-          <el-form-item :label="$t('nasub.channels.models')">
-            <el-input :model-value="templateModels.join(', ')" type="textarea" :rows="2" readonly />
-            <div class="form-hint">{{ $t('nasub.channels.modelsFromTemplate') }}</div>
-          </el-form-item>
-
-          <el-form-item :label="$t('nasub.channels.key')" required>
-            <el-input v-if="keySingleLine" v-model="form.model.key" placeholder="sk-..." />
-            <el-input
-              v-else
-              v-model="form.model.key"
-              type="textarea"
-              :rows="4"
-              :placeholder="form.model.mode === 'batch' ? $t('nasub.channels.keyBatchHint') : 'sk-...'"
-            />
-            <!-- Vertex JSON 凭据：与 new-api 对齐的虚线上传区，点击选文件 -->
-            <div
-              v-if="currentType.keyUploadAccept && form.model.vertexKeyType !== 'api_key'"
-              class="key-upload-zone"
-              @click="keyFileInput?.click()"
-            >
-              <el-icon><UploadFilled /></el-icon>
-              <span>{{ $t('nasub.channels.tf.keyUploadBtn') }}</span>
-            </div>
-            <input
-              ref="keyFileInput"
-              type="file"
-              :accept="currentType.keyUploadAccept"
-              multiple
-              hidden
-              @change="onKeyFiles"
-            >
-            <div v-if="currentType.keyHintKey" class="form-hint">{{ t(currentType.keyHintKey) }}</div>
-          </el-form-item>
-          <el-form-item :label="$t('nasub.channels.mode')">
-            <el-radio-group v-model="form.model.mode">
-              <el-radio value="single">{{ $t('nasub.channels.modeSingle') }}</el-radio>
-              <el-radio v-if="!singleOnly" value="batch">{{ $t('nasub.channels.modeBatch') }}</el-radio>
-              <el-radio v-if="!singleOnly" value="multi_to_single">{{ $t('nasub.channels.modeMulti') }}</el-radio>
-            </el-radio-group>
-            <div v-if="singleOnly" class="form-hint">{{ $t('nasub.channels.singleOnlyHint') }}</div>
-          </el-form-item>
         </template>
-      </el-form>
-      <template #footer>
-        <el-button @click="form.visible = false">{{ $t('common.dialogCancel') }}</el-button>
-        <el-button type="primary" :disabled="!ready" :loading="saving" @click="save">
-          {{ $t('common.dialogConfirm') }}
+      </el-table-column>
+      <!-- 名称：点击开详情弹窗（行内放不下的信息收进弹窗），标签次行 -->
+      <el-table-column :label="$t('nasub.channels.name')" min-width="220" show-overflow-tooltip>
+        <template #default="{ row }">
+          <el-link type="primary" :underline="false" class="name-link" @click="openDetail(row)">
+            {{ row.name }}
+          </el-link>
+          <div v-if="row.label" class="label-line">{{ row.label }}</div>
+        </template>
+      </el-table-column>
+      <el-table-column :label="$t('nasub.portal.colType')" min-width="100">
+        <template #default="{ row }">
+          <el-tag type="info" size="small" disable-transitions>{{ typeName(row.type) }}</el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column :label="$t('nasub.channels.pool')" min-width="110">
+        <template #default="{ row }">{{ row.pool_name || (row.pool_id ? '#' + row.pool_id : '—') }}</template>
+      </el-table-column>
+      <el-table-column :label="$t('nasub.channels.template')" min-width="130" show-overflow-tooltip>
+        <template #default="{ row }">{{ row.template_name || '—' }}</template>
+      </el-table-column>
+      <el-table-column :label="$t('nasub.portal.colModels')" min-width="90">
+        <template #default="{ row }">
+          <el-tooltip :content="row.models" placement="top">
+            <span>{{ $t('nasub.portal.modelCount', { count: modelCount(row) }) }}</span>
+          </el-tooltip>
+        </template>
+      </el-table-column>
+      <!-- 复合状态列（后台/工作台同源）：开关表达启停，推送/平台管控/
+           禁用失败以叠加标签说清——替代旧版状态、推送两处分散的信息通道 -->
+      <el-table-column :label="$t('nasub.portal.colStatus')" min-width="170">
+        <template #default="{ row }">
+          <ChannelStatusCell
+            :row="row"
+            :with-switch="admin"
+            :switch-disabled="toggling"
+            :disable-failed="disableFailed.includes(row.id)"
+            @toggle="enable => toggleRow(row, enable)"
+          />
+        </template>
+      </el-table-column>
+      <el-table-column :label="$t('nasub.channels.usedQuota')" min-width="100">
+        <!-- 5 位小数（与结算页金额口径一致）：单渠道消耗常在分以下，2 位会把 $0.0006 显示成 $0.00 -->
+        <template #default="{ row }">${{ Number(row.used_dollar ?? 0).toFixed(5) }}</template>
+      </el-table-column>
+      <el-table-column :label="$t('nasub.portal.createdAt')" min-width="150">
+        <template #default="{ row }">
+          <span v-if="row.created_time">{{ formatTime(row.created_time) }}</span>
+          <span v-else class="muted">—</span>
+        </template>
+      </el-table-column>
+      <el-table-column v-if="admin" :label="$t('nasub.channels.owner')" min-width="130">
+        <template #default="{ row }">
+          <span v-if="row.owner">{{ row.owner.username || row.owner.admin_username }}</span>
+        </template>
+      </el-table-column>
+      <!-- 折扣（后台）：本渠道覆盖价加粗标「渠道」，否则显示随模板的基准价 -->
+      <el-table-column v-if="admin" :label="$t('nasub.channels.rateCol')" min-width="110">
+        <template #default="{ row }">
+          <template v-if="row.settle_rate != null">
+            <span class="rate-own">{{ row.settle_rate }}</span>
+            <el-tag size="small" type="warning" disable-transitions class="rate-tag">
+              {{ $t('nasub.channels.rateOwn') }}
+            </el-tag>
+          </template>
+          <span v-else class="rate-inherit">{{ row.template_rate ?? 1 }}</span>
+        </template>
+      </el-table-column>
+
+      <template #actions="{ row }">
+        <el-button v-if="row.push_state === 'failed'" link type="warning" @click="retryRow(row)">
+          {{ $t('nasub.channels.retry') }}
         </el-button>
+        <el-button v-if="admin" link type="primary" @click="openRate(row)">
+          {{ $t('nasub.channels.rateAction') }}
+        </el-button>
+        <el-button link type="primary" @click="openEdit(row)">{{ $t('nasub.channels.keyAction') }}</el-button>
+        <el-button link type="primary" @click="openTest(row)">{{ $t('nasub.channels.test') }}</el-button>
+        <!-- 未推送上站点的渠道远端还没有日志，账单无从读起 -->
+        <el-button
+          v-if="row.newapi_channel_id > 0"
+          link
+          type="primary"
+          @click="openBill(row)"
+        >{{ $t('nasub.portal.bill') }}</el-button>
       </template>
-    </el-dialog>
+      <template #empty>
+        <el-empty
+          :description="hasFilter ? $t('nasub.portal.emptyFiltered') : $t('nasub.portal.emptyTitle')"
+        >
+          <el-button v-if="!hasFilter" v-permisaction="['nasub:channels:add']" type="primary" @click="openCreate">
+            {{ $t('nasub.channels.addTitle') }}
+          </el-button>
+          <el-button v-else link @click="clearFilters">{{ $t('nasub.portal.clearFilters') }}</el-button>
+        </el-empty>
+      </template>
+    </ProTable>
+
+    <!-- 添加供货弹窗：公共组件（/portal/channels 与后台渠道管理共用），
+         逻辑与 /portal/upload 同一套，Tab 分区对齐渠道模板表单 -->
+    <AddSupplyDialog v-model:visible="form.visible" :admin="props.admin" @saved="refresh" />
 
     <!-- 结算折扣（每人每渠道各自定价）：覆盖模板价或清除回随模板 -->
     <el-dialog v-model="rate.visible" :title="$t('nasub.channels.rateTitle')" width="440px" :close-on-click-modal="false">
@@ -303,20 +246,33 @@
     </el-dialog>
 
     <!-- 修改渠道：共享弹窗（ChannelEditDialog，工作台与后台同源）——
-         密钥与类型附加配置可改，管理员另带高级基线覆盖 -->
+         密钥/类型附加配置/模型范围可改，管理员另带高级基线覆盖 -->
     <ChannelEditDialog
       ref="editRef"
       v-model:visible="editVisible"
       :admin="props.admin"
-      @saved="refreshList"
+      @saved="refresh"
     />
-
-    <!-- proof 弹窗（上号/启停/折扣前）：会话窗口内复用，见 composables/useProof -->
-    <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
 
     <!-- 渠道测试：选模型，跑 new-api 的测试并展示结果（弹窗内完成） -->
     <ChannelTestDialog v-model:visible="test.visible" :channel="test.channel" />
 
+    <!-- 实时账单（单渠道弹窗）：后台行操作直达，渠道/站点随行带入 -->
+    <ChannelBillDialog v-model:visible="bill.visible" :channel="bill.channel" />
+
+    <!-- proof 弹窗（上号/启停/折扣前）：会话窗口内复用，见 composables/useProof -->
+    <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
+
+    <!-- 详情弹窗：行内放不下的信息 -->
+    <ChannelDetailDialog
+      v-model:visible="detail.visible"
+      :channel="detail.channel"
+      :disable-failed="!!detail.channel && disableFailed.includes(detail.channel.id)"
+      @test="detail.channel && openTest(detail.channel)"
+      @edit="detail.channel && openEdit(detail.channel)"
+      @toggle="detail.channel && toggleRow(detail.channel)"
+      @retry="detail.channel && retryRow(detail.channel)"
+    />
   </div>
 </template>
 
@@ -324,50 +280,61 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { UploadFilled } from '@element-plus/icons-vue'
 
 import ProTable from '@/components/ProTable/index.vue'
-import { useTable, useProof } from '@/composables'
-import {
-  blankProviderModel, buildExtra, channelTypeOf, providerFieldsReady, type ProviderField
-} from '@/constants/nasubChannelTypes'
-import { poolOptionsOf, templateOptionsOf, templateKeptAfterPoolChange } from '@/components/nasub/channel-filter-options'
-import ChannelTestDialog from '@/components/nasub/ChannelTestDialog.vue'
+import ChannelsStats from '@/components/nasub/ChannelsStats.vue'
+import ChannelStatusCell from '@/components/nasub/ChannelStatusCell.vue'
 import ChannelEditDialog from '@/components/nasub/ChannelEditDialog.vue'
-import ProviderFields from '@/components/nasub/ProviderFields.vue'
+import AddSupplyDialog from '@/components/nasub/AddSupplyDialog.vue'
+import ChannelTestDialog from '@/components/nasub/ChannelTestDialog.vue'
+import ChannelBillDialog from '@/components/nasub/ChannelBillDialog.vue'
+import ChannelDetailDialog from '@/components/nasub/ChannelDetailDialog.vue'
 import ProofDialog from '@/components/nasub/ProofDialog.vue'
 import {
-  listChannels, addChannel, setChannelStatus, setChannelRate, retryPlacement,
+  poolOptionsOf, templateKeptAfterPoolChange, templateOptionsOf
+} from '@/components/nasub/channel-filter-options'
+import { useTable } from '@/composables'
+import { useProof, PROOF_REJECTED } from '@/composables/useProof'
+import { channelTypeOf } from '@/constants/nasubChannelTypes'
+import {
+  listChannels, setChannelStatus, setChannelRate, retryPlacement, testChannel,
   listChannelTypes, listPoolNames, listSuppliers,
   type ChannelItem, type ChannelTypeView, type ChannelsUsageSummary, type SupplierView
 } from '@/api/nasub'
 
 /**
- * The shared channel panel both the backend page and the workspace page
- * render (design doc §5.2). 上号（保存即同步推送并启用，渠道名 =
- * 标识-时间戳-随机4）两侧都开放，按钮只随 nasub:channels:add 权限；
- * 它与启停都是敏感操作，先过 proof（channel.save），与站点/模板页
- * 同一套交互；启停先改 new-api、成功后再落库（启停仍是后台侧操作）。
+ * 后台渠道管理（/nasub/admin/channels，设计文档 §5.2）：与工作台
+ * /portal/channels 同一套结构（统计卡 + 横排筛选 + 批量条 + 精简列表 +
+ * 详情弹窗），后台独有的部分保留——配置详情展开行、模板/归属筛选、
+ * 结算折扣、30s 自动刷新；工作台有而这里补齐的：类型筛选、批量测试
+ * 与批量启停、手动刷新、详情弹窗、单渠道实时账单。启停与折扣是敏感
+ * 操作，先过 proof（channel.save）；启停先改 new-api、成功后再落库。
  */
 const props = withDefaults(defineProps<{ admin?: boolean }>(), { admin: false })
 
 const { t } = useI18n()
 
+const typeName = (id: number) => channelTypeOf(id).name
+const modelCount = (row: ChannelItem) => (row.models || '').split(',').filter(Boolean).length
+const formatTime = (sec?: number) => (sec ? new Date(sec * 1000).toLocaleString() : '—')
+
 const types = ref<ChannelTypeView[]>([])
-const poolNames = ref<Map<number, { name: string; accept_new: boolean }>>(new Map())
+const poolNames = ref<Map<number, { name: string; accept_new: boolean; enabled?: boolean }>>(new Map())
 const suppliers = ref<SupplierView[]>([])
 
-// ── The list（服务端分页，同站点页；搜索：推送名/站点/模板/状态/归属） ──
-// 消耗汇总随每次列表回答回来（usage 挂在分页信封的同级字段上）。
+// ── The list（服务端分页；搜索：关键字/类型/站点/模板/状态/归属） ──
+// 消耗汇总随每次列表回答回来（usage 挂在分页信封的同级字段上）。竞态
+// 防护：只有最后一次请求能写 usage（搜索与 30s 自动刷新交叠时，过期
+// 响应的汇总会压在新过滤集的表上——那数字是结算口径）。
 const usage = ref<ChannelsUsageSummary | null>(null)
 let usageReqSeq = 0
-const table = useTable<ChannelItem, { name?: string; poolId?: number; templateId?: number; status?: number; ownerId?: number }>({
+const table = useTable<ChannelItem, {
+  name?: string; type?: number; poolId?: number; templateId?: number; status?: number; ownerId?: number
+}>({
   api: async q => {
-    // 竞态防护：只有最后一次请求能写 usage（搜索与 30s 自动刷新交叠时，
-    // 过期响应的汇总会压在新过滤集的表上——那数字是结算口径）。
     const seq = ++usageReqSeq
     const res = await listChannels({
-      name: q.name, pool_id: q.poolId, template_id: q.templateId || undefined,
+      name: q.name, type: q.type, pool_id: q.poolId, template_id: q.templateId || undefined,
       status: q.status, user_id: q.ownerId || undefined,
       pageIndex: q.pageIndex, pageSize: q.pageSize
     })
@@ -375,15 +342,25 @@ const table = useTable<ChannelItem, { name?: string; poolId?: number; templateId
     return res
   },
   idKey: 'id',
-  defaultQuery: () => ({ name: undefined, poolId: undefined, templateId: undefined, status: 1, ownerId: undefined })
+  defaultQuery: () => ({
+    name: undefined, type: undefined, poolId: undefined, templateId: undefined,
+    status: 1, ownerId: undefined
+  })
 })
+
+const hasFilter = computed(() =>
+  !!(table.query.name || table.query.type || table.query.poolId || table.query.templateId ||
+    table.query.ownerId || table.query.status !== 1))
+
+// ---- 筛选选项：类型去重；站点与模板联动（channel-filter-options） ----
+const typeOptions = ref<{ value: number; label: string }[]>([])
 
 /** 搜索的站点下拉：全部站点（不限有无模板）；选了模板则只剩其所在站点。 */
 const searchPoolOptions = computed(() =>
   poolOptionsOf([...poolNames.value.entries()].map(([id, p]) => ({ id, name: p.name })), types.value, table.query.templateId))
 
 /** 搜索的模板下拉：启用模板去重，选了站点只显示该站点的模板
- *  （与上号表单同一步调；联动规则见 channel-filter-options）。 */
+ *  （与上号表单同一步调）。 */
 const templateOptions = computed(() =>
   templateOptionsOf(types.value, table.query.poolId))
 
@@ -395,14 +372,15 @@ const onPoolFilterChange = () => {
   }
 }
 
-// 定时自动刷新（30s）：保持开关/推送/消耗新鲜；任一弹窗打开或操作进行中时跳过
+// 定时自动刷新（30s，后台独有）：保持开关/推送/消耗新鲜；任一弹窗打开
+// 或行内/批量操作进行中时跳过
 const AUTO_REFRESH_MS = 30000
 let autoTimer: number | undefined
 const anyDialogOpen = () =>
-  editVisible.value || [form, proof, rate, test].some(d => d.visible)
+  editVisible.value || [form, proof, rate, test, bill, detail].some(d => d.visible)
 onMounted(() => {
   autoTimer = window.setInterval(() => {
-    if (anyDialogOpen() || toggling.value) return
+    if (anyDialogOpen() || toggling.value || batchRunning.value || batchStatusRunning.value) return
     void table.getList()
   }, AUTO_REFRESH_MS)
 })
@@ -410,243 +388,34 @@ onBeforeUnmount(() => {
   if (autoTimer !== undefined) window.clearInterval(autoTimer)
 })
 
+function refresh() {
+  void table.getList()
+}
+
 onMounted(async() => {
   const asks: Promise<unknown>[] = [listChannelTypes(), listPoolNames()]
   // 归属下拉（后台侧）：一页拉足，供应商数量远超百个再分页也不迟
   if (props.admin) asks.push(listSuppliers({ pageIndex: 1, pageSize: 100 }))
-  const [typesRes, poolsRes, suppliersRes] = await Promise.all(asks)
-  types.value = (typesRes as unknown as { data: ChannelTypeView[] }).data ?? []
-  poolNames.value = new Map(
-    (((poolsRes as unknown as { data: { id: number; name: string; accept_new: boolean }[] }).data) ?? [])
-      .map(p => [p.id, { name: p.name, accept_new: p.accept_new }] as const)
-  )
+  const [typesRes, poolsRes, suppliersRes] = await Promise.all(asks.map(p => p.catch(() => null)))
+  if (typesRes) {
+    types.value = (typesRes as unknown as { data: ChannelTypeView[] }).data ?? []
+    const seen = new Map<number, string>()
+    for (const tp of types.value) if (!seen.has(tp.type)) seen.set(tp.type, typeName(tp.type))
+    typeOptions.value = [...seen.entries()].map(([value, label]) => ({ value, label }))
+  }
+  if (poolsRes) {
+    poolNames.value = new Map(
+      (((poolsRes as unknown as { data: { id: number; name: string; accept_new: boolean; enabled?: boolean }[] }).data) ?? [])
+        .map(p => [p.id, { name: p.name, accept_new: p.accept_new, enabled: p.enabled }] as const)
+    )
+  }
   if (suppliersRes) {
     suppliers.value = (suppliersRes as unknown as { data: { list?: SupplierView[] }}).data?.list ?? []
   }
 })
 
-// ---- 上号：站点 → 模板（按类型分组，默认第一个，不留 0）→ 动态配置 ----
-const saving = ref(false)
-const form = reactive({ visible: false, model: blank() })
-
-/** 固定键之外是随供应商类型变化的动态键（索引签名），由 schema 初始化/重置。 */
-interface ChannelFormModel {
-  poolId: number
-  templateId: number
-  label: string
-  key: string
-  mode: string
-  [dynamicKey: string]: unknown
-}
-
-function blank(): ChannelFormModel {
-  return { poolId: 0, templateId: 0, label: '', key: '', mode: 'single' }
-}
-
-/** 有启用模板的站点才是可选项；停收的站点保留展示但禁选。 */
-const poolOptions = computed(() => {
-  const ids = [...new Set(types.value.map(tp => tp.pool_id))]
-  return ids.map(id => ({
-    id,
-    name: poolNames.value.get(id)?.name ?? '',
-    accept_new: poolNames.value.get(id)?.accept_new ?? false
-  }))
-})
-
-const poolTemplates = computed(() =>
-  form.model.poolId ? types.value.filter(tp => tp.pool_id === form.model.poolId) : [])
-
-/** 模板按渠道类型分组（同 new-api 供应商选择器的分类观感）。 */
-const templateGroups = computed(() => {
-  const groups = new Map<number, ChannelTypeView[]>()
-  for (const tp of poolTemplates.value) {
-    if (!groups.has(tp.type)) groups.set(tp.type, [])
-    groups.get(tp.type)!.push(tp)
-  }
-  return [...groups.entries()].map(([type, items]) => ({ label: typeName(type), items }))
-})
-
-const currentTemplate = computed(() =>
-  types.value.find(tp => tp.template_id === form.model.templateId))
-
-const templateModels = computed(() =>
-  (currentTemplate.value?.models || '').split(',').map(s => s.trim()).filter(Boolean))
-
-const typeName = (id: number) => channelTypeOf(id).name
-
-// ---- 渠道类型的差异配置：schema 驱动（CHANNEL_TYPE_CATALOG 的注册表），
-// 地址不在其列——上号表单没有地址输入，任何角色的渠道地址都由模板决定 ──
-const currentType = computed(() => channelTypeOf(currentTemplate.value?.type ?? 0))
-
-const channelFields = computed<ProviderField[]>(() => {
-  const fields = currentType.value.fields
-  // 模板已提供区域/版本（extra.other 基线，服务端按「请求值优先」合并）：
-  // Vertex 部署地区 / Azure API 版本从必填降为选填——留空即用模板值，
-  // 填了则覆盖模板值。
-  if (currentTemplate.value?.other) {
-    return fields.map(f => (f.key === 'other' && f.required ? { ...f, required: false } : f))
-  }
-  return fields
-})
-/** 该类型的地址是否随密钥走（Azure 的 base_url 字段）：是则不再显示
- *  「地址随模板」的静态提示，地址输入由 ProviderFields 渲染。 */
-const hasChannelBaseUrl = computed(() => channelFields.value.some(f => f.target === 'base_url'))
-
-const condMet = (c?: { key: string; equals: string }) =>
-  !!c && form.model[c.key] === c.equals
-
-const singleOnly = computed(() => condMet(currentType.value.singleOnlyWhen))
-
-const keySingleLine = computed(() => condMet(currentType.value.keySingleLineWhen))
-
-const onFieldSet = (key: string, value: unknown) => {
-  form.model[key] = value
-}
-
-// 标识不参与校验：留空时后端自动生成 auto- 前缀批次标识（同批共享）
-const ready = computed(() =>
-  form.model.poolId > 0 && form.model.templateId > 0 &&
-  form.model.key.trim() !== '' &&
-  providerFieldsReady(channelFields.value, form.model))
-
-function onPoolChange() {
-  // 和站点一样不留 0：默认选该站点的第一个模板
-  form.model.templateId = poolTemplates.value[0]?.template_id ?? 0
-  onTemplateChange()
-}
-
-function onTemplateChange() {
-  // 换模板即按新类型的 schema 重置动态配置（固定键不动）；模型只读随模板
-  // 展示（地址无输入，随模板）
-  Object.assign(form.model, blankProviderModel(channelFields.value))
-  form.model.mode = 'single'
-}
-
-const openCreate = () => {
-  form.model = blank()
-  const first = poolOptions.value.find(p => p.accept_new)
-  if (first) {
-    form.model.poolId = first.id
-    onPoolChange()
-  }
-  form.visible = true
-}
-
-// ---- proof（channel.save）：会话窗口内复用，连续上号/启停/调折扣只输一次密码 ----
-const { proof, withProof, proofRun } = useProof('channel.save')
-
-// ---- Vertex 服务账号 JSON：文件上传（与 new-api 表单对齐） ────────
-// 单模式取第一个文件；批量模式每文件一行，追加到已有内容之后。
-const keyFileInput = ref<HTMLInputElement>()
-const onKeyFiles = (e: Event) => {
-  const input = e.target as HTMLInputElement
-  const files = [...(input.files ?? [])]
-  input.value = ''
-  if (files.length === 0) return
-  void Promise.all(files.map(f => f.text())).then(texts => {
-    const cleaned = texts.map(t => t.trim()).filter(Boolean)
-    if (cleaned.length === 0) return
-    if (form.model.mode === 'single' || singleOnly.value) {
-      form.model.key = cleaned[0]
-    } else {
-      const lines = form.model.key.trim() ? form.model.key.split(/\r?\n/).filter(Boolean) : []
-      form.model.key = [...lines, ...cleaned].join('\n')
-    }
-    ElMessage.success(t('nasub.channels.tf.keyUploadOk', { n: cleaned.length }))
-  })
-}
-
-/** Vertex JSON 凭据必须是合法 JSON（new-api 同款校验）：返回第一段非法
- *  文本的序号（1 起），全部合法返回 0。api_key 模式与本类型无关时跳过。 */
-const badVertexJsonAt = (): number => {
-  if (currentType.value.id !== 41 || form.model.vertexKeyType === 'api_key') return 0
-  const parts = (singleOnly.value || form.model.mode === 'single')
-    ? [form.model.key]
-    : form.model.key.split(/\r?\n/)
-  let i = 0
-  for (const p of parts) {
-    const s = p.trim()
-    if (!s) continue
-    i++
-    try {
-      JSON.parse(s)
-    } catch {
-      return i
-    }
-  }
-  return 0
-}
-
-// ---- 保存（异步：落库进推送队列，worker 按站点限速推送） ──────────
-// 供应商（工作台，admin=false）免 proof：后端对供应商豁免同一密码的二次
-// 验证；若后端仍要 proof（管理员误入工作台页），回退弹一次验证框重试。
-const runSave = async(token: string) => {
-  saving.value = true
-  try {
-    const res = await addChannel(buildPayload(), token)
-    const data = (res.data ?? {}) as { ids: number[]; deduped?: number }
-    // 批量重复行后端只留一条：提示带上"去重了几行"，避免用户疑惑数量对不上
-    const deduped = data.deduped ?? 0
-    ElMessage.success(deduped > 0
-      ? t('nasub.channels.addOkDedup', { count: data.ids.length, deduped })
-      : t('nasub.channels.addOk', { count: data.ids.length }))
-    form.visible = false
-    await table.getList()
-  } catch(e) {
-    if (!props.admin && String((e as Error)?.message || '').includes('需要先验证身份')) {
-      withProof(retryToken => void runSave(retryToken))
-      return
-    }
-    throw e
-  } finally {
-    saving.value = false
-  }
-}
-
-const save = () => {
-  const bad = badVertexJsonAt()
-  if (bad > 0) {
-    ElMessage.error(t('nasub.channels.tf.keyNotJson', { n: bad }))
-    return
-  }
-  if (props.admin) {
-    withProof(token => void runSave(token))
-  } else {
-    void runSave('')
-  }
-}
-
-// ---- 失败行的重试：回到队列再推（后端 casbin 管 portal/admin 两角色） ──
-const retryPush = async(row: ChannelItem) => {
-  const poolId = row.placements?.[0]?.pool_id
-  if (!poolId) return
-  await retryPlacement(row.id, poolId)
-  ElMessage.success(t('nasub.channels.retryOk'))
-  await table.getList()
-}
-
-/** extra 按 schema 组装（other / settings / openai_organization 原样透传
- *  new-api，空值不送）。不发 base_url：地址一律由服务端取模板值（表单
- *  没有地址输入）。 */
-function buildPayload(): Record<string, unknown> {
-  const m = form.model
-  const payload: Record<string, unknown> = {
-    template_id: m.templateId,
-    label: m.label.trim(),
-    key: m.key,
-    mode: singleOnly.value ? 'single' : m.mode,
-    models: templateModels.value.join(',')
-  }
-  const extra = buildExtra(channelFields.value, m)
-  if (extra) payload.extra = extra
-  return payload
-}
-
-// ---- 行内操作 ────────────────────────────────────────────────────
-const toggling = ref(false)
-
-/** 启停：先同步 new-api，成功后才落库（后端同一顺序，失败即回滚报错）。 */
-// 禁用失败（远端平台管控拒绝）的持久警示：跨刷新记录，直到禁用成功或渠道消失
+// ---- 禁用失败（远端平台管控拒绝）的持久警示：跨刷新记录，直到禁用成功
+//      或渠道消失（后台与工作台同一份 localStorage 键） ────────────────
 const LS_DISABLE_FAILED = 'nasub-disable-failed'
 const loadDisableFailed = (): number[] => {
   try {
@@ -666,27 +435,51 @@ const forgetDisableFailed = (id: number) => {
   localStorage.setItem(LS_DISABLE_FAILED, JSON.stringify(disableFailed.value))
 }
 
-const toggleStatus = (row: ChannelItem, enable: boolean) => withProof(async token => {
-  toggling.value = true
-  try {
-    await setChannelStatus(row.id, enable ? 1 : 2, token)
-    ElMessage.success(enable ? t('nasub.channels.enableOk') : t('nasub.channels.disableOk'))
-    // 禁用成功 → 该渠道的禁用失败警示解除；启用成功不涉及
-    if (!enable) forgetDisableFailed(row.id)
-  } catch(e) {
-    // 远端平台对登录凭据账号禁用/删除渠道的拒绝 → 持久警示引导联系平台
-    const msg = e instanceof Error ? e.message : String(e)
-    if (/Suppliers cannot|manually disable/i.test(msg)) {
-      rememberDisableFailed(row.id)
-      ElMessage({ message: t('nasub.channels.platformManagedBlock'), type: 'warning', duration: 6000, showClose: true })
-    } else {
+// ---- 行操作：启停（开关 / 详情弹窗，缺省取「当前非启用即启用」） ----
+const toggling = ref(false)
+
+/** 启停先改 new-api、成功后再落库；会话过期被拒时回退补验。远端平台对
+ *  登录凭据账号的禁用拒绝 → 持久警示引导联系平台。 */
+function toggleRow(row: ChannelItem, enable = row.status !== 1) {
+  const run = async(token: string) => {
+    toggling.value = true
+    try {
+      await setChannelStatus(row.id, enable ? 1 : 2, token)
+      ElMessage.success(t(enable ? 'nasub.channels.enableOk' : 'nasub.channels.disableOk'))
+      if (!enable) forgetDisableFailed(row.id)
+    } catch(e) {
+      const msg = String((e as Error)?.message || '')
+      if (msg.includes(PROOF_REJECTED)) {
+        withProof(retryToken => void run(retryToken))
+        return
+      }
+      // 远端平台对登录凭据账号禁用/删除渠道的拒绝 → 持久警示（同工作台）
+      if (/Suppliers cannot|manually disable/i.test(msg)) {
+        rememberDisableFailed(row.id)
+        ElMessage({ message: t('nasub.channels.platformManagedBlock'), type: 'warning', duration: 6000, showClose: true })
+        return
+      }
       throw e
+    } finally {
+      toggling.value = false
+      await table.getList() // 失败/取消都回读，开关不留在错位状态
     }
-  } finally {
-    toggling.value = false
-    await table.getList() // 失败/取消都回读，开关不留在错位状态
   }
-})
+  void run('')
+}
+
+async function retryRow(row: ChannelItem) {
+  const poolId = row.placements?.[0]?.pool_id
+  if (!poolId) return
+  await retryPlacement(row.id, poolId)
+  ElMessage.success(t('nasub.channels.retryOk'))
+  await table.getList()
+}
+
+// ---- 添加供货：显隐在组件外（AddSupplyDialog 承载全部表单逻辑） ----
+const form = reactive({ visible: false })
+
+const openCreate = () => { form.visible = true }
 
 // ---- 结算折扣（每人每渠道各自定价；清空 = 随模板） ─────────────────
 const rate = reactive({
@@ -714,85 +507,144 @@ const rateRun = () => withProof(async token => {
   }
 })
 
-// ---- 修改密钥：共享弹窗 ChannelEditDialog（工作台与后台同源） ──────
+// ---- 修改渠道：共享弹窗 ChannelEditDialog（工作台与后台同源） ──────
 const editVisible = ref(false)
 const editRef = ref<{ open: (row: ChannelItem) => void } | null>(null)
 
-const openKey = (row: ChannelItem) => {
+const openEdit = (row: ChannelItem) => {
   editRef.value?.open(row)
 }
 
-function refreshList() {
-  void table.getList()
-}
-
 // 渠道测试：行内弹窗（设计 §5.2 的共享面板）
-const test = reactive({ visible: false, channel: null as ChannelItem | null })
+const test = reactive<{ visible: boolean; channel: ChannelItem | null }>({ visible: false, channel: null })
 
-const openTest = (row: ChannelItem) => {
+function openTest(row: ChannelItem) {
   test.channel = row
   test.visible = true
 }
 
-// ---- 视图小件 ────────────────────────────────────────────────────
-const modelSummary = (models: string) => {
-  const list = (models || '').split(',').filter(Boolean)
-  return list.length > 3 ? list.slice(0, 3).join(', ') + ' …(+' + (list.length - 3) + ')' : models
+// 实时账单：单渠道弹窗（与工作台同款，后台直达）
+const bill = reactive<{ visible: boolean; channel: ChannelItem | null }>({ visible: false, channel: null })
+
+function openBill(row: ChannelItem) {
+  bill.channel = row
+  bill.visible = true
 }
-const pushType = (s: string) => s === 'done' ? 'success' : s === 'failed' ? 'danger' : s === 'partial' ? 'warning' : 'info'
-const pushLabel = (s: string) =>
-  s === 'done' ? t('nasub.channels.pushDone') : s === 'failed' ? t('nasub.channels.pushFailed')
-    : s === 'partial' ? t('nasub.channels.pushPartial') : s === 'pushing' ? t('nasub.channels.pushPushing')
-      : t('nasub.channels.pushPending')
-// 「!」状态警示的说明：远端回填的 status_reason 优先（登录凭据接入的站点多为
-// 上架失败），没有才退回自动禁用的通用文案
-const statusReason = (row: { other_info?: string }) => {
+
+// 详情弹窗：名称点击进入，行内放不下的信息（远端 id/优先级权重/全量模型）
+const detail = reactive<{ visible: boolean; channel: ChannelItem | null }>({ visible: false, channel: null })
+
+function openDetail(row: ChannelItem) {
+  detail.channel = row
+  detail.visible = true
+}
+
+// ---- proof（channel.save）：启停/折扣前二验，会话窗口内复用 ----
+const { withProof, proof, proofRun } = useProof('channel.save')
+
+// ---- 批量操作：勾选渠道并发 5 逐个调用，汇总成功/失败数 ───────────
+const batchRunning = ref(false)
+const batchStatusRunning = ref(false)
+
+/** 并发池（批量测试/批量启停共用）：fn 返回是否成功，返回 [成功数, 失败数]。 */
+async function runPool<T>(items: T[], fn: (item: T) => Promise<boolean>): Promise<[number, number]> {
+  let ok = 0
+  let fail = 0
+  let cursor = 0
+  const CONCURRENCY = 5
+  async function worker() {
+    while (cursor < items.length) {
+      const item = items[cursor++]
+      try {
+        if (await fn(item)) ok++
+        else fail++
+      } catch {
+        fail++
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, items.length) }, worker))
+  return [ok, fail]
+}
+
+async function runBatchTest() {
+  const rows = table.selection.filter(r => r.newapi_channel_id > 0)
+  if (rows.length === 0) return
+  batchRunning.value = true
   try {
-    const reason = JSON.parse(row.other_info || '{}')?.status_reason
-    if (typeof reason === 'string' && reason.trim()) return reason
-  } catch { /* other_info 非法 JSON 时走通用文案 */ }
-  return t('nasub.channels.autoDisabled')
+    const [ok, fail] = await runPool(rows, async row => {
+      const res = await testChannel(row.id)
+      const data = (res.data ?? {}) as { success?: boolean }
+      return !!data.success
+    })
+    ElMessage({ message: t('nasub.portal.batchDone', { ok, fail }), type: fail > 0 ? 'warning' : 'success', duration: 5000, showClose: true })
+  } finally {
+    batchRunning.value = false
+    await table.getList()
+  }
+}
+
+/**
+ * 批量启停：与状态列开关同一接口与口径——平台管控远端拒绝禁用记持久
+ * 警示计失败；proof 被拒整批回退补验重跑。已是目标态的行跳过，不空发
+ * 请求。
+ */
+function batchSetStatus(enable: boolean) {
+  const rows = table.selection.filter(r => (enable ? r.status !== 1 : r.status !== 2))
+  if (rows.length === 0) return
+  const run = async(token: string) => {
+    batchStatusRunning.value = true
+    let needProof = false
+    try {
+      const [ok, fail] = await runPool(rows, async row => {
+        try {
+          await setChannelStatus(row.id, enable ? 1 : 2, token)
+          if (!enable) forgetDisableFailed(row.id)
+          return true
+        } catch(e) {
+          const msg = String((e as Error)?.message || '')
+          if (msg.includes(PROOF_REJECTED)) {
+            needProof = true
+            return false
+          }
+          if (!enable && /Suppliers cannot|manually disable/i.test(msg)) {
+            rememberDisableFailed(row.id)
+            return false
+          }
+          throw e
+        }
+      })
+      if (needProof) {
+        withProof(retryToken => void run(retryToken))
+        return
+      }
+      ElMessage({ message: t('nasub.portal.batchStatusDone', { ok, fail }), type: fail > 0 ? 'warning' : 'success', duration: 5000, showClose: true })
+    } finally {
+      batchStatusRunning.value = false
+      await table.getList()
+    }
+  }
+  void run('')
+}
+
+// ---- 空态与筛选复位 ----
+function clearFilters() {
+  table.query.name = undefined
+  table.query.type = undefined
+  table.query.poolId = undefined
+  table.query.templateId = undefined
+  table.query.ownerId = undefined
+  table.query.status = 1
 }
 </script>
 
 <style lang="scss" scoped>
+.channels-panel { width: 100%; }
+
 .form-hint { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.4; }
-.group-tag { margin-left: 8px; }
-.group-hint { margin-left: 8px; }
-.status-tag { margin-left: 4px; }
-
-// 高级选项折叠区（同 TemplatesPanel 的口径）：等宽 JSON + 格式化按钮
-.advanced-collapse {
-  width: 100%;
-  margin-top: 4px;
-
-  :deep(.el-collapse-item__content) { padding-bottom: 8px; }
-}
-
-.mono-input :deep(.el-textarea__inner) {
-  font-family: Consolas, 'JetBrains Mono', Menlo, monospace;
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.fmt-row {
-  display: flex;
-  justify-content: flex-end;
-  width: 100%;
-  margin-top: 2px;
-}
 
 // 渠道ID列的远端 id 次行：弱化小字
 .remote-id { color: var(--el-text-color-secondary); font-size: 12px; }
-
-.push-stack {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 3px;
-}
-
-.managed-tag { cursor: help; }
 
 // 折扣列：覆盖价醒目、继承价弱化
 .rate-own { font-weight: 600; color: var(--el-color-warning); }
@@ -803,47 +655,62 @@ const statusReason = (row: { other_info?: string }) => {
 
 .rate-context { margin-bottom: 12px; }
 
-// 消耗汇总条：数字大写醒目，渠道数与快照口径提示弱化。
-.usage-strip {
+.list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.list-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.list-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.filter-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.filter-keyword { width: 240px; }
+
+.filter-select { width: 150px; }
+
+.batch-bar {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 8px 16px;
-  margin-bottom: 12px;
-  background: var(--el-fill-color-light);
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  background: var(--el-color-primary-light-9);
   border-radius: 4px;
 }
 
-.usage-label { color: var(--el-text-color-secondary); font-size: 13px; }
-
-.usage-usd {
-  font-size: 18px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  color: var(--el-color-primary);
-}
-
-.usage-count { color: var(--el-text-color-secondary); font-size: 12px; }
-
-/* Vertex 服务账号 JSON 的上传区：new-api 同款虚线拖放区观感 */
-.key-upload-zone {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  width: 100%;
-  padding: 10px 0;
-  margin-top: 6px;
-  border: 1px dashed var(--el-border-color);
-  border-radius: 6px;
-  color: var(--el-text-color-secondary);
+.batch-count {
+  color: var(--el-text-color-regular);
   font-size: 13px;
-  cursor: pointer;
-  transition: border-color 0.2s, color 0.2s;
-
-  &:hover {
-    border-color: var(--el-color-primary);
-    color: var(--el-color-primary);
-  }
 }
+
+.name-link {
+  font-weight: 500;
+}
+
+.label-line {
+  margin-top: 2px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+}
+
+.muted { color: var(--el-text-color-secondary); }
 </style>

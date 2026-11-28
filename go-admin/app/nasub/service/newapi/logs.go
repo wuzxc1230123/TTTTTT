@@ -140,3 +140,11 @@ func (c *Client) LogStat(ctx context.Context, channelID int, q LogQuery) (LogSta
 	}
 	return s, nil
 }
+
+// SiteStat is LogStat over the whole site: new-api reads channel=0 as "no
+// channel filter" (GetLogsStat parses the query and errors to zero), so one
+// call answers the site's quota-sum, rpm and tpm — the platform board's
+// per-site fetch.
+func (c *Client) SiteStat(ctx context.Context, q LogQuery) (LogStat, error) {
+	return c.LogStat(ctx, 0, q)
+}

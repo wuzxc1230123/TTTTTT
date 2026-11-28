@@ -19,7 +19,8 @@ func init() {
 // 是敏感操作，先过 proof（channel.save）。
 func registerChannelsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.Channels{}
-	r := v1.Group("/nasub").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole())
+	r := v1.Group("/nasub").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
+		Use(nasubmw.Audit())
 	{
 		r.GET("/channels", api.GetChannelsList)
 		// 上号：供应商（工作台自己的账号）免 proof——会话已验过同一密码；

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -20,7 +21,6 @@ import (
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/newapi"
-	"go-admin/app/nasub/service/secret"
 )
 
 const (
@@ -40,16 +40,23 @@ const (
 // Azure's default API version (other) and Vertex AI's key format / project id
 // (settings) and deployment region (other) — validated by ParseExtra.
 type CreateRequest struct {
-	Type         int             `json:"type"`
-	Label        string          `json:"label"`
-	Key          string          `json:"key"`
-	Mode         string          `json:"mode"`
-	MultiKeyMode string          `json:"multi_key_mode"`
-	UserID       int64           `json:"user_id"`
-	Models       string          `json:"models"`
-	TemplateID   int64           `json:"template_id"`
-	BaseURL      string          `json:"base_url"`
-	Extra        json.RawMessage `json:"extra"`
+	Type  int    `json:"type"`
+	Label string `json:"label"`
+	// Proxy is the supplier's relay egress (socks5/socks5h/http/https), one
+	// line per channel: a single line is shared by the whole submission, one
+	// line per key maps line to channel. It rides the channel's new-api
+	// setting — never the base_url (SSRF 红线不变).
+	Proxy          string          `json:"proxy"`
+	RpmLimit       int             `json:"rpm_limit"`
+	RpmRampMinutes int             `json:"rpm_ramp_minutes"`
+	Key            string          `json:"key"`
+	Mode           string          `json:"mode"`
+	MultiKeyMode   string          `json:"multi_key_mode"`
+	UserID         int64           `json:"user_id"`
+	Models         string          `json:"models"`
+	TemplateID     int64           `json:"template_id"`
+	BaseURL        string          `json:"base_url"`
+	Extra          json.RawMessage `json:"extra"`
 }
 
 func errf(status int, format string, args ...any) error {
@@ -237,7 +244,7 @@ func applyTemplateExtra(extra newapi.Extra, tpl Template) newapi.Extra {
 // means all. The test model is the template's own when it survives the
 // selection, else the first of it — new-api's scheduled test would otherwise
 // go on testing a model the channel gave up.
-func settings(ctx context.Context, orm *gorm.DB, req CreateRequest) (newapi.ChannelInput, Template, error) {
+func settings(ctx context.Context, orm *gorm.DB, req CreateRequest) (newapi.ChannelInput, Template, relayPolicy, error) {
 	var ch newapi.ChannelInput
 	var enabled []Template
 	var err error
@@ -247,27 +254,36 @@ func settings(ctx context.Context, orm *gorm.DB, req CreateRequest) (newapi.Chan
 		enabled, err = EnabledTemplates(ctx, orm, req.Type)
 	}
 	if err != nil {
-		return ch, Template{}, err
+		return ch, Template{}, relayPolicy{}, err
 	}
 	tpl, err := pickTemplate(enabled, req.TemplateID)
 	if err != nil {
-		return ch, tpl, err
+		return ch, tpl, relayPolicy{}, err
 	}
 	extra, err := newapi.ParseExtra(req.Extra)
 	if err != nil {
-		return ch, tpl, errf(http.StatusBadRequest, "%s", err) // 客户端的 extra 问题，按 400 报
+		return ch, tpl, relayPolicy{}, errf(http.StatusBadRequest, "%s", err) // 客户端的 extra 问题，按 400 报
+	}
+	// 代理与 RPM 走请求的专用字段，由服务端组合进 new-api 的 setting——
+	// 与 base_url 同一治理口径：客户端不直接写 relay 出口配置。
+	if extra.Setting != "" {
+		return ch, tpl, relayPolicy{}, errf(http.StatusBadRequest, "出口代理与 RPM 保护请用上号表单的专用字段（proxy / rpm），不接受 extra.setting")
+	}
+	policy, err := relayPolicyOf(req, tpl)
+	if err != nil {
+		return ch, tpl, relayPolicy{}, err
 	}
 	// 模板基线先垫底再过类型规则：Vertex 的区域由请求或模板任一提供即可，
 	// 其余透传字段同理（请求覆盖、模板补缺）。
 	extra = applyTemplateExtra(extra, tpl)
 	base, err2 := extraRules(tpl.ChannelType, extra, tpl.BaseURL)
 	if err2 != nil {
-		return ch, tpl, err2
+		return ch, tpl, relayPolicy{}, err2
 	}
 	extra = base.extra
 	baseURL := base.baseURL
 	if tpl.ChannelType == typeVertex && extra.Public().VertexKeyType == "api_key" && req.Mode != "" && req.Mode != "single" {
-		return ch, tpl, errf(http.StatusBadRequest, "Vertex AI API 密钥模式只支持单个上号")
+		return ch, tpl, relayPolicy{}, errf(http.StatusBadRequest, "Vertex AI API 密钥模式只支持单个上号")
 	}
 	// Vertex 的部署区域 new-api 只收 JSON 对象：裸区域（us-central1）包成
 	// {"default":...}，模型映射 JSON 原样通过。
@@ -277,23 +293,19 @@ func settings(ctx context.Context, orm *gorm.DB, req CreateRequest) (newapi.Chan
 	models := strings.Join(ModelList(tpl.Models), ",")
 	if strings.TrimSpace(req.Models) != "" {
 		if models, err = pickModels(tpl.Models, req.Models); err != nil {
-			return ch, tpl, err
+			return ch, tpl, relayPolicy{}, err
 		}
 	}
 	selected := ModelList(models)
 	if len(selected) == 0 {
-		return ch, tpl, errf(http.StatusBadRequest, "该类型未配置可用模型")
-	}
-	testModel := tpl.TestModel
-	if !slices.Contains(selected, testModel) { // 空/被裁剪掉：退回所选第一个
-		testModel = selected[0]
+		return ch, tpl, relayPolicy{}, errf(http.StatusBadRequest, "该类型未配置可用模型")
 	}
 	// 分组随模板（模板建时从站点分组列表选定）；地址：Azure 用 extra 里
 	// 随密钥填的 endpoint，其余类型随模板（请求里的 BaseURL 一律忽略，
 	// 含管理员），extra 是类型附加配置，原样透传 new-api。
 	ch = newapi.ChannelInput{Type: tpl.ChannelType, BaseURL: baseURL, Models: models, Group: tpl.Group,
-		Priority: tpl.Priority, Weight: tpl.Weight, Status: 1, TestModel: testModel, Extra: extra}
-	return ch, tpl, nil
+		Priority: tpl.Priority, Weight: tpl.Weight, Status: 1, Extra: extra}
+	return ch, tpl, policy, nil
 }
 
 // Owner resolves whose the new channel is: a supplier owns theirs; an admin
@@ -308,8 +320,105 @@ type Owner struct {
 // extraOutcome is extraRules' answer: the (possibly normalized) extra and the
 // effective upstream address that goes with it.
 type extraOutcome struct {
-	extra    newapi.Extra
-	baseURL  string
+	extra   newapi.Extra
+	baseURL string
+}
+
+// relayPolicy is the caller's per-channel relay configuration: the egress
+// proxy lines (one shared, or exactly one per key) and the RPM protection
+// values (模板基线已垫底). It becomes the channel's new-api setting at push
+// time — relay traffic only, never the management egress (ProxySealed).
+type relayPolicy struct {
+	proxyLines     []string
+	rpmLimit       int
+	rpmRampMinutes int
+}
+
+// relayPolicyOf validates the submission's proxy/RPM fields and lays the
+// template's RPM baseline under them (the caller wins, the template fills).
+func relayPolicyOf(req CreateRequest, tpl Template) (relayPolicy, error) {
+	p := relayPolicy{
+		proxyLines:     splitProxyLines(req.Proxy),
+		rpmLimit:       req.RpmLimit,
+		rpmRampMinutes: req.RpmRampMinutes,
+	}
+	for _, line := range p.proxyLines {
+		if err := validRelayProxy(line); err != nil {
+			return p, err
+		}
+	}
+	if p.rpmLimit <= 0 && tpl.Extra != nil && tpl.Extra.RpmLimit > 0 {
+		p.rpmLimit = tpl.Extra.RpmLimit
+		if p.rpmRampMinutes <= 0 && tpl.Extra.RpmRampMinutes > 0 {
+			p.rpmRampMinutes = tpl.Extra.RpmRampMinutes
+		}
+	}
+	if p.rpmLimit < 0 {
+		return p, errf(http.StatusBadRequest, "RPM 上限不能为负数")
+	}
+	if p.rpmRampMinutes < 0 || p.rpmRampMinutes > 60 {
+		return p, errf(http.StatusBadRequest, "RPM 爬坡时间须在 0–60 分钟")
+	}
+	return p, nil
+}
+
+// proxyFor answers key i's proxy: a single line is shared by the whole
+// submission, one line per key maps line to key. Caller must have checked the
+// line count against the keys.
+func (p relayPolicy) proxyFor(i int) string {
+	if len(p.proxyLines) == 1 {
+		return p.proxyLines[0]
+	}
+	if i < len(p.proxyLines) {
+		return p.proxyLines[i]
+	}
+	return ""
+}
+
+// splitProxyLines trims the proxy textarea into its non-empty lines.
+func splitProxyLines(raw string) []string {
+	var out []string
+	for line := range strings.Lines(raw) {
+		if line = strings.TrimSpace(line); line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// validRelayProxy checks one supplier proxy line against the schemes new-api's
+// relay dials. Credentials are allowed: the proxy is the supplier's own
+// infrastructure, and it is echoed back only to that supplier.
+func validRelayProxy(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, u.Scheme) {
+		return errf(http.StatusBadRequest, "代理只支持 http/https/socks5/socks5h 地址，如 socks5://user:pass@host:1080")
+	}
+	return nil
+}
+
+// composeSetting builds the channel's new-api `setting` JSON — the relay
+// egress proxy and RPM protection, keys matching new-api's ChannelSettings
+// dto. Empty when nothing is configured, so Extra.Setting stays omitted.
+func composeSetting(proxy string, rpmLimit, rpmRampMinutes int) string {
+	if proxy == "" && rpmLimit <= 0 && rpmRampMinutes <= 0 {
+		return ""
+	}
+	obj := map[string]any{}
+	if proxy != "" {
+		obj["proxy"] = proxy
+	}
+	if rpmLimit > 0 {
+		obj["rpm_limit"] = rpmLimit
+	}
+	if rpmRampMinutes > 0 {
+		obj["rpm_ramp_minutes"] = rpmRampMinutes
+	}
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return "" // unreachable: scalars only
+	}
+	return string(raw)
 }
 
 // extraRules validates and normalizes the channel-type rules on extra — the
@@ -419,12 +528,13 @@ const maxBatchKeys = 50
 
 // Create validates a submission and records it: a channel per key line (a
 // batch keeps the first of duplicate lines), each under its own generated
-// name, whose placement lands pending in the push queue (nothing touches
-// new-api here). The worker pushes each channel at the pool's pace and fills
-// in the remote id; a channel whose push fails keeps its row with push_state
-// failed, retryable without resubmitting the key. A blank 标识 becomes an
-// auto- label shared by the whole submission.
-func Create(ctx context.Context, orm *gorm.DB, box *secret.Box, caller int64, allData bool, req CreateRequest) (CreateResult, error) {
+// name. The push happens inside the request (方案 B): the key exists only in
+// flight — it is never stored — so the pool is pushed right here and the row
+// is recorded created with the remote id it got. Any push failure aborts the
+// whole submission, compensating away the channels already created on the
+// pool; the user retries later. A blank 标识 becomes an auto- label shared by
+// the whole submission.
+func Create(ctx context.Context, orm *gorm.DB, caller int64, allData bool, req CreateRequest) (CreateResult, error) {
 	label, err := validLabel(req.Label)
 	if err != nil {
 		return CreateResult{}, err
@@ -443,7 +553,7 @@ func Create(ctx context.Context, orm *gorm.DB, box *secret.Box, caller int64, al
 	if err != nil {
 		return CreateResult{}, err
 	}
-	ch, tpl, err := settings(ctx, orm, req)
+	ch, tpl, policy, err := settings(ctx, orm, req)
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -464,9 +574,11 @@ func Create(ctx context.Context, orm *gorm.DB, box *secret.Box, caller int64, al
 	if len(keys) > maxBatchKeys {
 		return CreateResult{}, errf(http.StatusBadRequest, "批量上号一次最多 %d 个密钥，请分批提交", maxBatchKeys)
 	}
-	raw, err := json.Marshal(sp)
-	if err != nil {
-		return CreateResult{}, err
+	// 代理行数与密钥对齐：1 行 = 全批共用，否则必须正好一行一密钥。
+	if len(policy.proxyLines) > 1 && len(policy.proxyLines) != len(keys) {
+		return CreateResult{}, errf(http.StatusBadRequest,
+			"代理 %d 行与密钥 %d 个不一致：填 1 行（全部共用）或正好 %d 行（逐行对应）",
+			len(policy.proxyLines), len(keys), len(keys))
 	}
 	pools := runtime.Pools()
 	pool := pools.Get(tpl.PoolID)
@@ -481,19 +593,84 @@ func Create(ctx context.Context, orm *gorm.DB, box *secret.Box, caller int64, al
 		return CreateResult{}, errf(http.StatusBadRequest, "该模板的站点已停止接收新渠道，请联系管理员")
 	}
 
-	// 上号是异步的（设计变更）：请求只做校验和落库，渠道行带 pending 的
-	// placement 进推送队列，worker 按站点限速推到 new-api 后回填远程 id。
+	// 上号（方案 B）：密钥只随请求飞行，不落任何存储——在请求内同步推到
+	// 站点，全部成功才落库（记录 created 与远端 id）。任一推送失败：补偿
+	// 删除本轮已在站点建好的渠道并整体报错，什么都不记录，用户稍后重试。
 	// 落库必须完成，不受客户端断开影响。
 	ctx = context.WithoutCancel(ctx)
 	chs := make([]NewChannel, len(keys))
+	pushed := make([]int, 0, len(keys))
 	for i, k := range keys {
+		// 每 key 一份 spec：出口代理逐行对应（共用时 proxyFor 恒取第一行），
+		// RPM 对全批一致，随 setting 一起冻进渠道。
+		sp.Extra.Setting = composeSetting(policy.proxyFor(i), policy.rpmLimit, policy.rpmRampMinutes)
+		raw, err := json.Marshal(sp)
+		if err != nil {
+			return CreateResult{}, err
+		}
 		chs[i] = NewChannel{OwnerUserID: owner.UserID, AdminID: owner.AdminID, TemplateID: tpl.ID,
-			Label: label, Name: PushName(label), Spec: raw, Key: k, PoolID: tpl.PoolID,
+			Label: label, Name: PushName(label), Spec: raw, PoolID: tpl.PoolID,
 			Remark: newRemark(owner.UserID, owner.AdminID)}
+		// 模板出口代理（提交时快照进 spec）：创建请求经它发出；解密失败按
+		// 未配置处理，直连的创建请求会自己说话。
+		pctx := ctx
+		if len(sp.ProxySealed) > 0 && runtime.Box() != nil {
+			if plain, perr := runtime.Box().ChannelKey.Open(ProxyField, sp.ProxySealed); perr == nil {
+				if wctx, werr := newapi.WithProxy(ctx, string(plain)); werr == nil {
+					pctx = wctx
+				}
+			}
+		}
+		chIn := sp.ChannelInput
+		chIn.Name, chIn.Key, chIn.Remark, chIn.Status = chs[i].Name, k, chs[i].Remark, 1
+		newIDs, err := pool.API.CreateChannel(pctx, newapi.CreateRequest{Mode: sp.Mode, MultiKeyMode: sp.MultiKeyMode, Channel: chIn})
+		if err != nil || len(newIDs) != 1 {
+			for _, id := range pushed { // 补偿：不留半批渠道在站点上
+				if derr := pool.API.DeleteChannel(ctx, id); derr != nil {
+					log.Printf("compensate: delete new-api channel %d after failed submission: %v", id, derr)
+				}
+			}
+			if err != nil {
+				return CreateResult{}, UpstreamErr(err)
+			}
+			return CreateResult{}, errf(http.StatusBadGateway, "new-api 响应缺少渠道 id，请稍后重试")
+		}
+		chs[i].NewAPIID = newIDs[0]
+		pushed = append(pushed, newIDs[0])
 	}
-	ids, err := CreateChannels(ctx, orm, box, chs)
+	ids, err := CreateChannels(ctx, orm, chs)
 	if err != nil {
-		return CreateResult{}, err // nothing recorded, nothing was pushed: nothing to compensate
+		// 落库失败：站点上的渠道成了无主孤儿，逐一补偿删除。
+		for _, id := range pushed {
+			if derr := pool.API.DeleteChannel(ctx, id); derr != nil {
+				log.Printf("compensate: delete new-api channel %d after failed record: %v", id, derr)
+			}
+		}
+		return CreateResult{}, err
+	}
+	// 立刻回填缓存：worker 的定时快照几分钟才跑一趟，没有这份 state_json，
+	// 紧跟着的第一次修改/启停会把渠道当成「站点不可读」（t.down）而不推
+	// 送。新渠道必在站点列表的最新一页——按远端 id 认领。
+	if cs, _, lerr := pool.API.RecentChannels(ctx, 1); lerr == nil {
+		byID := map[int]*newapi.Channel{}
+		for i := range cs {
+			row := cs[i].Channel
+			byID[cs[i].ID] = &row
+		}
+		cache := map[int]*newapi.Channel{}
+		for i, id := range ids {
+			if row := byID[pushed[i]]; row != nil {
+				cache[pushed[i]] = row
+				WriteSnapshot(ctx, orm, id, Snapshot{Status: 1})
+			}
+		}
+		if len(cache) > 0 {
+			if cerr := CacheStates(ctx, orm, tpl.PoolID, cache); cerr != nil {
+				log.Printf("cache freshly pushed channels of pool %d: %v", tpl.PoolID, cerr)
+			}
+		}
+	} else {
+		log.Printf("read back freshly pushed channels of pool %d: %v", tpl.PoolID, lerr)
 	}
 	out := make([]Created, len(ids))
 	for i, id := range ids {

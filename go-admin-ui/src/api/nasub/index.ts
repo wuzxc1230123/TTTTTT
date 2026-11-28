@@ -26,6 +26,8 @@ export interface PoolView {
   quota_per_unit: number
   version: number
   pat_set: boolean
+  /** 凭据为 登录用户名:密码（渠道禁用/删除受远端平台管控）。 */
+  login_mode?: boolean
   reason?: string
 }
 
@@ -206,12 +208,11 @@ export interface ChannelItem {
   type: number
   status: number
   models: string
-  test_model?: string
   group: string
   used_quota: number
   /** UsedQuota 换算的美元（÷主站点 quota_per_unit），列表接口下发。 */
   used_dollar?: number
-  /** 远端行字段：调度与连通性（详情抽屉/状态列用）。 */
+  /** 远端行字段：调度与连通性（详情弹窗/状态列用）。 */
   priority?: number
   weight?: number
   test_time?: number
@@ -243,8 +244,13 @@ export interface ChannelItem {
     /** 远端行口径 0/1；null = 未设置。管理员回填用。 */
     auto_ban?: number | null
   }
-  /** spec 冻结的测试模型（修改弹窗回填/测试弹窗标记；pending 渠道也有值）。 */
-  spec_test_model?: string
+  /** spec 冻结的密钥模式与聚合策略（表格配置详情展示；非机密）。 */
+  spec_mode?: string
+  spec_multi_key_mode?: string
+  /** spec 冻结的分组（表格配置详情展示）。 */
+  spec_group?: string
+  /** spec 冻结的出口代理与 RPM（修改弹窗回填；owner 可见可改）。 */
+  edit_setting?: { proxy?: string; rpm_limit?: number; rpm_ramp_minutes?: number }
   other?: string
   settings?: string
   openai_organization?: string
@@ -265,17 +271,21 @@ export interface ChannelTypeView {
   priority?: number
   weight?: number
   /** 模板已提供的区域/版本（extra.other，非机密）：供应商据此可免填
-   *  Vertex 部署地区（自己填的值仍会覆盖模板）。 */
+   *  Vertex 部署地区（自己填的值仍会覆盖模板），「填入默认值」按钮同源。 */
   other?: string
+  /** 模板的模型映射基线（extra.model_mapping，非机密）：高级选项预填可编辑。 */
+  model_mapping?: string
+  /** 模板配置的出口代理（解密后下发）：高级选项代理框预填，供应商可改。 */
+  proxy?: string
 }
 
 /** 消耗汇总：当前过滤集（全部页，非仅本页）的消耗合计，结算口径。
- *  live=false 时是快照兜底（日志聚合暂不可读）。 */
+ *  stale=true 时 SUM 失败——数字未知而非 0（显示「暂不可用」）。 */
 export interface ChannelsUsageSummary {
   count: number
   used_dollar: number
-  /** 所属站点为登录凭据接入（用户名:密码）——禁用/删除由远端平台管控。 */
-  platform_managed?: boolean
+  /** 汇总读失败：数字未知而非 0。 */
+  stale?: boolean
 }
 
 /** 渠道列表页：useTable 只读 list/count，面板另读 usage（消耗汇总）。 */
@@ -309,6 +319,7 @@ export interface RequestLogRow {
   cache_creation_tokens?: number
   /** 首字时延 ms（站点写入才有）。 */
   frt_ms?: number
+  /** 站点记录的耗时（整数秒）：不足 1 秒记 0，页面按「<1秒」呈现。 */
   use_time: number
   /** 消耗（估算）＝quota ÷ 站点额度单位折算的美元。 */
   usd: number
@@ -373,13 +384,30 @@ export function setChannelStatus(id: number, status: number, proof: string) {
   })
 }
 
-/** 修改渠道密钥：远端全部投放同步替换 + 本地密封更新；需 proof。 */
-/** 修改渠道：key 留空保持密钥；extra 只带编辑表单管理的键（管理员带
- *  全量基线键：出现的替换/空串清空，缺的保留）；testModel 留空保持。
- *  供应商的 extra 只含动态字段，基线由服务端强制保留。 */
-export function setChannelKey(id: number, key: string, extra: Record<string, unknown> | undefined, proof: string, testModel?: string) {
+/** 修改渠道：key 留空保持各站点现有密钥（系统不保存密钥，新密钥随保存
+ *  推送到全部投放站点）；models 为可用模型范围补丁（缺省不动，
+ *  送出即经服务端 pickModels 校验替换，随修改同步全部投放站点）；extra
+ *  只带编辑表单管理的键（管理员带
+ *  全量基线键：出现的替换/空串清空，缺的保留）。
+ *  供应商的 extra 只含动态字段，基线由服务端强制保留。
+ *  relay = 出口代理/RPM（服务端组合进渠道 setting；与 extra 同为 patch：
+ *  字段出现才改，显式空清除——表单恒回填现值，保存即无副作用）。 */
+export function setChannelKey(
+  id: number,
+  key: string,
+  extra: Record<string, unknown> | undefined,
+  proof: string,
+  opts?: { models?: string; proxy?: string; rpm_limit?: number; rpm_ramp_minutes?: number }
+) {
   return request<ApiResponse<unknown>>({
-    url: `/api/v1/nasub/channels/${id}/key`, method: 'put', data: { key, extra, test_model: testModel },
+    url: `/api/v1/nasub/channels/${id}/key`, method: 'put',
+    data: {
+      key, extra,
+      models: opts?.models,
+      proxy: opts?.proxy,
+      rpm_limit: opts?.rpm_limit,
+      rpm_ramp_minutes: opts?.rpm_ramp_minutes
+    },
     headers: { 'X-NaSub-Proof': proof }
   })
 }
@@ -400,8 +428,16 @@ export function listChannelTypes() {
   return request<ApiResponse<ChannelTypeView[]>>({ url: '/api/v1/nasub/channel-types', method: 'get' })
 }
 
+/** 站点下拉项（pool-names 接口）：id/name 即选择器所需，enabled 供提示。 */
+export interface PoolName {
+  id: number
+  name: string
+  accept_new: boolean
+  enabled?: boolean
+}
+
 export function listPoolNames() {
-  return request<ApiResponse<{ id: number; name: string; accept_new: boolean; enabled?: boolean }[]>>(
+  return request<ApiResponse<PoolName[]>>(
     { url: '/api/v1/nasub/pool-names', method: 'get' }
   )
 }
@@ -463,6 +499,31 @@ export interface SettlementLogRow {
 export function listAllSettlements(params: Record<string, unknown>) {
   return request<ApiResponse<PageResult<SettlementLogRow> & { sumUsd?: number }>>(
     { url: '/api/v1/nasub/settlements/all', method: 'get', params }
+  )
+}
+
+// ---- 操作日志（后台） ----
+
+/** One operation-log row (backend audit.Row): who did what to which data. */
+export interface AuditLogRow {
+  id: number
+  actor_id: number
+  actor_name: string
+  /** 动作名（channel.create / pool.test / http.post…）。 */
+  action: string
+  /** 目标类型（channel/pool/…；http 降级行记 route）。 */
+  target: string
+  target_id: string
+  success: boolean
+  /** 附加信息：http_method/http_route/http_status/query/ip/latency_ms + 业务字段。 */
+  detail: Record<string, unknown> | null
+  created_at: string
+}
+
+/** 操作日志: server-paged, all filters optional（后端 audit.Page）。 */
+export function listAuditLogs(params: Record<string, unknown>) {
+  return request<ApiResponse<PageResult<AuditLogRow>>>(
+    { url: '/api/v1/nasub/auditlogs', method: 'get', params }
   )
 }
 
@@ -539,6 +600,9 @@ export interface TemplateExtra {
   autoBan?: boolean
   tag?: string
   openaiOrganization?: string
+  /** RPM 基线：渠道未启用时由服务端垫底进渠道 setting。 */
+  rpmLimit?: number
+  rpmRampMinutes?: number
 }
 
 export interface TemplateItem {
@@ -555,8 +619,6 @@ export interface TemplateItem {
   /** 结算折扣：应付 = 面额消耗 × 折扣（1 = 按面额）。 */
   settleRate: number
   enabled: boolean
-  /** 测试模型：空 = 上号时取所选第一个模型。 */
-  testModel?: string
   extra?: TemplateExtra
   /** 出口代理已配置（地址不回显）。 */
   hasProxy?: boolean
@@ -572,7 +634,6 @@ export interface TemplateControl {
   priority: number
   weight: number
   settleRate?: number
-  testModel?: string
   extra?: TemplateExtra
   /** 出口代理 socks5:// 地址：编辑时留空保持原值，proxyClear 才清除。 */
   proxyUrl?: string
@@ -645,3 +706,62 @@ export function saveTypeModels(channelType: number, data: { models: string }, pr
   })
 }
 
+// ---- 平台数据看板（首页，缓存数据包） ----
+
+/** 一个小时×模型的消耗切片：分布图的堆叠单元，金额按站点额度单位换算成美元。 */
+export interface BoardModelHour {
+  hour: number
+  model: string
+  count: number
+  tokens: number
+  quota_usd: number
+}
+
+/** 一个站点的看板切片：24h 指标卡数字 + 实时 rpm/tpm + 分布序列（小时 24h /
+ *  日历天 29 天，周粒度由前端从天序列再聚合）。up=false 的站点是拉取失败的；
+ *  stale=true 表示保留的是上一轮旧值。 */
+export interface BoardSite {
+  pool_id: number
+  name: string
+  up: boolean
+  stale: boolean
+  requests: number
+  tokens: number
+  quota_usd: number
+  rpm: number
+  tpm: number
+  online_accounts: number
+  series: BoardModelHour[]
+  daily: BoardModelHour[]
+}
+
+/** 全平台（在线站点）合计，服务端已算好。 */
+export interface BoardTotals {
+  requests: number
+  tokens: number
+  quota_usd: number
+  rpm: number
+  tpm: number
+  online_accounts: number
+}
+
+/** worker 每轮整包重写的缓存数据包；generated_at 是版本号（前端轮询带上）。 */
+export interface BoardPackage {
+  generated_at: number
+  window_hours: number
+  sites: BoardSite[]
+  totals: BoardTotals
+}
+
+export interface BoardEnvelope {
+  generated_at: number
+  unchanged: boolean
+  package: BoardPackage | null
+}
+
+/** 读看板缓存包：version 与服务端 generated_at 相同则只回 unchanged（不带载荷）。 */
+export function getBoard(version?: number) {
+  return request<ApiResponse<BoardEnvelope>>({
+    url: '/api/v1/nasub/board', method: 'get', params: version ? { version } : undefined
+  })
+}

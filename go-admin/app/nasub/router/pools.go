@@ -20,7 +20,7 @@ func init() {
 func registerPoolsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.Pools{}
 	r := v1.Group("/nasub/pools").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.SupplierGuard())
+		Use(nasubmw.SupplierGuard()).Use(nasubmw.Audit())
 	{
 		r.GET("", api.GetPage)
 		r.GET("/:id", api.Get)

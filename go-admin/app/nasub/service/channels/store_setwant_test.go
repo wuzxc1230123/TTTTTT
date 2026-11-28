@@ -2,6 +2,8 @@ package channels
 
 import (
 	"context"
+	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -13,8 +15,12 @@ import (
 // SetWantStatus 只把未到达的池标脏:applyStatus 已在现场改掉的池不能再让
 // worker 重复下发(站点审计曾显示每次启停两条重复更新)。pending 之外的
 // 投放保持干净,want_status 本身仍对全部投放生效。
+// -count=N 重跑时共享内存库按名字复用会撞上第一遍的数据：包级序号让每次
+// 开库（含重跑）都拿一份全新库。
+var setWantDBRun atomic.Int64
+
 func TestSetWantStatusFlagsOnlyPendingPools(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s-%d?mode=memory&cache=shared", t.Name(), setWantDBRun.Add(1))), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}

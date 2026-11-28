@@ -15,12 +15,12 @@ import (
 // 可选范围（页面可增删改，此后模型上新走页面配置，不再加迁移）。
 //
 // 名单来源（2026-11 汇总，只收现役代际）：
-//   - new-api 的 relay/channel/{openai,claude,gemini,zhipu_4v,aws,vertex} 各
+//   - new-api 的 relay/channel/{openai,claude,gemini,aws,vertex} 各
 //     ModelList / 模型映射键——种子必须先过「站点路由得了」这一关：AWS 与
 //     Vertex 的 Claude 名单正是 new-api 端映射表里有的键，映射表没有的名字
 //     （如 Bedrock 的 fable/5 系）不种，种了也路由不了；
 //   - sub2api 的前端 useModelWhitelist.ts / 后端 domain 常量里的更新代模型
-//     （gpt-6/5.6/5.4、claude-5 系、gemini-3.5+、glm-5 系）补齐 new-api
+//     （gpt-6/5.6/5.4、claude-5 系、gemini-3.5+）补齐 new-api
 //     ModelList 尚未收录的部分。
 //
 // 种子只 insert-if-absent：管理员先在页面配过的类型保持原样；重跑（部分失败
@@ -112,16 +112,6 @@ var typeModelsSeed = map[int][]string{
 		"gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash-image", "gemini-2.5-flash-thinking",
 		// latest 别名
 		"gemini-flash-latest", "gemini-flash-lite-latest", "gemini-pro-latest",
-	},
-	// Zhipu GLM（26）：glm-5 系到 glm-4 现役（chatglm 旧名与 cogview/cogvideo 不收）
-	26: {
-		// GLM 5
-		"glm-5", "glm-5-turbo", "glm-5.1", "glm-5.2", "glm-5.3", "glm-5.3-flash",
-		// GLM 4.7 / 4.6 / 4.5
-		"glm-4.7", "glm-4.7-flash", "glm-4.7-flashx", "glm-4.6", "glm-4.6v",
-		"glm-4.5", "glm-4.5-air", "glm-4.5-flash", "glm-4.5-x",
-		// GLM 4 现役
-		"glm-4-plus", "glm-4-air", "glm-4-flash", "glm-4v", "glm-4v-plus", "glm-4-alltools",
 	},
 	// AWS（33）：new-api awsModelIDMap 的键（站点能映射成 Bedrock ID 的名字）
 	// + Nova 全系；fable/5 系未进 new-api 映射表，不种

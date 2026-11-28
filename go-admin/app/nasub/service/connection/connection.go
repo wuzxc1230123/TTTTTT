@@ -207,6 +207,13 @@ func openPool(ctx context.Context, orm *gorm.DB, box *secret.Box, row models.Poo
 		p.Reason = reason(err)
 		return p, nil
 	}
+	// 登录模式的站点:连接器的登录会话持久化到站点行(login_session 列,
+	// 与凭据同一把 NewAPI 子密钥密封)——进程重启/重建容器后经刷新链接续
+	// 同一会话,不再每个重启都产生一个永久登录会话(站点并发会话数有上限,
+	// 会话 30 天才过期,累积即锁死)。
+	if client, ok := api.(*newapi.Client); ok && c.LoginMode {
+		client.SetSessionStore(poolSessionStore(orm, box, int64(row.Id)))
+	}
 	if err := api.Ping(ctx); err != nil {
 		p.Reason = reason(err)
 		return p, nil
@@ -222,6 +229,35 @@ func openPool(ctx context.Context, orm *gorm.DB, box *secret.Box, row models.Poo
 		return nil, err
 	}
 	return p, nil
+}
+
+// poolSessionStore is the site row's login-session persistence: the blob is
+// the client's session JSON (access token + rotating refresh cookie), sealed
+// at rest under "pool:<id>:login_session". Contexts are detached — the
+// session outlives whichever open/reload call created it.
+func poolSessionStore(orm *gorm.DB, box *secret.Box, id int64) newapi.SessionStore {
+	field := fmt.Sprintf("pool:%d:login_session", id)
+	return newapi.SessionStore{
+		Load: func() (string, bool) {
+			// 单列取值必须落到结构体上（gorm 对裸 []byte 的 Scan 静默返回
+			// 空——这里曾因此每次启动都读不到会话，回落完整登录）。
+			var row struct{ LoginSession []byte }
+			if err := orm.WithContext(context.Background()).Model(&models.Pool{}).
+				Where("id = ?", id).Take(&row).Error; err != nil || len(row.LoginSession) == 0 {
+				return "", false
+			}
+			plain, err := box.NewAPI.Open(field, row.LoginSession)
+			if err != nil {
+				return "", false
+			}
+			return string(plain), true
+		},
+		Save: func(s string) error {
+			sealed := box.NewAPI.Seal(field, []byte(s))
+			return orm.WithContext(context.Background()).Model(&models.Pool{}).
+				Where("id = ?", id).Update("login_session", sealed).Error
+		},
+	}
 }
 
 // Load opens every stored pool at once: one that fails only has its Reason.

@@ -182,7 +182,8 @@ export default {
           useUserStore()
             .login(this.loginForm)
             .then(() => {
-              this.$router.push({ path: this.redirect || '/', query: this.otherQuery }).catch(() => {})
+              // 登录默认进平台数据看板；带 redirect 参数（会话过期回跳）才去原页
+              this.$router.push({ path: this.redirect || '/dashboard', query: this.otherQuery }).catch(() => {})
             })
             .catch(() => {
               this.loading = false

@@ -1,11 +1,14 @@
 package apis
 
 import (
+	"strconv"
+
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
 	"github.com/go-admin-team/go-admin-core/v2/sdk/api"
 
 	"go-admin/app/nasub/service"
+	"go-admin/app/nasub/service/board"
 	"go-admin/app/nasub/service/dto"
 )
 
@@ -88,7 +91,7 @@ func (e ReadSide) DataAlerts(c *gin.Context) {
 	list := make([]dto.AlertRow, 0)
 	var count, openCount int64
 	if err := e.MakeContext(c).MakeOrm().Bind(&req, binding.Query).MakeService(&s.Service).Errors; err != nil {
-		e.Errors = err
+		e.Error(500, err, "查询数据预警失败")
 		return
 	}
 	if err := s.List(c.Request.Context(), &req, &list, &count, &openCount); err != nil {
@@ -97,4 +100,33 @@ func (e ReadSide) DataAlerts(c *gin.Context) {
 	}
 	e.OK(gin.H{"list": list, "count": count, "pageIndex": req.GetPageIndex(),
 		"pageSize": req.GetPageSize(), "openCount": openCount}, "ok")
+}
+
+// Board
+//
+//	@Summary      平台数据看板（缓存数据包）
+//	@Description  worker 定时从各站点汇总的看板数据包：平台与各站点的 24h
+//	@Description  指标与按小时×模型的消耗分布。只读缓存，永不触碰站点——
+//	@Description  version 与缓存 generated_at 相同时只回 unchanged，不带载荷
+//	@Tags         nasub-board
+//	@Param        version  query int  false "调用方持有的 generated_at；相同则回 {unchanged:true}"
+//	@Security    Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/board [get]
+func (e ReadSide) Board(c *gin.Context) {
+	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
+		e.Error(500, err, "看板缓存不可用")
+		return
+	}
+	pkg, ok := board.Load(c.Request.Context(), e.Orm)
+	if !ok {
+		// 尚无任何同步轮次（新库/新功能）：空包让页面走空态，而不是报错。
+		e.OK(gin.H{"generated_at": 0, "unchanged": false, "package": nil}, "ok")
+		return
+	}
+	if v, err := strconv.ParseInt(c.Query("version"), 10, 64); err == nil && v == pkg.GeneratedAt {
+		e.OK(gin.H{"generated_at": pkg.GeneratedAt, "unchanged": true, "package": nil}, "ok")
+		return
+	}
+	e.OK(gin.H{"generated_at": pkg.GeneratedAt, "unchanged": false, "package": pkg}, "ok")
 }

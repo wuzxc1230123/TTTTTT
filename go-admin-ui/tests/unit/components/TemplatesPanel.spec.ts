@@ -1,16 +1,16 @@
 import { describe, it, expect, vi, beforeAll } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { nextTick } from 'vue'
-import ElementPlus, { ElMessage } from 'element-plus'
+import ElementPlus from 'element-plus'
 import { i18n } from '@/lang'
 import TemplatesPanel from '@/components/nasub/TemplatesPanel.vue'
 
 /**
- * 渠道模板表单（添加 = 修改同一弹窗）的 Tab 分区与直接 JSON 配置走一遍
- * 真实渲染（真 ElementPlus，只有 ProTable / ProofDialog / API 打桩）：
- * 四个 Tab 的归属、JSON 文本框挂在哪个分区、测试模型与标签确实下线、
- * 以及保存被 JSON 校验拦下时的报错与自动跳 Tab——这几处是重构后最容易
- * 接错线的地方。
+ * 渠道模板表单（添加 = 修改同一弹窗）的 Tab 分区与 JSON 配置走一遍真实
+ * 渲染（真 ElementPlus，只有 ProTable / ProofDialog / API 打桩）：四个 Tab
+ * 的归属、JSON 字段全部为代码编辑器（无可视化）、测试模型与标签确实下线、
+ * 编辑器的非法 JSON 防线（不合法不回传）——这几处是重构后最容易接错线的
+ * 地方。
  */
 
 const mocks = vi.hoisted(() => ({
@@ -99,18 +99,12 @@ const clickTab = async(wrapper: Awaited<ReturnType<typeof openDialog>>, i: numbe
 const activeTabText = (wrapper: Awaited<ReturnType<typeof openDialog>>) =>
   wrapper.get('.el-tabs__item.is-active').text()
 
-/** JSON 文本框（.mono-input）是否在当前激活分区：jsdom 的 getComputedStyle
- *  不跟随 v-show 的行内样式变化（isVisible 不可靠），直接读 pane 的行内
- *  display。 */
+/** 编辑器/字段是否在当前激活分区：jsdom 的 getComputedStyle 不跟随 v-show
+ *  的行内样式变化（isVisible 不可靠），直接读 pane 的行内 display。 */
 const inActivePane = (field: { element: Element }) => {
   const pane = field.element.closest('.el-tab-pane') as HTMLElement | null
   return !!pane && pane.style.display !== 'none'
 }
-
-/** 第 key 个 JSON 字段的文本框（按分区顺序：模型重定向 / 参数覆盖 /
- *  请求头覆盖 / 状态码映射）。 */
-const jsonTextarea = (wrapper: Awaited<ReturnType<typeof openDialog>>, i: number) =>
-  wrapper.findAll('.mono-input textarea')[i]
 
 describe('TemplatesPanel 表单的 Tab 分区（直接 JSON 配置）', () => {
   it('弹窗按 new-api 格式分四个 Tab：基础配置 / 路由与映射 / 请求与响应 / 测试与运维', async() => {
@@ -123,15 +117,17 @@ describe('TemplatesPanel 表单的 Tab 分区（直接 JSON 配置）', () => {
     wrapper.unmount()
   })
 
-  it('路由与映射 = 模型重定向；请求与响应 = 参数覆盖 / 请求头覆盖 / 状态码映射', async() => {
+  it('路由与映射 = 模型重定向（JSON 代码）；请求与响应 = 状态码映射 + 参数/请求头（全代码编辑器，无可视化）', async() => {
     const wrapper = await openDialog()
-    // el-tab-pane 不懒加载：四个文本框都挂载着，看的只是当前分区里的
+    // el-tab-pane 不懒加载：所有编辑器都挂载着，看的只是当前分区里的
     await clickTab(wrapper, 1)
-    expect(wrapper.findAll('.mono-input').filter(inActivePane)).toHaveLength(1)
+    // 路由与映射：模型重定向是代码编辑器（默认类型非 Vertex，无区域字段），无双模式编辑器
+    expect(wrapper.findAll('.kv-editor').filter(inActivePane)).toHaveLength(0)
+    expect(wrapper.findAll('.code-json').filter(inActivePane)).toHaveLength(1)
     await clickTab(wrapper, 2)
-    expect(wrapper.findAll('.mono-input').filter(inActivePane)).toHaveLength(3)
-    // 每个字段带「格式化」按钮
-    expect(wrapper.findAll('.fmt-row button').length).toBeGreaterThanOrEqual(4)
+    // 请求与响应：状态码映射 + 参数覆盖 / 请求头覆盖，三处都是代码编辑器
+    expect(wrapper.findAll('.kv-editor').filter(inActivePane)).toHaveLength(0)
+    expect(wrapper.findAll('.code-json').filter(inActivePane)).toHaveLength(3)
     wrapper.unmount()
   })
 
@@ -147,53 +143,42 @@ describe('TemplatesPanel 表单的 Tab 分区（直接 JSON 配置）', () => {
     wrapper.unmount()
   })
 
-  it('「填入示例模板」：空字段一键展开默认 JSON，填了内容后按钮消失', async() => {
+  it('编辑器一键示例：点「填入示例模板」即填入 JSON 代码，「清空」一键还原为空', async() => {
     const wrapper = await openDialog()
     await clickTab(wrapper, 1)
-    const rows = wrapper.findAll('.fmt-row')
-    // 空字段：第一格是「填入示例模板」
-    expect(rows[0].text()).toContain(t('nasub.templates.jsonTemplate'))
-    await rows[0].findAll('button')[0].trigger('click')
+    // 编辑器子树在重渲染时可能整棵重建，每步都从活树重新解析
+    const editor = () => wrapper.findAll('.code-json').filter(inActivePane)[0]
+    // 工具栏的示例按钮：点了即填入 JSON 代码
+    const fill = editor().findAll('button').find(b => b.text() === t('nasub.templates.jsonTemplate'))
+    await fill!.trigger('click')
     await nextTick()
-    // 示例已展开（模型重定向的模板含 gpt-4o 映射）
-    expect((jsonTextarea(wrapper, 0).element as HTMLTextAreaElement).value).toContain('"gpt-4o"')
-    // 有内容后填入按钮消失，只剩「格式化」——绝不覆盖已写的配置
-    expect(rows[0].text()).not.toContain(t('nasub.templates.jsonTemplate'))
-    // 手动清空后按钮回来
-    await jsonTextarea(wrapper, 0).setValue('')
+    expect((editor().get('.code-area textarea').element as HTMLTextAreaElement).value)
+      .toBe('{"gpt-4o":"gpt-4o-2024-08-06"}')
+    // 一键清空
+    const clear = editor().findAll('button').find(b => b.text() === t('nasub.editors.clear'))
+    await clear!.trigger('click')
     await nextTick()
-    expect(wrapper.findAll('.fmt-row')[0].text()).toContain(t('nasub.templates.jsonTemplate'))
+    expect((editor().get('.code-area textarea').element as HTMLTextAreaElement).value).toBe('')
     wrapper.unmount()
   })
 
-  it('「格式化」按钮：合法 JSON 就地缩进两格', async() => {
+  it('非法 JSON 就地报错且不回传，修好即恢复', async() => {
     const wrapper = await openDialog()
     await clickTab(wrapper, 1)
-    await jsonTextarea(wrapper, 0).setValue('{"gpt-4o":"gpt-4o-2024-08-06"}')
-    await wrapper.findAll('.fmt-row button')[0].trigger('click')
+    // 编辑器子树在重渲染时可能整棵重建，每步都从活树重新解析
+    const editor = () => wrapper.findAll('.code-json').filter(inActivePane)[0]
+    const area = () => editor().get('.code-area textarea')
+    // 合法值正常回传
+    await area().setValue('{"gpt-4o":"gpt-4o-2024-08-06"}')
+    expect(editor().find('.code-error').exists()).toBe(false)
+    // 打坏它：就地报错，且组件不向父级回传非法值（保存天然拿不到坏 JSON）
+    await area().setValue('{"gpt-4o":}')
+    expect(editor().find('.code-error').text()).toBe(t('nasub.editors.jsonBad'))
+    // 修好：报错消失。el-input 对「与 modelValue 相同的值」不回传（非法输入
+    // 后原生框已被重置回合法串），恢复步的值必须真的变化才会再进校验
+    await area().setValue('{"gpt-4o": "gpt-4o-2024-08-06"}')
     await nextTick()
-    expect((jsonTextarea(wrapper, 0).element as HTMLTextAreaElement).value).toBe(
-      '{\n  "gpt-4o": "gpt-4o-2024-08-06"\n}')
-    wrapper.unmount()
-  })
-
-  it('JSON 非法时保存被拦：报错指向字段并自动跳到出错的 Tab，不进 proof', async() => {
-    const wrapper = await openDialog()
-    // 凑齐必填（分组已由远端分组列表自动选中）
-    await wrapper.find('.el-dialog input').setValue('tpl-1')
-    await wrapper.find('.el-dialog textarea').setValue('gpt-4o')
-    // 请求与响应里的参数覆盖填一段非法 JSON（四个文本框里的第二个）
-    await clickTab(wrapper, 2)
-    await jsonTextarea(wrapper, 1).setValue('{"a":}')
-    // 回到基础配置再保存：应当被拦下并跳回请求与响应
-    await clickTab(wrapper, 0)
-    const save = wrapper.findAll('button').find(b => b.text() === t('nasub.templates.saveTpl'))!
-    await save.trigger('click')
-    await nextTick()
-    expect(vi.mocked(ElMessage.error)).toHaveBeenCalledWith(
-      t('nasub.templates.jsonInvalid', { field: t('nasub.templates.paramOverride') }))
-    expect(activeTabText(wrapper)).toBe(t('nasub.templates.tabReqRes'))
-    expect(mocks.addTemplate).not.toHaveBeenCalled()
+    expect(editor().find('.code-error').exists()).toBe(false)
     wrapper.unmount()
   })
 })

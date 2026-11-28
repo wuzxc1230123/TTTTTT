@@ -55,7 +55,7 @@ func _1794997549097NasubMenu(db *gorm.DB, version string) error {
 
 		// ---- 2. 菜单（二分区的后台侧）----
 		dir := adminmodels.SysMenu{
-			MenuId: nasubAdminDirId, MenuName: "NaSubAdmin", Title: "上号管理", Icon: "guide",
+			MenuId: nasubAdminDirId, MenuName: "NaSubAdmin", Title: "供货管理", Icon: "guide",
 			Path: "/nasub", Paths: "/0/9500", MenuType: "M", ParentId: 0,
 			// sort 上限 127（tinyint），demo 目录占 110，本目录排其后。
 			Component: "Layout", Sort: 111, Visible: "0", IsFrame: "1",

@@ -87,11 +87,17 @@ type ListItem struct {
 	// 联系平台。与状态/连通性一样由后端实时计算下发。
 	PlatformManaged bool `json:"platform_managed"`
 	// EditExtra：spec 冻结的类型附加配置（修改弹窗回填用；供应商端不带
-	// base_url 与模板基线字段）。nil = 该渠道没有附加配置。
+	// base_url 与覆盖/标签类基线，模型映射可看可改随回显下发）。
+	// nil = 该渠道没有附加配置。
 	EditExtra *newapi.Extra `json:"edit_extra,omitempty"`
-	// SpecTestModel：spec 冻结的测试模型（修改弹窗回填、测试弹窗标记用）。
-	// 远端行存在时 test_model 与它一致；pending 渠道只有它有值。
-	SpecTestModel string `json:"spec_test_model,omitempty"`
+	// EditSetting：spec 冻结的出口代理与 RPM（修改弹窗回填；供应商与管理
+	// 员都可见——代理是渠道 owner 自带的基础设施）。nil = 未配置。
+	EditSetting *SettingPublic `json:"edit_setting,omitempty"`
+	// SpecMode/SpecMultiKeyMode/SpecGroup：spec 冻结的密钥模式、聚合策略与
+	// 分组——表格配置详情展示用，非机密（密钥本身在密文列，永不回显）。
+	SpecMode         string `json:"spec_mode,omitempty"`
+	SpecMultiKeyMode string `json:"spec_multi_key_mode,omitempty"`
+	SpecGroup        string `json:"spec_group,omitempty"`
 }
 
 // placementsView shows everyone the state and pool of each placement, an
@@ -151,45 +157,56 @@ func item(c Caller, pools *connection.Pools, m Mapping, found map[PoolChannel]ne
 	} else {
 		it.BaseURL = nil // the channel's upstream address stays server-side
 	}
-	// 修改弹窗的回填源：spec 里冻结的 extra 与测试模型（上号时的口径）。
+	// spec 冻结的上号口径整行可读：密钥模式/聚合策略/分组是表格配置详情
+	// 的非机密部分（密钥本身在密文列，永不回显）。
+	sp := ParseSpec(m.Spec)
+	it.SpecMode = sp.Mode
+	it.SpecMultiKeyMode = sp.MultiKeyMode
+	it.SpecGroup = sp.Group
+	// 修改弹窗的回填源：spec 里冻结的 extra（上号时的口径）。
 	// 远端轻量读不带 other/settings，只有 spec 是完整的。供应商端不含
 	// base_url（与 BaseURL 的隐藏同规则：留空即「不动」，编辑提交时不会
-	// 带出去），也不含模板基线的映射/覆盖/标签——那是管理员配置
-	// （header_override 可能含上游凭据），不随编辑回显泄漏。
-	if sp := ParseSpec(m.Spec); sp.Extra != (newapi.Extra{}) || sp.TestModel != "" {
+	// 带出去）；模型映射可看可改随回显带出，其余模板基线（状态码映射/
+	// 覆盖/标签）不回显——那是管理员配置（header_override 可能含上游
+	// 凭据），不随编辑泄漏。
+	if sp.Extra != (newapi.Extra{}) {
 		e := sp.Extra
 		if c.Supplier {
 			e = supplierEditExtra(e)
 		}
-		if sp.Extra != (newapi.Extra{}) {
-			it.EditExtra = &e
+		it.EditExtra = &e
+		// 出口代理/RPM 对可编辑方回显（proxy 是渠道 owner 自带的基础设施）。
+		if st := parseSettingPublic(sp.Extra.Setting); st != (SettingPublic{}) {
+			it.EditSetting = &st
 		}
-		it.SpecTestModel = sp.TestModel
 	}
 	return it
 }
 
 // supplierEditExtra narrows the edit prefill to the fields the supplier's
-// form can set (other/settings/organization/base_url was already hidden):
-// the template baseline — model and status-code mappings, param/header
+// form can set: the dynamic fields plus model_mapping（模板基线随上号冻结，
+// 供应商可看可改）。其余模板基线 — status-code mapping, param/header
 // overrides, tag, auto_ban — is operator-side and never echoes to a
 // supplier, whatever submitted the channel.
 func supplierEditExtra(e newapi.Extra) newapi.Extra {
-	return newapi.Extra{Other: e.Other, Settings: e.Settings, OpenAIOrganization: e.OpenAIOrganization}
+	return newapi.Extra{Other: e.Other, Settings: e.Settings, OpenAIOrganization: e.OpenAIOrganization,
+		ModelMapping: e.ModelMapping}
 }
 
 // overlayEditExtra merges an edit form's extra over the channel's frozen
 // spec: the form owns the dynamic fields (other/settings/organization and
-// Azure's base_url — it may clear them), everything else stays as the spec
-// froze it. The spec carries the merged template baseline, so one key edit
-// must not wipe the mappings and overrides the template configured.
+// Azure's base_url — it may clear them) and model_mapping（供应商可看可改，
+// 表单值优先、空串清除）。The rest of the template baseline stays as the
+// spec froze it — one key edit must not wipe the overrides the template
+// configured.
 func overlayEditExtra(spec, form newapi.Extra) newapi.Extra {
-	form.ModelMapping = spec.ModelMapping
 	form.StatusCodeMapping = spec.StatusCodeMapping
 	form.HeaderOverride = spec.HeaderOverride
 	form.ParamOverride = spec.ParamOverride
 	form.AutoBan = spec.AutoBan
 	form.Tag = spec.Tag
+	// setting 归 RelayPolicy 专用字段管：extra 编辑永不携带或清掉它。
+	form.Setting = spec.Setting
 	return form
 }
 
@@ -232,6 +249,8 @@ func mergeEditExtra(spec, form newapi.Extra, keys map[string]struct{}) newapi.Ex
 	if _, ok := keys["tag"]; !ok {
 		form.Tag = spec.Tag
 	}
+	// setting 不在 extra 编辑域（RelayPolicy 专用字段），一律保留 spec 值。
+	form.Setting = spec.Setting
 	return form
 }
 
@@ -259,8 +278,8 @@ type ListQuery struct {
 // every matching channel (all pages, not just the one shown), summed on the
 // snapshot columns (cached_used_quota).
 type UsageSummary struct {
-	Count      int64   `json:"count"`        // channels behind the sum
-	UsedDollar float64 `json:"used_dollar"`  // the sum in dollars (÷主站点 quota_per_unit)
+	Count      int64   `json:"count"`           // channels behind the sum
+	UsedDollar float64 `json:"used_dollar"`     // the sum in dollars (÷主站点 quota_per_unit)
 	Stale      bool    `json:"stale,omitempty"` // true when the SUM failed: the figure is unknown, not zero
 }
 
@@ -307,7 +326,9 @@ func (s Service) List(ctx context.Context, c Caller, q ListQuery) ([]ListItem, i
 	}
 	// 消耗列按快照口径（同步日志聚合已下线）：渠道字段的 used_quota 由
 	// new-api 批量刷盘滞后数分钟，item() 已换算美元（÷主站点
-	// quota_per_unit）。
+	// quota_per_unit）。个别站点部署的中继从不回写该列（恒 0，日志却照记），
+	// worker 的快照轮对 0 值渠道改用站点日志汇总（/api/log/stat type=2，
+	// 与实时账单同源）修正 placement 缓存行，列表/汇总/结算因此同源一致。
 	// 平台管控标记：所属站点为登录凭据接入（用户名:密码）的渠道，其禁用/
 	// 删除会被远端平台拒绝——与状态/连通性一样动态下发，前端状态列提示。
 	managed := connection.LoginModePoolIDs(ctx, runtime.Orm(), runtime.Box())
@@ -503,22 +524,62 @@ func (s Service) SetStatus(ctx context.Context, c Caller, channelID, status int,
 	return pending, nil
 }
 
-// SetKey replaces the channel's key everywhere it is live, then reseals the
-// stored one — the SetStatus order (remote first, local bookkeeping after), so
-// a failure leaves the old key sealed and the caller free to retry. Pending
-// placements need no work here: the push worker reads the sealed column when
-// it creates, so the new key rides the next attempt.
-// SetKey is the 修改：the key when one was given (empty = keep the sealed
-// credential), the type-additional config (extra) when the request carried
+// SetKey replaces the channel's key on every live placement — 方案 B: the key
+// is never stored, the new key exists only inside this request; a placement
+// that was down at edit time keeps its old key until the key is submitted
+// again while it is reachable. The SetStatus order (remote first, local
+// bookkeeping after) still holds: the spec lands after the pushes.
+// SetKey is the 修改：the key when one was given (empty = every site keeps
+// its current credential), the type-additional config (extra) when the request carried
 // any, and the test model for admins — the same rules the 上号 form
 // enforces, via extraRules, so a channel edited later cannot drift past what
 // onboarding allowed. An admin's edit form carries the whole extra (baseline
 // fields included: present replaces, empty clears, absent keeps); a
 // supplier's carries the dynamic fields only, the baseline staying whatever
 // the spec froze — role is the rule, not the posted keys.
-func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey string, rawExtra json.RawMessage, testModel string, by int, byName string) ([]int64, error) {
+// RelayPolicy is the edit-time relay configuration patch: nil fields keep the
+// channel's frozen value, provided ones replace it (empty string / 0 clears).
+// The proxy and RPM ride outside extra on purpose — they are the supplier's
+// relay infrastructure, composed into the channel's new-api setting by the
+// service (never accepted as raw extra.setting).
+// rawModels is the model-range patch（可用模型范围可改，撤销上号时的冻结
+// 红线）：nil = not the form's business, keep the spec's frozen subset;
+// present = validated by the same pickModels rule the 上号 form enforces
+// (at least one, none outside the template, reordered by the template) and
+// replaces spec.Models — the fan-out pushes it and pending placements ride
+// along via the spec. The template is looked up among disabled ones too; a
+// template gone entirely refuses the change (nothing left to validate
+// against).
+type RelayPolicy struct {
+	Proxy          *string `json:"proxy,omitempty"`
+	RpmLimit       *int    `json:"rpm_limit,omitempty"`
+	RpmRampMinutes *int    `json:"rpm_ramp_minutes,omitempty"`
+}
+
+func (p RelayPolicy) present() bool {
+	return p.Proxy != nil || p.RpmLimit != nil || p.RpmRampMinutes != nil
+}
+
+// SettingPublic is the supplier-visible slice of a channel's new-api setting:
+// the egress proxy and RPM protection configured at submission (or later
+// edits). It echoes only to callers allowed to edit the channel.
+type SettingPublic struct {
+	Proxy          string `json:"proxy,omitempty"`
+	RpmLimit       int    `json:"rpm_limit,omitempty"`
+	RpmRampMinutes int    `json:"rpm_ramp_minutes,omitempty"`
+}
+
+func parseSettingPublic(raw string) SettingPublic {
+	var out SettingPublic
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	return out
+}
+
+func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey string, rawModels *string, rawExtra json.RawMessage, pol RelayPolicy, by int, byName string) ([]int64, error) {
 	key := CleanKey(rawKey)
-	if key == "" && len(rawExtra) == 0 && strings.TrimSpace(testModel) == "" {
+	if key == "" && rawModels == nil && len(rawExtra) == 0 && !pol.present() {
 		return nil, errf(http.StatusBadRequest, "没有可修改的内容（密钥与上号配置均为空）")
 	}
 	if len(key) > maxKeyBytes { // 与上号同一上限：多密钥渠道的 key 是整段多行文本
@@ -533,19 +594,16 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 		return nil, errGone
 	}
 	sp := ParseSpec(t.m.Spec)
-	// 测试模型：空 = 保持；非空须在渠道模型清单内（new-api 定时测试用它，
-	// 指到渠道没有的模型只会白白失败）。
-	if tm := strings.TrimSpace(testModel); tm != "" {
-		if !slices.Contains(ModelList(sp.Models), tm) {
-			return nil, errf(http.StatusBadRequest, "测试模型须在渠道的模型清单内")
-		}
-		sp.TestModel = tm
-	}
 	extra := sp.Extra // 未提交 extra 时沿用 spec 里的现值（patch 重放无害）
 	if len(rawExtra) > 0 {
 		parsed, perr := newapi.ParseExtra(rawExtra)
 		if perr != nil {
 			return nil, errf(http.StatusBadRequest, "%s", perr)
+		}
+		// 与上号同一治理口径：代理/RPM 走编辑表单的专用字段（RelayPolicy），
+		// 不接受客户端直接写 setting。
+		if parsed.Setting != "" {
+			return nil, errf(http.StatusBadRequest, "出口代理与 RPM 保护请用编辑表单的专用字段（proxy / rpm），不接受 extra.setting")
 		}
 		// Azure 的地址对供应商端是隐藏的（EditExtra 不回传），留空提交时
 		// 回填 spec 里的现值——「留空 = 不动」；管理员清空则按必填报错。
@@ -567,6 +625,59 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 		sp.BaseURL = out.baseURL
 		sp.Extra = extra
 	}
+	// 出口代理 / RPM：与 extra 同为 patch 语义——字段出现才改（nil = 不动），
+	// 显式空 = 清除。值组合进渠道的 new-api setting（relay 出口）。
+	if pol.present() {
+		cur := parseSettingPublic(sp.Extra.Setting)
+		if pol.Proxy != nil {
+			cur.Proxy = strings.TrimSpace(*pol.Proxy)
+		}
+		if pol.RpmLimit != nil {
+			cur.RpmLimit = *pol.RpmLimit
+		}
+		if pol.RpmRampMinutes != nil {
+			cur.RpmRampMinutes = *pol.RpmRampMinutes
+		}
+		if cur.Proxy != "" {
+			if err := validRelayProxy(cur.Proxy); err != nil {
+				return nil, err
+			}
+		}
+		if cur.RpmLimit < 0 {
+			return nil, errf(http.StatusBadRequest, "RPM 上限不能为负数")
+		}
+		if cur.RpmRampMinutes < 0 || cur.RpmRampMinutes > 60 {
+			return nil, errf(http.StatusBadRequest, "RPM 爬坡时间须在 0–60 分钟")
+		}
+		if cur.RpmRampMinutes > 0 && cur.RpmLimit <= 0 {
+			return nil, errf(http.StatusBadRequest, "配置了爬坡时间就必须启用 RPM 上限")
+		}
+		sp.Extra.Setting = composeSetting(cur.Proxy, cur.RpmLimit, cur.RpmRampMinutes)
+	}
+	// 可用模型范围：请求带了才改（nil = 不动）。校验与上号同一把尺子
+	// （pickModels：至少一个、不出模板清单、按模板顺序回排），范围改动
+	// 随 fan-out 推到全部在投站点，未送达的由 worker 按 spec 补推。
+	if rawModels != nil {
+		tpls, terr := ListTemplates(ctx, orm, false)
+		if terr != nil {
+			return nil, terr
+		}
+		var tplModels string
+		for _, tp := range tpls {
+			if t.m.TemplateID != nil && tp.ID == *t.m.TemplateID {
+				tplModels = tp.Models
+				break
+			}
+		}
+		if strings.TrimSpace(tplModels) == "" {
+			return nil, errf(http.StatusBadRequest, "渠道模板已删除或未配置模型，无法调整模型范围")
+		}
+		picked, perr := pickModels(tplModels, *rawModels)
+		if perr != nil {
+			return nil, perr
+		}
+		sp.Models = picked
+	}
 	wctx := withoutCancel(ctx)
 	pending, err := t.fanOut(func(l live) error {
 		// 名字必须用站点上的真名（pushName 的 前缀-label-时间戳 形态），不是
@@ -576,7 +687,7 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 			name = t.m.Name
 		}
 		// key 为空串时 new-api 的 patch 不带 key 字段：只改附加配置。
-		if err := l.pool.API.SetKey(wctx, l.p.NewAPIID, key, name, sp.Models, sp.TestModel, extra); err != nil {
+		if err := l.pool.API.SetKey(wctx, l.p.NewAPIID, key, name, sp.Models, extra); err != nil {
 			return UpstreamErr(err) // UpstreamErr 读 err.Error()：nil 也会进，成功时必须跳过
 		}
 		return nil
@@ -588,11 +699,12 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 	if merr != nil {
 		return nil, merr
 	}
-	if err := UpdateChannelEdit(wctx, orm, runtime.Box(), t.m.ChannelID, spec, key, by); err != nil {
+	if err := UpdateChannelEdit(wctx, orm, t.m.ChannelID, spec, by); err != nil {
 		return nil, err
 	}
-	// 未能送达的站点标 config_dirty：reconcile 会按新 spec（密钥+附加配置）
-	// 重推——密钥轮换不再静默丢失于离线站点。
+	// 未能送达的站点标 config_dirty：reconcile 会按新 spec（附加配置与模型）
+	// 重推——patch 不带 key 字段，站点保留其现有密钥（方案 B：密钥不落库，
+	// 轮换的新密钥对当时离线的站点无法自动补达，恢复后需重新提交密钥）。
 	if len(pending) > 0 {
 		if derr := MarkDirty(wctx, orm, t.m.ChannelID, pending, false, true, false); derr != nil {
 			log.Printf("channel %d: mark config_dirty for %v: %v", t.m.ChannelID, pending, derr)
@@ -600,7 +712,7 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 	}
 	s.audit(ctx, by, byName, "channel.edit", t.m.ChannelID,
 		audit.Detail{"pools": len(t.lives), "pending": pending, "key_changed": key != "",
-			"extra_changed": len(rawExtra) > 0, "test_model_changed": strings.TrimSpace(testModel) != ""})
+			"extra_changed": len(rawExtra) > 0, "models_changed": rawModels != nil})
 	// pending：未能送达的站点（down 或缓存未及），如实带回给 API 层上报，
 	// 不再静默成功——密钥轮换对离线站点未生效时操作者必须知道。
 	return pending, nil
@@ -690,7 +802,9 @@ func (s Service) RetryPlacement(ctx context.Context, c Caller, channelID int, po
 // PoolID is the pool the template pushes to: the form picks the pool first and
 // narrows this list by it. The template's upstream address (base_url) is an
 // admin-side field: suppliers submit their own where the type demands one, so
-// it never leaves the server for them.
+// it never leaves the server for them. The advanced options' baselines travel
+// the other way: 区域/模型映射不是机密（上号表单据此预填可编辑的默认值），
+// 模板出口代理解密后作为默认中继代理带入（供应商可改）。
 func (s Service) Types(ctx context.Context, c Caller) ([]map[string]any, error) {
 	ts, err := ListTemplates(ctx, runtime.Orm(), true)
 	if err != nil {
@@ -702,9 +816,15 @@ func (s Service) Types(ctx context.Context, c Caller) ([]map[string]any, error) 
 			"models": t.Models, "pool_id": t.PoolID,
 			"group": t.Group, "priority": t.Priority, "weight": t.Weight}
 		if t.Extra != nil {
-			// 区域/版本不是机密，供应商需要它判断「模板已提供 other，区域
-			// 可以不填」；其余 extra（请求头覆盖等）不出去。
 			row["other"] = t.Extra.Other
+			row["model_mapping"] = t.Extra.ModelMapping
+		}
+		// 模板出口代理（socks5/http）：解密后作为默认中继代理随表单带入；
+		// 解密失败按未配置处理（创建/测试走管理出口时同样容忍失败）。
+		if len(t.ProxySealed) > 0 && runtime.Box() != nil {
+			if plain, perr := runtime.Box().ChannelKey.Open(ProxyField, t.ProxySealed); perr == nil {
+				row["proxy"] = string(plain)
+			}
 		}
 		if !c.Supplier {
 			row["base_url"] = t.BaseURL

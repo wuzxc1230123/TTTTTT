@@ -3504,6 +3504,15 @@ const docTemplateadmin = `{
                 "mode": {
                     "type": "string"
                 },
+                "proxy": {
+                    "type": "string"
+                },
+                "rpm_limit": {
+                    "type": "integer"
+                },
+                "rpm_ramp_minutes": {
+                    "type": "integer"
+                },
                 "models": {
                     "type": "string"
                 },

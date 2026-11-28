@@ -24,7 +24,6 @@ import (
 
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service/newapi"
-	"go-admin/app/nasub/service/secret"
 )
 
 // ErrNoPool means none of a template's pools takes new channels.
@@ -37,8 +36,9 @@ var ErrNotFound = errors.New("not found")
 // new-api call, so a worker that lost its lock mid-call is not raced.
 const jobLease = 5 * time.Minute
 
-// Job is a placement the push worker claimed. A create (State pushing) carries
-// the sealed key; dirty work (State created) does not. Lease (the row's
+// Job is a placement the push worker claimed. A create (State pushing) has no
+// key to carry — the system does not store keys (方案 B) — so a create the
+// worker takes over can only fail with the re-submit hint. Lease (the row's
 // next_attempt_at when it was claimed) identifies the claim: a placement
 // marked dirty again meanwhile has another.
 type Job struct {
@@ -56,7 +56,6 @@ type Job struct {
 	Name        string
 	Spec        json.RawMessage
 	WantStatus  int
-	KeySealed   []byte
 	Lease       int64 // Unix seconds, matches the row's next_attempt_at
 }
 
@@ -142,7 +141,7 @@ func ClaimJob(ctx context.Context, orm *gorm.DB, skip []int64) (Job, error) {
 			j = Job{ChannelID: pl.ChannelId, PoolID: pl.PoolId, Seq: pl.Seq, State: pl.State, NewAPIID: newapiID,
 				Remark: pl.Remark, Attempts: pl.Attempts, StartedAt: pl.AttemptStartedAt,
 				StatusDirty: pl.StatusDirty, ConfigDirty: pl.ConfigDirty, KeysDirty: pl.KeysDirty,
-				Name: ch.Name, Spec: ch.Spec, WantStatus: ch.WantStatus, KeySealed: ch.KeySealed, Lease: leaseUntil}
+				Name: ch.Name, Spec: ch.Spec, WantStatus: ch.WantStatus, Lease: leaseUntil}
 			found = true
 			return nil
 		}
@@ -337,9 +336,9 @@ type Mapping struct {
 	// 站点读不到时列表用它兜底。
 	CachedUsedQuota *float64
 	// SettleRate 本渠道结算折扣覆盖；nil = 随模板（定价查找 渠道>模板>1）。
-	SettleRate  *float64
-	Spec        json.RawMessage
-	Placements  []Placement
+	SettleRate *float64
+	Spec       json.RawMessage
+	Placements []Placement
 }
 
 // Placement is a channel in one pool. NewAPIID is its id there, 0 until State
@@ -455,7 +454,7 @@ func Mappings(ctx context.Context, orm *gorm.DB, f Filter) ([]Mapping, error) {
 	if f.IncludeDeleted {
 		q = q.Unscoped() // see Filter.IncludeDeleted
 	}
-q = f.scope(q)
+	q = f.scope(q)
 	if f.Limit > 0 {
 		q = q.Limit(f.Limit)
 		if f.Offset > 0 {
@@ -566,11 +565,11 @@ func MappingOne(ctx context.Context, orm *gorm.DB, channelID int, f Filter) (Map
 }
 
 // NewChannel is a channel as submitted: Spec is what the pool gets of it,
-// without key and remark, and Key is sealed by CreateChannels once the
-// channel's id exists. It goes to PoolID, if that pool takes new channels.
-// NewAPIID > 0 marks the synchronous push: the channel was already created
-// on the pool and the placement is recorded created with that id; Remark is
-// its idempotency marker there.
+// without key and remark. It goes to PoolID, if that pool takes new channels.
+// NewAPIID > 0 marks the synchronous push (方案 B: every submission pushes in
+// the request, the key existing only in flight): the channel was already
+// created on the pool and the placement is recorded created with that id;
+// Remark is its idempotency marker there.
 type NewChannel struct {
 	OwnerUserID int64 // the supplier, or the admin who self-onboarded (then == AdminID)
 	AdminID     int64
@@ -578,9 +577,8 @@ type NewChannel struct {
 	Label       string
 	Name        string
 	Spec        json.RawMessage
-	Key         string
 	PoolID      int64
-	NewAPIID    int    // 0: queue the push worker's create; > 0: already pushed
+	NewAPIID    int    // > 0: already pushed; the key was never stored
 	Remark      string // the marker the push looks the channel up by on the pool
 }
 
@@ -594,23 +592,12 @@ func KeyField(channelID int) string { return fmt.Sprintf("channel:%d:key", chann
 // secret).
 const ProxyField = "template:proxy"
 
-// SetChannelKey reseals the channel's key. Pending placements need no extra
-// work: the push worker reads the sealed column when it creates the remote
-// channel, so the new key rides the next attempt.
-func SetChannelKey(ctx context.Context, orm *gorm.DB, box *secret.Box, channelID int, key string, by int) error {
-	sealed := box.ChannelKey.Seal(KeyField(channelID), []byte(key))
-	return orm.WithContext(ctx).Model(&models.Channel{}).Where("id = ?", channelID).
-		Updates(map[string]any{"key_sealed": sealed, "update_by": by}).Error
-}
-
 // UpdateChannelEdit persists a 修改: the spec always (it carries the extra
-// config the dialog may have changed), the key only when one was given — an
-// empty key means the dialog left the credential alone.
-func UpdateChannelEdit(ctx context.Context, orm *gorm.DB, box *secret.Box, channelID int, spec json.RawMessage, key string, by int) error {
+// config the dialog may have changed). The key is never stored (方案 B) — a
+// new key rides the edit's push to the live placements; the local record has
+// no credential at all.
+func UpdateChannelEdit(ctx context.Context, orm *gorm.DB, channelID int, spec json.RawMessage, by int) error {
 	upd := map[string]any{"spec": spec, "update_by": by}
-	if key != "" {
-		upd["key_sealed"] = box.ChannelKey.Seal(KeyField(channelID), []byte(key))
-	}
 	db := orm.WithContext(ctx).Model(&models.Channel{}).Where("id = ?", channelID).
 		Updates(upd)
 	if db.Error != nil {
@@ -636,11 +623,15 @@ func newRemark(ownerUserID, adminID int64) string {
 
 // CreateChannels records channels and their placement in the pool, all or
 // none. The ids come from the table's own allocation (which starts at 10000
-// — see the tables migration), so each key is sealed to its channel's id
-// before the insert. A queued channel (NewAPIID 0) still checks the pool
-// takes new channels and lands pending for the push worker; a synchronously
-// pushed one is recorded created with the new-api id it already has there.
-func CreateChannels(ctx context.Context, orm *gorm.DB, box *secret.Box, chs []NewChannel) ([]int, error) {
+// — see the tables migration). The key is NOT stored (方案 B): it rides the
+// submission only — the synchronous push carries it to the pool, and a pool
+// that was down leaves a pending placement the worker can never create (it
+// has no key); the remedy is re-submitting the key via the edit form, which
+// pushes pending placements with the key in hand. A queued channel
+// (NewAPIID 0) still checks the pool takes new channels and lands pending for
+// the push worker; a synchronously pushed one is recorded created with the
+// new-api id it already has there.
+func CreateChannels(ctx context.Context, orm *gorm.DB, chs []NewChannel) ([]int, error) {
 	ids := make([]int, len(chs))
 	err := orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// The pool's accept_new is checked once per submission, not once per
@@ -668,10 +659,6 @@ func CreateChannels(ctx context.Context, orm *gorm.DB, box *secret.Box, chs []Ne
 				return err
 			}
 			ids[i] = row.Id
-			sealed := box.ChannelKey.Seal(KeyField(row.Id), []byte(c.Key))
-			if err := tx.Model(&models.Channel{}).Where("id = ?", row.Id).Update("key_sealed", sealed).Error; err != nil {
-				return err
-			}
 			pl := models.ChannelPlacement{ChannelId: row.Id, PoolId: c.PoolID,
 				Remark: cmp.Or(c.Remark, newRemark(c.OwnerUserID, c.AdminID))}
 			if c.NewAPIID > 0 {
@@ -691,6 +678,15 @@ func CreateChannels(ctx context.Context, orm *gorm.DB, box *secret.Box, chs []Ne
 		return nil, err
 	}
 	return ids, nil
+}
+
+// WipeStoredKeys nulls whatever key material still sits in channel rows (方案
+// B: keys are never stored — the key_sealed column predates the policy). The
+// writer runs it once per tenure, before jobs can claim a key that is not
+// there anymore.
+func WipeStoredKeys(ctx context.Context, orm *gorm.DB) error {
+	return orm.WithContext(ctx).Model(&models.Channel{}).
+		Where("key_sealed IS NOT NULL").Update("key_sealed", gorm.Expr("NULL")).Error
 }
 
 // SoftDeleteChannel marks an active channel deleted; ErrNotFound if it was not.

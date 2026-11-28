@@ -16,7 +16,7 @@
           <el-button
             v-permisaction="['nasub:channels:add']"
             type="primary"
-            @click="goUpload"
+            @click="addSupply.visible = true"
           >{{ $t('nasub.portal.addSupply') }}</el-button>
           <el-button :loading="table.loading" @click="refresh">
             {{ $t('nasub.portal.refresh') }}
@@ -47,7 +47,7 @@
         <el-button link @click="clearFilters">{{ $t('nasub.portal.clearFilters') }}</el-button>
       </div>
 
-      <!-- 批量条：勾选后出现，批量测试（前端并发循环现有测试接口） -->
+      <!-- 批量条：勾选后出现，批量测试（前端并发循环现有测试接口）与批量启停 -->
       <div v-if="table.selection.length > 0" class="batch-bar">
         <span class="batch-count">{{ $t('nasub.portal.selectedOf', { count: table.selection.length }) }}</span>
         <el-button
@@ -56,10 +56,21 @@
           :loading="batchRunning"
           @click="runBatchTest"
         >{{ $t('nasub.portal.batchTest') }}</el-button>
+        <el-button
+          size="small"
+          type="success"
+          :loading="batchStatusRunning"
+          @click="batchSetStatus(true)"
+        >{{ $t('nasub.portal.batchEnable') }}</el-button>
+        <el-button
+          size="small"
+          type="danger"
+          :loading="batchStatusRunning"
+          @click="batchSetStatus(false)"
+        >{{ $t('nasub.portal.batchDisable') }}</el-button>
       </div>
 
-      <ProTable :table="table" row-key="id" selection :actions-width="230">
-        <el-table-column :label="$t('nasub.channels.channelId')" prop="id" width="90" />
+      <ProTable :table="table" row-key="id" selection :actions-width="210">
         <el-table-column :label="$t('nasub.channels.name')" min-width="220" show-overflow-tooltip>
           <template #default="{ row }">
             <el-link type="primary" :underline="false" class="name-link" @click="openDetail(row)">
@@ -85,15 +96,22 @@
         </el-table-column>
         <el-table-column :label="$t('nasub.portal.colStatus')" min-width="170">
           <template #default="{ row }">
-            <ChannelStatusCell :row="row" :disable-failed="disableFailed.includes(row.id)" />
+            <ChannelStatusCell
+              :row="row"
+              with-switch
+              :switch-disabled="toggling"
+              :disable-failed="disableFailed.includes(row.id)"
+              @toggle="enable => toggleRow(row, enable)"
+            />
           </template>
         </el-table-column>
         <el-table-column :label="$t('nasub.channels.usedQuota')" min-width="100">
-          <template #default="{ row }">${{ Number(row.used_dollar ?? 0).toFixed(2) }}</template>
+          <!-- 5 位小数（与结算页金额口径一致）：单渠道消耗常在分以下，2 位会把 $0.0006 显示成 $0.00 -->
+          <template #default="{ row }">${{ Number(row.used_dollar ?? 0).toFixed(5) }}</template>
         </el-table-column>
-        <el-table-column :label="$t('nasub.portal.lastTest')" min-width="130">
+        <el-table-column :label="$t('nasub.portal.createdAt')" min-width="150">
           <template #default="{ row }">
-            <span v-if="row.test_time">{{ formatTime(row.test_time) }}</span>
+            <span v-if="row.created_time">{{ formatTime(row.created_time) }}</span>
             <span v-else class="muted">—</span>
           </template>
         </el-table-column>
@@ -105,21 +123,20 @@
             @click="retryRow(row)"
           >{{ $t('nasub.channels.retry') }}</el-button>
           <el-button link type="primary" @click="openTest(row)">{{ $t('nasub.channels.test') }}</el-button>
-          <el-button link type="primary" @click="openEdit(row)">{{ $t('nasub.channels.keyAction') }}</el-button>
+          <!-- 未推送上站点的渠道远端还没有日志，账单无从读起 -->
           <el-button
+            v-if="row.newapi_channel_id > 0"
             link
-            :type="row.status === 1 ? 'danger' : 'success'"
-            :disabled="toggling"
-            @click="toggleRow(row)"
-          >
-            {{ $t(row.status === 1 ? 'nasub.channels.disableOk' : 'nasub.channels.enableOk') }}
-          </el-button>
+            type="primary"
+            @click="openBill(row)"
+          >{{ $t('nasub.portal.bill') }}</el-button>
+          <el-button link type="primary" @click="openEdit(row)">{{ $t('nasub.channels.keyAction') }}</el-button>
         </template>
         <template #empty>
           <el-empty
             :description="hasFilter ? $t('nasub.portal.emptyFiltered') : $t('nasub.portal.emptyTitle')"
           >
-            <el-button v-if="!hasFilter" v-permisaction="['nasub:channels:add']" type="primary" @click="goUpload">
+            <el-button v-if="!hasFilter" v-permisaction="['nasub:channels:add']" type="primary" @click="addSupply.visible = true">
               {{ $t('nasub.portal.addSupply') }}
             </el-button>
             <el-button v-else link @click="clearFilters">{{ $t('nasub.portal.clearFilters') }}</el-button>
@@ -131,14 +148,21 @@
     <!-- 修改渠道（共享弹窗，供应商形态：只带动态字段） -->
     <ChannelEditDialog ref="editRef" v-model:visible="editVisible" @saved="refresh" />
 
+    <!-- 添加供货：弹窗形态（与修改同款交互，不再跳转独立页）；供应商端
+         免 proof，保存成功刷新列表 -->
+    <AddSupplyDialog v-model:visible="addSupply.visible" :admin="false" @saved="refresh" />
+
     <!-- 渠道测试（模型级批量测试弹窗，复用旧组件） -->
     <ChannelTestDialog v-model:visible="test.visible" :channel="test.channel" />
+
+    <!-- 实时账单（单渠道弹窗，参考实时账单面板；渠道/站点随行带入） -->
+    <ChannelBillDialog v-model:visible="bill.visible" :channel="bill.channel" />
 
     <!-- 供应商启停回退补验的 proof 弹窗 -->
     <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
 
-    <!-- 详情抽屉：行内放不下的信息 -->
-    <ChannelDetailDrawer
+    <!-- 详情弹窗：行内放不下的信息 -->
+    <ChannelDetailDialog
       v-model:visible="detail.visible"
       :channel="detail.channel"
       :disable-failed="!!detail.channel && disableFailed.includes(detail.channel.id)"
@@ -152,7 +176,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 
@@ -161,8 +185,10 @@ import ProTable from '@/components/ProTable/index.vue'
 import ChannelsStats from '@/components/nasub/ChannelsStats.vue'
 import ChannelStatusCell from '@/components/nasub/ChannelStatusCell.vue'
 import ChannelEditDialog from '@/components/nasub/ChannelEditDialog.vue'
+import AddSupplyDialog from '@/components/nasub/AddSupplyDialog.vue'
 import ChannelTestDialog from '@/components/nasub/ChannelTestDialog.vue'
-import ChannelDetailDrawer from '@/components/nasub/ChannelDetailDrawer.vue'
+import ChannelBillDialog from '@/components/nasub/ChannelBillDialog.vue'
+import ChannelDetailDialog from '@/components/nasub/ChannelDetailDialog.vue'
 import ProofDialog from '@/components/nasub/ProofDialog.vue'
 import { useTable } from '@/composables'
 import { useProof, PROOF_REJECTED } from '@/composables/useProof'
@@ -176,14 +202,15 @@ import {
 
 /**
  * 供应商工作台「我的渠道」（portal-ux-refactor P1-2 的列表侧落地）：
- * 统计卡 + 精简列表（复合状态列一列说清状态/推送/警示），手动刷新 +
- * 仅推送中的行轮询；行操作 测试/修改/启停/重试，详情抽屉，批量测试。
- * 分组视图待后端聚合接口（设计 §4.4 决策 D2），本页先以列表视图呈现。
- * 供应商自助启停（决策 D1）：接口与 casbin 早已授给工作台角色。
+ * 统计卡 + 精简列表（状态列为开关，参考后台面板；推送/警示以叠加标签说清），
+ * 手动刷新 + 仅推送中的行轮询；行操作 测试/修改/重试，详情弹窗；
+ * 勾选后批量测试与批量启停。分组视图待后端聚合接口（设计 §4.4 决策 D2），
+ * 本页先以列表视图呈现。供应商自助启停（决策 D1）：接口与 casbin 早已授给工作台角色。
  */
 defineOptions({ name: 'NaSubPortalChannels' })
 
-const router = useRouter()
+const addSupply = reactive({ visible: false })
+
 const route = useRoute()
 const { t } = useI18n()
 
@@ -309,9 +336,9 @@ const forgetDisableFailed = (id: number) => {
 // ---- 行操作 ----
 const toggling = ref(false)
 
-/** 供应商自助启停（决策 D1）：接口豁免 proof，会话过期被拒时回退补验。 */
-function toggleRow(row: ChannelItem) {
-  const enable = row.status !== 1
+/** 供应商自助启停（决策 D1）：接口豁免 proof，会话过期被拒时回退补验。
+ *  状态列开关显式给出目标态；弹窗等入口缺省取「当前非启用即启用」。 */
+function toggleRow(row: ChannelItem, enable = row.status !== 1) {
   const run = async(token: string) => {
     toggling.value = true
     try {
@@ -350,7 +377,7 @@ async function retryRow(row: ChannelItem) {
   await table.getList()
 }
 
-// ---- 弹窗与抽屉 ----
+// ---- 弹窗 ----
 const editVisible = ref(false)
 const editRef = ref<{ open: (row: ChannelItem) => void } | null>(null)
 
@@ -365,6 +392,13 @@ function openTest(row: ChannelItem) {
   test.visible = true
 }
 
+const bill = reactive<{ visible: boolean; channel: ChannelItem | null }>({ visible: false, channel: null })
+
+function openBill(row: ChannelItem) {
+  bill.channel = row
+  bill.visible = true
+}
+
 const detail = reactive<{ visible: boolean; channel: ChannelItem | null }>({ visible: false, channel: null })
 
 function openDetail(row: ChannelItem) {
@@ -372,34 +406,89 @@ function openDetail(row: ChannelItem) {
   detail.visible = true
 }
 
-// ---- 批量测试：勾选渠道逐个跑 lead 站点测试，并发 5 ----
+// ---- 批量操作：勾选渠道并发 5 逐个调用，汇总成功/失败数 ----
 const batchRunning = ref(false)
+const batchStatusRunning = ref(false)
 
-async function runBatchTest() {
-  const rows = table.selection.filter(r => r.newapi_channel_id > 0)
-  if (rows.length === 0) return
-  batchRunning.value = true
+/** 并发池（批量测试/批量启停共用）：fn 返回是否成功，返回 [成功数, 失败数]。 */
+async function runPool<T>(items: T[], fn: (item: T) => Promise<boolean>): Promise<[number, number]> {
   let ok = 0
   let fail = 0
-  const CONCURRENCY = 5
   let cursor = 0
+  const CONCURRENCY = 5
   async function worker() {
-    while (cursor < rows.length) {
-      const row = rows[cursor++]
+    while (cursor < items.length) {
+      const item = items[cursor++]
       try {
-        const res = await testChannel(row.id)
-        const data = (res.data ?? {}) as { success?: boolean }
-        if (data.success) ok++
+        if (await fn(item)) ok++
         else fail++
       } catch {
         fail++
       }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, rows.length) }, worker))
-  batchRunning.value = false
-  ElMessage({ message: t('nasub.portal.batchDone', { ok, fail }), type: fail > 0 ? 'warning' : 'success', duration: 5000, showClose: true })
-  await table.getList()
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, items.length) }, worker))
+  return [ok, fail]
+}
+
+async function runBatchTest() {
+  const rows = table.selection.filter(r => r.newapi_channel_id > 0)
+  if (rows.length === 0) return
+  batchRunning.value = true
+  try {
+    const [ok, fail] = await runPool(rows, async row => {
+      const res = await testChannel(row.id)
+      const data = (res.data ?? {}) as { success?: boolean }
+      return !!data.success
+    })
+    ElMessage({ message: t('nasub.portal.batchDone', { ok, fail }), type: fail > 0 ? 'warning' : 'success', duration: 5000, showClose: true })
+  } finally {
+    batchRunning.value = false
+    await table.getList()
+  }
+}
+
+/**
+ * 批量启停：与状态列开关同一接口与口径——平台管控远端拒绝禁用记持久
+ * 警示计失败；proof 被拒（管理员误入工作台页）整批回退补验重跑。
+ * 已是目标态的行跳过，不空发请求。
+ */
+function batchSetStatus(enable: boolean) {
+  const rows = table.selection.filter(r => (enable ? r.status !== 1 : r.status !== 2))
+  if (rows.length === 0) return
+  const run = async(token: string) => {
+    batchStatusRunning.value = true
+    let needProof = false
+    try {
+      const [ok, fail] = await runPool(rows, async row => {
+        try {
+          await setChannelStatus(row.id, enable ? 1 : 2, token)
+          if (!enable) forgetDisableFailed(row.id)
+          return true
+        } catch(e) {
+          const msg = String((e as Error)?.message || '')
+          if (msg.includes(PROOF_REJECTED)) {
+            needProof = true
+            return false
+          }
+          if (!enable && /Suppliers cannot|manually disable/i.test(msg)) {
+            rememberDisableFailed(row.id)
+            return false
+          }
+          throw e
+        }
+      })
+      if (needProof) {
+        withProof(retryToken => void run(retryToken))
+        return
+      }
+      ElMessage({ message: t('nasub.portal.batchStatusDone', { ok, fail }), type: fail > 0 ? 'warning' : 'success', duration: 5000, showClose: true })
+    } finally {
+      batchStatusRunning.value = false
+      await table.getList()
+    }
+  }
+  void run('')
 }
 
 // ---- 空态与导航 ----
@@ -408,11 +497,6 @@ function clearFilters() {
   table.query.type = undefined
   table.query.poolId = undefined
   table.query.status = 1
-  void table.getList()
-}
-
-function goUpload() {
-  void router.push('/portal/upload')
 }
 </script>
 

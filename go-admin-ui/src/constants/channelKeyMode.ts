@@ -76,6 +76,12 @@ export interface UploadPayloadInput {
   multiKeyMode?: string
   /** 模板模型的子集；空 = 全量（不送，后端取模板全量） */
   models?: string
+  /** 出口代理（多行：1 行=全批共用；多行=与密钥逐行对应），socks5/http(s) */
+  proxy?: string
+  /** RPM 上限（0 = 关闭保护；>0 时后端组合进渠道 setting） */
+  rpm_limit?: number
+  /** RPM 爬坡分钟（0–60；仅在 rpm_limit>0 时随提交） */
+  rpm_ramp_minutes?: number
   extra?: Record<string, unknown>
 }
 
@@ -89,6 +95,15 @@ export function buildUploadPayload(input: UploadPayloadInput): Record<string, un
   }
   if (input.mode === 'multi_to_single' && input.multiKeyMode) {
     payload.multi_key_mode = input.multiKeyMode
+  }
+  if (input.proxy && input.proxy.trim()) {
+    payload.proxy = input.proxy.trim()
+  }
+  if (input.rpm_limit && input.rpm_limit > 0) {
+    payload.rpm_limit = input.rpm_limit
+  }
+  if (input.rpm_ramp_minutes && input.rpm_ramp_minutes > 0) {
+    payload.rpm_ramp_minutes = input.rpm_ramp_minutes
   }
   if (input.models && input.models.trim()) {
     payload.models = input.models.trim()

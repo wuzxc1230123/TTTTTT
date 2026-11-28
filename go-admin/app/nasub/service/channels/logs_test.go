@@ -8,7 +8,7 @@ import (
 	"go-admin/app/nasub/service/newapi"
 )
 
-// 窗口钳制是页面对用户的承诺（≤24h 跨度、≤7 天回溯），错一档就是慢查询
+// 窗口钳制是页面对用户的承诺（跨度与回溯 ≤7 天），错一档就是慢查询
 // 或越权回溯；换算错一档就是错账。这两个纯函数各覆盖一条主路径。
 func TestClampLogWindow(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
@@ -20,7 +20,7 @@ func TestClampLogWindow(t *testing.T) {
 	}{
 		{"默认窗口：end=now，start=前一小时", 0, 0, now.Unix() - 3600, now.Unix()},
 		{"未来 end 拉回 now", 0, now.Unix() + 999, now.Unix() - 3600, now.Unix()},
-		{"跨度超 24h 钳到 24h", now.Unix() - 3*day, now.Unix(), now.Unix() - day, now.Unix()},
+		{"跨度超 7 天钳到 7 天", now.Unix() - 30*day, now.Unix(), now.Unix() - 7*day, now.Unix()},
 		{"回溯超 7 天钳到 7 天", now.Unix() - 30*day, now.Unix() - 6*day, now.Unix() - 7*day, now.Unix() - 6*day},
 		{"start 晚于 end 归到 end", now.Unix() - 60, now.Unix() - 3600, now.Unix() - 3600, now.Unix() - 3600},
 	}
@@ -64,6 +64,18 @@ func TestRequestLogRowConversion(t *testing.T) {
 	entry.IsStream = false
 	if row = requestLogRow(entry, perUnit); row.StreamSpeed != 0 {
 		t.Fatalf("non-stream speed = %v, want 0", row.StreamSpeed)
+	}
+
+	// frt 负数是站点「未写」的哨兵值（非流式默认 start−1s），不下发给页面
+	entry.Extra.FRTMs = -1000
+	if row = requestLogRow(entry, perUnit); row.FRTMs != 0 {
+		t.Fatalf("negative frt = %v, want 0", row.FRTMs)
+	}
+
+	// 整数秒截断：0 表示不足 1 秒，原样下发（页面按「<1秒」呈现）
+	entry.UseTime = 0
+	if row = requestLogRow(entry, perUnit); row.UseTime != 0 {
+		t.Fatalf("sub-second use_time = %v, want 0", row.UseTime)
 	}
 }
 

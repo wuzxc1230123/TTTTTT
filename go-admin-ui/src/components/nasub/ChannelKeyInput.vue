@@ -1,6 +1,6 @@
 <template>
   <div class="key-input">
-    <div class="mode-row">
+    <div v-if="!batchOnly" class="mode-row">
       <el-radio-group
         :model-value="mode"
         :disabled="modeLocked"
@@ -12,17 +12,20 @@
           {{ $t('nasub.upload.modeMulti') }}
         </el-radio-button>
       </el-radio-group>
+    </div>
+    <div class="mode-note-row">
       <span class="mode-note">
         <template v-if="count > 0">
           {{ $t(deduped > 0 ? 'nasub.upload.detectedDedup' : 'nasub.upload.detected', { count, deduped }) }}
         </template>
         <template v-else-if="singleOnly">{{ $t('nasub.upload.singleOnlyNote') }}</template>
+        <template v-else>{{ $t('nasub.upload.keyMultiPh') }}</template>
       </span>
     </div>
 
-    <!-- 单个 = 密文 + 眼睛（对齐 TokenRIO）；批量 / 聚合 = 多行 -->
+    <!-- 批量页 = 常驻多行（一行一把）；单个 = 密文 + 眼睛（对齐 TokenRIO） -->
     <el-input
-      v-if="mode === 'single' && !multiline"
+      v-if="!batchOnly && mode === 'single' && !multiline"
       :model-value="content"
       type="password"
       show-password
@@ -34,7 +37,7 @@
       v-else
       :model-value="content"
       type="textarea"
-      :rows="mode === 'single' ? 3 : 5"
+      :rows="batchOnly ? (singleOnly ? 3 : 8) : mode === 'single' ? 3 : 5"
       :placeholder="keyPlaceholder"
       @update:model-value="emit('update:content', $event)"
     />
@@ -89,6 +92,8 @@ const props = withDefaults(defineProps<{
   content: string
   mode: UploadMode
   multiKeyMode?: string
+  /** 批量页口径：无模式分段，常驻多行文本框（页面自行保证 mode 正确） */
+  batchOnly?: boolean
   /** Vertex API 密钥模式：只允许单个（后端同规则） */
   singleOnly?: boolean
   /** Vertex JSON 凭据模式：上传区与按对象计数 */
@@ -101,7 +106,7 @@ const props = withDefaults(defineProps<{
   keyUploadAccept?: string
   /** 单个模式强制单行（Vertex api_key） */
   singleLineSingle?: boolean
-}>(), { multiKeyMode: 'random', singleOnly: false, vertexJson: false, keyHint: '', keyPlaceholder: '', keyUploadAccept: '', singleLineSingle: false })
+}>(), { multiKeyMode: 'random', batchOnly: false, singleOnly: false, vertexJson: false, keyHint: '', keyPlaceholder: '', keyUploadAccept: '', singleLineSingle: false })
 
 const emit = defineEmits<{
   'update:content': [value: string]
@@ -179,6 +184,8 @@ defineExpose({ fileInput })
   gap: 10px;
   margin-bottom: 8px;
 }
+
+.mode-note-row { margin-bottom: 6px; }
 
 .mode-note {
   color: var(--el-text-color-secondary);

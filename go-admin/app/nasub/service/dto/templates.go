@@ -28,12 +28,16 @@ type TemplateExtra struct {
 	AutoBan            *bool  `json:"autoBan"`
 	Tag                string `json:"tag"`
 	OpenAIOrganization string `json:"openaiOrganization"`
+	// RpmLimit/RpmRampMinutes 渠道级 RPM 保护的模板基线（分钟 0–60）：
+	// 供应商上号未启用时由服务端垫底进渠道 setting。
+	RpmLimit       int `json:"rpmLimit"`
+	RpmRampMinutes int `json:"rpmRampMinutes"`
 }
 
 // TemplateView 模板对外的全部：pool_id 是它唯一的站点，group_name 是从该
 // 站点远端 new-api 分组列表里选定的分组；settleRate 为结算折扣（应付 =
-// 面额消耗 × 折扣，1 = 按面额）。extra 是 new-api 透传基线；testModel 空
-// 则渠道用所选第一个模型；hasProxy 只报有没有配出口代理，地址不回显。
+// 面额消耗 × 折扣，1 = 按面额）。extra 是 new-api 透传基线；hasProxy 只报
+// 有没有配出口代理，地址不回显。
 type TemplateView struct {
 	ID          int64          `json:"id"`
 	Name        string         `json:"name"`
@@ -47,7 +51,6 @@ type TemplateView struct {
 	Weight      int            `json:"weight"`
 	SettleRate  float64        `json:"settleRate"`
 	Enabled     bool           `json:"enabled"`
-	TestModel   string         `json:"testModel"`
 	Extra       *TemplateExtra `json:"extra"`
 	HasProxy    bool           `json:"hasProxy"`
 }
@@ -67,7 +70,6 @@ type TemplateControl struct {
 	Priority    int            `json:"priority"`
 	Weight      int            `json:"weight"`
 	SettleRate  float64        `json:"settleRate"`
-	TestModel   string         `json:"testModel"`
 	Extra       *TemplateExtra `json:"extra"`
 	ProxyUrl    string         `json:"proxyUrl"`
 	ProxyClear  bool           `json:"proxyClear"`

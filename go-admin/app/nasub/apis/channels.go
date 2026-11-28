@@ -107,7 +107,7 @@ func (e Channels) GetChannelsList(c *gin.Context) {
 // InsertChannel
 //
 //	@Summary      提交渠道（上号）
-//	@Description  按模板校验后落库进推送队列，worker 按站点限速异步推送到站点；batch 一行一个渠道（本批重复行去重）；标识留空自动生成 auto- 前缀批次标识
+//	@Description  按模板校验后在请求内同步推送到站点并落库（密钥不落库，随请求飞行）；batch 一行一个渠道（本批重复行去重）；标识留空自动生成 auto- 前缀批次标识
 //	@Tags         nasub-channels
 //	@Accept       json
 //	@Param        body  body  channels.CreateRequest  true  "上号表单"
@@ -125,7 +125,7 @@ func (e Channels) InsertChannel(c *gin.Context) {
 		return
 	}
 	cl := nasubCaller(c)
-	made, err := channels.Create(c.Request.Context(), runtime.Orm(), runtime.Box(), cl.UserID, cl.AllData && !cl.Supplier, req)
+	made, err := channels.Create(c.Request.Context(), runtime.Orm(), cl.UserID, cl.AllData && !cl.Supplier, req)
 	if err != nil {
 		e.Logger.Error("nasub channel create: ", err)
 		clientErr(&e.Api, err, "提交渠道失败")
@@ -179,7 +179,7 @@ func (e Channels) TestChannel(c *gin.Context) {
 //
 //	@Summary      渠道请求日志（实时账单，按需读站点）
 //	@Description  实时代理查询渠道所在 new-api 的 /api/log/（不落库）；窗口由
-//	@Description  服务层钳制（单次 ≤24 小时，回溯 ≤7 天）。sum_usd 是消耗口径
+//	@Description  服务层钳制（单次 ≤7 天，回溯 ≤7 天）。sum_usd 是消耗口径
 //	@Description  （type=2，失败请求不计金额）按站点额度单位折算的估算值。
 //	@Description  供应商限自己的渠道，管理员按 data_scope。
 //	@Tags         nasub-channels
@@ -300,7 +300,7 @@ func (e Channels) SetChannelStatus(c *gin.Context) {
 //	@Tags         nasub-channels
 //	@Accept       json
 //	@Param        id    path  int     true  "渠道本地 id"
-//	@Param        body  body  object  true  "{\"key\":\"sk-...\"}"
+//	@Param        body  body  object  true  "{\"key\":\"sk-...\",\"models\":\"gpt-4o,gpt-4o-mini\"}"
 //	@Security    Bearer
 //	@Success      200  {object} response.Response
 //	@Router       /api/v1/nasub/channels/{id}/key [put]
@@ -312,9 +312,12 @@ func (e Channels) SetChannelKey(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Key       string          `json:"key"`
-		Extra     json.RawMessage `json:"extra"`
-		TestModel string          `json:"test_model"`
+		Key            string          `json:"key"`
+		Models         *string         `json:"models"`
+		Extra          json.RawMessage `json:"extra"`
+		Proxy          *string         `json:"proxy"`
+		RpmLimit       *int            `json:"rpm_limit"`
+		RpmRampMinutes *int            `json:"rpm_ramp_minutes"`
 	}
 	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
 		e.Errors = err
@@ -325,7 +328,8 @@ func (e Channels) SetChannelKey(c *gin.Context) {
 		return
 	}
 	cl := nasubCaller(c)
-	pending, err := s.SetKey(c.Request.Context(), cl, id, req.Key, req.Extra, req.TestModel, int(cl.UserID), cl.Username)
+	pol := channels.RelayPolicy{Proxy: req.Proxy, RpmLimit: req.RpmLimit, RpmRampMinutes: req.RpmRampMinutes}
+	pending, err := s.SetKey(c.Request.Context(), cl, id, req.Key, req.Models, req.Extra, pol, int(cl.UserID), cl.Username)
 	if err != nil {
 		clientErr(&e.Api, err, "修改渠道失败")
 		return

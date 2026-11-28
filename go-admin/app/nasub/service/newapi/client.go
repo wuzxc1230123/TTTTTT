@@ -3,10 +3,12 @@ package newapi
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"slices"
@@ -37,12 +39,12 @@ const (
 
 type Client struct {
 	base       string
-	pat       string
-	loginMode bool
-	loginUser string
-	loginPass string
-	loginMu   sync.Mutex
-	jwt       string
+	pat        string
+	loginMode  bool
+	loginUser  string
+	loginPass  string
+	loginMu    sync.Mutex
+	jwt        string
 	jwtExpires int64
 	// 刷新令牌与会话 id(定制分支):access JWT 15 分钟过期,凭
 	// POST /api/user/auth/refresh(Cookie new_api_refresh + X-Auth-Session)
@@ -50,7 +52,14 @@ type Client struct {
 	// 不再累积撞上站点的 AUTH_SESSION_LIMIT。
 	refreshCookie string
 	sessionSID    string
-	http          *http.Client
+	// loginBlockedUntil:完整登录撞上站点的会话数上限(AUTH_SESSION_LIMIT,
+	// HTTP 409)后的退避 deadline —— 站点会话 30 天才过期,上限满了之后
+	// 每分钟照旧重试只是空转,退避一分钟让恢复可感知。
+	loginBlockedUntil int64
+	// store:登录会话的外部持久化(连接层密封后存站点行,见
+	// SessionStore)——进程重启/重建容器后同一会话经刷新链接续。
+	store *SessionStore
+	http  *http.Client
 }
 
 // splitCredential classifies the PAT field: "user:password" enables the
@@ -89,7 +98,7 @@ func WithProxy(ctx context.Context, raw string) (context.Context, error) {
 // none.
 func NewClient(baseURL, pat string) *Client {
 	user, pass, loginMode := splitCredential(pat)
-	return &Client{base: strings.TrimRight(baseURL, "/"), pat: pat,
+	c := &Client{base: strings.TrimRight(baseURL, "/"), pat: pat,
 		loginMode: loginMode, loginUser: user, loginPass: pass,
 		http: &http.Client{
 			Timeout: clientTimeout,
@@ -108,21 +117,21 @@ func NewClient(baseURL, pat string) *Client {
 				ForceAttemptHTTP2:     true,
 			},
 		}}
+	return c
 }
 
 // ChannelInput is the channel object of POST /api/channel/.
 type ChannelInput struct {
-	Type      int    `json:"type"`
-	Key       string `json:"key"`
-	Name      string `json:"name"`
-	BaseURL   string `json:"base_url"`
-	Models    string `json:"models"`
-	Group     string `json:"group"`
-	Priority  int64  `json:"priority"`
-	Weight    int    `json:"weight"`
-	Status    int    `json:"status"`
-	Remark    string `json:"remark"`
-	TestModel string `json:"test_model,omitempty"`
+	Type     int    `json:"type"`
+	Key      string `json:"key"`
+	Name     string `json:"name"`
+	BaseURL  string `json:"base_url"`
+	Models   string `json:"models"`
+	Group    string `json:"group"`
+	Priority int64  `json:"priority"`
+	Weight   int    `json:"weight"`
+	Status   int    `json:"status"`
+	Remark   string `json:"remark"`
 	Extra
 }
 
@@ -158,13 +167,18 @@ func (c *Client) authHeader(ctx context.Context) (string, error) {
 		return "Bearer " + c.jwt, nil
 	}
 	// access 已过期:优先用刷新令牌在同一登录会话内换新 access(不新建
-	// 登录会话,不累积撞站点的 AUTH_SESSION_LIMIT);刷新失败(会话被站点
-	// 清理/轮换链断裂)才回落完整登录。
+	// 登录会话,不累积撞站点的 AUTH_SESSION_LIMIT);刷新前先读一次持久化
+	// 的会话,捡起其他副本刚轮换的最新 cookie(轮换链竞争的自愈);刷新失败
+	// (会话被站点清理/轮换链断裂)才回落完整登录。
 	if c.refreshCookie != "" {
+		c.loadSessionLocked()
 		if err := c.refreshSession(ctx); err == nil {
 			return "Bearer " + c.jwt, nil
 		}
 		c.refreshCookie, c.sessionSID = "", ""
+	}
+	if time.Now().Unix() < c.loginBlockedUntil {
+		return "", fmt.Errorf("new-api 登录会话数达站点上限，%d 秒后自动重试", c.loginBlockedUntil-time.Now().Unix())
 	}
 	body, err := json.Marshal(map[string]string{"username": c.loginUser, "password": c.loginPass})
 	if err != nil {
@@ -182,7 +196,7 @@ func (c *Client) authHeader(ctx context.Context) (string, error) {
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("new-api login: decode: %w", err)
 	}
 	c.captureRefreshCookie(resp)
 	var env struct {
@@ -199,15 +213,140 @@ func (c *Client) authHeader(ctx context.Context) (string, error) {
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return "", fmt.Errorf("new-api login: decode: %w", err)
 	}
+	// 站点的并发会话数上限(AUTH_SESSION_LIMIT,HTTP 409):登录本身没有
+	// 产生会话,退避一分钟再试——连接器每分钟一个节拍,不退避就是每分钟
+	// 一次同样的撞墙,日志被刷满而站点侧毫无进展。
+	if resp.StatusCode == http.StatusConflict || strings.Contains(env.Message, "AUTH_SESSION_LIMIT") {
+		c.loginBlockedUntil = time.Now().Add(60 * time.Second).Unix()
+		return "", fmt.Errorf("new-api 登录会话数达站点上限，60 秒后自动重试")
+	}
 	if !env.Success || env.Data.AccessToken == "" {
 		return "", fmt.Errorf("new-api 登录被拒绝：%s", MaskKeys(env.Message))
 	}
 	c.jwt = env.Data.AccessToken
 	c.jwtExpires = env.Data.AccessExpiresAt
+	if c.jwtExpires == 0 { // 响应缺字段的分支兜底:JWT 自带 exp
+		c.jwtExpires = jwtExpClaim(c.jwt)
+	}
 	if env.Data.Session.SID != "" {
 		c.sessionSID = env.Data.Session.SID
 	}
+	c.saveSessionLocked()
 	return "Bearer " + c.jwt, nil
+}
+
+// SessionStore persists the login session outside the process. JSON in, JSON
+// out — the transport stays dumb; the caller seals at rest (the connection
+// layer stores it under the pool's own subkey, same as its credentials).
+// The site caps concurrent login sessions per user and only expires them
+// after 30 days, so every full login is permanent for a month: a persistent
+// session keeps process restarts — which used to orphan the in-memory cookie
+// and force a fresh login per restart — on the same session via the refresh
+// chain.
+type SessionStore struct {
+	Load func() (string, bool) // the stored session JSON; ok=false = none yet
+	Save func(json string) error
+}
+
+// SetSessionStore wires persistence and immediately adopts whatever session
+// the store already holds.
+func (c *Client) SetSessionStore(s SessionStore) {
+	c.loginMu.Lock()
+	c.store = &s
+	c.loadSessionLocked()
+	c.loginMu.Unlock()
+}
+
+func (c *Client) loadSessionLocked() {
+	if c.store == nil || c.store.Load == nil {
+		return
+	}
+	raw, ok := c.store.Load()
+	if !ok {
+		return
+	}
+	var s struct {
+		JWT           string `json:"jwt"`
+		Expires       int64  `json:"expires"`
+		RefreshCookie string `json:"refresh"`
+		SID           string `json:"sid"`
+	}
+	if json.Unmarshal([]byte(raw), &s) != nil {
+		return
+	}
+	// 只要求刷新链在(RefreshCookie + SID):access 的 Expires 是 15 分钟的
+	// 短 TTL,过期不代表会话过期——refresh 会换新 access。用它当恢复的
+	// 门槛曾让每一次静默一夜的启动都丢链回落完整登录(会话 30 天不释放,
+	// 累积撞上限)。
+	if s.RefreshCookie == "" || s.SID == "" {
+		return
+	}
+	c.jwt, c.jwtExpires, c.refreshCookie, c.sessionSID = s.JWT, s.Expires, s.RefreshCookie, s.SID
+}
+
+func (c *Client) saveSessionLocked() {
+	if c.store == nil || c.store.Save == nil {
+		return
+	}
+	s := struct {
+		JWT           string `json:"jwt"`
+		Expires       int64  `json:"expires"`
+		RefreshCookie string `json:"refresh"`
+		SID           string `json:"sid"`
+	}{c.jwt, c.jwtExpires, c.refreshCookie, c.sessionSID}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return
+	}
+	if err := c.store.Save(string(raw)); err != nil {
+		log.Printf("newapi client: persist login session: %v", err)
+	}
+}
+
+// RenewSession refreshes the login session before its access token lapses —
+// the worker's session-renew pass calls it on its own rhythm, so the site
+// sees the session alive even when no channel traffic flows (its sessions
+// expire by age, and the refresh chain is what keeps the SAME session alive
+// instead of minting a new one per expiration).
+func (c *Client) RenewSession(ctx context.Context) error {
+	if !c.loginMode {
+		return nil
+	}
+	c.loginMu.Lock()
+	defer c.loginMu.Unlock()
+	const skew = 5 * time.Minute
+	if c.refreshCookie == "" {
+		return nil // never logged in: nothing to renew (first call logs in lazily)
+	}
+	if c.jwt != "" && time.Now().Add(skew).Unix() < c.jwtExpires {
+		return nil // access still fresh; the lazy path renews on demand
+	}
+	c.loadSessionLocked() // pick up a sibling replica's rotated cookie first
+	if err := c.refreshSession(ctx); err != nil {
+		return err
+	}
+	c.saveSessionLocked()
+	return nil
+}
+
+// jwtExpClaim parses the exp claim of an access JWT — the fallback when the
+// login response omits access_expires_at. Unreadable → 0 (no caching).
+func jwtExpClaim(token string) int64 {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return 0
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return 0
+	}
+	var claim struct {
+		Exp int64 `json:"exp"`
+	}
+	if json.Unmarshal(raw, &claim) != nil {
+		return 0
+	}
+	return claim.Exp
 }
 
 // captureRefreshCookie grabs the rotated refresh cookie the login/refresh
@@ -262,6 +401,7 @@ func (c *Client) refreshSession(ctx context.Context) error {
 			c.refreshCookie = ck.Value
 		}
 	}
+	c.saveSessionLocked() // 轮换后的新 cookie 落库:重启/其他副本接续同一会话
 	return nil
 }
 
@@ -456,17 +596,15 @@ func (c *Client) Data(ctx context.Context, method, path string, body any) (json.
 	return env.Data, nil
 }
 
-// UpdateChannel changes a channel's name and models and, unless empty, its test
-// model; nothing else. new-api's PUT writes every non-zero field it is sent, the
-// key and base URL too, and the PAT's scope does not limit that: this fixed body
-// does.
-func (c *Client) UpdateChannel(ctx context.Context, id int, name, models, testModel string) error {
+// UpdateChannel changes a channel's name and models; nothing else. new-api's
+// PUT writes every non-zero field it is sent, the key and base URL too, and
+// the PAT's scope does not limit that: this fixed body does.
+func (c *Client) UpdateChannel(ctx context.Context, id int, name, models string) error {
 	_, err := c.do(ctx, http.MethodPut, "/api/channel/", struct {
-		ID        int    `json:"id"`
-		Name      string `json:"name"`
-		Models    string `json:"models"`
-		TestModel string `json:"test_model,omitempty"`
-	}{id, name, models, testModel})
+		ID     int    `json:"id"`
+		Name   string `json:"name"`
+		Models string `json:"models"`
+	}{id, name, models})
 	return err
 }
 
@@ -474,16 +612,15 @@ func (c *Client) UpdateChannel(ctx context.Context, id int, name, models, testMo
 // (other/settings/openai_organization/base_url) only when their strings are
 // non-empty — new-api's update is a patch (absent fields keep their values),
 // so a key-only edit cannot wipe the type config and vice versa. The current
-// name/models/test_model ride along as before.
-func (c *Client) SetKey(ctx context.Context, id int, key, name, models, testModel string, extra Extra) error {
+// name/models ride along as before.
+func (c *Client) SetKey(ctx context.Context, id int, key, name, models string, extra Extra) error {
 	_, err := c.do(ctx, http.MethodPut, "/api/channel/", struct {
-		ID        int    `json:"id"`
-		Name      string `json:"name"`
-		Models    string `json:"models"`
-		TestModel string `json:"test_model,omitempty"`
-		Key       string `json:"key,omitempty"`
+		ID     int    `json:"id"`
+		Name   string `json:"name"`
+		Models string `json:"models"`
+		Key    string `json:"key,omitempty"`
 		Extra
-	}{id, name, models, testModel, key, extra})
+	}{id, name, models, key, extra})
 	return err
 }
 

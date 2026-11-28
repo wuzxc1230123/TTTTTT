@@ -25,7 +25,7 @@ export interface ProviderField {
   target: 'other' | 'settings' | 'organization' | 'base_url'
   /** target=settings 时的键名，如 vertex_key_type */
   settingKey?: string
-  widget: 'input' | 'radio' | 'switch'
+  widget: 'input' | 'radio' | 'switch' | 'vertexRegion'
   /** i18n 键（nasub.channels.tf.*） */
   labelKey: string
   placeholderKey?: string
@@ -57,6 +57,9 @@ export interface NasubChannelType {
 }
 
 export const PROVIDER_CATEGORY_ORDER: ProviderCategory[] = ['overseas', 'domestic']
+
+/** Vertex 部署区域的内置默认值（模板未配置区域基线时，「填入默认值」按钮用它）。 */
+export const DEFAULT_VERTEX_REGION = '{"default":"global"}'
 
 export const CHANNEL_TYPE_CATALOG: NasubChannelType[] = [
   {
@@ -100,13 +103,6 @@ export const CHANNEL_TYPE_CATALOG: NasubChannelType[] = [
     // 无附加字段：Gemini 的 URL 版本由 new-api 系统设置按模型下发
     // （geminiSettings.VersionSettings），渠道级版本无人消费
     fields: []
-  },
-  {
-    id: 26,
-    name: 'Zhipu GLM',
-    category: 'domestic',
-    fields: [],
-    keyHintKey: 'nasub.channels.tf.zhipuKeyHint'
   },
   {
     id: 33,
@@ -182,9 +178,8 @@ export const CHANNEL_TYPE_CATALOG: NasubChannelType[] = [
       {
         key: 'other',
         target: 'other',
-        widget: 'input',
+        widget: 'vertexRegion',
         labelKey: 'nasub.channels.tf.vertexRegion',
-        placeholderKey: 'nasub.channels.tf.vertexRegionPh',
         hintKey: 'nasub.channels.tf.vertexRegionHint',
         required: true
       }

@@ -9,6 +9,7 @@ import (
 	"gorm.io/gorm"
 
 	"go-admin/app/nasub/runtime"
+	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/secret"
 )
 
@@ -78,11 +79,20 @@ func runJobs(ctx context.Context, orm *gorm.DB, box *secret.Box, lock *singleWri
 	}()
 
 	pusher := &Pusher{DB: orm, Pools: runtime.Pools, Box: box, Every: runtime.Tune().ChannelEvery}
+	// 方案 B 的一次性清场：把历史版本密封进库的密钥清空（幂等）——密钥
+	// 从此只随请求飞行，不落任何存储。
+	if err := channels.WipeStoredKeys(jobs, orm); err != nil {
+		log.Printf("nasub worker: wipe stored keys: %v", err)
+	}
 	go pusher.Run(jobs, drainEvery)
+
+	go sessionRenewLoop(jobs, orm)
 
 	go retryLoop(jobs, orm, box)
 
 	go siteLoop(jobs, orm)
+
+	go boardLoop(jobs, orm)
 
 	go auditPurgeLoop(jobs, orm)
 
@@ -109,6 +119,45 @@ func retryLoop(ctx context.Context, orm *gorm.DB, box *secret.Box) {
 		}
 		if pools := runtime.Pools(); pools != nil {
 			pools.RetryOnce(ctx, orm, box)
+		}
+	}
+}
+
+// renewEvery is the login-session renewal rhythm: the access token lives 15
+// minutes, so refreshing at half of that keeps every session's activity fresh
+// even when a pool has no traffic at all — the session never lapses, and the
+// refresh chain (one login session per pool) keeps holding.
+const renewEvery = 5 * time.Minute
+
+// sessionRenewLoop proactively renews every login-mode pool's dashboard
+// session (client.RenewSession): refresh within the same login session,
+// persisted to the site row. Without traffic the lazy path never runs and a
+// quiet pool's session would age out; this keeps it alive.
+func sessionRenewLoop(ctx context.Context, orm *gorm.DB) {
+	tick := time.NewTicker(renewEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		pools := runtime.Pools()
+		if pools == nil {
+			continue
+		}
+		for _, p := range pools.List() {
+			rc, ok := p.API.(interface {
+				RenewSession(ctx context.Context) error
+			})
+			if !ok || p.Reason != "" {
+				continue
+			}
+			rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			if err := rc.RenewSession(rctx); err != nil {
+				log.Printf("nasub worker: renew login session of pool %d: %v", p.ID, err)
+			}
+			cancel()
 		}
 	}
 }

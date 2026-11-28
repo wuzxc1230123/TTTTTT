@@ -11,12 +11,13 @@ import (
 
 // 「实时账单」：按渠道按需读取站点请求日志（实时代理查询，不落库——
 // 日志同步链路已下线，架构文档「用量口径」节）。窗口钳制与上游一致：
-// 单次最多 24 小时，只能查最近 7 天。
+// 单次最多查近一周（跨度与回溯同为 7 天）。
 
 // requestLogWindow 与 requestLogReach 是查询窗口的两道上限：一次查询的
-// 跨度，与能回溯多远。页面文案与它们一一对应，改动要同步 i18n。
+// 跨度，与能回溯多远。页面文案与它们一一对应，改动要同步 i18n；两值
+// 相等（页面预设最大就是近一周），跨度钳制只在起点越过 7 天线时兜底。
 const (
-	requestLogWindow = 24 * time.Hour
+	requestLogWindow = 7 * 24 * time.Hour
 	requestLogReach  = 7 * 24 * time.Hour
 	// requestLogDefault 是未传窗口时的默认跨度（上游「最近 1 小时」）。
 	requestLogDefault = time.Hour
@@ -48,7 +49,7 @@ type RequestLogRow struct {
 	CacheTokens         int     `json:"cache_tokens,omitempty"`
 	CacheCreationTokens int     `json:"cache_creation_tokens,omitempty"`
 	FRTMs               int     `json:"frt_ms,omitempty"`
-	UseTime             int     `json:"use_time"`
+	UseTime             int     `json:"use_time"` // 站点记整数秒：不足 1 秒记 0，页面按「<1秒」呈现
 	Usd                 float64 `json:"usd"`
 	Type                int     `json:"type"`
 	Content             string  `json:"content"` // 失败原因（type 5）或系统内容；成功为空
@@ -69,7 +70,7 @@ type RequestLogsResult struct {
 
 // RequestLogs reads one channel's request logs live from its pool. The
 // caller's scope decides which channels it may ask about (operable), and the
-// window is clamped to what the page promises (≤24h span, ≤7 days back).
+// window is clamped to what the page promises (≤7-day span, ≤7 days back).
 func (s Service) RequestLogs(ctx context.Context, c Caller, channelID int, q RequestLogQuery) (RequestLogsResult, error) {
 	t, err := s.operable(ctx, runtime.Orm(), c, channelID)
 	if err != nil {
@@ -112,8 +113,8 @@ func (s Service) RequestLogs(ctx context.Context, c Caller, channelID int, q Req
 }
 
 // clampLogWindow applies the page's promise to whatever the client sent: a
-// missing end is now, a missing start is an hour back, a span over 24h is cut
-// to 24h, and a reach past 7 days is pulled up to 7 days ago.
+// missing end is now, a missing start is an hour back, a span over 7 days is
+// cut to 7 days, and a reach past 7 days is pulled up to 7 days ago.
 func clampLogWindow(start, end int64, now time.Time) (int64, int64) {
 	if end <= 0 || end > now.Unix() {
 		end = now.Unix()
@@ -145,8 +146,13 @@ func quotaUsd(quota int64, perUnit float64) float64 {
 
 // requestLogRow converts one new-api log entry for the page: dollars by the
 // pool's unit, stream speed when it streamed, cache counts and frt only when
-// the site wrote them.
+// the site wrote them. A negative frt is the site's "never set" sentinel
+// (FirstResponseTime defaults to start−1s on non-stream relays), not a time.
 func requestLogRow(it newapi.LogEntry, perUnit float64) RequestLogRow {
+	frt := int(it.Extra.FRTMs)
+	if frt < 0 {
+		frt = 0
+	}
 	row := RequestLogRow{
 		Id:                  it.Id,
 		CreatedAt:           it.CreatedAt,
@@ -161,7 +167,7 @@ func requestLogRow(it newapi.LogEntry, perUnit float64) RequestLogRow {
 		TokenName:           it.TokenName,
 		CacheTokens:         int(it.Extra.CacheTokens),
 		CacheCreationTokens: int(it.Extra.CacheCreationTokens),
-		FRTMs:               int(it.Extra.FRTMs),
+		FRTMs:               frt,
 	}
 	if it.IsStream && it.UseTime > 0 {
 		row.StreamSpeed = math.Round(float64(it.CompletionTokens)/float64(it.UseTime)*10) / 10

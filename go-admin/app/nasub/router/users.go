@@ -19,7 +19,7 @@ func init() {
 func registerUsersRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.Suppliers{}
 	r := v1.Group("/nasub/users").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.SupplierGuard())
+		Use(nasubmw.SupplierGuard()).Use(nasubmw.Audit())
 	{
 		r.GET("", api.ListSuppliers)
 		r.POST("", api.CreateSupplier)

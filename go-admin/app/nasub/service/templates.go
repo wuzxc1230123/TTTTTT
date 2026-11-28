@@ -56,7 +56,7 @@ func templateViews(rows []models.Template, pools map[int64]string) []dto.Templat
 		out[i] = dto.TemplateView{ID: int64(t.Id), Name: t.Name, ChannelType: t.ChannelType,
 			BaseURL: t.BaseUrl, Models: t.Models, GroupName: t.GroupName, PoolId: t.PoolId,
 			PoolName: pools[t.PoolId], Priority: t.Priority, Weight: t.Weight, SettleRate: rate, Enabled: t.Enabled,
-			TestModel: t.TestModel, Extra: extraView(t.Extra), HasProxy: len(t.ProxySealed) > 0}
+			Extra: extraView(t.Extra), HasProxy: len(t.ProxySealed) > 0}
 	}
 	return out
 }
@@ -74,7 +74,8 @@ func extraView(x *models.TemplateExtra) *dto.TemplateExtra {
 	}
 	return &dto.TemplateExtra{Other: x.Other, ModelMapping: x.ModelMapping, StatusCodeMapping: x.StatusCodeMapping,
 		HeaderOverride: x.HeaderOverride, ParamOverride: x.ParamOverride, AutoBan: autoBan,
-		Tag: x.Tag, OpenAIOrganization: x.OpenAIOrganization}
+		Tag: x.Tag, OpenAIOrganization: x.OpenAIOrganization,
+		RpmLimit: x.RpmLimit, RpmRampMinutes: x.RpmRampMinutes}
 }
 
 // extraModel maps the control's extra to its stored shape; Vertex's region is
@@ -99,7 +100,8 @@ func extraModel(channelType int, x *dto.TemplateExtra) *models.TemplateExtra {
 	return &models.TemplateExtra{Other: other, ModelMapping: strings.TrimSpace(x.ModelMapping),
 		StatusCodeMapping: strings.TrimSpace(x.StatusCodeMapping), HeaderOverride: strings.TrimSpace(x.HeaderOverride),
 		ParamOverride: strings.TrimSpace(x.ParamOverride), AutoBan: autoBan,
-		Tag: strings.TrimSpace(x.Tag), OpenAIOrganization: strings.TrimSpace(x.OpenAIOrganization)}
+		Tag: strings.TrimSpace(x.Tag), OpenAIOrganization: strings.TrimSpace(x.OpenAIOrganization),
+		RpmLimit: x.RpmLimit, RpmRampMinutes: x.RpmRampMinutes}
 }
 
 // validateExtra mirrors newapi.ParseExtra's rules for the template baseline:
@@ -119,6 +121,15 @@ func validateExtra(x dto.TemplateExtra) error {
 	}
 	if n := utf8.RuneCountInString(strings.TrimSpace(x.Tag)); n > 64 {
 		return errors.New("extra.tag 不能超过 64 个字符")
+	}
+	if x.RpmLimit < 0 {
+		return errors.New("extra.rpm_limit 不能为负数")
+	}
+	if x.RpmRampMinutes < 0 || x.RpmRampMinutes > 60 {
+		return errors.New("extra.rpm_ramp_minutes 须在 0–60 分钟")
+	}
+	if x.RpmRampMinutes > 0 && x.RpmLimit <= 0 {
+		return errors.New("配置了爬坡时间就必须启用 RPM 上限")
 	}
 	return nil
 }
@@ -252,7 +263,7 @@ func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
 		return errors.New("该站点类型不支持模板")
 	}
 	if !slices.Contains(types, c.ChannelType) {
-		return errors.New("不支持的供应商类型（该站点类型仅支持 OpenAI/Azure/Anthropic/OpenRouter/Gemini/Zhipu/AWS/VertexAI）")
+		return errors.New("不支持的供应商类型（该站点类型仅支持 OpenAI/Azure/Anthropic/OpenRouter/Gemini/AWS/VertexAI）")
 	}
 	group := strings.TrimSpace(c.GroupName)
 	if group == "" || len(group) > 64 || strings.Contains(group, ",") {
@@ -262,9 +273,6 @@ func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
 		if err := validateExtra(*c.Extra); err != nil {
 			return err
 		}
-	}
-	if tm := strings.TrimSpace(c.TestModel); tm != "" && !slices.Contains(channels.ModelList(c.Models), tm) {
-		return errors.New("测试模型须在模板的模型列表内")
 	}
 	if raw := strings.TrimSpace(c.ProxyUrl); raw != "" {
 		if err := validProxyURL(raw); err != nil {
@@ -294,7 +302,7 @@ func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
 // fields are the shared columns of insert and update; group_name is the
 // remote group picked from the bound pool's list. enabled is not here —
 // the list's status switch owns it. settle_rate 0 写 1（面额口径缺省）。
-// extra/test_model 随表单全量替换（nil 清空）；代理是密文列，不在此处
+// extra 随表单全量替换（nil 清空）；代理是密文列，不在此处
 // ——Insert/Update 按 ProxyUrl/ProxyClear 单独处理（留空保持、勾选清除）。
 func fields(c dto.TemplateControl, by int) map[string]any {
 	rate := c.SettleRate
@@ -312,7 +320,7 @@ func fields(c dto.TemplateControl, by int) map[string]any {
 	return map[string]any{"name": c.Name, "channel_type": c.ChannelType, "base_url": strings.TrimSpace(c.BaseURL),
 		"models": c.Models, "group_name": strings.TrimSpace(c.GroupName),
 		"pool_id": c.PoolId, "priority": c.Priority, "weight": c.Weight,
-		"settle_rate": rate, "test_model": strings.TrimSpace(c.TestModel),
+		"settle_rate": rate,
 		"extra": extra, "update_by": by}
 }
 
@@ -345,7 +353,7 @@ func (e *Templates) Insert(ctx context.Context, c dto.TemplateControl, by int, b
 	row := models.Template{Name: c.Name, ChannelType: c.ChannelType, BaseUrl: strings.TrimSpace(c.BaseURL),
 		Models: c.Models, GroupName: strings.TrimSpace(c.GroupName), PoolId: c.PoolId,
 		Priority: c.Priority, Weight: c.Weight, SettleRate: settleRateOf(c), Enabled: true,
-		Extra: extraModel(c.ChannelType, c.Extra), TestModel: strings.TrimSpace(c.TestModel),
+		Extra: extraModel(c.ChannelType, c.Extra),
 		ProxySealed: proxySealed}
 	row.CreateBy = by
 	if err := e.Orm.WithContext(ctx).Create(&row).Error; err != nil {
@@ -491,8 +499,7 @@ func (e *Templates) audit(ctx context.Context, by int, byName, action string, id
 	// 审计只记"有没有"，不记值：extra 里可能是请求头覆盖这类敏感内容，
 	// 代理地址则干脆全程密文（这里连密文都不落）。
 	d := audit.Detail{"name": c.Name, "channel_type": c.ChannelType,
-		"pool_id": c.PoolId, "group_name": c.GroupName,
-		"test_model": strings.TrimSpace(c.TestModel) != ""}
+		"pool_id": c.PoolId, "group_name": c.GroupName}
 	if c.Extra != nil {
 		keys := make([]string, 0, 8)
 		for k, set := range map[string]bool{

@@ -49,13 +49,6 @@
       <el-table-column :label="$t('nasub.channels.models')" prop="model" sortable min-width="200" show-overflow-tooltip>
         <template #default="{ row }">
           <span>{{ row.model }}</span>
-          <el-tag
-            v-if="row.model === (channel?.test_model || channel?.spec_test_model || '')"
-            type="primary"
-            size="small"
-            disable-transitions
-            class="test-default"
-          >{{ $t('nasub.channels.testDefault') }}</el-tag>
         </template>
       </el-table-column>
       <el-table-column :label="$t('nasub.channels.status')" width="110">
@@ -329,8 +322,6 @@ const copyDetails = async() => {
 .test-search { width: 240px; }
 
 .test-actions { margin-bottom: 10px; }
-
-.test-default { margin-left: 8px; }
 
 .test-time { font-size: 13px; color: var(--el-text-color-secondary); }
 

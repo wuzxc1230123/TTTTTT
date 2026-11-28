@@ -1,7 +1,9 @@
 package models
 
 import (
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
@@ -14,9 +16,13 @@ import (
 // SaveOperaLog shortens JsonResult before writing it. Cutting at a byte offset
 // splits a multi-byte character, and PostgreSQL and strict-mode MySQL reject the
 // resulting string, so the row is dropped and the only trace is a log line.
+// -count=N 重跑时共享内存库按名字复用会撞上第一遍的数据：包级序号让每次
+// 开库（含重跑）都拿一份全新库。
+var operaLogDBRun atomic.Int64
+
 func TestSaveOperaLogTruncatesOnCharacterBoundary(t *testing.T) {
 	const tenant = "opera-log-truncate-test"
-	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s-%d?mode=memory&cache=shared", t.Name(), operaLogDBRun.Add(1))), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}

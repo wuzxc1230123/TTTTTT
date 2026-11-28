@@ -1,6 +1,16 @@
 <template>
   <div class="status-cell">
-    <StatusTag :label-key="main.labelKey" :tag="main.tag" />
+    <!-- 开关模式（工作台参考后台面板）：启停直接在状态列切换；
+         开关只表达启/停，非常态（推送未落定 / 停用中 / 自动禁用）另叠标签说明 -->
+    <template v-if="withSwitch">
+      <el-switch
+        :model-value="row.status === 1"
+        :disabled="switchDisabled"
+        @change="emit('toggle', $event as boolean)"
+      />
+      <StatusTag v-if="extraTag" :label-key="main.labelKey" :tag="main.tag" />
+    </template>
+    <StatusTag v-else :label-key="main.labelKey" :tag="main.tag" />
     <!-- 自动禁用的「!」：悬浮看远端回填的原因（缺省走自动禁用通用文案） -->
     <el-tooltip v-if="reason" :content="reason" placement="top">
       <el-tag type="warning" size="small" disable-transitions class="status-mark">!</el-tag>
@@ -30,26 +40,36 @@
 
 <script setup lang="ts">
 /**
- * 复合状态列：一枚主状态标签 + 两个叠加小标记（平台管控 / 禁用失败），
- * 替代旧列表里状态、推送、警示三处分散的信息通道（后台/工作台同用）。
- * 主状态的优先级映射见 constants/channelStatus.ts。
+ * 复合状态列：一枚主状态标签（或可选的启停开关）+ 叠加小标记（平台管控 /
+ * 禁用失败），替代旧列表里状态、推送、警示三处分散的信息通道（后台/工作台
+ * 同用）。主状态的优先级映射见 constants/channelStatus.ts。
  */
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import StatusTag from '@/components/nasub/StatusTag.vue'
-import { channelStatusView, statusReasonOf } from '@/constants/channelStatus'
+import { channelStatusView, statusReasonOf, isPushing } from '@/constants/channelStatus'
 import type { ChannelItem } from '@/api/nasub'
 
 const props = withDefaults(defineProps<{
   row: ChannelItem
   /** 该渠道最近一次禁用被远端拒绝（页面记忆态） */
   disableFailed?: boolean
-}>(), { disableFailed: false })
+  /** 开关模式：el-switch 表达启停（可切换方传入并监听 toggle） */
+  withSwitch?: boolean
+  /** 开关置灰：行内/批量启停进行中 */
+  switchDisabled?: boolean
+}>(), { disableFailed: false, withSwitch: false, switchDisabled: false })
+
+const emit = defineEmits<{ toggle: [enable: boolean] }>()
 
 const { t } = useI18n()
 
 const main = computed(() => channelStatusView(props.row))
+
+// 开关之外要叠状态标签的行：推送未落定 / 停用中 / 自动禁用——这些不是开关能表达的状态
+const extraTag = computed(() =>
+  isPushing(props.row) || (props.row.status === 2 && !!props.row.status_pending) || props.row.status === 3)
 
 // 自动禁用才带「!」：远端的 status_reason 优先，没有走通用文案
 const reason = computed(() => {

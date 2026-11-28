@@ -68,7 +68,6 @@
             type="primary"
             @click="openCopy(row)"
           >{{ $t('nasub.templates.copy') }}</el-button>
-          <el-button link type="primary" @click="exportTpl(row)">{{ $t('nasub.templates.export') }}</el-button>
           <el-popconfirm :title="$t('nasub.templates.deleteConfirm')" :width="360" @confirm="remove(row.id)">
             <template #reference>
               <el-button v-permisaction="['nasub:templates:delete']" link type="danger">
@@ -90,9 +89,11 @@
   <el-dialog
     v-model="form.visible"
     :title="form.id ? $t('nasub.templates.editTitle') : $t('nasub.templates.addTitle')"
-    width="760px"
+    width="960px"
+    top="6vh"
     append-to-body
     :close-on-click-modal="false"
+    class="tpl-dialog"
   >
     <el-form :model="form.model" label-width="auto">
       <el-form-item :label="$t('nasub.templates.name')" required>
@@ -106,14 +107,16 @@
             v-for="p in poolOptions"
             :key="p.id"
             :value="p.id"
-            :label="p.accept_new ? `${p.name} (#${p.id})` : `${p.name} (#${p.id}) ${$t('nasub.templates.poolStopped')}`"
-            :disabled="!p.accept_new"
+            :label="p.accept_new ? (p.reason ? `${p.name} (#${p.id}) ${$t('nasub.templates.poolDisabled')}` : `${p.name} (#${p.id})`) : `${p.name} (#${p.id}) ${$t('nasub.templates.poolStopped')}`"
+            :disabled="!p.accept_new || !!p.reason"
           />
         </el-select>
         <div class="form-hint">{{ $t('nasub.templates.poolLockedHint') }}</div>
       </el-form-item>
       <el-form-item :label="$t('nasub.templates.supplier')" required>
-        <el-select v-model="form.model.channelType" filterable style="width: 100%" :disabled="dialectBlocked" @change="onTypeChange">
+        <!-- 编辑态锁定渠道类型：类型决定地址/密钥/模型的整套口径，改类型
+             等于换一种渠道，须走新建（或复制） -->
+        <el-select v-model="form.model.channelType" filterable style="width: 100%" :disabled="dialectBlocked || form.id > 0" @change="onTypeChange">
           <el-option-group v-for="g in typeGroups" :key="g.label" :label="g.label">
             <el-option v-for="t in g.items" :key="t.id" :value="t.id" :label="t.name" />
           </el-option-group>
@@ -176,46 +179,75 @@
           </el-form-item>
         </el-tab-pane>
 
-        <!-- 路由与映射：模型重定向（JSON）+ 类型附加（Azure API 版本 / Vertex 部署地区） -->
+        <!-- 路由与映射：模型重定向 + 类型附加（Azure API 版本为纯文本 /
+             Vertex 部署地区为 JSON 代码），全部代码编辑器 + 一键示例 -->
         <el-tab-pane :label="$t('nasub.templates.tabRouting')" name="routing">
-          <el-form-item v-for="f in routingJsonFields" :key="f.key" :label="$t(f.labelKey)">
-            <el-input v-model="form.model[f.key]" type="textarea" :rows="4" class="mono-input" />
-            <div class="fmt-row">
-              <el-button v-if="!form.model[f.key]" link type="primary" size="small" @click="fillJsonTemplate(f.key)">
-                {{ $t('nasub.templates.jsonTemplate') }}
-              </el-button>
-              <el-button link size="small" @click="formatJson(f.key)">{{ $t('nasub.templates.formatJson') }}</el-button>
-            </div>
-            <div class="form-hint">{{ $t(f.hintKey) }}</div>
+          <el-form-item :label="$t('nasub.templates.modelMapping')">
+            <CodeJsonEditor
+              v-model="form.model.modelMapping"
+              :rows="4"
+              :templates="mmTemplates"
+            />
+            <div class="form-hint">{{ $t('nasub.templates.modelMappingHint') }}</div>
           </el-form-item>
-          <el-form-item v-if="showOther" :label="otherLabel">
+          <el-form-item v-if="showOther && !isVertexType" :label="otherLabel">
             <el-input v-model="form.model.other" :placeholder="otherPlaceholder" />
+            <div class="form-hint">{{ otherHint }}</div>
+          </el-form-item>
+          <el-form-item v-if="isVertexType" :label="otherLabel">
+            <CodeJsonEditor
+              v-model="form.model.other"
+              :rows="4"
+              :templates="regionTemplates"
+            />
             <div class="form-hint">{{ otherHint }}</div>
           </el-form-item>
         </el-tab-pane>
 
-        <!-- 请求与响应：参数覆盖 / 请求头覆盖 / 状态码映射（直接 JSON） -->
+        <!-- 请求与响应：状态码映射 / 参数覆盖 / 请求头覆盖（JSON 代码 +
+             一键示例，对齐 new-api） -->
         <el-tab-pane :label="$t('nasub.templates.tabReqRes')" name="reqres">
-          <el-form-item v-for="f in reqResJsonFields" :key="f.key" :label="$t(f.labelKey)">
-            <el-input v-model="form.model[f.key]" type="textarea" :rows="4" class="mono-input" />
-            <div class="fmt-row">
-              <el-button v-if="!form.model[f.key]" link type="primary" size="small" @click="fillJsonTemplate(f.key)">
-                {{ $t('nasub.templates.jsonTemplate') }}
-              </el-button>
-              <el-button link size="small" @click="formatJson(f.key)">{{ $t('nasub.templates.formatJson') }}</el-button>
-            </div>
-            <div class="form-hint">{{ $t(f.hintKey) }}</div>
+          <el-form-item :label="$t('nasub.templates.statusCodeMapping')">
+            <CodeJsonEditor
+              v-model="form.model.statusCodeMapping"
+              :rows="4"
+              :templates="scmTemplates"
+            />
+            <div class="form-hint">{{ $t('nasub.templates.statusCodeMappingHint') }}</div>
+          </el-form-item>
+          <el-form-item :label="$t('nasub.templates.paramOverride')">
+            <CodeJsonEditor
+              v-model="form.model.paramOverride"
+              :rows="4"
+              :templates="paramTemplates"
+            />
+            <div class="form-hint">{{ $t('nasub.templates.paramOverrideHint') }}</div>
+          </el-form-item>
+          <el-form-item :label="$t('nasub.templates.headerOverride')">
+            <CodeJsonEditor
+              v-model="form.model.headerOverride"
+              :rows="4"
+              :templates="hoTemplates"
+            />
+            <div class="form-hint">{{ $t('nasub.templates.headerOverrideHint') }}</div>
           </el-form-item>
         </el-tab-pane>
 
-        <!-- 测试与运维：自动禁用 / 出口代理。测试模型与标签已从模板表单下线
-             （测试模型留空 = new-api 取首个模型）。模板基线在上号时被请求
-             extra 逐字段覆盖（请求值优先、缺的补底）；代理是创建/测试该模板
-             渠道时的 HTTP 出口，密文存储且不回显。 -->
+        <!-- 测试与运维：自动禁用 / RPM 基线 / 出口代理。标签已从模板表单
+             下线。模板基线在上号时被请求逐字段覆盖（请求值优先、缺的补底）；
+             代理是创建/测试该模板渠道时的 HTTP 出口，密文存储且不回显；
+             RPM 基线进渠道 setting（供应商未启用时垫底）。 -->
         <el-tab-pane :label="$t('nasub.templates.tabOps')" name="ops">
           <el-form-item :label="$t('nasub.templates.autoBan')">
             <el-switch v-model="form.model.autoBan" />
             <div class="form-hint">{{ $t('nasub.templates.autoBanHint') }}</div>
+          </el-form-item>
+          <el-form-item :label="$t('nasub.templates.rpmTitle')">
+            <div class="rpm-baseline">
+              <el-input-number v-model="form.model.rpmLimit" :min="0" :max="1000000" :step="100" controls-position="right" />
+              <el-input-number v-model="form.model.rpmRamp" :min="0" :max="60" controls-position="right" />
+            </div>
+            <div class="form-hint">{{ $t('nasub.upload.rpmCapHint') }}{{ ' ' }}{{ $t('nasub.upload.rpmRampHint') }}</div>
           </el-form-item>
           <el-form-item :label="$t('nasub.templates.proxyUrl')">
             <el-input
@@ -234,12 +266,6 @@
       </el-tabs>
     </el-form>
     <template #footer>
-      <!-- 导入只在新建态提供：导入=把导出的 JSON 回填进表单，人工确认后
-           仍走正常保存（服务端校验兜底）；站点保持当前自动选定值，代理
-           是密文——既不导出也不导入 -->
-      <el-button v-if="form.id === 0" @click="tplFileInput?.click()">
-        {{ $t('nasub.templates.importTpl') }}
-      </el-button>
       <el-button @click="form.visible = false">{{ $t('common.dialogCancel') }}</el-button>
       <el-button type="primary" :disabled="!ready" @click="save">{{ $t('nasub.templates.saveTpl') }}</el-button>
     </template>
@@ -247,9 +273,6 @@
 
   <!-- proof 弹窗（保存/开关前）：会话窗口内复用，见 composables/useProof -->
   <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
-
-  <!-- 导入模板 JSON：只接受「导出」生成的文件，字段白名单回填 -->
-  <input ref="tplFileInput" type="file" accept=".json,application/json" style="display: none" @change="onImportFile">
 </template>
 
 <script setup lang="ts">
@@ -258,6 +281,7 @@ import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 
 import ProTable from '@/components/ProTable/index.vue'
+import CodeJsonEditor from '@/components/nasub/CodeJsonEditor.vue'
 import ProofDialog from '@/components/nasub/ProofDialog.vue'
 import { useTable, useProof } from '@/composables'
 import { CHANNEL_TYPE_CATALOG, PROVIDER_CATEGORY_ORDER, channelTypeOf } from '@/constants/nasubChannelTypes'
@@ -302,12 +326,13 @@ function ensurePools() {
 onMounted(ensurePools)
 
 const poolOptions = computed(() => {
-  const enabled = pools.value.filter(p => p.accept_new)
-  // 编辑中的模板 / 弹窗固定的站点可能已停收：保留展示但禁选，提示换站点
+  // 只允许选择启用的站点：启用 = 接收新渠道且无不可用原因（reason 空）
+  const enabled = pools.value.filter(p => p.accept_new && !p.reason)
+  // 编辑中的模板 / 弹窗固定的站点可能已停收或停用：保留展示但禁选，提示换站点
   const keep = new Set<number>()
   if (form.id > 0) keep.add(form.model.poolId)
   if (props.poolId > 0) keep.add(props.poolId)
-  const heads = pools.value.filter(p => keep.has(p.id) && !p.accept_new)
+  const heads = pools.value.filter(p => keep.has(p.id) && (p.accept_new ? !!p.reason : true))
   return [...heads, ...enabled]
 })
 
@@ -369,66 +394,6 @@ const form = reactive({ visible: false, id: 0, hasProxy: false, model: blank() }
 type TabName = 'basic' | 'routing' | 'reqres' | 'ops'
 const activeTab = ref<TabName>('basic')
 
-// ── JSON 透传字段（直接 JSON 编辑）：内容须是 JSON 对象（与服务端 extra
-//    校验同口径）；按 Tab 分两组渲染，保存前就地校验。 ────────────────
-type JsonKey = 'modelMapping' | 'statusCodeMapping' | 'paramOverride' | 'headerOverride'
-interface JsonField { key: JsonKey; labelKey: string; hintKey: string }
-
-const routingJsonFields: JsonField[] = [
-  { key: 'modelMapping', labelKey: 'nasub.templates.modelMapping', hintKey: 'nasub.templates.modelMappingHint' }
-]
-
-const reqResJsonFields: JsonField[] = [
-  { key: 'paramOverride', labelKey: 'nasub.templates.paramOverride', hintKey: 'nasub.templates.paramOverrideHint' },
-  { key: 'headerOverride', labelKey: 'nasub.templates.headerOverride', hintKey: 'nasub.templates.headerOverrideHint' },
-  { key: 'statusCodeMapping', labelKey: 'nasub.templates.statusCodeMapping', hintKey: 'nasub.templates.statusCodeMappingHint' }
-]
-
-/** 出错字段 → 所在 Tab（保存被拦时自动跳过去）。 */
-const JSON_TABS: Record<JsonKey, TabName> = {
-  modelMapping: 'routing', statusCodeMapping: 'reqres', paramOverride: 'reqres', headerOverride: 'reqres'
-}
-
-/** 每个字段的示例模板：「填入示例模板」就地展开一份可直接修改的 JSON
- *  （缩进两格，与格式化同款）。 */
-const JSON_TEMPLATES: Record<JsonKey, string> = {
-  modelMapping: JSON.stringify({ 'gpt-4o': 'gpt-4o-2024-08-06' }, null, 2),
-  paramOverride: JSON.stringify({ temperature: 0.7, max_tokens: 4096 }, null, 2),
-  headerOverride: JSON.stringify({ 'X-Title': 'my-app' }, null, 2),
-  statusCodeMapping: JSON.stringify({ 429: 500, 503: 500 }, null, 2)
-}
-
-/** 只在字段为空时提供：填入示例模板供用户改，绝不覆盖已写的配置。 */
-function fillJsonTemplate(key: JsonKey) {
-  form.model[key] = JSON_TEMPLATES[key]
-}
-
-/** 「格式化」：合法 JSON 就地重排为缩进两格，非法就地报错。 */
-function formatJson(key: JsonKey) {
-  const raw = form.model[key].trim()
-  if (!raw) return
-  try {
-    form.model[key] = JSON.stringify(JSON.parse(raw), null, 2)
-  } catch {
-    ElMessage.error(t('nasub.templates.jsonInvalid', { field: t(`nasub.templates.${key}`) }))
-  }
-}
-
-/** 保存前的 JSON 就地校验：返回第一个不合法字段的键（null = 全过）。 */
-function jsonErrorKey(): JsonKey | null {
-  for (const f of [...routingJsonFields, ...reqResJsonFields]) {
-    const raw = form.model[f.key].trim()
-    if (!raw) continue
-    try {
-      const parsed: unknown = JSON.parse(raw)
-      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object')
-    } catch {
-      return f.key
-    }
-  }
-  return null
-}
-
 function blank() {
   return {
     name: '',
@@ -441,13 +406,15 @@ function blank() {
     weight: 0,
     settleRate: 1,
     // ── 路由与映射 / 请求与响应 / 测试与运维（Tab 分区字段） ──
-    // 测试模型与标签已下线：测试模型留空即 new-api 取首个模型
+    // 标签已下线
     autoBan: false,
     other: '',
     modelMapping: '',
     statusCodeMapping: '',
     paramOverride: '',
     headerOverride: '',
+    rpmLimit: 0,
+    rpmRamp: 0,
     proxyUrl: '',
     proxyClear: false
   }
@@ -459,6 +426,13 @@ function blank() {
  *  Azure=API 版本、Vertex=部署地区，其余类型不显示。 */
 const isAzureType = computed(() => form.model.channelType === 3)
 const isVertexType = computed(() => form.model.channelType === 41)
+
+// 编辑器的一键示例（new-api 同款；script 常量避免模板属性转义问题）
+const mmTemplates = [{ label: t('nasub.templates.jsonTemplate'), value: '{"gpt-4o":"gpt-4o-2024-08-06"}' }]
+const scmTemplates = [{ label: t('nasub.templates.scmTemplate'), value: '{"429":"500","503":"500"}' }]
+const regionTemplates = [{ label: t('nasub.templates.jsonTemplate'), value: '{"default":"global"}' }]
+const paramTemplates = [{ label: t('nasub.templates.jsonTemplate'), value: '{"temperature":0.7,"max_tokens":4096}' }]
+const hoTemplates = [{ label: t('nasub.templates.hoTemplate'), value: '{"X-Api-Key":"{api_key}"}' }]
 const showOther = computed(() => isAzureType.value || isVertexType.value)
 const otherLabel = computed(() => t(isAzureType.value ? 'nasub.templates.azureVersion' : 'nasub.templates.deployRegion'))
 const otherPlaceholder = computed(() => t(isAzureType.value ? 'nasub.templates.azureVersionPh' : 'nasub.templates.deployRegionPh'))
@@ -480,7 +454,7 @@ const typeGroups = computed(() => PROVIDER_CATEGORY_ORDER.map(key => ({
   label: t(`nasub.templates.category.${key}`),
   items: CHANNEL_TYPE_CATALOG.filter(ty =>
     ty.category === key && (allowedTypes.value === undefined || allowedTypes.value.includes(ty.id)))
-})))
+})).filter(g => g.items.length > 0))
 
 // 站点或方言清单变化后，已选渠道类型不在允许列表里就重置，避免提交被后端拒
 watch([poolDialect, allowedTypes], () => {
@@ -565,20 +539,20 @@ const openEdit = (row: TemplateItem) => {
   form.hasProxy = !!row.hasProxy
   activeTab.value = 'basic'
   // 高级字段从 extra 拆平；代理不回显（留空保持、勾选清除），自动禁用
-  // 默认关（未设的存量模板按关展示，保存即显式写 0）。测试模型与标签已
-  // 下线：保存即清掉存量值（测试模型留空 = new-api 取首个模型）。
+  // 默认关（未设的存量模板按关展示，保存即显式写 0）。标签已下线：
+  // 保存即清掉存量值。
   form.model = { ...blank(), name: row.name, channelType: row.channelType, baseUrl: row.baseUrl,
     models: row.models, groupName: row.groupName, poolId: row.poolId,
     priority: row.priority, weight: row.weight, settleRate: row.settleRate || 1,
     autoBan: x?.autoBan ?? false, other: x?.other || '',
     modelMapping: x?.modelMapping || '', statusCodeMapping: x?.statusCodeMapping || '',
-    paramOverride: x?.paramOverride || '', headerOverride: x?.headerOverride || '' }
+    paramOverride: x?.paramOverride || '', headerOverride: x?.headerOverride || '',
+    rpmLimit: x?.rpmLimit ?? 0, rpmRamp: x?.rpmRampMinutes ?? 0 }
   if (row.poolId > 0) loadGroups(row.poolId, row.groupName)
   form.visible = true
 }
 
-// ── 复制 / 导出 / 导入（代理是密文：既不复制也不进导出文件） ────────
-const tplFileInput = ref<HTMLInputElement>()
+// ── 复制（代理是密文：不复制） ────────────────────────────────────
 
 /** 复制：预填该模板全部可复制字段并强制走新建（名称加复制后缀，撞名由
  *  保存时的服务端唯一校验拦下，用户可先改名）。 */
@@ -593,75 +567,10 @@ const openCopy = (row: TemplateItem) => {
     autoBan: x?.autoBan ?? false, other: x?.other || '',
     modelMapping: x?.modelMapping || '',
     statusCodeMapping: x?.statusCodeMapping || '', paramOverride: x?.paramOverride || '',
-    headerOverride: x?.headerOverride || '' }
+    headerOverride: x?.headerOverride || '',
+    rpmLimit: x?.rpmLimit ?? 0, rpmRamp: x?.rpmRampMinutes ?? 0 }
   if (row.poolId > 0) loadGroups(row.poolId, row.groupName)
   form.visible = true
-}
-
-/** 导出：与「导入模板JSON」配套的快照（version 标记 nasub 格式；不含
- *  代理密文与站点——站点是本地绑定，导入时保持当前自动选定值）。 */
-const exportTpl = (row: TemplateItem) => {
-  const x = row.extra ?? {}
-  const out = {
-    version: 'nasub-tpl-1',
-    template: {
-      name: row.name, channelType: row.channelType, baseUrl: row.baseUrl,
-      models: row.models, groupName: row.groupName, priority: row.priority,
-      weight: row.weight, settleRate: row.settleRate || 1,
-      extra: {
-        other: x.other || '', modelMapping: x.modelMapping || '',
-        statusCodeMapping: x.statusCodeMapping || '', paramOverride: x.paramOverride || '',
-        headerOverride: x.headerOverride || '', autoBan: x.autoBan ?? false
-      }
-    }
-  }
-  const blob = new Blob([JSON.stringify(out, null, 2)], { type: 'application/json;charset=utf-8' })
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(blob)
-  a.download = `nasub-tpl-${row.name}-${new Date().toISOString().slice(0, 10)}.json`
-  a.click()
-  URL.revokeObjectURL(a.href)
-}
-
-/** 导入：只取已知字段（白名单回填——未知键忽略），保留当前自动选定的
- *  站点与类型约束；回填后仍走人工确认保存，服务端校验兜底。 */
-async function onImportFile(e: Event) {
-  const input = e.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (!file) return
-  try {
-    const parsed: unknown = JSON.parse(await file.text())
-    const tpl = (parsed && typeof parsed === 'object' && 'template' in parsed && parsed.template &&
-      typeof (parsed as { template: unknown }).template === 'object'
-      ? (parsed as { template: Record<string, unknown> }).template
-      : parsed) as Record<string, unknown>
-    if (!tpl || typeof tpl !== 'object') throw new Error('not an object')
-    const x = (tpl.extra && typeof tpl.extra === 'object' ? tpl.extra : {}) as Record<string, unknown>
-    const str = (v: unknown) => (typeof v === 'string' ? v : '')
-    const num = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d)
-    // 站点本地绑定：导入不换站
-    const keepPool = form.model.poolId
-    form.id = 0
-    form.hasProxy = false
-    activeTab.value = 'basic'
-    form.model = { ...blank(), poolId: keepPool,
-      name: str(tpl.name), channelType: num(tpl.channelType, 0), baseUrl: str(tpl.baseUrl),
-      models: str(tpl.models), groupName: str(tpl.groupName),
-      priority: num(tpl.priority, 0), weight: num(tpl.weight, 0), settleRate: num(tpl.settleRate, 1) || 1,
-      autoBan: x.autoBan === true,
-      other: str(x.other), modelMapping: str(x.modelMapping),
-      statusCodeMapping: str(x.statusCodeMapping), paramOverride: str(x.paramOverride),
-      headerOverride: str(x.headerOverride) }
-    // 类型不在目录（旧导出/手改文件）回落到当前可选第一个
-    if (!CHANNEL_TYPE_CATALOG.some(ty => ty.id === form.model.channelType)) {
-      form.model.channelType = allowedTypes.value?.[0] ?? CHANNEL_TYPE_CATALOG[0]?.id ?? 0
-    }
-    if (keepPool > 0) loadGroups(keepPool, form.model.groupName)
-    ElMessage.success(t('nasub.templates.importOk'))
-  } catch {
-    ElMessage.error(t('nasub.templates.importBad'))
-  }
 }
 
 // ── proof（template.save）：会话窗口内复用，连续调模板只输一次密码 ──
@@ -678,8 +587,7 @@ const ratePreview = computed(() => {
 })
 
 // ── 保存 / 状态开关 / 删除 ────────────────────────────────────────
-// 测试模型与标签不随表单提交（字段已下线）：后端 extra 全量替换，保存即
-// 清空存量值——测试模型清空后 new-api 自动用首个模型。
+// 标签不随表单提交（字段已下线）：后端 extra 全量替换，保存即清空存量值。
 function toControl(): TemplateControl {
   const m = form.model
   return {
@@ -689,7 +597,8 @@ function toControl(): TemplateControl {
     extra: {
       other: m.other.trim(), modelMapping: m.modelMapping.trim(),
       statusCodeMapping: m.statusCodeMapping.trim(), headerOverride: m.headerOverride.trim(),
-      paramOverride: m.paramOverride.trim(), autoBan: m.autoBan
+      paramOverride: m.paramOverride.trim(), autoBan: m.autoBan,
+      rpmLimit: m.rpmLimit, rpmRampMinutes: m.rpmRamp
     },
     // 代理不回显：留空不带（服务端保持原值），勾了清除才显式传
     proxyUrl: m.proxyUrl.trim() || undefined,
@@ -698,14 +607,7 @@ function toControl(): TemplateControl {
 }
 
 const save = () => {
-  // JSON 就地校验先于 proof 弹窗：免得输完密码才报字段错；顺手跳到出错的
-  // Tab，定位到那个文本框
-  const bad = jsonErrorKey()
-  if (bad) {
-    activeTab.value = JSON_TABS[bad]
-    ElMessage.error(t('nasub.templates.jsonInvalid', { field: t(`nasub.templates.${bad}`) }))
-    return
-  }
+  // JSON 由双模式编辑器就地校验（不合法不会回传），直接进 proof 弹窗
   withProof(async token => {
     saving.value = true
     try {
@@ -771,19 +673,22 @@ defineExpose({ refresh: () => table.getList() })
   :deep(.el-tab-pane) > .el-form-item:last-child { margin-bottom: 0; }
 }
 
-// JSON 透传字段：等宽字体 + 右下角「格式化」
-.mono-input :deep(.el-textarea__inner) {
-  font-family: Consolas, 'JetBrains Mono', Menlo, monospace;
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.fmt-row {
-  display: flex;
-  justify-content: flex-end;
-  width: 100%;
-  margin-top: 2px;
-}
-
 .proxy-clear { margin-top: 6px; }
+
+.rpm-baseline {
+  display: flex;
+  gap: 8px;
+
+  :deep(.el-input-number) { width: 160px; }
+}
+</style>
+
+<style lang="scss">
+// 弹窗 append-to-body：落在组件作用域外，body 限高走全局类（类名唯一）。
+// 公共字段 + 四个 Tab 的 JSON 编辑器再长也只在弹窗内滚动，footer（保存/
+// 取消）恒在视口内。
+.tpl-dialog .el-dialog__body {
+  max-height: 66vh;
+  overflow: auto;
+}
 </style>

@@ -69,24 +69,25 @@ test.describe('list page layout', () => {
 
   /**
    * sys-role carries three filters and the panel is three columns wide at this
-   * size, one of which belongs to the buttons -- so the third filter starts out
-   * hidden and the toggle is what brings it back.
+   * size, one of which belongs to the buttons. The panel defaults to showing
+   * every filter -- the buttons wrap to a second row to make room -- and the
+   * toggle is what collapses the overflow back to a single row, not what
+   * reveals it.
    */
-  test('filters past the first row are collapsed, and the toggle opens them', async({ page }) => {
+  test('every filter shows by default, and the toggle collapses the overflow', async({ page }) => {
     const fields = page.locator('.pro-table__search .el-form-item')
     await expect(fields).toHaveCount(3)
-    await expect(fields.nth(2), 'the third filter is collapsed away').toBeHidden()
+    await expect(fields.nth(2), 'the third filter shows without expanding').toBeVisible()
 
-    // One row: the buttons are level with the filters that are showing.
+    // 收起：溢出的筛选藏起来，按钮回到与首行筛选平齐的一行。
+    await searchToggle(page, '收起').click()
+    await expect(fields.nth(2), 'collapsing hides the third filter').toBeHidden()
     const first = await fields.first().boundingBox()
     const actions = await page.locator('.pro-table__search-actions').boundingBox()
     expect(Math.abs(actions!.y - first!.y), 'the buttons are on the filter row').toBeLessThan(20)
 
     await searchToggle(page).click()
-    await expect(fields.nth(2), 'expanding shows it').toBeVisible()
-
-    await searchToggle(page, '收起').click()
-    await expect(fields.nth(2), 'collapsing hides it again').toBeHidden()
+    await expect(fields.nth(2), 'expanding shows it again').toBeVisible()
   })
 })
 

@@ -20,7 +20,7 @@ func init() {
 func registerTypeModelsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.TypeModels{}
 	r := v1.Group("/nasub/type-models").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.SupplierGuard())
+		Use(nasubmw.SupplierGuard()).Use(nasubmw.Audit())
 	{
 		r.GET("", api.List)
 		r.PUT("/:channel_type", nasubmw.RequireProof("typemodels.save"), api.Save)

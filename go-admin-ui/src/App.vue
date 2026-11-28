@@ -11,11 +11,27 @@
 </template>
 
 <script>
+import { watch } from 'vue'
 import { elementLocale } from '@/lang'
+import { useUserStore } from '@/stores/user'
+import { applyWatermark, removeWatermark } from '@/utils/watermark'
 
 export default {
   name: 'App',
   setup() {
+    // 账号水印:登录且取到姓名后整站平铺用户名,退出即清。
+    // 与 permission.js 的取值路径一致(name 只能来自 getInfo),因此这里
+    // 不需要感知路由——公开页未登录时两个值必然为空。
+    const userStore = useUserStore()
+    watch(
+      () => [userStore.token, userStore.name],
+      ([token, name]) => {
+        if (token && name) applyWatermark(name)
+        else removeWatermark()
+      },
+      { immediate: true }
+    )
+
     return { elementLocale }
   },
   mounted() {

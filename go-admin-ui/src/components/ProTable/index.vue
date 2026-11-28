@@ -234,6 +234,13 @@
           :limit="table.query.pageSize"
           @pagination="table.handlePagination"
         />
+
+        <!--
+          Below the pager, still inside the data panel: pages that carry a
+          line about the rows just shown (a filtered sum, a footnote) would
+          otherwise float on the page gutter outside the card.
+        -->
+        <slot name="footer" />
       </div>
     </component>
   </div>
@@ -265,6 +272,7 @@ import type { UseTableReturn } from '@/composables/useTable'
  *     <template #search>...el-form-items...</template>
  *     <template #toolbar>...buttons...</template>
  *     <el-table-column label="登录名" prop="username" />
+ *     <template #footer>...a line about the rows shown...</template>
  *   </ProTable>
  *
  * Attributes not listed below land on the inner el-table, so `border`,

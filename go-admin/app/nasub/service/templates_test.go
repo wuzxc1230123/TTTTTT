@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +15,16 @@ import (
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service/dto"
 )
+
+// sqliteTestDSN 是本包测试的共享内存库 DSN：-count=N 重跑时按名字复用会撞
+// 上第一遍的数据（模板名等唯一列），包级序号让每次开库（含重跑）都拿一份
+// 全新库。
+var sqliteTestDBRun atomic.Int64
+
+func sqliteTestDSN(t *testing.T) string {
+	t.Helper()
+	return fmt.Sprintf("file:%s-%d?mode=memory&cache=shared", t.Name(), sqliteTestDBRun.Add(1))
+}
 
 // validateExtra 镜像 newapi.ParseExtra 的规则：JSON 字段必须是 JSON 对象。
 func TestTemplateExtraValidation(t *testing.T) {
@@ -78,7 +90,7 @@ func TestValidProxyURL(t *testing.T) {
 // Remove 的引用守卫：被存活渠道引用的模板拒绝删除（引用置空会让那些渠道的
 // 结算折扣在下一张账静默跳回原价），无引用的正常删除；软删渠道不计数。
 func TestTemplateRemoveRefuseReferenced(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{
+	db, err := gorm.Open(sqlite.Open(sqliteTestDSN(t)), &gorm.Config{
 	})
 	if err != nil {
 		t.Fatalf("open db: %v", err)
@@ -131,7 +143,7 @@ func TestTemplateRemoveRefuseReferenced(t *testing.T) {
 // 请求越过钉死检查继续常规校验（测试库无站点行，报「所选站点不存在」，
 // 恰好证明钉死检查先于业务校验）。
 func TestTemplateUpdatePoolImmutable(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(sqliteTestDSN(t)), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}

@@ -83,9 +83,10 @@
       </template>
     </el-dialog>
 
-    <!-- 第一步：登记结账 — 该供应商所有渠道的表格（当前消耗/上次结款/折扣/
-         剩余结款），多选要结的渠道。剩余结款 = 快照水位以来的增量 -->
-    <el-dialog v-model="settle.visible" :title="$t('nasub.users.settle')" width="720px" :close-on-click-modal="false">
+    <!-- 第一步：登记结账 — 该供应商所有渠道的表格（上次消耗/当前消耗/上次
+         结款时间/折扣/剩余结款），多选要结的渠道。剩余结款 = 快照水位以来
+         的增量。1020px：九列合计约 897px，窄了会横向滚动把勾选框挤出可视区 -->
+    <el-dialog v-model="settle.visible" :title="$t('nasub.users.settle')" width="1020px" top="5vh" :close-on-click-modal="false">
       <div class="items-box">
         <!-- 过滤条：名称/站点/模板，改变即回第一页重查 -->
         <div class="items-toolbar">
@@ -120,9 +121,13 @@
           <!-- reserve-selection：跨页保留勾选 -->
           <el-table-column type="selection" width="42" reserve-selection />
           <el-table-column label="#" prop="channelId" width="70" />
-          <el-table-column prop="name" min-width="150" show-overflow-tooltip />
+          <el-table-column :label="$t('nasub.users.channelName')" prop="name" min-width="150" show-overflow-tooltip />
           <el-table-column :label="$t('nasub.users.lastSettle')" width="140">
             <template #default="{ row }">{{ row.watermark ? fmtMinute(row.watermark * 1000) : '—' }}</template>
+          </el-table-column>
+          <!-- 上次消耗 = 累计消耗 − 剩余消耗：截至上次结款水位、已结清的部分 -->
+          <el-table-column :label="$t('nasub.users.lastUsage')" width="105">
+            <template #default="{ row }">{{ (Number(row.faceAllUsd ?? 0) - Number(row.faceUsd ?? 0)).toFixed(5) }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.currentUsage')" width="105">
             <template #default="{ row }">{{ Number(row.faceAllUsd ?? 0).toFixed(5) }}</template>
@@ -138,8 +143,8 @@
             <template #default="{ row }">{{ row.payableUsd.toFixed(5) }}</template>
           </el-table-column>
         </el-table>
+        <!-- 服务端分页常驻显示：与各列表页一致，勾选跨页保留 -->
         <Pagination
-          v-show="(settleItems?.count ?? 0) > itemQuery.pageSize"
           :total="settleItems?.count ?? 0"
           :page="itemQuery.page"
           :limit="itemQuery.pageSize"
@@ -201,97 +206,114 @@
     <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
 
     <!-- All recorded payments of one supplier, newest first, with a date
-         filter and paging; the total follows the filter. -->
-    <el-dialog v-model="payments.visible" :title="paymentsTitle" width="760px">
-      <div class="payments-toolbar">
-        <el-date-picker
-          v-model="payments.range"
-          type="datetimerange"
-          value-format="X"
-          :clearable="false"
-        />
-        <el-button type="primary" :loading="payments.loading" @click="searchPayments">
-          {{ $t('common.search') }}
-        </el-button>
-        <!-- 对账单按当前时间范围导出（期间即所选窗口） -->
-        <el-button :loading="statement.loading" @click="downloadStatementRun">
-          {{ $t('nasub.users.statement') }}
-        </el-button>
-      </div>
-      <el-table v-loading="payments.loading" :data="payments.rows" size="small">
-        <!-- 展开明细：这笔结账覆盖了哪些渠道（面额/折扣/应付/窗口），可回溯 -->
-        <el-table-column type="expand">
-          <template #default="{ row }">
-            <div v-if="row.items?.length" class="items-detail">
-              <div class="items-detail-title">{{ $t('nasub.users.itemsTitle') }}</div>
-              <el-table :data="row.items" size="small" border>
-                <el-table-column label="#" prop="channelId" width="70" />
-                <el-table-column :label="$t('nasub.channels.pool')" prop="pool" min-width="100" show-overflow-tooltip />
-                <el-table-column :label="$t('nasub.channels.template')" prop="template" min-width="120" show-overflow-tooltip />
-                <el-table-column :label="$t('nasub.users.face')" width="95">
-                  <template #default="{ row }">{{ Number(row.faceUsd ?? 0).toFixed(5) }}</template>
-                </el-table-column>
-                <el-table-column :label="$t('nasub.channels.rateCol')" width="75">
-                  <template #default="{ row }">{{ row.rate }}</template>
-                </el-table-column>
-                <el-table-column :label="$t('nasub.users.payable')" width="100">
-                  <template #default="{ row }">{{ Number(row.payableUsd ?? 0).toFixed(5) }}</template>
-                </el-table-column>
-                <el-table-column :label="$t('nasub.settlementLog.window')" min-width="200">
-                  <template #default="{ row }">
-                    {{ row.windowStart ? fmtMinute(row.windowStart * 1000) : '—' }} ~ {{ fmtMinute(row.windowEnd * 1000) }}
-                  </template>
-                </el-table-column>
-              </el-table>
-            </div>
-            <div v-else class="form-hint items-detail">
-              {{ $t('nasub.users.noItems') }}
-            </div>
-          </template>
-        </el-table-column>
-        <!-- 时间为期间口径：补记的款显示它自己的期间时间 -->
-        <el-table-column :label="$t('nasub.users.time')" min-width="140">
-          <template #default="{ row }">{{ fmtMinute((row.paidAt || row.createdAt) * 1000) }}</template>
-        </el-table-column>
-        <el-table-column :label="$t('nasub.users.amount')" min-width="160">
-          <template #default="{ row }">
-            <div class="amt-stack">
-              <span :class="{ 'amt-reversal': row.reversesId > 0 }">{{ netOf(row).toFixed(5) }}</span>
-              <el-tag v-if="row.reversesId > 0" size="small" type="danger" disable-transitions class="rev-tag">
-                {{ $t('nasub.users.reversedTag') }}#{{ row.reversesId }}
-              </el-tag>
-              <el-tag v-else-if="row.reversed > 0" size="small" type="warning" disable-transitions class="rev-tag">
-                {{ $t('nasub.settlementLog.reversedMark') }} {{ (-row.reversed).toFixed(2) }}
-              </el-tag>
-              <el-tag v-if="isBackfilled(row)" size="small" type="info" disable-transitions class="rev-tag">
-                {{ $t('nasub.settlementLog.backfillMark') }}
-              </el-tag>
-            </div>
-          </template>
-        </el-table-column>
-        <el-table-column :label="$t('nasub.users.note')" prop="note" min-width="160" show-overflow-tooltip />
-        <el-table-column :label="$t('nasub.users.actions')" min-width="70">
-          <template #default="{ row }">
-            <el-button
-              v-if="!row.reversesId && row.amountUsd > 0"
-              v-permisaction="['nasub:users:settle']"
-              link
-              type="danger"
-              @click="openReverse(row)"
-            >{{ $t('nasub.users.reverse') }}</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-      <Pagination
-        v-show="payments.total > 0"
-        :total="payments.total"
-        :page="payments.page"
-        :limit="payments.pageSize"
-        @pagination="onPaymentsPage"
-      />
-      <div class="payments-total">
-        {{ $t('nasub.users.paymentsTotal') }}: {{ payments.sumUsd.toFixed(5) }}
-        <span class="form-hint">（{{ $t('nasub.settlementLog.windowSumHint') }}）</span>
+         filter and paging; the total follows the filter. 布局与「渠道模板」弹窗
+         同款 ProTable：搜索卡片（时间范围 + 重置/搜索右对齐）+ 表格卡片。 -->
+    <el-dialog v-model="payments.visible" :title="paymentsTitle" width="960px" top="6vh">
+      <el-row :gutter="16">
+        <el-col :span="24" :xs="24">
+          <ProTable :table="paymentsTable" row-key="id" :actions-width="90">
+            <template #search>
+              <el-form-item :label="$t('nasub.settlementLog.time')" class="is-wide">
+                <el-date-picker v-model="payments.range" type="datetimerange" value-format="X" :clearable="false" />
+              </el-form-item>
+            </template>
+
+            <!-- 时间为期间口径：补记的款显示它自己的期间时间；点击时间弹窗看明细 -->
+            <el-table-column :label="$t('nasub.users.time')" min-width="140">
+              <template #default="{ row }">
+                <el-link type="primary" :underline="false" class="time-link" @click="openDetail(row)">
+                  {{ fmtMinute((row.paidAt || row.createdAt) * 1000) }}
+                </el-link>
+              </template>
+            </el-table-column>
+            <el-table-column :label="$t('nasub.users.amount')" min-width="160">
+              <template #default="{ row }">
+                <div class="amt-stack">
+                  <span :class="{ 'amt-reversal': row.reversesId > 0 }">{{ netOf(row).toFixed(5) }}</span>
+                  <el-tag v-if="row.reversesId > 0" size="small" type="danger" disable-transitions class="rev-tag">
+                    {{ $t('nasub.users.reversedTag') }}#{{ row.reversesId }}
+                  </el-tag>
+                  <el-tag v-else-if="row.reversed > 0" size="small" type="warning" disable-transitions class="rev-tag">
+                    {{ $t('nasub.settlementLog.reversedMark') }} {{ (-row.reversed).toFixed(2) }}
+                  </el-tag>
+                  <el-tag v-if="isBackfilled(row)" size="small" type="info" disable-transitions class="rev-tag">
+                    {{ $t('nasub.settlementLog.backfillMark') }}
+                  </el-tag>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column :label="$t('nasub.users.note')" prop="note" min-width="160" show-overflow-tooltip />
+
+            <template #actions="{ row }">
+              <el-button
+                v-if="!row.reversesId && row.amountUsd > 0"
+                v-permisaction="['nasub:users:settle']"
+                link
+                type="danger"
+                @click="openReverse(row)"
+              >{{ $t('nasub.users.reverse') }}</el-button>
+            </template>
+          </ProTable>
+
+          <!-- 窗口合计：当前筛选（全部行）的净结额 -->
+          <div class="payments-total">
+            {{ $t('nasub.users.paymentsTotal') }}: {{ paymentsSumUsd.toFixed(5) }}
+            <span class="form-hint">（{{ $t('nasub.settlementLog.windowSumHint') }}）</span>
+          </div>
+        </el-col>
+      </el-row>
+    </el-dialog>
+
+    <!-- 结账明细弹窗：这笔结账覆盖了哪些渠道（面额/折扣/应付/窗口），可回溯。
+         由流水行的时间点击打开（替代原下拉展开）。1020px：八列合计约 890px，
+         880px 弹窗扣掉内边距后表格会挤压/横向滚动。 -->
+    <el-dialog v-model="detail.visible" :title="detailTitle" width="1020px" top="8vh">
+      <div v-if="detail.row">
+        <el-descriptions :column="2" border size="small" class="detail-desc">
+          <el-descriptions-item :label="$t('nasub.users.time')">
+            {{ fmtMinute((detail.row.paidAt || detail.row.createdAt) * 1000) }}
+          </el-descriptions-item>
+          <el-descriptions-item :label="$t('nasub.users.amount')">
+            {{ netOf(detail.row).toFixed(5) }}
+          </el-descriptions-item>
+          <el-descriptions-item :label="$t('nasub.users.note')" :span="2">
+            {{ detail.row.note || '—' }}
+          </el-descriptions-item>
+        </el-descriptions>
+        <div v-if="detail.row.items?.length" class="items-detail">
+          <el-table :data="detailPaged" size="small" border>
+            <el-table-column label="#" prop="channelId" width="70" />
+            <el-table-column prop="name" min-width="150" show-overflow-tooltip />
+            <el-table-column :label="$t('nasub.channels.template')" prop="template" min-width="120" show-overflow-tooltip />
+            <el-table-column :label="$t('nasub.channels.pool')" prop="pool" min-width="100" show-overflow-tooltip />
+            <el-table-column :label="$t('nasub.users.face')" width="95">
+              <template #default="{ row: r }">{{ Number(r.faceUsd ?? 0).toFixed(5) }}</template>
+            </el-table-column>
+            <el-table-column :label="$t('nasub.channels.rateCol')" width="75">
+              <template #default="{ row: r }">{{ r.rate }}</template>
+            </el-table-column>
+            <el-table-column :label="$t('nasub.users.payable')" width="100">
+              <template #default="{ row: r }">{{ Number(r.payableUsd ?? 0).toFixed(5) }}</template>
+            </el-table-column>
+            <el-table-column :label="$t('nasub.settlementLog.window')" min-width="180">
+              <template #default="{ row: r }">
+                {{ r.windowStart ? fmtMinute(r.windowStart * 1000) : '—' }} ~ {{ fmtMinute(r.windowEnd * 1000) }}
+              </template>
+            </el-table-column>
+          </el-table>
+          <!-- items 是随行冻结的快照（前端分页）：渠道多时几十条，不分页会把弹窗撑出屏幕 -->
+          <el-pagination
+            v-model:current-page="detailPage"
+            v-model:page-size="detailPageSize"
+            :page-sizes="[10, 20, 50]"
+            :total="detailItems.length"
+            layout="total, sizes, prev, pager, next"
+            class="detail-pager"
+          />
+        </div>
+        <div v-else class="form-hint items-detail">
+          {{ $t('nasub.users.noItems') }}
+        </div>
       </div>
     </el-dialog>
 
@@ -329,7 +351,7 @@ import ProofDialog from '@/components/nasub/ProofDialog.vue'
 import { useTable, useProof } from '@/composables'
 import {
   listSuppliers, createSupplier, recordSettlement, listSettlements,
-  downloadStatement, listSettleItems, listPoolNames, listTemplates,
+  listSettleItems, listPoolNames, listTemplates,
   type SettlementRow, type SettlementItemRow, type SupplierView,
   type SettleItemsResp, type TemplateItem
 } from '@/api/nasub'
@@ -529,18 +551,30 @@ const settleRun = () => withProof(async token => {
 
 // ── 结账记录（该供应商的全部流水，时间过滤 + 分页） ────────────────
 const day = 86400
-const payments = reactive<{
-  visible: boolean; loading: boolean; rows: SettlementRow[]; total: number; sumUsd: number
-  page: number; pageSize: number; range: [string, string]; userId: number
-}>({
-  visible: false, loading: false, rows: [], total: 0, sumUsd: 0,
-  page: 1, pageSize: 10, range: ['0', '0'], userId: 0
+const payments = reactive<{ visible: boolean; range: [string, string]; userId: number }>({
+  visible: false, range: ['0', '0'], userId: 0
 })
 const paymentsWho = ref('')
+const paymentsSumUsd = ref(0)
 
 const paymentsTitle = computed(() => {
   const who = paymentsWho.value
   return who ? `${t('nasub.users.payments')} · ${who}` : t('nasub.users.payments')
+})
+
+// ProTable 驱动（服务端分页）：userId 与时间范围在打开时定，api 闭包读取
+const paymentsTable = useTable<SettlementRow, Record<string, never>>({
+  api: async q => {
+    const res = await listSettlements(payments.userId, {
+      start: payments.range[0], end: payments.range[1],
+      pageIndex: q.pageIndex, pageSize: q.pageSize
+    })
+    paymentsSumUsd.value = Number(res.data?.sumUsd ?? 0)
+    return res
+  },
+  idKey: 'id',
+  defaultQuery: () => ({}),
+  immediate: false
 })
 
 // 净额 = 金额 − 已冲销合计；补记 = 期间时间 ≠ 录入时间
@@ -561,61 +595,30 @@ const openPayments = (row: SupplierView) => {
   payments.userId = row.userId
   payments.range = [String(Math.floor(Date.now() / 1000 - 30 * day)), String(Math.floor(Date.now() / 1000))]
   payments.visible = true
-  searchPayments()
+  void paymentsTable.search()
 }
 
-const searchPayments = () => {
-  payments.page = 1
-  void loadPayments()
-}
+// ── 结账明细弹窗（点击流水时间打开）：这笔结账覆盖了哪些渠道 ──────────
+const detail = reactive<{ visible: boolean; row: SettlementRow | null }>({ visible: false, row: null })
 
-const onPaymentsPage = ({ page, limit }: { page: number; limit: number }) => {
-  payments.page = page
-  payments.pageSize = limit
-  void loadPayments()
-}
+// 明细渠道表前端分页：items 随流水冻结，量大时控制弹窗高度
+const detailPage = ref(1)
+const detailPageSize = ref(10)
+const detailItems = computed<SettlementItemRow[]>(() => detail.row?.items ?? [])
+const detailPaged = computed(() =>
+  detailItems.value.slice((detailPage.value - 1) * detailPageSize.value, detailPage.value * detailPageSize.value)
+)
 
-const loadPayments = async() => {
-  if (!payments.userId || payments.loading) return
-  payments.loading = true
-  try {
-    const res = await listSettlements(payments.userId, {
-      start: payments.range[0], end: payments.range[1],
-      pageIndex: payments.page, pageSize: payments.pageSize
-    })
-    payments.rows = res.data?.list ?? []
-    payments.total = res.data?.count ?? 0
-    payments.sumUsd = Number(res.data?.sumUsd ?? 0)
-  } catch {
-    // reported by the interceptor; show the empty table
-    payments.rows = []
-    payments.total = 0
-  } finally {
-    payments.loading = false
-  }
-}
+const detailTitle = computed(() => {
+  const row = detail.row
+  const when = row ? fmtMinute((row.paidAt || row.createdAt) * 1000) : ''
+  return `${t('nasub.users.itemsTitle')} · ${when}`
+})
 
-// ── 对账单导出（按弹窗当前时间范围） ─────────────────────────────
-const statement = reactive({ loading: false })
-const downloadStatementRun = async() => {
-  if (!payments.userId || statement.loading) return
-  statement.loading = true
-  try {
-    const blob = await downloadStatement(payments.userId, {
-      start: Number(payments.range[0]), end: Number(payments.range[1])
-    })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `statement-${paymentsWho.value}-${Math.floor(Date.now() / 1000)}.csv`
-    a.click()
-    URL.revokeObjectURL(url)
-  } catch(e) {
-    // no shared interceptor on the blob path; the message is ours to show
-    ElMessage.error(e instanceof Error && e.message ? e.message : String(e))
-  } finally {
-    statement.loading = false
-  }
+const openDetail = (row: SettlementRow) => {
+  detail.row = row
+  detailPage.value = 1
+  detail.visible = true
 }
 
 // ── 冲销（负数金额 + reversesId；全额预填，可改部分冲销） ──────────
@@ -640,7 +643,7 @@ const reverseRun = () => withProof(async token => {
     }, token)
     ElMessage.success(t('common.addSuccess'))
     reverse.visible = false
-    await Promise.all([loadPayments(), table.getList()])
+    await Promise.all([paymentsTable.getList(), table.getList()])
   } finally {
     reverse.loading = false
   }
@@ -664,10 +667,19 @@ const reverseRun = () => withProof(async token => {
 
 .rev-tag { margin-left: 6px; }
 
+.time-link { font-weight: 500; }
+
+.detail-desc { margin-bottom: 12px; }
+
 .reverse-of { margin-bottom: 12px; }
 
 // 结账明细回溯
-.items-detail { padding: 6px 12px 10px 24px; }
+.items-detail { padding: 6px 12px 10px 8px; }
+
+.detail-pager {
+  justify-content: flex-end;
+  margin-top: 10px;
+}
 
 .items-detail-title {
   margin-bottom: 6px;

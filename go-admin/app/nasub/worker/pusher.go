@@ -242,48 +242,10 @@ func (p *Pusher) create(ctx context.Context, pool *connection.Pool, j channels.J
 	if found, err := p.byRemark(ctx, pool, j); err != nil || found {
 		return err
 	}
-	key, err := p.Box.ChannelKey.Open(channels.KeyField(j.ChannelID), j.KeySealed)
-	if err != nil {
-		return &jobErr{msg: "本地保存的密钥无法解密", rejected: true}
-	}
-	sp := channels.ParseSpec(j.Spec)
-	ch := sp.ChannelInput
-	// Vertex 的部署区域 new-api 只收 JSON 对象：规范化也放在推送侧，
-	// 让按旧口径（裸区域字符串）存下的 spec 重试时同样能过。
-	if ch.Type == 41 {
-		ch.Other = newapi.NormalizeVertexRegion(ch.Other)
-	}
-	// 模板配置的出口代理（提交时快照进 spec）：这条渠道的创建请求经
-	// 它发出。解密失败按不可重试处理——密文坏掉重试也一样坏。
-	if len(sp.ProxySealed) > 0 {
-		proxy, perr := p.Box.ChannelKey.Open(channels.ProxyField, sp.ProxySealed)
-		if perr != nil {
-			return &jobErr{msg: "模板出口代理无法解密", rejected: true}
-		}
-		if ctx, err = newapi.WithProxy(ctx, string(proxy)); err != nil {
-			return &jobErr{msg: err.Error(), rejected: true}
-		}
-	}
-	ch.Name, ch.Key, ch.Remark, ch.Status = j.Name, string(key), j.Remark, j.WantStatus
-	if err := write(pool.ID); err != nil {
-		return err
-	}
-	ids, err := pool.API.CreateChannel(ctx, newapi.CreateRequest{Mode: sp.Mode, MultiKeyMode: sp.MultiKeyMode, Channel: ch})
-	if err == nil && len(ids) == 1 {
-		return p.record(ctx, pool, j, ids[0])
-	}
-	var rej *newapi.Rejected
-	if errors.As(err, &rej) { // nothing was created
-		return &jobErr{msg: rej.Message, rejected: true}
-	}
-	// The answer does not say what happened: either way the remark does.
-	if found, lookupErr := p.byRemark(ctx, pool, j); lookupErr != nil || found {
-		return lookupErr
-	}
-	if err != nil {
-		return callErr(pool, err)
-	}
-	return &jobErr{msg: "new-api 响应缺少渠道 id，且按 remark 未找到渠道"}
+	// 方案 B：系统不保存密钥，worker 的补推没有密钥可用。新上号已是请求内
+	// 同步推送（推送成功才落库），能走到这里的 pending 都是历史遗留行——
+	// 明确失败并指路，不再无限退避重试。
+	return &jobErr{msg: "系统不保存密钥，该渠道当时未能推送到站点；请删除后重新上号，或在「修改渠道」重新提交密钥保存", rejected: true}
 }
 
 // byRemark records the new-api channel of j's remark, if there is one. There
@@ -385,13 +347,11 @@ func (p *Pusher) reconcile(ctx context.Context, pool *connection.Pool, j channel
 		if err := write(pool.ID); err != nil {
 			return err
 		}
-		// config_dirty 的语义是「按新 spec 补推」：除名称/模型外，还带密钥
-		// 与附加配置（SetKey 的 patch 形式），密钥轮换对离线站点不再丢失。
-		key, kerr := p.Box.ChannelKey.Open(channels.KeyField(j.ChannelID), j.KeySealed)
-		if kerr != nil {
-			return &jobErr{msg: "本地保存的密钥无法解密", rejected: true}
-		}
-		if err := pool.API.SetKey(ctx, j.NewAPIID, string(key), j.Name, sp.Models, sp.TestModel, sp.Extra); err != nil {
+		// config_dirty 的语义是「按新 spec 补推」（SetKey 的 patch 形式）。
+		// 方案 B 下系统不保存密钥：patch 不带 key 字段，站点保留其现有
+		// 密钥，附加配置与模型照常补达——轮换的新密钥对当时离线的站点
+		// 无法自动补推，恢复后需重新提交密钥。
+		if err := pool.API.SetKey(ctx, j.NewAPIID, "", j.Name, sp.Models, sp.Extra); err != nil {
 			return callErr(pool, err)
 		}
 	}
@@ -407,9 +367,6 @@ func (p *Pusher) reconcile(ctx context.Context, pool *connection.Pool, j channel
 			}
 			if j.ConfigDirty {
 				row.Name, row.Models = j.Name, sp.Models
-				if sp.TestModel != "" {
-					row.TestModel = &sp.TestModel
-				}
 			}
 		}, j.ChannelID)
 	}
@@ -535,6 +492,7 @@ func (p *Pusher) readChannels(ctx context.Context, pool *connection.Pool, reserv
 		}
 	}
 	left, err = p.readStates(ctx, pool, rest, rows)
+	p.mergeLogQuota(ctx, pool, rows)
 	// Write amplification guard: most rows are unchanged round over round
 	// (status and quota idle), and an unconditional per-row UPDATE per
 	// placement per pool per 5 minutes scales badly. Only the rows whose
@@ -553,8 +511,40 @@ func (p *Pusher) readChannels(ctx context.Context, pool *connection.Pool, reserv
 	return left, err
 }
 
-// diffCache filters rows to those whose serialized form differs from the last
-// round's, and remembers this round's forms. A nil row (new-api no longer has
+// mergeLogQuota repairs the consumed quota of rows the far side reports as 0.
+// The list's 消耗口径 is the site channel row's used_quota, but deployments
+// exist whose relay never moves that column (its logs do move) — such a
+// channel would sit at $0.00 forever, disagreeing with its own 实时账单. For
+// every row still at zero this asks the site's log stat (consume logs only,
+// type 2, no time bounds — the exact sum the bill page shows) and takes it
+// when larger. Rows already above zero are the site's own bookkeeping and are
+// left alone, so a healthy site pays not a single extra call. The stat shares
+// the stateRate budget with the row reads: what the reads leave, the stats
+// may spend — a pool too big to stat whole just corrects a slice per round,
+// the rest staying at their row value until a later round. The first failure
+// ends the pass: a refused or limited stat means the rest would fail too, and
+// everything keeps the pre-fix behaviour (row value) for this round.
+func (p *Pusher) mergeLogQuota(ctx context.Context, pool *connection.Pool, rows map[int]*newapi.Channel) {
+	for id, c := range rows {
+		if c == nil || c.UsedQuota > 0 {
+			continue
+		}
+		if stateRate.take(int(pool.ID), 1) == 0 {
+			return
+		}
+		stat, err := pool.API.LogStat(ctx, id, newapi.LogQuery{})
+		if err != nil {
+			log.Printf("push worker: pool %d %q: log stat of channel %d: %s", pool.ID, pool.Name, id, logged(err))
+			return
+		}
+		if stat.Quota > c.UsedQuota {
+			c.UsedQuota = stat.Quota
+		}
+	}
+}
+
+// diffCache filters rows to those whose serialized form differs from the
+// last round's, and remembers this round's forms. A nil row (new-api no longer has
 // the channel) always counts as changed: it clears the cache.
 func (p *Pusher) diffCache(poolID int64, rows map[int]*newapi.Channel) map[int]*newapi.Channel {
 	if p.lastCache == nil {

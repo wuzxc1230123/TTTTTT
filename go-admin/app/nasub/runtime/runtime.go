@@ -31,12 +31,14 @@ type rt struct {
 }
 
 // Tunables are the worker's rhythms, read once from extend.nasub at Setup:
-// the channel-snapshot interval, the site-pass interval, the audit retention
-// and the proof session window. Zero fields answer their defaults, so a Setup
-// that never ran (tests) still gets sane numbers.
+// the channel-snapshot interval, the site-pass interval, the board-package
+// interval, the audit retention and the proof session window. Zero fields
+// answer their defaults, so a Setup that never ran (tests) still gets sane
+// numbers.
 type Tunables struct {
 	ChannelEvery time.Duration
 	SiteEvery    time.Duration
+	BoardEvery   time.Duration
 	AuditKeep    time.Duration
 	ProofTTL     time.Duration
 }
@@ -49,6 +51,9 @@ func Tune() Tunables {
 	}
 	if t.SiteEvery <= 0 {
 		t.SiteEvery = 5 * time.Minute
+	}
+	if t.BoardEvery <= 0 {
+		t.BoardEvery = time.Minute
 	}
 	if t.AuditKeep <= 0 {
 		t.AuditKeep = 90 * 24 * time.Hour
@@ -80,6 +85,7 @@ func Setup(ctx context.Context) error {
 	the.tune = Tunables{
 		ChannelEvery: time.Duration(cfg.ChannelEvery) * time.Second,
 		SiteEvery:    time.Duration(cfg.SiteEvery) * time.Second,
+		BoardEvery:   time.Duration(cfg.BoardEvery) * time.Second,
 		AuditKeep:    time.Duration(cfg.AuditKeepDays) * 24 * time.Hour,
 		ProofTTL:     time.Duration(cfg.ProofTTL) * time.Second,
 	}

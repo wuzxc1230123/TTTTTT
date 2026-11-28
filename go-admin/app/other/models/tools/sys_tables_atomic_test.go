@@ -2,6 +2,8 @@ package tools
 
 import (
 	"errors"
+	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -12,9 +14,13 @@ import (
 // A named, shared in-memory database: with a bare ":memory:" every pooled
 // connection opens its own empty database, and a row written inside a
 // transaction would be invisible to the query that checks for it.
+// -count=N 重跑时共享内存库按名字复用会撞上第一遍的数据：包级序号让每次
+// 开库（含重跑）都拿一份全新库。
+var atomicDBRun atomic.Int64
+
 func openAtomicDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s-%d?mode=memory&cache=shared", t.Name(), atomicDBRun.Add(1))), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {

@@ -29,13 +29,15 @@ import (
 // queries: the owner's sys_user.create_by, or the owner themself when nobody
 // created them. Transferring ownership is not supported.
 //
-// KeySealed is the channel key under the master key's ChannelKey subkey,
-// AAD-bound to "channel:<id>:key"; it is the only place the key exists in the
-// clear-able form. Spec is the channel's non-secret shape. Label is the
-// supplier-chosen 标识 the pushed name is built from; Name is that generated
-// name (label + timestamp + nonce) as new-api knows it. The Cached* columns
-// are the merged snapshot the list page reads (D16), written by the worker's
-// refresh pass — at most five minutes behind, nil before the first pass.
+// KeySealed is a relic of the pre-方案B storage: keys are no longer stored
+// anywhere (they ride the submission to the pool and are gone), the column is
+// kept only so the table shape is stable, always NULL — the worker nulls
+// whatever an older build left behind. Spec is the channel's non-secret
+// shape. Label is the supplier-chosen 标识 the pushed name is built from;
+// Name is that generated name (label + timestamp + nonce) as new-api knows
+// it. The Cached* columns are the merged snapshot the list page reads (D16),
+// written by the worker's refresh pass — at most five minutes behind, nil
+// before the first pass.
 type Channel struct {
 	models.Model
 	OwnerUserId     int `gorm:"index"` // the supplier list's scope filter
@@ -44,7 +46,7 @@ type Channel struct {
 	Label           string          `gorm:"size:64"`
 	Name            string          `gorm:"size:128"`
 	Spec            json.RawMessage `gorm:"type:json"`
-	KeySealed       []byte          // AES-GCM, AAD channel:<id>:key
+	KeySealed       []byte          // deprecated (方案 B): always NULL
 	WantStatus      int             `` // 1 enabled, 2 disabled
 	DeletedBy       int             // who soft-deleted; 0 = not (the marker is DeletedAt)
 	CachedStatus    *int            ``
@@ -52,7 +54,7 @@ type Channel struct {
 	CachedUpdatedAt *int64          // Unix seconds of the snapshot
 	// SettleRate 本渠道结算折扣（应付 = 面额 × 折扣）：NULL = 随模板。每个人的
 	// 每个渠道可以各自定价——定价查找是渠道覆盖 > 模板 > 1。
-	SettleRate      *float64 `gorm:"type:decimal(18,6)"`
+	SettleRate *float64 `gorm:"type:decimal(18,6)"`
 	models.ControlBy
 	models.ModelTime
 }

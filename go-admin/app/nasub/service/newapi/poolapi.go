@@ -18,8 +18,8 @@ type PoolAPI interface {
 	RecentChannels(ctx context.Context, page int) ([]ListedChannel, int, error)
 	Channel(ctx context.Context, id int) (Channel, error)
 	CreateChannel(ctx context.Context, req CreateRequest) ([]int, error)
-	UpdateChannel(ctx context.Context, id int, name, models, testModel string) error
-	SetKey(ctx context.Context, id int, key, name, models, testModel string, extra Extra) error
+	UpdateChannel(ctx context.Context, id int, name, models string) error
+	SetKey(ctx context.Context, id int, key, name, models string, extra Extra) error
 	DeleteChannel(ctx context.Context, id int) error
 	SetStatus(ctx context.Context, id, status int) (changed bool, err error)
 
@@ -29,6 +29,10 @@ type PoolAPI interface {
 	// 页；不落库，见 service/newapi/logs.go）。
 	Logs(ctx context.Context, channelID int, q LogQuery) (LogsPage, error)
 	LogStat(ctx context.Context, channelID int, q LogQuery) (LogStat, error)
+	// SiteStat / QuotaData 是站点级的只读统计（平台数据看板）：全站的
+	// quota/rpm/tpm 与按小时×模型的用量序列，见 logs.go 与 usedata.go。
+	SiteStat(ctx context.Context, q LogQuery) (LogStat, error)
+	QuotaData(ctx context.Context, start, end int64) ([]QuotaDataRow, error)
 
 	KeyStatuses(ctx context.Context, channelID int) ([]KeyStatus, error)
 	SetKeyEnabled(ctx context.Context, channelID, index int, enabled bool) error

@@ -49,12 +49,12 @@ const KNOWN: Record<string, number> = {
   'src/components/Breadcrumb/index.vue': 1,
 
   // Trailing `//` comments after code -- the stripper only removes whole-line
-  // comments, and these lines are code first, note second. ChannelsPanel also
-  // carries one copy of the proof-rejection matcher string -- the backend's
-  // fixed error text ('需要先验证身份'), data rather than copy; the shared
-  // exportable constant lives in composables/useProof.ts (the 修改 dialog
-  // moved to ChannelEditDialog, whose fallback imports it instead).
-  'src/components/nasub/ChannelsPanel.vue': 3,
+  // comments, and these lines are code first, note second. The proof-rejection
+  // matcher string -- the backend's fixed error text ('需要先验证身份'),
+  // data rather than copy -- lives in composables/useProof.ts as the shared
+  // exportable constant, and every caller (ChannelsPanel, the 修改 dialog,
+  // AddSupplyDialog) imports it instead of inlining the literal.
+  'src/components/nasub/ChannelsPanel.vue': 2,
   'src/layout/components/Sidebar/Logo.vue': 1,
   // The template management moved wholesale into this shared panel (the route
   // page became a thin wrapper); the two trailing `//` notes came with it.

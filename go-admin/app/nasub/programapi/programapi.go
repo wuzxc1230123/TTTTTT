@@ -199,7 +199,7 @@ func channelsCreate(c *gin.Context, id Identity) {
 		return
 	}
 	orm := runtime.Orm()
-	made, err := channels.Create(c.Request.Context(), orm, runtime.Box(), id.UserID, false, req)
+	made, err := channels.Create(c.Request.Context(), orm, id.UserID, false, req)
 	if err != nil {
 		fail(c, adapt(err))
 		return

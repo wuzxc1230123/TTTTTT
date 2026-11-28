@@ -11,9 +11,8 @@ import (
 // Template is what a submitted channel is shaped by: the one pool it goes to.
 // SettleRate is its 结算折扣 (应付 = 面额消耗 × 折扣; 1 = face value).
 // Extra is the new-api passthrough baseline (merged under the caller's own
-// extra), TestModel the model new-api's scheduled test should use (empty =
-// the first of the selection), ProxySealed the encrypted egress address
-// snapshotted into the channel's spec.
+// extra), ProxySealed the encrypted egress address snapshotted into the
+// channel's spec.
 type Template struct {
 	ID          int64
 	Name        string
@@ -26,7 +25,6 @@ type Template struct {
 	Weight      int
 	SettleRate  float64
 	Extra       *models.TemplateExtra
-	TestModel   string
 	ProxySealed []byte
 }
 
@@ -49,7 +47,7 @@ func ListTemplates(ctx context.Context, orm *gorm.DB, enabledOnly bool) ([]Templ
 		out[i] = Template{ID: int64(t.Id), Name: t.Name, ChannelType: t.ChannelType, BaseURL: t.BaseUrl,
 			Models: t.Models, Group: t.GroupName, PoolID: t.PoolId,
 			Priority: int64(t.Priority), Weight: t.Weight, SettleRate: rate,
-			Extra: t.Extra, TestModel: t.TestModel, ProxySealed: t.ProxySealed}
+			Extra: t.Extra, ProxySealed: t.ProxySealed}
 	}
 	return out, nil
 }
