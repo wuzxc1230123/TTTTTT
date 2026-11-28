@@ -23,8 +23,13 @@ func init() {
 
 func _1798800000000NasubPoolLoginSession(db *gorm.DB, version string) error {
 	return db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Migrator().AddColumn(&models.Pool{}, "LoginSession"); err != nil {
-			return err
+		// HasColumn 守卫与 1798000000000 同款：nasub 表是按现模型 AutoMigrate
+		// 的，全新库在走到这里之前 login_session 列就已经存在，裸 AddColumn
+		// 会以 Duplicate column 卡死迁移链（老库有版本号记录跳过，只有全新库暴露）。
+		if !tx.Migrator().HasColumn(&models.Pool{}, "login_session") {
+			if err := tx.Migrator().AddColumn(&models.Pool{}, "LoginSession"); err != nil {
+				return err
+			}
 		}
 		return tx.Create(&common.Migration{Version: version}).Error
 	})
