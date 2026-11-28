@@ -653,6 +653,11 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 			return nil, errf(http.StatusBadRequest, "配置了爬坡时间就必须启用 RPM 上限")
 		}
 		sp.Extra.Setting = composeSetting(cur.Proxy, cur.RpmLimit, cur.RpmRampMinutes)
+		// extra 是 sp.Extra 的值拷贝(上面的 rawExtra 分支),本块只改了
+		// sp.Extra.Setting——不同步的话 fanOut 发的还是旧 setting:RPM/代理
+		// 的修改会落本地 spec 却不推远端(reconcile 也不补,因为 config_dirty
+		// 只对送达失败置位)。这里对齐,让远端与本轮落库的 spec 一致。
+		extra = sp.Extra
 	}
 	// 可用模型范围：请求带了才改（nil = 不动）。校验与上号同一把尺子
 	// （pickModels：至少一个、不出模板清单、按模板顺序回排），范围改动

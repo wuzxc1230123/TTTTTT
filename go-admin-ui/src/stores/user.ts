@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { login, logout, getInfo } from '@/api/user'
 import { getToken, setToken, removeToken } from '@/utils/auth'
 import storage from '@/utils/storage'
+import { useTagsViewStore } from './tagsView'
 
 export interface LoginPayload {
   username: string
@@ -107,9 +108,12 @@ export const useUserStore = defineStore('user', {
       this.permisaction = []
       removeToken()
       storage.clear()
+      // 页签与 keep-alive 缓存一起清：下个账号不该继承上个账号打开的页面
+      // （页签栏会渲染它们，点了虽被路由守卫弹回，但状态本身就该随会话走）。
+      useTagsViewStore().delAllViews()
       // TagsView restores its open tabs from sessionStorage; without this,
       // the next sign-in on the same tab inherits the previous account's
-      // page titles.
+      // page titles.（TagsView 的 beforeunload 回写在 token 清空后自行跳过。）
       sessionStorage.removeItem('tabViews')
     },
 

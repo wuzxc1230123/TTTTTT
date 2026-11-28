@@ -43,6 +43,7 @@
 <script>
 import { mapState } from 'pinia'
 import path from 'path'
+import { useUserStore } from '@/stores/user'
 import { useSettingsStore } from '@/stores/settings'
 import { useTagsViewStore } from '@/stores/tagsView'
 import { usePermissionStore } from '@/stores/permission'
@@ -90,8 +91,11 @@ export default {
     routeTitle,
     // 刷新前缓存tab
     beforeUnload() {
-      // 监听页面刷新
+      // 监听页面刷新。登出后的 location.reload() 也会触发本监听：此时必须
+      // 跳过回写，否则上个账号的页签被写回 sessionStorage、下个会话照单
+      // 全收（LogOut 里的 removeItem 会被这里覆盖，页签因此跨账号残留）。
       window.addEventListener('beforeunload', () => {
+        if (!useUserStore().token) return
         const tabViews = this.visitedViews.map(item => {
           return {
             fullPath: item.fullPath,

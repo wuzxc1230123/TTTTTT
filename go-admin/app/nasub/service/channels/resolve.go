@@ -334,6 +334,14 @@ func merged(pools *connection.Pools, t target) (c newapi.Channel, exists bool) {
 	}
 	c = t.lives[0].c
 	c.ID, c.UsedQuota = t.m.ChannelID, 0
+	// 模型范围以本地 spec 为准：new-api 的管理读接口有 SYNC_FREQUENCY 内存
+	// 缓存（约 60 秒），编辑刚保存时站点行还是旧值，列表/编辑回填会晚一分
+	// 钟才反映收窄。spec 是运营者刚写入的权威意图（未送达的站点由 worker
+	// 按 spec 补推），展示读写模型而不是读投影；名字仍用站点真名（pushName
+	// 形态，SetKey 的同名约束）。
+	if sp := parseSpec(t.m.Spec); sp.Models != "" {
+		c.Models = sp.Models
+	}
 	statuses := map[int]bool{}
 	for _, l := range t.lives {
 		statuses[l.c.Status] = true

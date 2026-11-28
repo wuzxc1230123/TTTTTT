@@ -172,8 +172,7 @@
                     :rows="2"
                     :placeholder="$t('nasub.upload.proxyPh')"
                   />
-                  <div v-if="proxyMismatch" class="form-hint proxy-mismatch">{{ $t('nasub.upload.proxyMismatch', { proxies: proxyLines.length, keys: keyCount }) }}</div>
-                  <div v-else class="form-hint">{{ $t('nasub.upload.proxyHint') }}</div>
+                  <div class="form-hint">{{ $t('nasub.upload.proxyHint') }}</div>
                 </el-form-item>
               </el-collapse-item>
             </el-collapse>
@@ -242,7 +241,7 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { CircleCheckFilled, PriceTag } from '@element-plus/icons-vue'
 
 import PageContainer from '@/components/PageContainer/index.vue'
@@ -494,6 +493,15 @@ async function runSubmit(token: string) {
 
 function submit() {
   typeTouched.value = true
+  // 代理行数与密钥不一致：弹窗拦截，不发请求（行内提示已撤，弹窗是唯一反馈）
+  if (proxyMismatch.value) {
+    void ElMessageBox.alert(
+      t('nasub.upload.proxyMismatch', { proxies: proxyLines.value.length, keys: keyCount.value }),
+      t('common.notice'),
+      { confirmButtonText: t('common.dialogConfirm'), type: 'warning' }
+    )
+    return
+  }
   // 就地校验先于请求：Vertex JSON 逐段、批量上限 50（与后端同口径）
   if (vertexJsonMode.value) {
     const bad = vertexJsonBadAt(keyRaw.value)
@@ -756,8 +764,6 @@ function resetForm() {
   justify-content: flex-end;
   width: 100%;
 }
-
-.proxy-mismatch { color: var(--el-color-danger); }
 
 .submit-row {
   display: flex;

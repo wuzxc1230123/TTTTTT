@@ -115,10 +115,7 @@
               </el-button>
             </div>
             <el-input v-model="addProxy" type="textarea" :rows="2" :placeholder="$t('nasub.upload.proxyPh')" />
-            <div v-if="addProxyMismatch" class="form-hint proxy-mismatch">
-              {{ $t('nasub.upload.proxyMismatch', { proxies: addProxyLines.length, keys: addKeyCount }) }}
-            </div>
-            <div v-else class="form-hint">{{ $t('nasub.upload.proxyHint') }}</div>
+            <div class="form-hint">{{ $t('nasub.upload.proxyHint') }}</div>
           </el-form-item>
         </el-tab-pane>
       </el-tabs>
@@ -138,7 +135,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 import ChannelKeyInput from '@/components/nasub/ChannelKeyInput.vue'
 import ModelRangePanel from '@/components/nasub/ModelRangePanel.vue'
@@ -181,20 +178,19 @@ const visible = computed({
   set: v => emit('update:visible', v)
 })
 
-// ---- 数据源：站点与模板清单（打开时拉取，失败可重开重试） ────────
+// ---- 数据源：站点与模板清单（每次打开都重拉：渠道管理页被 keep-alive
+//      缓存，弹窗组件跟着长存；单次缓存的旧清单会让「建站 → 立即上号」
+//      看不到新站点。失败保留上次清单降级，重开弹窗即重试） ────────
 const types = ref<ChannelTypeView[]>([])
 const poolNames = ref<Map<number, { name: string; accept_new: boolean; enabled?: boolean }>>(new Map())
-const loaded = ref(false)
 
 async function ensureLoaded() {
-  if (loaded.value) return
   const [typesRes, poolsRes] = await Promise.all([listChannelTypes(), listPoolNames()])
   types.value = (typesRes as unknown as { data: ChannelTypeView[] }).data ?? []
   poolNames.value = new Map(
     (((poolsRes as unknown as { data: { id: number; name: string; accept_new: boolean; enabled?: boolean }[] }).data) ?? [])
       .map(p => [p.id, { name: p.name, accept_new: p.accept_new, enabled: p.enabled }] as const)
   )
-  loaded.value = true
 }
 
 // ---- 表单状态 ──────────────────────────────────────────────────
@@ -420,6 +416,15 @@ const runSave = async(token: string) => {
 }
 
 const save = () => {
+  // 代理行数与密钥不一致：弹窗拦截，不发请求（行内提示已撤，弹窗是唯一反馈）
+  if (addProxyMismatch.value) {
+    void ElMessageBox.alert(
+      t('nasub.upload.proxyMismatch', { proxies: addProxyLines.value.length, keys: addKeyCount.value }),
+      t('common.notice'),
+      { confirmButtonText: t('common.dialogConfirm'), type: 'warning' }
+    )
+    return
+  }
   // 就地校验先于请求（与上传页同口径）：Vertex JSON 逐段、批量上限 50
   if (vertexJsonMode.value) {
     const bad = vertexJsonBadAt(form.key)
@@ -455,8 +460,6 @@ const save = () => {
   width: 100%;
   margin-bottom: 4px;
 }
-
-.proxy-mismatch { color: var(--el-color-danger); }
 </style>
 
 <style lang="scss">
