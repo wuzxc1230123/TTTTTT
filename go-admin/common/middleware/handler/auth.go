@@ -237,6 +237,12 @@ func LoginLogToDB(c *gin.Context, status string, msg string, username string) {
 // @Security Bearer
 func LogOut(c *gin.Context) {
 	LoginLogToDB(c, "2", "退出成功", user.GetUserName(c))
+	// 前端 js-cookie 在收到 200 后会自行删 Admin-Token；这里再由服务端
+	// 过期一次同名 cookie，兜住前端流程中断的情况（logout 请求成功但页面
+	// 恰好在 removeToken 前被关闭/刷新，token 会一直躺到 jwt.timeout）。
+	// 参数对齐前端 Cookies.set：路径 /、非 https-only —— 站点可能经 http 反代。
+	// 注：JWT 本身无状态不吊销，见 docs/field-issues.md 的已知限制条目。
+	c.SetCookie("Admin-Token", "", -1, "/", "", false, false)
 	c.JSON(http.StatusOK, gin.H{
 		"code": 200,
 		"msg":  "退出成功",

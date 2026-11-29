@@ -30,7 +30,7 @@ TTTTTT/
 
 ## 快速启动
 
-前置:Go 1.27+、Node 22+ / pnpm 9+、MySQL 或 PostgreSQL。
+前置:Go 1.27+、Node 22+ / pnpm 9+、**MySQL ≥ 8.0**(推送 worker 用 `FOR UPDATE SKIP LOCKED`,5.7 不支持;真机踩坑见 go-admin/docs/field-issues.md)或 PostgreSQL。
 
 ```bash
 # 1. 后端配置
@@ -53,7 +53,7 @@ pnpm dev                                          # 开发服务器在 :9527,直
 ```
 
 默认账号 `admin / 123456`,登录后先改密。SQLite 仅用于框架本地测试
-(`make build-sqlite`),完整 nasub 功能需 MySQL/PostgreSQL。
+(`make build-sqlite`),完整 nasub 功能需 MySQL ≥ 8.0/PostgreSQL。
 
 ## 文档索引
 

@@ -1,8 +1,12 @@
 PROJECT:=go-admin
 
 .PHONY: build
+# 产物名 main 与 Dockerfile 的 COPY ./main 对齐；GOOS 固定 linux——镜像运行时
+# 是 alpine，宿主机在 Windows 上跑默认 target 会产出 PE 文件打进镜像，容器
+# 起不来（真机踩坑，见 docs/field-issues.md）。GOARCH 跟随宿主机，跨架构构建
+# 显式传 GOARCH=arm64。本地开发直接 go run .，不受此影响。
 build:
-	CGO_ENABLED=0 go build -ldflags="-w -s" -a -installsuffix "" -o go-admin .
+	CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -a -installsuffix "" -o main .
 
 # make build-linux
 build-linux:

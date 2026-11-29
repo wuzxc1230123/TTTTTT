@@ -28,7 +28,6 @@ ENV TZ Asia/Shanghai
 
 COPY ./main /main
 COPY ./config/settings.demo.yml /config/settings.yml
-COPY ./go-admin-db.db /go-admin-db.db
 EXPOSE 8000
 RUN  chmod +x /main
 # 先迁移(幂等)后启动:全新库在服务启动前建好 schema/种子,消除

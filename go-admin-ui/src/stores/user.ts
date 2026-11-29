@@ -102,7 +102,15 @@ export const useUserStore = defineStore('user', {
     },
 
     async LogOut() {
-      await logout()
+      // 服务端登出失败也必须清本地会话：await logout() 一旦抛错，
+      // 下面整段清理（含 removeToken）会被跳过，cookie 会一直躺到
+      // jwt.timeout 到期——真机部署实测踩过，见 go-admin/docs/field-issues.md。
+      // 服务端 JWT 本身无吊销，/logout 的作用只是审计与过期 cookie。
+      try {
+        await logout()
+      } catch {
+        // 网络错误/5xx：不阻断本地清理
+      }
       this.token = ''
       this.roles = []
       this.permisaction = []
