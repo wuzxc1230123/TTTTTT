@@ -413,23 +413,23 @@ function resetDynamic() {
   resetRelay()
 }
 
-/** RPM 回到默认（关闭保护、上限 1000、爬坡 5 分钟）；代理带入模板基线
- *  （模板配置了出口代理即作为默认中继代理，可改可清空）。 */
+/** RPM 回到默认（关闭保护、上限 1000、爬坡 5 分钟）；代理从零填写
+ *  （模板出口代理不下发给供应商——运营方基础设施，供应商填自己的中继）。 */
 function resetRelay() {
   rpmEnabled.value = false
   rpmLimit.value = 1000
   rpmRamp.value = 5
-  proxyRaw.value = template.value?.proxy?.trim() ?? ''
+  proxyRaw.value = ''
 }
 
 watch(pickedTemplate, () => {
   // 换方案：类型/模型清单可能都变了，动态字段与模型范围按新方案重置
-  // （已贴的密钥保留——站点不变时换账号常见）；代理与模型映射按新方案
-  // 的模板基线重新带入。
+  // （已贴的密钥保留——站点不变时换账号常见）；模型映射按新方案的模板
+  // 基线重新带入，代理清空（换方案即换上下文，不沿用旧值）。
   modelRange.value = null
   Object.assign(providerModel, blankProviderModel(channelFields.value))
   modelMapping.value = template.value?.model_mapping?.trim() ?? ''
-  proxyRaw.value = template.value?.proxy?.trim() ?? ''
+  proxyRaw.value = ''
 })
 
 function onFieldSet(key: string, value: unknown) {

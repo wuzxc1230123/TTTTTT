@@ -181,7 +181,8 @@ func (e Channels) TestChannel(c *gin.Context) {
 //	@Description  实时代理查询渠道所在 new-api 的 /api/log/（不落库）；窗口由
 //	@Description  服务层钳制（单次 ≤7 天，回溯 ≤7 天）。sum_usd 是消耗口径
 //	@Description  （type=2，失败请求不计金额）按站点额度单位折算的估算值。
-//	@Description  供应商限自己的渠道，管理员按 data_scope。
+//	@Description  供应商限自己的渠道，管理员按 data_scope；token_name 是站点
+//	@Description  侧令牌名（站点客户命名），对供应商不下发（恒空）。
 //	@Tags         nasub-channels
 //	@Param        id          path  int     true  "渠道本地 id"
 //	@Param        pool_id     query int     false "投放所在站点（0 = 主投放）"

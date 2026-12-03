@@ -38,6 +38,9 @@ type RequestLogQuery struct {
 // RequestLogRow is one request as the bill page shows it: the new-api log
 // row with the site's quota turned into the estimated dollars, the stream
 // speed computed, and the cache counts pulled out of the log's other JSON.
+// TokenName is the site-side name of the token that made the request — an
+// identifier of the site's own customers: it stays blank for a supplier
+// (the bill is shared, the site's customer list is not).
 type RequestLogRow struct {
 	Id                  int64   `json:"id"`
 	CreatedAt           int64   `json:"created_at"`
@@ -107,7 +110,7 @@ func (s Service) RequestLogs(ctx context.Context, c Caller, channelID int, q Req
 	}
 	out.SumUsd = quotaUsd(stat.Quota, l.pool.QuotaPerUnit)
 	for _, it := range page.Items {
-		out.List = append(out.List, requestLogRow(it, l.pool.QuotaPerUnit))
+		out.List = append(out.List, requestLogRow(it, l.pool.QuotaPerUnit, c.Supplier))
 	}
 	return out, nil
 }
@@ -146,12 +149,18 @@ func quotaUsd(quota int64, perUnit float64) float64 {
 
 // requestLogRow converts one new-api log entry for the page: dollars by the
 // pool's unit, stream speed when it streamed, cache counts and frt only when
-// the site wrote them. A negative frt is the site's "never set" sentinel
-// (FirstResponseTime defaults to start−1s on non-stream relays), not a time.
-func requestLogRow(it newapi.LogEntry, perUnit float64) RequestLogRow {
+// the site wrote them. forSupplier blanks TokenName: the site's token names
+// are its own customers' identifiers and do not reach a supplier. A negative
+// frt is the site's "never set" sentinel (FirstResponseTime defaults to
+// start−1s on non-stream relays), not a time.
+func requestLogRow(it newapi.LogEntry, perUnit float64, forSupplier bool) RequestLogRow {
 	frt := int(it.Extra.FRTMs)
 	if frt < 0 {
 		frt = 0
+	}
+	tokenName := it.TokenName
+	if forSupplier {
+		tokenName = ""
 	}
 	row := RequestLogRow{
 		Id:                  it.Id,
@@ -164,7 +173,7 @@ func requestLogRow(it newapi.LogEntry, perUnit float64) RequestLogRow {
 		Usd:                 quotaUsd(it.Quota, perUnit),
 		Type:                it.Type,
 		Content:             it.Content,
-		TokenName:           it.TokenName,
+		TokenName:           tokenName,
 		CacheTokens:         int(it.Extra.CacheTokens),
 		CacheCreationTokens: int(it.Extra.CacheCreationTokens),
 		FRTMs:               frt,

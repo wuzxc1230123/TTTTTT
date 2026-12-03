@@ -275,7 +275,8 @@ export interface ChannelTypeView {
   other?: string
   /** 模板的模型映射基线（extra.model_mapping，非机密）：高级选项预填可编辑。 */
   model_mapping?: string
-  /** 模板配置的出口代理（解密后下发）：高级选项代理框预填，供应商可改。 */
+  /** 模板的出口代理（解密后下发）：仅管理员侧（代上号表单预填）；供应商端
+   *  不回传——运营方基础设施不下发，供应商代理框从零填自己的中继。 */
   proxy?: string
 }
 

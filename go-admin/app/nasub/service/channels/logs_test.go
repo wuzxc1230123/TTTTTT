@@ -40,10 +40,10 @@ func TestRequestLogRowConversion(t *testing.T) {
 	entry := newapi.LogEntry{
 		Id: 7, CreatedAt: 1_700_000_000, Type: 2, ModelName: "gpt-x",
 		Quota: 1_000_000, PromptTokens: 3, CompletionTokens: 1537,
-		UseTime: 33, IsStream: true,
+		UseTime: 33, IsStream: true, TokenName: "site-customer-token",
 		Extra: newapi.LogExtra{CacheTokens: 10.7, CacheCreationTokens: 5, FRTMs: 820.9},
 	}
-	row := requestLogRow(entry, perUnit)
+	row := requestLogRow(entry, perUnit, false)
 	if row.Usd != 2.0 {
 		t.Fatalf("usd = %v, want 2.0", row.Usd)
 	}
@@ -53,29 +53,44 @@ func TestRequestLogRowConversion(t *testing.T) {
 	if row.CacheTokens != 10 || row.CacheCreationTokens != 5 || row.FRTMs != 820 {
 		t.Fatalf("extra = %v/%v/%v, want 10/5/820", row.CacheTokens, row.CacheCreationTokens, row.FRTMs)
 	}
+	if row.TokenName != "site-customer-token" {
+		t.Fatalf("admin token_name = %q, want the site's own value", row.TokenName)
+	}
 
 	// 站点单位未知：金额置 0（页面口径注明），其余字段照常
-	row = requestLogRow(entry, 0)
+	row = requestLogRow(entry, 0, false)
 	if row.Usd != 0 {
 		t.Fatalf("usd with unknown unit = %v, want 0", row.Usd)
 	}
 
 	// 非流式无速度
 	entry.IsStream = false
-	if row = requestLogRow(entry, perUnit); row.StreamSpeed != 0 {
+	if row = requestLogRow(entry, perUnit, false); row.StreamSpeed != 0 {
 		t.Fatalf("non-stream speed = %v, want 0", row.StreamSpeed)
 	}
 
 	// frt 负数是站点「未写」的哨兵值（非流式默认 start−1s），不下发给页面
 	entry.Extra.FRTMs = -1000
-	if row = requestLogRow(entry, perUnit); row.FRTMs != 0 {
+	if row = requestLogRow(entry, perUnit, false); row.FRTMs != 0 {
 		t.Fatalf("negative frt = %v, want 0", row.FRTMs)
 	}
 
 	// 整数秒截断：0 表示不足 1 秒，原样下发（页面按「<1秒」呈现）
 	entry.UseTime = 0
-	if row = requestLogRow(entry, perUnit); row.UseTime != 0 {
+	if row = requestLogRow(entry, perUnit, false); row.UseTime != 0 {
 		t.Fatalf("sub-second use_time = %v, want 0", row.UseTime)
+	}
+}
+
+// token_name 是站点侧令牌名（站点客户的命名）：账单页门户/后台共用，
+// 但站点客户标识不随行下发给供应商——供应商直接调 API 也拿不到。
+func TestRequestLogRowTokenNameHiddenFromSupplier(t *testing.T) {
+	entry := newapi.LogEntry{Id: 7, ModelName: "gpt-x", TokenName: "site-customer-token"}
+	if row := requestLogRow(entry, 500000, true); row.TokenName != "" {
+		t.Fatalf("supplier token_name = %q, want blank", row.TokenName)
+	}
+	if row := requestLogRow(entry, 500000, false); row.TokenName != "site-customer-token" {
+		t.Fatalf("admin token_name = %q, want the site's own value", row.TokenName)
 	}
 }
 

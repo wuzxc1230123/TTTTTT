@@ -808,8 +808,10 @@ func (s Service) RetryPlacement(ctx context.Context, c Caller, channelID int, po
 // narrows this list by it. The template's upstream address (base_url) is an
 // admin-side field: suppliers submit their own where the type demands one, so
 // it never leaves the server for them. The advanced options' baselines travel
-// the other way: 区域/模型映射不是机密（上号表单据此预填可编辑的默认值），
-// 模板出口代理解密后作为默认中继代理带入（供应商可改）。
+// the other way: 区域/模型映射不是机密（上号表单据此预填可编辑的默认值）。
+// 模板出口代理同 base_url 一样不下发给供应商——它是运营方基础设施（可带
+// 凭据），只作服务端推送/测试出口（spec.ProxySealed）；供应商表单的代理
+// 从零起填自己的中继，上号时随 setting 冻结进渠道。
 func (s Service) Types(ctx context.Context, c Caller) ([]map[string]any, error) {
 	ts, err := ListTemplates(ctx, runtime.Orm(), true)
 	if err != nil {
@@ -824,14 +826,14 @@ func (s Service) Types(ctx context.Context, c Caller) ([]map[string]any, error) 
 			row["other"] = t.Extra.Other
 			row["model_mapping"] = t.Extra.ModelMapping
 		}
-		// 模板出口代理（socks5/http）：解密后作为默认中继代理随表单带入；
-		// 解密失败按未配置处理（创建/测试走管理出口时同样容忍失败）。
-		if len(t.ProxySealed) > 0 && runtime.Box() != nil {
-			if plain, perr := runtime.Box().ChannelKey.Open(ProxyField, t.ProxySealed); perr == nil {
-				row["proxy"] = string(plain)
-			}
-		}
 		if !c.Supplier {
+			// 模板出口代理（socks5）：管理员侧表单才带入（解密失败按未配置
+			// 处理）；供应商不下发，代理与 base_url 同一防线。
+			if len(t.ProxySealed) > 0 && runtime.Box() != nil {
+				if plain, perr := runtime.Box().ChannelKey.Open(ProxyField, t.ProxySealed); perr == nil {
+					row["proxy"] = string(plain)
+				}
+			}
 			row["base_url"] = t.BaseURL
 		}
 		out[i] = row
