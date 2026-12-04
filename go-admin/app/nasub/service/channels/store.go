@@ -344,30 +344,86 @@ func MarkDirty(ctx context.Context, orm *gorm.DB, channelID int, poolIDs []int64
 	return orm.WithContext(ctx).Exec(`
 		UPDATE nasub_channel_placement SET
 		  status_dirty = (status_dirty OR ?), config_dirty = (config_dirty OR ?), keys_dirty = (keys_dirty OR ?),
-		  next_attempt_at = CASE WHEN state = 'created' THEN ? ELSE next_attempt_at END, updated_at = NOW(3)
+		  next_attempt_at = CASE WHEN state = 'created' THEN ? ELSE next_attempt_at END, updated_at = CURRENT_TIMESTAMP
 		WHERE channel_id = ?`+cond, args...).Error
 }
 
-// SetWantStatus records the status every placement is to have, and flags for
-// the push worker only the pools the call did not reach (pending: down pools
-// and failed fan-outs). The pools applyStatus already changed need no second
-// delivery — flagging them made the worker repeat every status write, which
-// the site's audit log showed as duplicate updates. A create still under way
-// needs no flag either: MarkCreated compares want_status with the status it
-// was sent with and flags itself when they moved apart.
-func SetWantStatus(ctx context.Context, orm *gorm.DB, channelID, status int, pending []int64) error {
+// CommitWantStatus 意图先行（CAP 本地消息表顺序）：want_status 与全部已建
+// 投放的 status_dirty 在**同一事务**里落库，推送在其后才尽力而为——进程在
+// 提交后、推送前中断，worker 也会按 dirty 标志把每个站点补到位，意图不丢
+// （旧顺序是先推远端再落意图，两步之间挂掉即丢）。送达的站点由 fast path
+// 用 ClearDirtyPools 撤旗，worker 不重复投递；a create still under way needs
+// no flag either: MarkCreated compares want_status with the status it was
+// sent with and flags itself when they moved apart.
+func CommitWantStatus(ctx context.Context, orm *gorm.DB, channelID, status int) error {
 	return orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := affected(tx.Model(&models.Channel{}).Where("id = ?", channelID).Update("want_status", status)); err != nil {
+		// 存在性由调用方负责（operable 已解析过渠道）：这里不能用 affected()
+		// 判行数——MySQL 同值 UPDATE 影响行数为 0，会把「重复启停」误判成
+		// 404/500（clientFoundRows 未开）。
+		if err := tx.Model(&models.Channel{}).Where("id = ?", channelID).Update("want_status", status).Error; err != nil {
 			return err
 		}
-		if len(pending) == 0 {
+		// 只标 created 投放：它们才有站点上的渠道可送 status；在途的创建
+		// （pending/pushing）由 MarkCreated 按 want_status 自查，failed 由
+		// RetryPlacement 管理重启。
+		return tx.Exec(`
+			UPDATE nasub_channel_placement SET status_dirty = 1,
+			  next_attempt_at = ?, updated_at = CURRENT_TIMESTAMP
+			WHERE channel_id = ? AND state = 'created'`, time.Now().Unix(), channelID).Error
+	})
+}
+
+// CommitSupplyStatus 批次级启停的意图先行（CAP 本地消息表顺序）：主表
+// status 与全部子表渠道的 want_status、已建投放的 status_dirty 在**同一
+// 事务**里落库，推送在其后由 worker 收敛——进程在提交后任意时刻中断，
+// 重启后 worker 照 dirty 标志补推，批次意图不丢。返回受影响的渠道数。
+func CommitSupplyStatus(ctx context.Context, orm *gorm.DB, supplyID, status int) (int, error) {
+	n := 0
+	err := orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 存在性由 SetSupplyStatus 先行 Count 校验：同值 UPDATE 在 MySQL 影响行
+		// 数为 0，不能用 affected() 判行数（会把重复启停误判成不存在）。
+		if err := tx.Model(&models.Supply{}).Where("id = ?", supplyID).Update("status", status).Error; err != nil {
+			return err
+		}
+		res := tx.Model(&models.Channel{}).
+			Where("supply_id = ? AND deleted_at = 0", supplyID).Update("want_status", status)
+		if res.Error != nil {
+			return res.Error
+		}
+		n = int(res.RowsAffected)
+		if n == 0 {
 			return nil
 		}
 		return tx.Exec(`
-			UPDATE nasub_channel_placement SET status_dirty = 1,
-			  next_attempt_at = CASE WHEN state = 'created' THEN ? ELSE next_attempt_at END, updated_at = CURRENT_TIMESTAMP
-			WHERE channel_id = ? AND pool_id IN ?`, time.Now().Unix(), channelID, pending).Error
+			UPDATE nasub_channel_placement q
+			JOIN nasub_channel c ON c.id = q.channel_id
+			SET q.status_dirty = 1,
+			  q.next_attempt_at = CASE WHEN q.state = 'created' THEN ? ELSE q.next_attempt_at END,
+			  q.updated_at = CURRENT_TIMESTAMP
+			WHERE c.supply_id = ? AND c.deleted_at = 0 AND q.state = 'created' AND q.deleted_at = 0`,
+			time.Now().Unix(), supplyID).Error
 	})
+	return n, err
+}
+
+// ClearDirtyPools is MarkDirty's dual: the fast path delivered to these pools
+// （现场改掉的池不能再让 worker 重复下发——站点审计曾显示每次启停两条重复
+// 更新），so their flags go back off. 撤旗失败最多多一次幂等的补推，不影响
+// 收敛；next_attempt_at 不动——它可能是 worker 正持有的 lease，改了会让
+// ClearDirty 的 lease 校验失配。
+func ClearDirtyPools(ctx context.Context, orm *gorm.DB, channelID int, poolIDs []int64, status, config, keys bool) error {
+	if len(poolIDs) == 0 {
+		return nil
+	}
+	// last_error 的 CASE 重复写撤旗后的表达式而非引用新值：SQLite 的
+	// UPDATE 右值全部取旧行，MySQL 取已更新值——重复表达式让两者一致
+	// （测试跑 sqlite，生产是 MySQL）。
+	return orm.WithContext(ctx).Exec(`
+		UPDATE nasub_channel_placement SET
+		  status_dirty = (status_dirty AND NOT ?), config_dirty = (config_dirty AND NOT ?), keys_dirty = (keys_dirty AND NOT ?),
+		  last_error = CASE WHEN (status_dirty AND NOT ?) = 0 AND (config_dirty AND NOT ?) = 0 AND (keys_dirty AND NOT ?) = 0 THEN '' ELSE last_error END,
+		  updated_at = CURRENT_TIMESTAMP
+		WHERE channel_id = ? AND pool_id IN ?`, status, config, keys, status, config, keys, channelID, poolIDs).Error
 }
 
 func affected(db *gorm.DB) error {
@@ -502,6 +558,31 @@ func PoolIndex(ctx context.Context, orm *gorm.DB, poolID int64) ([]PoolIndexEntr
 	return out, nil
 }
 
+// PlacementIndexIDs answers which of the given new-api ids are ours on
+// poolID: newapi id → local channel id, created placements only. The bulk
+// refresh's per-page reverse index — one bounded IN query per page, so a
+// million-row pool never loads whole (PoolIndex's whole-pool shape is the
+// rotation's, this one is the walker's).
+func PlacementIndexIDs(ctx context.Context, orm *gorm.DB, poolID int64, newapiIDs []int) (map[int]int, error) {
+	out := make(map[int]int, len(newapiIDs))
+	if len(newapiIDs) == 0 {
+		return out, nil
+	}
+	var rows []struct {
+		ChannelID       int
+		NewapiChannelID int
+	}
+	if err := orm.WithContext(ctx).Raw(`SELECT channel_id, newapi_channel_id FROM nasub_channel_placement
+		WHERE pool_id = ? AND state = 'created' AND deleted_at = 0 AND newapi_channel_id IN ?`,
+		poolID, newapiIDs).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		out[r.NewapiChannelID] = r.ChannelID
+	}
+	return out, nil
+}
+
 // Mapping records a channel's owner and placements, the read model of the
 // domain.
 type Mapping struct {
@@ -515,6 +596,7 @@ type Mapping struct {
 	CreatedAt     int64
 	DeletedAt     *int64 // soft-delete time; nil while active
 	TemplateID    *int64
+	SupplyID      int // 上传主表行（渠道必挂批次；0 = 批次行读不到）
 	WantStatus    int
 	// CachedUsedQuota 是最后一次 Refresh 从站点同步的已使用额度：
 	// 站点读不到时列表用它兜底。
@@ -566,6 +648,7 @@ type Filter struct {
 	Name       string // 推送名（标识是其前缀）模糊匹配
 	PoolID     int64  // 投放所在站点
 	TemplateID int64  // 上号所用模板
+	SupplyID   int    // 上传主表行（批次明细：只取该提交的子表渠道；0 = 不限）
 	Type       int    // 渠道类型：经模板过滤（一个模板一个类型；工作台按类型筛）
 	Status     int    // 1 启用 / 2 禁用，按实际展示状态（快照优先，意向兜底）
 	Limit      int    // paging of the channel rows; 0 = all
@@ -612,6 +695,9 @@ func (f Filter) scope(db *gorm.DB) *gorm.DB {
 	}
 	if f.TemplateID > 0 {
 		db = db.Where("template_id = ?", f.TemplateID)
+	}
+	if f.SupplyID > 0 {
+		db = db.Where("supply_id = ?", f.SupplyID)
 	}
 	if f.Type > 0 {
 		// 类型不是渠道的列：提交时随模板冻结（一个模板一个类型），经模板
@@ -676,7 +762,7 @@ func Mappings(ctx context.Context, orm *gorm.DB, f Filter) ([]Mapping, error) {
 		}
 		out[i] = Mapping{ChannelID: c.Id, OwnerUserID: int64(c.OwnerUserId), AdminID: int64(c.AdminId),
 			Label: c.Label, Name: c.Name, CreatedAt: c.CreatedAt.Unix(), DeletedAt: deleted, TemplateID: tplID64(c.TemplateId),
-			WantStatus: c.WantStatus, CachedUsedQuota: c.CachedUsedQuota, Spec: c.Spec}
+			SupplyID: intVal(c.SupplyId), WantStatus: c.WantStatus, CachedUsedQuota: c.CachedUsedQuota, Spec: c.Spec}
 		byID[c.Id] = &out[i]
 	}
 	var ps []models.ChannelPlacement
@@ -761,6 +847,14 @@ func intPtr(id int) *int {
 	return &id
 }
 
+// intVal is intPtr's dual: reads a nullable column back as a plain int.
+func intVal(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
 // fillNames looks up the user names of the owners and admins in one query,
 // best effort: a deleted account shows an empty name, not an error.
 func fillNames(ctx context.Context, orm *gorm.DB, ms []Mapping) {
@@ -817,13 +911,16 @@ type NewChannel struct {
 	OwnerUserID int64 // the supplier, or the admin who self-onboarded (then == AdminID)
 	AdminID     int64
 	TemplateID  int64
-	SupplyID    int // 上传主表行（按模型交集匹配时由 createChannels 写入；0 = 老路径无主表）
+	SupplyID    int // 上传主表行（createChannels 写入；渠道必挂批次，0 只在读不到批次行时出现）
 	Label       string
 	Name        string
 	Spec        json.RawMessage
 	PoolID      int64
 	NewAPIID    int    // > 0: already pushed; the key was never stored
 	Remark      string // the marker the push looks the channel up by on the pool
+	// WantStatus 是渠道落库时的意图状态（0 = 启用）：批次修改在停用批次下
+	// 新增的渠道随主表意图落 2，推送后由 MarkCreated 自查标脏收敛。
+	WantStatus int
 }
 
 // KeyField is what a channel's key is sealed to.
@@ -865,34 +962,38 @@ func newRemark(ownerUserID, adminID int64) string {
 	return fmt.Sprintf("admin:a%d:%s", adminID, hex.EncodeToString(nonce))
 }
 
-// CreateChannels records channels and their placement in the pool, all or
-// none. The ids come from the table's own allocation (which starts at 10000
-// — see the tables migration). The key is NOT stored (方案 B): it rides the
-// submission only — the synchronous push carries it to the pool, and a pool
-// that was down leaves a pending placement the worker can never create (it
-// has no key); the remedy is re-submitting the key via the edit form, which
-// pushes pending placements with the key in hand. A queued channel
-// (NewAPIID 0) still checks the pool takes new channels and lands pending for
-// the push worker; a synchronously pushed one is recorded created with the
-// new-api id it already has there.
-func CreateChannels(ctx context.Context, orm *gorm.DB, chs []NewChannel) ([]int, error) {
-	return createChannels(ctx, orm, chs, nil)
-}
+// ErrNoBatch says a submission tried to record channels under no 上传主表
+// row: every channel hangs under a batch (nasub_supply) — a channel without
+// one has no billing or settlement to belong to.
+var ErrNoBatch = errors.New("nasub: channel without a batch")
 
-// createChannels records the optional 上传主表 row (按模型交集匹配的提交) and
-// the channels hanging under it (子表, SupplyId) in one transaction — a
-// half-recorded submission would read as a batch with missing channels.
+// createChannels records a submission's 上传主表 row and the channels hanging
+// under it (子表, SupplyId) in one transaction — a half-recorded submission
+// would read as a batch with missing channels. supply is never nil: with
+// supply.Id > 0（批次修改往既有主表挂子表）it only links, the master row's
+// update being the caller's own transaction. The ids come from the table's
+// own allocation (which starts at 10000 — see the tables migration). The key
+// is NOT stored (方案 B): it rides the submission only — the synchronous push
+// carries it to the pool, and a pool that was down leaves a pending placement
+// the worker can never create (it has no key); the remedy is re-submitting
+// the key via the edit form, which pushes pending placements with the key in
+// hand. A queued channel (NewAPIID 0) still checks the pool takes new
+// channels and lands pending for the push worker; a synchronously pushed one
+// is recorded created with the new-api id it already has there.
 func createChannels(ctx context.Context, orm *gorm.DB, chs []NewChannel, supply *models.Supply) ([]int, error) {
+	if supply == nil {
+		return nil, ErrNoBatch
+	}
 	ids := make([]int, len(chs))
 	err := orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if supply != nil {
+		if supply.Id == 0 {
 			supply.CreateBy = int(supply.OwnerUserId)
 			if err := tx.Create(supply).Error; err != nil {
 				return err
 			}
-			for i := range chs {
-				chs[i].SupplyID = int(supply.Id)
-			}
+		}
+		for i := range chs {
+			chs[i].SupplyID = supply.Id
 		}
 		// The pool's accept_new is checked once per submission, not once per
 		// key: a 50-key batch used to run the same indexed COUNT 50 times
@@ -914,7 +1015,7 @@ func createChannels(ctx context.Context, orm *gorm.DB, chs []NewChannel, supply 
 		for i, c := range chs {
 			row := models.Channel{OwnerUserId: int(c.OwnerUserID), AdminId: int(c.AdminID),
 				TemplateId: tplPtr(c.TemplateID), SupplyId: intPtr(c.SupplyID),
-				Label: c.Label, Name: c.Name, Spec: c.Spec, WantStatus: 1}
+				Label: c.Label, Name: c.Name, Spec: c.Spec, WantStatus: cmp.Or(c.WantStatus, 1)}
 			row.CreateBy, row.UpdateBy = int(c.OwnerUserID), int(c.OwnerUserID)
 			if err := tx.Create(&row).Error; err != nil {
 				return err

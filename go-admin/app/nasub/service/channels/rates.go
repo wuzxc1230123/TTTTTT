@@ -45,6 +45,64 @@ func GroupRateByTemplate(ctx context.Context, orm *gorm.DB) (map[int64]float64, 
 	return out, nil
 }
 
+// RateIndex is everything the batch-grain settle rate reads, loaded once per
+// billing round: the enabled groups (rate and name) and, per (owner, group),
+// the latest approved application — the same precedence EffectiveRates
+// applies to a channel (owner's own approved application > its master
+// agent's > the group's rate > 1), keyed by the batch's group instead of a
+// template's. Unlike EffectiveRates, a display read that falls back to the
+// face rate when a query fails, a failure here is returned: a bill priced at
+// a fallback rate is a wrong bill.
+type RateIndex struct {
+	groups   map[int]models.ChannelGroup
+	approved map[[2]int]float64
+}
+
+// LoadRateIndex reads the index a round resolves its rates against.
+func LoadRateIndex(ctx context.Context, orm *gorm.DB) (*RateIndex, error) {
+	var groups []models.ChannelGroup
+	if err := orm.WithContext(ctx).Where("enabled = ?", true).Find(&groups).Error; err != nil {
+		return nil, err
+	}
+	idx := &RateIndex{groups: make(map[int]models.ChannelGroup, len(groups)), approved: map[[2]int]float64{}}
+	for _, g := range groups {
+		idx.groups[g.Id] = g
+	}
+	var rows []struct {
+		Owner int
+		Group int `gorm:"column:c_group"`
+		Rate  float64
+	}
+	if err := orm.WithContext(ctx).Raw(`SELECT owner_user_id AS owner, channel_group_id AS c_group, rate
+		FROM nasub_rate_apply WHERE status = ? ORDER BY id`, models.RateApplyApproved).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range rows { // id 序：后写覆盖 = 最新通过的申请生效
+		idx.approved[[2]int{r.Owner, r.Group}] = r.Rate
+	}
+	return idx, nil
+}
+
+// Of answers the effective settle rate of the group groupID for a batch of
+// owner (admin is the owner's creator — its master agent, or itself), with
+// the group's name. A group that is missing or disabled reads as ungrouped:
+// the face rate, no name.
+func (x *RateIndex) Of(owner, admin, groupID int) (rate float64, name string) {
+	g, ok := x.groups[groupID]
+	if !ok {
+		return 1, ""
+	}
+	if v, ok := x.approved[[2]int{owner, groupID}]; ok && v > 0 {
+		return v, g.Name
+	}
+	if admin > 0 && admin != owner {
+		if v, ok := x.approved[[2]int{admin, groupID}]; ok && v > 0 {
+			return v, g.Name
+		}
+	}
+	return g.SettleRate, g.Name
+}
+
 // EffectiveRates answers each mapping's channel's effective settle rate.
 // One read of the templates (bound group), the enabled groups' rates and the
 // approved applications covers the whole set; rows come back in id order so

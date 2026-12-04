@@ -1,7 +1,7 @@
 <template>
   <el-row :gutter="16">
     <el-col :span="24" :xs="24">
-      <ProTable :table="table" row-key="id" :actions-width="220">
+      <ProTable :table="table" row-key="id" :actions-width="80">
         <template #search>
           <el-form-item :label="$t('nasub.templates.name')">
             <el-input v-model="table.query.name" clearable />
@@ -35,8 +35,8 @@
             <el-tag type="info" disable-transitions>{{ typeName(row.channelType) }}</el-tag>
           </template>
         </el-table-column>
-        <!-- 整页模式才显示绑定分组列：弹窗场景已按站点钉住，宽度留给模型 -->
-        <el-table-column v-if="!poolId" :label="$t('nasub.templates.channelGroup')" min-width="120" show-overflow-tooltip>
+        <!-- 绑定分组列：整页与弹窗都显示（弹窗按站点钉住的是站点，分组口径仍各不相同） -->
+        <el-table-column :label="$t('nasub.templates.channelGroup')" min-width="120" show-overflow-tooltip>
           <template #default="{ row }">{{ row.channelGroupName || '—' }}</template>
         </el-table-column>
         <el-table-column v-if="!poolId" :label="$t('nasub.templates.pool')" min-width="100">
@@ -65,13 +65,6 @@
             type="primary"
             @click="openEdit(row)"
           >{{ $t('common.edit') }}</el-button>
-          <el-popconfirm :title="$t('nasub.templates.deleteConfirm')" :width="360" @confirm="remove(row.id)">
-            <template #reference>
-              <el-button v-permisaction="['nasub:templates:delete']" link type="danger">
-                {{ $t('common.delete') }}
-              </el-button>
-            </template>
-          </el-popconfirm>
         </template>
       </ProTable>
     </el-col>
@@ -270,9 +263,6 @@
       <el-button type="primary" :disabled="!ready" @click="save">{{ $t('nasub.templates.saveTpl') }}</el-button>
     </template>
   </el-dialog>
-
-  <!-- proof 弹窗（保存/开关前）：会话窗口内复用，见 composables/useProof -->
-  <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
 </template>
 
 <script setup lang="ts">
@@ -282,11 +272,10 @@ import { ElMessage } from 'element-plus'
 
 import ProTable from '@/components/ProTable/index.vue'
 import CodeJsonEditor from '@/components/nasub/CodeJsonEditor.vue'
-import ProofDialog from '@/components/nasub/ProofDialog.vue'
-import { useTable, useProof } from '@/composables'
+import { useTable } from '@/composables'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
 import {
-  listTemplates, listPools, listPoolGroups, listPoolDialects, listChannelGroups, addTemplate, updateTemplate, setTemplateStatus, delTemplate,
+  listTemplates, listPools, listPoolGroups, listPoolDialects, listChannelGroups, addTemplate, updateTemplate, setTemplateStatus,
   type TemplateItem, type TemplateControl, type PoolDialect, type PoolView, type ChannelGroupItem
 } from '@/api/nasub'
 
@@ -593,10 +582,8 @@ const openEdit = (row: TemplateItem) => {
   form.visible = true
 }
 
-// ── proof（template.save）：会话窗口内复用，连续调模板只输一次密码 ──
-const { proof, withProof, proofRun } = useProof('template.save')
-
-// ── 保存 / 状态开关 / 删除 ────────────────────────────────────────
+// ── 保存 / 状态开关 ───────────────────────────────────────────────
+// 模板只增不删（删除接口已下线）：不要的模板停用即可，停用视同不投放。
 // 标签不随表单提交（字段已下线）：后端 extra 全量替换，保存即清空存量值。
 function toControl(): TemplateControl {
   const m = form.model
@@ -616,43 +603,35 @@ function toControl(): TemplateControl {
   }
 }
 
-const save = () => {
-  // JSON 由双模式编辑器就地校验（不合法不会回传），直接进 proof 弹窗
-  withProof(async token => {
-    saving.value = true
-    try {
-      if (form.id) {
-        await updateTemplate(form.id, toControl(), token)
-      } else {
-        await addTemplate(toControl(), token)
-      }
-      ElMessage.success(form.id ? t('common.editSuccess') : t('common.addSuccess'))
-      form.visible = false
-      await table.getList()
-    } finally {
-      saving.value = false
+const save = async() => {
+  // JSON 由双模式编辑器就地校验（不合法不会回传），直接保存
+  saving.value = true
+  try {
+    if (form.id) {
+      await updateTemplate(form.id, toControl())
+    } else {
+      await addTemplate(toControl())
     }
-  })
+    ElMessage.success(form.id ? t('common.editSuccess') : t('common.addSuccess'))
+    form.visible = false
+    await table.getList()
+  } finally {
+    saving.value = false
+  }
 }
 
-// 启停开关：先过 proof；期间禁用，失败/取消都回读不错位（同渠道页）
+// 启停开关：期间禁用，失败/取消都回读不错位（同渠道页）
 const toggling = ref(false)
 
-const toggleEnabled = (row: TemplateItem, enabled: boolean) => withProof(async token => {
+const toggleEnabled = async(row: TemplateItem, enabled: boolean) => {
   toggling.value = true
   try {
-    await setTemplateStatus(row.id, enabled, token)
+    await setTemplateStatus(row.id, enabled)
     ElMessage.success(enabled ? t('nasub.templates.enableOk') : t('nasub.templates.disableOk'))
   } finally {
     toggling.value = false
     await table.getList()
   }
-})
-
-const remove = async(id: number) => {
-  await delTemplate(id)
-  ElMessage.success(t('common.deleteSuccess'))
-  await table.getList()
 }
 
 defineExpose({ refresh: () => table.getList() })

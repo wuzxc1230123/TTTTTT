@@ -107,6 +107,24 @@ type ListItem struct {
 	SpecMode         string `json:"spec_mode,omitempty"`
 	SpecMultiKeyMode string `json:"spec_multi_key_mode,omitempty"`
 	SpecGroup        string `json:"spec_group,omitempty"`
+	// SupplyID/SupplyCfg：所属上传主表行与其修改弹窗回填配置（提交表单
+	// 原样：模型清单/模型映射/出口代理/RPM；密钥不落库所以没有密钥可带）。
+	// SupplyCfg 为 nil = 批次行读不到（存量无主表渠道已由口径切换的迁移
+	// 清掉，正常不该出现）。Proxy 是批次共用行的非密字段（与主表列表同一条
+	// 防线），供应商可见自己的。
+	SupplyID  int        `json:"supply_id"`
+	SupplyCfg *SupplyCfg `json:"supply_config,omitempty"`
+}
+
+// SupplyCfg is one 上传主表 row's edit-prefill config: what the channel 修改
+// 弹窗 backfills（模型映射 · RPM · 代理 与模型候选）——提交时的表单原样，
+// 与 SupplyRow 同一条防线（proxy 非密）。
+type SupplyCfg struct {
+	Models         string `json:"models"`
+	ModelMapping   string `json:"model_mapping"`
+	Proxy          string `json:"proxy,omitempty"`
+	RpmLimit       int    `json:"rpm_limit"`
+	RpmRampMinutes int    `json:"rpm_ramp_minutes"`
 }
 
 // placementsView shows everyone the state and pool of each placement, an
@@ -127,11 +145,38 @@ func placementsView(c Caller, pools *connection.Pools, ps []Placement) []Placeme
 	return out
 }
 
-func item(c Caller, pools *connection.Pools, m Mapping, found map[PoolChannel]newapi.Channel, down map[PoolChannel]bool, tplNames map[int64]string, tplRates map[int64]float64, rates map[int]float64) ListItem {
+// supplyCfgs answers the batch rows' edit-prefill config by id: the 修改
+// 弹窗's 模型映射 · RPM · 代理 (and model candidates) come from the 主表 —
+// the submission's own form values. One query; missing rows are simply
+// absent (old-path channels have no supply row).
+func supplyCfgs(ctx context.Context, orm *gorm.DB, supplyIDs []int) map[int]*SupplyCfg {
+	out := map[int]*SupplyCfg{}
+	if len(supplyIDs) == 0 {
+		return out
+	}
+	var rows []models.Supply
+	if err := orm.WithContext(ctx).
+		Select("id, models, model_mapping, proxy, rpm_limit, rpm_ramp_minutes").
+		Where("id IN ?", supplyIDs).Find(&rows).Error; err != nil {
+		logf("supply cfgs: %v", err)
+		return out
+	}
+	for _, sp := range rows {
+		out[sp.Id] = &SupplyCfg{Models: sp.Models, ModelMapping: sp.ModelMapping, Proxy: sp.Proxy,
+			RpmLimit: sp.RpmLimit, RpmRampMinutes: sp.RpmRampMinutes}
+	}
+	return out
+}
+
+func item(c Caller, pools *connection.Pools, m Mapping, found map[PoolChannel]newapi.Channel, down map[PoolChannel]bool, tplNames map[int64]string, tplRates map[int64]float64, rates map[int]float64, cfgs map[int]*SupplyCfg) ListItem {
 	t := resolve(m, found, down, pools)
 	ch, exists := merged(pools, t)
 	it := ListItem{Channel: ch, Label: m.Label, Exists: exists, DeletedAt: m.DeletedAt, TemplateID: m.TemplateID,
 		PushState: pushState(m.Placements), Placements: placementsView(c, pools, m.Placements)}
+	it.SupplyID = m.SupplyID
+	if m.SupplyID > 0 {
+		it.SupplyCfg = cfgs[m.SupplyID]
+	}
 	it.TypeRate = 1
 	if m.TemplateID != nil {
 		it.TemplateName = tplNames[*m.TemplateID]
@@ -274,7 +319,9 @@ func mergeEditExtra(spec, form newapi.Extra, keys map[string]struct{}) newapi.Ex
 // its placement sits in; TemplateID the shape it was submitted with; Type the
 // channel type via its template (the workspace filters by type, not template);
 // Status 1/2 the wanted state; UserID one supplier's channels — admins narrow
-// freely, suppliers may only pick themselves or (master) a family member. The list is one active page (PageIndex/PageSize) — the page
+// freely (a master agent's id reads the whole family, matching the supplier
+// page's family rollups), suppliers may only pick themselves or (master) a
+// family member. The list is one active page (PageIndex/PageSize) — the page
 // shows no deleted view.
 type ListQuery struct {
 	OwnerSelf  bool
@@ -283,6 +330,7 @@ type ListQuery struct {
 	Name       string
 	PoolID     int64
 	TemplateID int64
+	SupplyID   int // 上传主表行：批次明细弹窗按它取子表渠道；0 = 不限
 	Type       int
 	Status     int
 	PageIndex  int
@@ -313,21 +361,27 @@ type UsageSummary struct {
 }
 
 // List answers one page of the channels in the caller's scope, the merged
-// view of each, how many there are altogether, and the 消耗汇总 of the whole
-// filter — the settlement figure, not just the page's share.
-func (s Service) List(ctx context.Context, c Caller, q ListQuery) ([]ListItem, int64, *UsageSummary, error) {
+// view of each, how many there are altogether, the 消耗汇总 of the whole
+// filter（结算口径，不只是本页） and the 上传主表 rows' 子表汇总（批次维度
+// 的已用/已结/待结，见 SupplyRollup）。
+func (s Service) List(ctx context.Context, c Caller, q ListQuery) ([]ListItem, int64, *UsageSummary, []SupplyRollup, error) {
 	f := c.Scope()
 	f.Name, f.ActiveOnly = strings.TrimSpace(q.Name), true
 	f.PoolID = q.PoolID
 	f.TemplateID = q.TemplateID
+	f.SupplyID = q.SupplyID
 	f.Type = q.Type
 	f.Status = q.Status
+	orm := runtime.Orm()
 	if !c.Supplier {
 		if q.OwnerSelf {
 			f.OwnKeys = true
 		}
 		if q.UserID > 0 {
-			f.UserID = q.UserID
+			// 总代按家族取（自己+名下子供应商）：供应商页的行合计与结账
+			// 弹窗都是家族口径，渠道列表只列自有会与行上的数字自相矛盾；
+			// 其余供应商仍按本人。
+			f.UserIDs, f.UserID = adminOwnerSet(ctx, orm, q.UserID)
 		}
 		f.OwnerLike = strings.TrimSpace(q.OwnerName)
 	} else if q.UserID > 0 {
@@ -335,14 +389,13 @@ func (s Service) List(ctx context.Context, c Caller, q ListQuery) ([]ListItem, i
 		// 自己的可见集里挑：总代指名下家族成员，普通供应商指自己；越界
 		// 直接拒绝而非静默放宽——可见范围始终由 Caller 划定。
 		if !c.coversUser(q.UserID) {
-			return nil, 0, nil, errf(400, "user_id %d 不在可见范围", q.UserID)
+			return nil, 0, nil, nil, errf(400, "user_id %d 不在可见范围", q.UserID)
 		}
 		f.UserID = q.UserID
 	}
-	orm := runtime.Orm()
 	var count int64
 	if err := f.scope(orm.WithContext(ctx).Model(&models.Channel{})).Count(&count).Error; err != nil {
-		return nil, 0, nil, err
+		return nil, 0, nil, nil, err
 	}
 	if q.PageSize > 0 {
 		f.Limit = q.PageSize
@@ -352,15 +405,26 @@ func (s Service) List(ctx context.Context, c Caller, q ListQuery) ([]ListItem, i
 	}
 	ms, err := Mappings(ctx, orm, f)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, 0, nil, nil, err
 	}
 	pools := runtime.Pools()
 	found, down := rows(ms, pools)
 	tplNames, tplRates := templateInfo(ctx, orm)
 	rates := EffectiveRates(ctx, orm, ms)
+	cfgs := map[int]*SupplyCfg{}
+	for _, m := range ms {
+		if m.SupplyID > 0 {
+			cfgs[m.SupplyID] = nil
+		}
+	}
+	ids := make([]int, 0, len(cfgs))
+	for id := range cfgs {
+		ids = append(ids, id)
+	}
+	cfgs = supplyCfgs(ctx, orm, ids)
 	out := make([]ListItem, len(ms))
 	for i, m := range ms {
-		out[i] = item(c, pools, m, found, down, tplNames, tplRates, rates)
+		out[i] = item(c, pools, m, found, down, tplNames, tplRates, rates, cfgs)
 	}
 	// 消耗列按快照口径（同步日志聚合已下线）：渠道字段的 used_quota 由
 	// new-api 批量刷盘滞后数分钟，item() 已换算美元（÷主站点
@@ -375,7 +439,49 @@ func (s Service) List(ctx context.Context, c Caller, q ListQuery) ([]ListItem, i
 			out[i].PlatformManaged = true
 		}
 	}
-	return out, count, usageSummaryOf(ctx, orm, pools, f, count), nil
+	return out, count, usageSummaryOf(ctx, orm, pools, f, count), supplyRollups(ctx, orm, pools, ms), nil
+}
+
+// adminOwnerSet resolves an admin-passed user_id into exactly one owner
+// filter: a master agent's id reads the whole family (itself plus its
+// sub-suppliers) — the supplier page's row totals and the settlement dialog
+// are family-wide, so the channel list must not contradict them — anyone
+// else narrows to that one account. UserIDs first, UserID second; the pair
+// assigns Filter so exactly one form is ever set (see Filter's doc).
+func adminOwnerSet(ctx context.Context, orm *gorm.DB, userID int64) ([]int64, int64) {
+	if profileLevelOf(ctx, orm, userID) == models.LevelMaster {
+		return familyUserIDs(ctx, orm, userID), 0
+	}
+	return nil, userID
+}
+
+// profileLevelOf reads the account's supplier tier (0 = not a supplier).
+func profileLevelOf(ctx context.Context, orm *gorm.DB, userID int64) int {
+	var level int
+	if err := orm.WithContext(ctx).
+		Raw(`SELECT level FROM nasub_portal_profile WHERE user_id = ?`, userID).
+		Scan(&level).Error; err != nil {
+		return 0
+	}
+	return level
+}
+
+// familyUserIDs answers the account's family owner set: a master agent's =
+// itself plus its sub-suppliers, otherwise [self]. Same shape as
+// service.familyUserIDs — that package imports this one, so the handful of
+// lines are duplicated rather than reversing the dependency.
+func familyUserIDs(ctx context.Context, orm *gorm.DB, userID int64) []int64 {
+	out := []int64{userID}
+	var ids []int
+	if err := orm.WithContext(ctx).Raw(`SELECT u.user_id FROM sys_user u
+		JOIN nasub_portal_profile p ON p.user_id = u.user_id
+		WHERE p.level = ? AND u.create_by = ?`, models.LevelSub, userID).Scan(&ids).Error; err != nil {
+		return out
+	}
+	for _, id := range ids {
+		out = append(out, int64(id))
+	}
+	return out
 }
 
 // usageSummaryOf sums the snapshot used quota of every channel matching f —
@@ -414,6 +520,113 @@ func homePool(pools *connection.Pools) *connection.Pool {
 	return pools.Home()
 }
 
+// SupplyRollup is one 上传主表 (nasub_supply) row's 子表汇总 — 主表的
+// 已用/已结/待结（美元），页面在渠道列表按提交批次展示。口径：
+//   - 已用 used     = 子表渠道 cached_used_quota 合计 × 主站点换算（实时
+//     现算，快照口径 worker 至多落后一个刷新轮）
+//   - 已结 settlement = 已结算日账单面额合计（经渠道回链到批次，实时现算
+//     ——金额三列都不落库，见 supplySettled/supplyAggregates）
+//   - 待结 pending  = 已用 − 已结（读时计算；列表口径负残差截 0）
+type SupplyRollup struct {
+	ID       int     `json:"id"`
+	Label    string  `json:"label"`
+	Type     int     `json:"type"`
+	Models   string  `json:"models"`
+	KeyCount int     `json:"key_count"`
+	Channels int64   `json:"channels"`   // 名下渠道数（含软删）
+	Used     float64 `json:"used"`       // 已用（美元）
+	Settled  float64 `json:"settlement"` // 已结（美元，账单现算）
+	Pending  float64 `json:"pending"`    // 待结（美元）= 已用 − 已结
+}
+
+// supplyRollups aggregates the 上传主表 rows behind the page's channels.
+// Aggregation failures degrade that rollup to zero-with-log（与 usage 的
+// stale 同一哲学：列表不能因为一个统计列挂掉），not an error — the page's
+// channel rows are intact.
+func supplyRollups(ctx context.Context, orm *gorm.DB, pools *connection.Pools, ms []Mapping) []SupplyRollup {
+	seen := map[int]struct{}{}
+	ids := make([]int, 0, len(ms))
+	for _, m := range ms {
+		if m.SupplyID > 0 {
+			if _, ok := seen[m.SupplyID]; !ok {
+				seen[m.SupplyID] = struct{}{}
+				ids = append(ids, m.SupplyID)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return []SupplyRollup{}
+	}
+	var supplies []models.Supply
+	if err := orm.WithContext(ctx).Where("id IN ?", ids).Order("id DESC").Find(&supplies).Error; err != nil {
+		logf("supply rollups: %v", err)
+		return []SupplyRollup{}
+	}
+	used, counts, err := supplyAggregates(ctx, orm, ids)
+	if err != nil {
+		logf("supply aggregates: %v", err)
+	}
+	settled := supplySettled(ctx, orm, ids)
+	out := make([]SupplyRollup, 0, len(supplies))
+	for _, sp := range supplies {
+		usedUsd := snapshotDollar(pools, used[sp.Id])
+		pending := usedUsd - settled[sp.Id]
+		if pending < 0 { // 列表口径：预付结余不显示为负待结（工作台口径不截）
+			pending = 0
+		}
+		out = append(out, SupplyRollup{ID: sp.Id, Label: sp.Label, Type: sp.Type, Models: sp.Models,
+			KeyCount: sp.KeyCount, Channels: counts[sp.Id], Used: usedUsd,
+			Settled: settled[sp.Id], Pending: pending})
+	}
+	return out
+}
+
+// supplyAggregates answers per-supply 消耗快照合计（含软删渠道——消耗事实
+// 不随删除消失，所以 Unscoped）与渠道数，one grouped read. 子表渠道只记消耗：
+// 已结不在渠道侧聚合，由 supplySettled 从账单现算（金额三列均不落库）。
+func supplyAggregates(ctx context.Context, orm *gorm.DB, supplyIDs []int) (used map[int]float64, counts map[int]int64, err error) {
+	used, counts = map[int]float64{}, map[int]int64{}
+	var rows []struct {
+		SupplyID int
+		Quota    float64
+		N        int64
+	}
+	if err = orm.WithContext(ctx).Unscoped().Model(&models.Channel{}).
+		Select("supply_id, COALESCE(SUM(cached_used_quota), 0) AS quota, COUNT(*) AS n").
+		Where("supply_id IN ?", supplyIDs).Group("supply_id").Scan(&rows).Error; err != nil {
+		return nil, nil, err
+	}
+	for _, r := range rows {
+		used[r.SupplyID], counts[r.SupplyID] = r.Quota, r.N
+	}
+	return used, counts, nil
+}
+
+// supplySettled answers each supply's 已结（美元）: the face sum of the
+// SETTLED bills of the batch — 实时现算（金额三列均不落库）。批次口径的账单
+// 按 supply_id 归批；口径切换前的渠道账单经渠道回链归到它所在的批次
+// （渠道含软删：结算事实不随删除消失；账单即结算状态）。
+func supplySettled(ctx context.Context, orm *gorm.DB, supplyIDs []int) map[int]float64 {
+	out := map[int]float64{}
+	if len(supplyIDs) == 0 {
+		return out
+	}
+	var rows []struct {
+		SupplyID int
+		Settled  float64
+	}
+	_ = orm.WithContext(ctx).Raw(`SELECT COALESCE(NULLIF(b.supply_id, 0), c.supply_id) AS supply_id,
+			COALESCE(SUM(b.face_usd), 0) AS settled
+		FROM nasub_settle_bill b LEFT JOIN nasub_channel c ON c.id = b.channel_id
+		WHERE b.status = ? AND COALESCE(NULLIF(b.supply_id, 0), c.supply_id) IN ?
+		GROUP BY COALESCE(NULLIF(b.supply_id, 0), c.supply_id)`,
+		models.BillSettled, supplyIDs).Scan(&rows).Error
+	for _, r := range rows {
+		out[r.SupplyID] = r.Settled
+	}
+	return out
+}
+
 // templateNames answers every template's id and name, disabled ones too: a
 // channel's template may have been disabled since.
 func templateNames(ctx context.Context, orm *gorm.DB) map[int64]string {
@@ -442,6 +655,22 @@ func templateInfo(ctx context.Context, orm *gorm.DB) (map[int64]string, map[int6
 		rates[t.ID] = tplRate[t.ID]
 	}
 	return names, rates
+}
+
+// channelGroupNames answers every 渠道分组's id → name（不筛启停：模板绑定
+// 的分组停用后，上传页仍要能显示它的名字并提示不可用）。Types() 用它下发
+// group_name，前端据此把同分类的模板聚成分组选项。
+func channelGroupNames(ctx context.Context, orm *gorm.DB) map[int]string {
+	var gs []models.ChannelGroup
+	if err := orm.WithContext(ctx).Select("id", "name").Find(&gs).Error; err != nil {
+		logf("channel group names: %v", err)
+		return map[int]string{}
+	}
+	out := make(map[int]string, len(gs))
+	for _, g := range gs {
+		out[g.Id] = g.Name
+	}
+	return out
 }
 
 // lookup resolves one channel in the caller's scope (ErrNotFound otherwise,
@@ -480,7 +709,11 @@ func (s Service) Get(ctx context.Context, c Caller, channelID int) (ListItem, er
 	found, down := rows([]Mapping{t.m}, pools)
 	tplNames, tplRates := templateInfo(ctx, orm)
 	rates := EffectiveRates(ctx, orm, []Mapping{t.m})
-	return item(c, pools, t.m, found, down, tplNames, tplRates, rates), nil
+	var cfgs map[int]*SupplyCfg
+	if t.m.SupplyID > 0 {
+		cfgs = supplyCfgs(ctx, orm, []int{t.m.SupplyID})
+	}
+	return item(c, pools, t.m, found, down, tplNames, tplRates, rates, cfgs), nil
 }
 
 // Test runs new-api's channel test on the lead pool. When the channel's spec
@@ -514,9 +747,11 @@ func (s Service) Test(ctx context.Context, c Caller, channelID, poolID int, opts
 	return ok, msg, secs, nil
 }
 
-// SetStatus sets the status in the pools that have the channel, then records
-// it as what every placement is to have: pushes still to come create it so,
-// and the push worker sets it where it did not go through.
+// SetStatus sets the status the CAP way — 意图先行: want_status 与全部已建
+// 投放的 status_dirty 先在同一事务里落库（本地消息表），同步推送只是其后
+// 的 fast path——进程在提交后、推送前中断，worker 也会照 dirty 标志把站点
+// 补到位，意图不丢。fast path 送达的站点随即撤旗（worker 不重复投递），
+// 未送达的（down 池与失败池）保持 dirty 由推送服务收敛。
 func (s Service) SetStatus(ctx context.Context, c Caller, channelID, status int, by int, byName string) ([]int64, error) {
 	orm := runtime.Orm()
 	t, err := s.operable(ctx, orm, c, channelID)
@@ -530,11 +765,19 @@ func (s Service) SetStatus(ctx context.Context, c Caller, channelID, status int,
 		return nil, errf(http.StatusBadRequest, "status 只能为 1 或 2")
 	}
 	wctx := withoutCancel(ctx)
-	pending, err := t.fanOut(func(l live) error { return applyStatus(wctx, orm, l, status, t.m.ChannelID) })
-	// 部分失败也落 want_status + status_dirty：未送达的站点由 worker 补推，
-	// 而不是让意图丢失（旧行为直接返回错误，want_status 不落库）。
-	if werr := SetWantStatus(wctx, orm, t.m.ChannelID, status, pending); werr != nil {
-		log.Printf("channel %d: persist want_status after fan-out: %v", t.m.ChannelID, werr)
+	if err := CommitWantStatus(wctx, orm, t.m.ChannelID, status); err != nil {
+		return nil, err
+	}
+	var delivered []int64
+	pending, err := t.fanOut(func(l live) error {
+		if ferr := applyStatus(wctx, orm, l, status, t.m.ChannelID); ferr != nil {
+			return ferr
+		}
+		delivered = append(delivered, l.pool.ID)
+		return nil
+	})
+	if cerr := ClearDirtyPools(wctx, orm, t.m.ChannelID, delivered, true, false, false); cerr != nil {
+		log.Printf("channel %d: clear status_dirty after fan-out: %v", t.m.ChannelID, cerr)
 	}
 	if err != nil {
 		return nil, translateRemotePolicy(err)
@@ -787,10 +1030,13 @@ func applyStatus(ctx context.Context, orm *gorm.DB, l live, status int, snapshot
 }
 
 // SoftDelete only marks the channel, so its logs and stats stay available for
-// reconciliation and an admin can restore it. It is disabled everywhere first
-// because new-api knows nothing of the mark and would keep routing to it; what
-// is still being pushed is created disabled, and a pool not reached now is
+// reconciliation and an admin can restore it. It is disabled everywhere —
+// new-api knows nothing of the mark and would keep routing to it; what is
+// still being pushed is created disabled, and a pool not reached now is
 // disabled by the push worker. It never calls new-api's DELETE.
+// 与 SetStatus 同为意图先行（CAP）：want_status=2 + 全部投放 status_dirty
+// 先同事务落库（软删的渠道绝不能继续在远端路由——即使进程随即中断，
+// worker 也会补禁用），再落软删标记，推送只是其后的 fast path。
 func (s Service) SoftDelete(ctx context.Context, c Caller, channelID int, by int, byName string) ([]int64, error) {
 	orm := runtime.Orm()
 	t, err := s.operable(ctx, orm, c, channelID)
@@ -798,25 +1044,32 @@ func (s Service) SoftDelete(ctx context.Context, c Caller, channelID int, by int
 		return nil, err
 	}
 	wctx := withoutCancel(ctx)
-	pending, err := t.fanOut(func(l live) error {
-		if l.c.Status == 2 { // also replaces auto-disabled (3), which new-api may enable again by itself
-			return nil
-		}
-		return applyStatus(wctx, orm, l, 2, t.m.ChannelID)
-	})
-	// 同 SetStatus：部分失败也先落 want_status=2 + status_dirty（未送达站点
-	// 由 worker 补禁用——软删的渠道绝不能继续在远端路由）。
-	if werr := SetWantStatus(wctx, orm, t.m.ChannelID, 2, pending); werr != nil {
-		log.Printf("channel %d: persist want_status=2 after fan-out: %v", t.m.ChannelID, werr)
-	}
-	if err != nil {
-		return nil, translateRemotePolicy(err)
+	if err := CommitWantStatus(wctx, orm, t.m.ChannelID, 2); err != nil {
+		return nil, err
 	}
 	if err := SoftDeleteChannel(wctx, orm, t.m.ChannelID, by); err != nil {
 		if errors.Is(err, ErrNotFound) { // lost a race with another delete
 			return nil, errf(http.StatusNotFound, "渠道不存在")
 		}
 		return nil, err
+	}
+	var delivered []int64
+	pending, err := t.fanOut(func(l live) error {
+		if l.c.Status == 2 { // also replaces auto-disabled (3), which new-api may enable again by itself
+			delivered = append(delivered, l.pool.ID)
+			return nil
+		}
+		if ferr := applyStatus(wctx, orm, l, 2, t.m.ChannelID); ferr != nil {
+			return ferr
+		}
+		delivered = append(delivered, l.pool.ID)
+		return nil
+	})
+	if cerr := ClearDirtyPools(wctx, orm, t.m.ChannelID, delivered, true, false, false); cerr != nil {
+		log.Printf("channel %d: clear status_dirty after delete fan-out: %v", t.m.ChannelID, cerr)
+	}
+	if err != nil {
+		return nil, translateRemotePolicy(err)
 	}
 	s.audit(ctx, by, byName, "channel.delete", t.m.ChannelID, audit.Detail{"orphan": len(t.lives) == 0})
 	return pending, nil
@@ -853,11 +1106,16 @@ func (s Service) Types(ctx context.Context, c Caller) ([]map[string]any, error) 
 	if err != nil {
 		return nil, err
 	}
+	// 分组级联（上传表单）：group_id/group_name 随模板行下发，前端按它把
+	// 同分类的模板聚成分组选项、模型候选收窄到所选分组——匹配口径（后端
+	// createMatched 的 GroupID 过滤）与此处所见一致。
+	gnames := channelGroupNames(ctx, runtime.Orm())
 	out := make([]map[string]any, len(ts))
 	for i, t := range ts {
 		row := map[string]any{"type": t.ChannelType, "template_id": t.ID, "template_name": t.Name,
 			"models": t.Models, "pool_id": t.PoolID,
-			"group": t.Group, "priority": t.Priority, "weight": t.Weight}
+			"group": t.Group, "group_id": t.GroupID, "group_name": gnames[t.GroupID],
+			"priority": t.Priority, "weight": t.Weight}
 		if t.Extra != nil {
 			row["other"] = t.Extra.Other
 			row["model_mapping"] = t.Extra.ModelMapping

@@ -13,7 +13,7 @@
         :class="{ 'is-active': c.type === typeId }"
         @click="emit('update:typeId', c.type)"
       >
-        <span class="type-avatar">{{ c.label.charAt(0).toUpperCase() }}</span>
+        <span class="type-avatar" :style="c.accent ? { background: c.accent } : undefined">{{ c.label.charAt(0).toUpperCase() }}</span>
         <span class="type-name">{{ c.label }}</span>
       </button>
     </div>
@@ -33,7 +33,8 @@ import type { ChannelTypeView } from '@/api/nasub'
  * 上传页渠道分类选择器（匹配上号第一步，也是唯一一步目标选择）：没有站点、
  * 没有模板——候选 = 启用模板跨站点聚合出的渠道分类（只要该类型下有启用
  * 模板就出现，卡片不透露模板数量），推送目标由后端按模型交集在这些模板里
- * 挑。视觉沿用原三级选择器的字母头像卡片：选中 = 主色描边。
+ * 挑。视觉对齐 tokenrio 上传页：品牌色字母头像卡片（未知类型回退中性底），
+ * 选中 = 主色描边。
  */
 const props = defineProps<{
   /** 可用方案清单（每个启用模板一条，GET /nasub/channel-types） */
@@ -45,13 +46,26 @@ const emit = defineEmits<{
   'update:typeId': [value: number]
 }>()
 
+// 品牌色（纯视觉，与通道语义无关）：已知类型给各自的品牌色，未知类型
+// 不给 accent（回退中性底色）。
+const ACCENTS: Record<number, string> = {
+  1: '#10a37f', // OpenAI
+  3: '#0078d4', // Azure
+  14: '#d97757', // Anthropic
+  20: '#8b5cf6', // OpenRouter
+  24: '#1a73e8', // Gemini
+  33: '#ff9900', // AWS
+  41: '#3367d6', // Vertex AI
+  57: '#0f172a' // Codex
+}
+
 /** 类型卡片：有启用模板的类型才出现（跨站点去重）；只给字母与名称，
  *  不透露模板数量。 */
 const typeCards = computed(() => {
-  const seen = new Map<number, { type: number; label: string }>()
+  const seen = new Map<number, { type: number; label: string; accent?: string }>()
   for (const tp of props.types) {
     if (!seen.has(tp.type)) {
-      seen.set(tp.type, { type: tp.type, label: channelTypeOf(tp.type).name })
+      seen.set(tp.type, { type: tp.type, label: channelTypeOf(tp.type).name, accent: ACCENTS[tp.type] })
     }
   }
   return [...seen.values()]
@@ -125,6 +139,9 @@ const modelUnionCount = computed(() => {
   font-weight: 600;
   font-size: 15px;
 }
+
+// 有品牌色时字母反白（style 内联注入 accent 背景）
+.type-avatar[style] { color: #fff; }
 
 .type-name {
   font-size: 13px;

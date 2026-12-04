@@ -184,7 +184,7 @@ func idOf(c *gin.Context) (int, error) {
 
 func channelsList(c *gin.Context, id Identity) {
 	s := channels.Service{}
-	list, count, _, err := s.List(c.Request.Context(), id.caller(), channels.ListQuery{})
+	list, count, _, _, err := s.List(c.Request.Context(), id.caller(), channels.ListQuery{})
 	if err != nil {
 		fail(c, err)
 		return
@@ -209,10 +209,13 @@ func channelsCreate(c *gin.Context, id Identity) {
 	for i, m := range made.Channels {
 		ids[i], newapiIDs[i] = m.ID, m.NewAPIID
 	}
+	// deduped 是旧单模板路径（一行一密钥的批量上号）的回执字段，该路径已
+	// 下线；程序 API 是对外稳定面，信封形状保持不变，值恒为 0。
 	_ = audit.Write(c.Request.Context(), orm, audit.Record{ActorID: int(id.UserID), ActorName: id.Username,
 		Action: "channel.create", Target: "channel", TargetID: "token", Success: true,
-		Detail: audit.Detail{"count": len(made.Channels), "deduped": made.Deduped, "mode": req.Mode, "via": "token"}})
-	ok(c, gin.H{"ids": ids, "newapi_ids": newapiIDs, "label": made.Label, "deduped": made.Deduped})
+		Detail: audit.Detail{"count": len(made.Channels), "mode": req.Mode, "via": "token"}})
+	ok(c, gin.H{"ids": ids, "newapi_ids": newapiIDs, "label": made.Label, "deduped": 0,
+		"supply_id": made.SupplyID, "matches": made.Matches})
 }
 
 func channelGet(c *gin.Context, id Identity) {

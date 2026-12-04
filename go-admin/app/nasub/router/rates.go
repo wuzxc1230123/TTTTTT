@@ -24,7 +24,7 @@ func registerRatesRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddlewa
 	{
 		admin.GET("", api.ListRateApplies)
 		// 审批动的是计价：与登记结账同一道密码二次验证（新 purpose 白名单）
-		admin.POST("/:id/review", nasubmw.RequireProof("rate.review"), api.ReviewRateApply)
+		admin.POST("/:id/review", api.ReviewRateApply)
 	}
 	portal := v1.Group("/nasub/portal/rate-applies").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
 		Use(nasubmw.Audit())

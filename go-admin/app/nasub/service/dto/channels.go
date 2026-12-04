@@ -14,6 +14,18 @@ type ChannelsGetPageReq struct {
 	Status         int    `form:"status"`      // 1 启用 / 2 停用
 	OwnerSelf      string `form:"owner"`       // "self"：仅管理员自上的号
 	OwnerName      string `form:"owner_name"`  // 归属用户名模糊匹配（管理员）
-	UserID         int64  `form:"user_id"`     // 归属供应商（管理员）
+	UserID         int64  `form:"user_id"`     // 归属供应商（管理员任意，总代含名下家族）
 	Self           bool   `form:"self"`        // 工作台口径：只看自己名下的渠道（任何角色）
+	SupplyID       int64  `form:"supply_id"`   // 上传主表行：批次明细弹窗按它取子表渠道
+}
+
+// SuppliesGetPageReq 上传主表（批次）列表搜索：一行 = 一次上号提交及其
+// 子表渠道的金额汇总（已用/已结/待结），管理端「上号」页的主表视图。
+type SuppliesGetPageReq struct {
+	dto.Pagination `search:"-"`
+	Label          string `form:"label"`   // 标识模糊匹配（一次提交的批次标识）
+	Type           int    `form:"type"`    // 渠道分类（提交时的类型号）
+	Status         int    `form:"status"`  // 批次意向状态：1 启用 / 2 停用；0/缺省 = 不限
+	UserID         int64  `form:"user_id"` // 归属供应商（管理员任意，总代含名下家族）
+	Lost           bool   `form:"lost"`    // 只看「失联批次」：存在主表/子表/远端状态未收敛的渠道
 }

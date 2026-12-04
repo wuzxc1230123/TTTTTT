@@ -63,6 +63,11 @@ extend:
     channelevery: 300        # 渠道快照同步间隔(秒),60-3600,默认 300
     siteevery: 300           # 站点巡检间隔(秒),60-3600,默认 300
     auditkeepdays: 90        # 审计保留期(天),7-1095,默认 90
+    # 请求日志落库(「供货管理 · 请求日志」页):只落有归属的消费日志,不进任何金额口径;worker 每 10 分钟同步一轮
+    requestlog:
+      enabled: true          # 留空默认开启;false = 不再同步、不再汇总,页面仍可查已有数据
+      keepdays: 15           # 保留天数,1-15,默认 15;过期按天分区直接丢弃。单次查询的时间跨度最多也是 15 天
+      backfilldays: 0        # 某站点首次同步时回填的天数,0-keepdays,默认 0(从启用时刻起记)
   rateLimit:
     inboundQPS: 200          # 入站限速默认值
   shutdown:                  # 关停预算(秒):drain + server + cleanup 需放得进容器 stop timeout

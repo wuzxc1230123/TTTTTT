@@ -58,17 +58,15 @@ export function getPool(id: number) {
   return request<ApiResponse<PoolView>>({ url: '/api/v1/nasub/pools/' + id, method: 'get' })
 }
 
-export function addPool(data: PoolControl, proof: string) {
+export function addPool(data: PoolControl) {
   return request<ApiResponse<{ id: number }>>({
-    url: '/api/v1/nasub/pools', method: 'post', data,
-    headers: { 'X-NaSub-Proof': proof }
+    url: '/api/v1/nasub/pools', method: 'post', data
   })
 }
 
-export function updatePool(id: number, data: PoolControl, proof: string) {
+export function updatePool(id: number, data: PoolControl) {
   return request<ApiResponse<unknown>>({
-    url: '/api/v1/nasub/pools/' + id, method: 'put', data,
-    headers: { 'X-NaSub-Proof': proof }
+    url: '/api/v1/nasub/pools/' + id, method: 'put', data
   })
 }
 
@@ -91,12 +89,6 @@ export interface SupplierView {
   madeAt: number
   /** 名下渠道数（含软删）；总代行 = 家族合计（自己+子供应商）。 */
   channels: number
-  /** 已结合计（增量口径：全部流水金额之和）；总代行 = 家族合计。 */
-  settlement: number
-  /** 已用（美元，对账口径，含软删渠道）；总代行 = 家族合计。 */
-  used: number
-  /** 待结 = 已用 − 已结；负数为预付结余；子供应商行按其总代结账水位。 */
-  pending: number
 }
 
 /** Supplier list, server-paged; username and nickname match fuzzily, level 1/2/3 filters the tier. */
@@ -132,51 +124,76 @@ export function updateSubSupplier(id: number, data: { nickName: string; password
   return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/portal/subs/${id}`, method: 'put', data })
 }
 
-/** 登记一笔结账（billIds 为本次结清的每日账单——服务端置为已结算并指向
- *  本笔流水；paidAt 可补记期间；usedUsd(消耗)/settleUsd(面额=面额×折扣之和)/
- *  exchangeRate 冻结本笔换算口径：支付金额 = 面额 ÷ 汇率，两位小数）；需 proof。 */
+/** 登记一笔结账：billIds 是本次结清的批次账单——服务端置为已结算并指向本笔
+ *  流水，全有或全无（混进别家的、已结算的或不存在的账单整笔拒绝）。本笔
+ *  的消耗与面额由服务端从账单冻结值算出，前端不传；paidAt 可补记期间；
+ *  exchangeRate 冻结本笔换算口径（支付金额 = 面额 ÷ 汇率，两位小数）。 */
 export function recordSettlement(id: number, data: {
   amountUsd: number; note: string; paidAt?: number; reversesId?: number; billIds?: number[]
-  usedUsd?: number; settleUsd?: number; exchangeRate?: number
-}, proof: string) {
+  exchangeRate?: number
+}) {
   return request<ApiResponse<unknown>>({
-    url: `/api/v1/nasub/users/${id}/settlements`, method: 'post', data,
-    headers: { 'X-NaSub-Proof': proof }
+    url: `/api/v1/nasub/users/${id}/settlements`, method: 'post', data
   })
 }
 
-/** 一条结账覆盖的一个渠道的冻结明细（旧数据=冻结明细行，新数据=每日账单）。 */
+/** 结账流水的一行明细。kind 标明口径：supply = 批次账单（上传批次 × 账单日，
+ *  当前口径）；channel = 批次口径之前的渠道账单（只读历史）；item = 更早的
+ *  冻结明细（渠道 × 结算窗口）。 */
 export interface SettlementItemRow {
-  channelId: number
+  kind: 'supply' | 'channel' | 'item'
+  /** 账单 id（账单口径的明细才有）。 */
+  billId?: number
+  /** 账单日期（UTC 的 2006-01-02；账单口径的明细才有）。 */
+  billDate?: string
+  /** 批次（渠道主表行）id——批次账单才有。 */
+  supplyId?: number
+  /** 批次标识 / 渠道名（冻结）。 */
   name: string
+  /** 渠道分类号（new-api 渠道号）与渠道分组名——批次账单才有。 */
+  type?: number
+  group?: string
+  /** 出账时批次在册的渠道数——批次账单才有。 */
+  channelCount?: number
+  /** 渠道 id——存量渠道账单与冻结明细才有（软删后仍可回溯）。 */
+  channelId?: number
   template: string
   pool: string
-  /** 弹窗过滤用：站点 id / 模板 id（冻结明细行为空）。 */
-  poolId?: number
-  templateId?: number
-  /** 账单日期（2006-01-02；仅账单口径明细下发，旧冻结明细为空）。 */
-  billDate?: string
   faceUsd: number
-  /** 全周期当前消耗（快照计数器，仅弹窗预览）。 */
-  faceAllUsd?: number
   rate: number
   payableUsd: number
+  /** 出账窗口（上一条账单的期末到这一条的期末）或结算窗口，Unix 秒。 */
   windowStart: number
   windowEnd: number
-  /** 该渠道结算前的水位（上次结款时间）。 */
-  watermark?: number
 }
 
-/** 登记结账弹窗的一行：一条未结算的每日账单（记账时点冻结的渠道增量
- *  与其生效折扣）。billId 是结算勾选的键。 */
+/** 登记结账弹窗的一行：一条未结算的批次账单——某个上传批次在某个账单日
+ *  的增量，面额与生效折扣在记账时点冻结。billId 是结算勾选的键。 */
 export interface SettleBillRow {
   billId: number
   /** UTC 日期（2006-01-02）。 */
   billDate: string
+  /** 批次（渠道主表行）。 */
+  supplyId: number
+  /** 批次标识（冻结）。 */
+  label: string
+  /** 渠道分类号（new-api 渠道号）。 */
+  type: number
+  groupId: number
+  group: string
+  faceUsd: number
+  rate: number
+  payableUsd: number
+}
+
+/** 一张账单的逐渠道消耗明细（出账时点冻结的面额）：一张账单的明细面额之
+ *  和等于账单面额；折扣随账单冻结，结算金额 = 面额 × 折扣。 */
+export interface SettleBillChannelRow {
   channelId: number
-  name: string
-  template: string
-  pool: string
+  /** 冻结的推送名。 */
+  channelName: string
+  /** 冻结的批次标识。 */
+  label: string
   faceUsd: number
   rate: number
   payableUsd: number
@@ -206,10 +223,8 @@ export interface RateApplyView {
   nickName: string
   /** 申请折扣。 */
   rate: number
-  /** 该 (申请人, 分组) 当前的生效折扣（最新通过的申请 > 分组折扣 > 1）。 */
+  /** 该 (申请人, 分组) 当前的生效折扣（自己最新通过的申请 > 总代家族折扣 > 分组折扣 > 1）。 */
   effectiveRate: number
-  /** 申请人名下模板绑定该分组的渠道数（含软删）。 */
-  affectedChannels: number
   reason: string
   /** 1 待审批 / 2 已通过 / 3 已驳回 / 4 已作废。 */
   status: number
@@ -237,8 +252,24 @@ export interface SettlementRow {
   reversed: number
   /** 录入时间（Unix 秒）。 */
   createdAt: number
-  /** 结账渠道明细（冻结，可回溯）。 */
+  /** 结账明细（冻结，可回溯）：结清的批次账单 / 存量渠道账单 / 旧冻结明细。 */
   items: SettlementItemRow[]
+}
+
+/** 结账明细弹窗读的流水字段：SettlementRow（供应商的流水行，时间用
+ *  paidAt/createdAt）与 SettlementLogRow（日志行，madeAt 是期间口径）的公共
+ *  部分，两种行都能直接交给 SettlementDetailDialog。 */
+export interface SettlementDetailLike {
+  amountUsd: number
+  usedUsd: number
+  settleUsd: number
+  exchangeRate: number
+  note: string
+  paidAt?: number
+  createdAt: number
+  madeAt?: number
+  reversed: number
+  items?: SettlementItemRow[]
 }
 
 /** A supplier's payments, newest first; start/end are Unix seconds and the
@@ -250,12 +281,20 @@ export function listSettlements(id: number, params?: Record<string, unknown>) {
   )
 }
 
-/** 未结算的每日账单列表（登记结账弹窗勾选）：过滤 + 分页，合计随勾选联动。
- *  pool_id/template_id 与后端 form 标签同名（camelCase 会静默不生效）。 */
+/** 未结算的批次账单列表（登记结账弹窗勾选）：按批次标识模糊 / 渠道分类 /
+ *  渠道分组过滤 + 分页，合计覆盖全部筛选行（非仅本页）。label/type/group_id
+ *  与后端 form 标签同名（camelCase 会静默不生效）。 */
 export function listSettleItems(id: number, params?: {
-  name?: string; pool_id?: number; template_id?: number; pageIndex?: number; pageSize?: number
+  label?: string; type?: number; group_id?: number; pageIndex?: number; pageSize?: number
 }) {
   return request<ApiResponse<SettleBillsResp>>({ url: `/api/v1/nasub/users/${id}/settle-items`, method: 'get', params })
+}
+
+/** 一张账单的渠道消耗明细（登记结账弹窗点账单日展开；已结算账单同样可查）。 */
+export function listSettleBillChannels(id: number, billId: number) {
+  return request<ApiResponse<SettleBillChannelRow[]>>(
+    { url: `/api/v1/nasub/users/${id}/settle-items/${billId}/channels`, method: 'get' }
+  )
 }
 
 // ---- 折扣申请（特殊折扣：按渠道分组申请，管理员审批） ----
@@ -267,18 +306,19 @@ export function listRateApplies(params?: {
   return request<ApiResponse<PageResult<RateApplyView>>>({ url: '/api/v1/nasub/rate-applies', method: 'get', params })
 }
 
-/** 审批：action = approve | reject（需 proof，purpose rate.review）。 */
-export function reviewRateApply(id: number, action: 'approve' | 'reject', proof: string) {
+/** 审批：action = approve | reject。 */
+export function reviewRateApply(id: number, action: 'approve' | 'reject') {
   return request<ApiResponse<unknown>>({
     url: `/api/v1/nasub/rate-applies/${id}/review`, method: 'post',
-    data: { action }, headers: { 'X-NaSub-Proof': proof }
+    data: { action }
   })
 }
 
 /** 折扣信息的一行（工作台）：名下启用中渠道（经模板绑定）挂着的启用分组。
  *  rate 是当前实际计价的生效折扣（自己的最新通过申请 > 总代家族折扣 >
  *  分组折扣，与账单同规则）；无特殊折扣时 rate = refRate。pending：该分组
- *  还有待审批的申请——通过前账单仍按 rate 走。 */
+ *  还有待审批的申请——通过前账单仍按 rate 走，pendingRate 是那条申请的
+ *  折扣（最新一条），展示在待审批标记旁。 */
 export interface RateGroupRow {
   groupId: number
   groupName: string
@@ -288,9 +328,9 @@ export interface RateGroupRow {
   refRate: number
   /** 当前生效折扣。 */
   rate: number
-  /** 启用中、模板绑定该分组的名下渠道数。 */
-  channels: number
   pending: boolean
+  /** 待审批申请的折扣（最新一条；pending 时有效）。 */
+  pendingRate?: number
 }
 
 /** 启用分组的折扣信息（工作台）：名下渠道绑定的启用分组一行一条，全量返回。 */
@@ -379,6 +419,18 @@ export interface ChannelItem {
   spec_group?: string
   /** spec 冻结的出口代理与 RPM（修改弹窗回填；owner 可见可改）。 */
   edit_setting?: { proxy?: string; rpm_limit?: number; rpm_ramp_minutes?: number }
+  /** 所属上传主表行 id（0/缺省 = 老路径无批次）。 */
+  supply_id?: number
+  /** 批次主表的修改弹窗回填配置（提交表单原样：模型清单/模型映射/出口
+   *  代理/RPM；密钥不落库所以没有密钥）。模型映射 · RPM · 代理 的预填
+   *  优先取它，spec 冻结值兜底。 */
+  supply_config?: {
+    models: string
+    model_mapping: string
+    proxy?: string
+    rpm_limit: number
+    rpm_ramp_minutes: number
+  } | null
   other?: string
   settings?: string
   openai_organization?: string
@@ -395,6 +447,11 @@ export interface ChannelTypeView {
   models: string
   pool_id: number
   group: string
+  /** 模板绑定的渠道分组（nasub_channel_group）id 与名称：上传页
+   *  「分类→分组→模型」级联用，同分组的模板共享结算折扣与模型范围。
+   *  0/缺省 = 未绑定分组的存量模板（不出现在分组级联里）。 */
+  group_id?: number
+  group_name?: string
   /** 模板冻结的调度参数（上号时随模板下发；方案芯片悬浮展示）。 */
   priority?: number
   weight?: number
@@ -417,13 +474,142 @@ export interface ChannelsUsageSummary {
   stale?: boolean
 }
 
-/** 渠道列表页：useTable 只读 list/count，面板另读 usage（消耗汇总）。 */
+/** 上传主表（批次）的子表汇总：主表的已用/已结/待结（美元），渠道列表按
+ *  批次展示。已用 = 名下渠道（含软删）消耗实时汇总（快照口径，worker 至多
+ *  落后一个刷新轮）；已结 = 主表落库列（结账动作回写，子表渠道只记消耗，
+ *  不在渠道侧聚合）；待结 = 已用 − 已结（读时计算，负残差截 0）。 */
+export interface SupplyRollup {
+  id: number
+  label: string
+  type: number
+  models: string
+  key_count: number
+  channels: number
+  used: number
+  settlement: number
+  pending: number
+}
+
+/** 渠道列表页：useTable 只读 list/count，面板另读 usage（消耗汇总）与
+ *  supplies（本页渠道挂的上传批次汇总）。 */
 export interface ChannelsPage {
   list: ChannelItem[]
   count: number
   pageIndex?: number
   pageSize?: number
   usage?: ChannelsUsageSummary
+  supplies?: SupplyRollup[]
+}
+
+/** 上传主表（批次）行：一次上号提交的配置 + 子表渠道汇总（金额口径同
+ *  SupplyRollup），管理端「渠道管理」页的主表视图。status 是批次意向
+ *  状态（1 启用 / 2 停用）：先改主表，子表渠道由推送服务级联收敛。
+ *  names 是子表渠道的实际名称（站点回传的推送名）。group_id/multi_key_mode/
+ *  proxy、rpm_* 系列、extra 是修改弹窗的回填源（提交时表单原样；密钥不落库没有
+ *  回填，extra 对供应商剥 base_url）。 */
+export interface SupplyRow extends SupplyRollup {
+  names: string[]
+  group_id?: number
+  mode: string
+  multi_key_mode?: string
+  proxy?: string
+  rpm_limit?: number
+  rpm_ramp_minutes?: number
+  extra?: Record<string, unknown>
+  status: number
+  created_time: number
+  owner?: { user_id: number; username: string; admin_id: number; admin_username: string }
+}
+
+/** 上传主表（批次）列表（服务端分页）；子表渠道明细用 listChannels 带
+ *  supply_id 取。 */
+export function listSupplies(params?: Record<string, unknown>) {
+  return request<ApiResponse<{ list: SupplyRow[]; count: number; pageIndex?: number; pageSize?: number }>>({
+    url: '/api/v1/nasub/supplies', method: 'get', params
+  })
+}
+
+/** 批次启停：主表意图先行（同事务级联子表渠道的 want_status 与投放脏
+ *  标志），推送由 worker 收敛；返回受影响的渠道数。 */
+export function setSupplyStatus(id: number, status: number) {
+  return request<ApiResponse<{ channels: number }>>({
+    url: `/api/v1/nasub/supplies/${id}/status`, method: 'post',
+    data: { status }
+  })
+}
+
+/** 批次修改回执：改主表后按所选分组重跑交集匹配，子表渠道三态同步的
+ *  数量（仍匹配=原位改 updated / 不再匹配=停用 disabled / 新命中=新增
+ *  added）；matches 逐模板回执（action=add|update），pending_pools 是
+ *  fast path 未送达、由 worker 补推的站点。 */
+export interface SupplyUpdateResult {
+  updated: number
+  disabled: number
+  added: number
+  matches?: ChannelMatchOutcome[]
+  pending_pools?: number[]
+}
+
+/** 批次修改：与上号同一张表单（分类/分组/模型/密钥模式/中继/附加配置），
+ *  key 可选（留空保持各站点现有密钥；新增渠道或改密钥模式时必填）。 */
+export function updateSupply(id: number, data: Record<string, unknown>) {
+  return request<ApiResponse<SupplyUpdateResult>>({
+    url: `/api/v1/nasub/supplies/${id}`, method: 'put', data
+  })
+}
+
+/** 失联渠道：批次 status、渠道 want_status 与远端实际（快照）未收敛的
+ *  渠道——推送收敛管道的对账页，一切正常时为空。 */
+export interface LostChannel {
+  id: number
+  name: string
+  label: string
+  supply_id: number
+  supply_label: string
+  supply_status: number
+  want_status: number
+  remote_status: number
+  push_state: string
+  pool_names: string
+  attempts: number
+  last_error: string
+  updated_time: number
+}
+
+export function listLostSync() {
+  return request<ApiResponse<{ list: LostChannel[]; count: number; truncated?: boolean }>>({
+    url: '/api/v1/nasub/channels/lost-sync', method: 'get'
+  })
+}
+
+/** 全量复刻任务台账：一次性批量回读全部站点的渠道实况，同一时刻一个任务。 */
+export interface ResyncJob {
+  id: number
+  state: 'running' | 'done' | 'failed'
+  pools: number
+  pages: number
+  done_pages: number
+  failed_pages: number
+  skipped_pages: number
+  refreshed: number
+  error: string
+  requested_by_name: string
+  started_at: number
+  finished_at: number
+}
+
+/** 触发全量复刻（仅全部数据管理员；进行中返回 409）。 */
+export function startResync() {
+  return request<ApiResponse<{ job: ResyncJob }>>({
+    url: '/api/v1/nasub/channels/resync', method: 'post'
+  })
+}
+
+/** 最近一次全量复刻的台账（无任务时 job 为 null）。 */
+export function getResyncStatus() {
+  return request<ApiResponse<{ job: ResyncJob | null }>>({
+    url: '/api/v1/nasub/channels/resync', method: 'get'
+  })
 }
 
 /** 渠道列表（服务端分页，活动渠道一页）。 */
@@ -446,14 +632,13 @@ export interface ChannelMatchOutcome {
   msg?: string
 }
 
-/** 上号：校验后在请求内同步推送并落库，返回本地 id。
- *  标识留空时后端自动生成（label 回显），批量重复行去重（deduped）；
- *  匹配上号（template_id=0）另回 supply_id（主表行）与逐命中 matches。 */
-export function addChannel(data: Record<string, unknown>, proof: string) {
-  return request<ApiResponse<{ ids: number[]; label?: string; deduped?: number;
+/** 上号（按渠道分组匹配）：校验后在请求内同步推送并落库，返回本地 id、
+ *  批次行 supply_id（主表）与逐命中回执 matches；标识留空时后端自动生成
+ *  （label 回显）。单模板上号（传 template_id）已下线，后端直接 400。 */
+export function addChannel(data: Record<string, unknown>) {
+  return request<ApiResponse<{ ids: number[]; label?: string;
     supply_id?: number; matches?: ChannelMatchOutcome[] }>>({
-    url: '/api/v1/nasub/channels', method: 'post', data,
-    headers: { 'X-NaSub-Proof': proof }
+    url: '/api/v1/nasub/channels', method: 'post', data
   })
 }
 
@@ -472,10 +657,9 @@ export function testChannel(id: number, poolId?: number, data?: ChannelTestOptio
   })
 }
 
-export function setChannelStatus(id: number, status: number, proof: string) {
+export function setChannelStatus(id: number, status: number) {
   return request<ApiResponse<{ pending_pools?: number[] }>>({
-    url: '/api/v1/nasub/channels/' + id + '/status', method: 'post', data: { status },
-    headers: { 'X-NaSub-Proof': proof }
+    url: '/api/v1/nasub/channels/' + id + '/status', method: 'post', data: { status }
   })
 }
 
@@ -491,7 +675,6 @@ export function setChannelKey(
   id: number,
   key: string,
   extra: Record<string, unknown> | undefined,
-  proof: string,
   opts?: { models?: string; proxy?: string; rpm_limit?: number; rpm_ramp_minutes?: number }
 ) {
   return request<ApiResponse<unknown>>({
@@ -502,32 +685,12 @@ export function setChannelKey(
       proxy: opts?.proxy,
       rpm_limit: opts?.rpm_limit,
       rpm_ramp_minutes: opts?.rpm_ramp_minutes
-    },
-    headers: { 'X-NaSub-Proof': proof }
+    }
   })
 }
 
 export function retryPlacement(id: number, poolId: number) {
   return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/channels/${id}/placements/${poolId}/retry`, method: 'post' })
-}
-
-/** 直接测官方的逐密钥结果：多密钥（聚合）渠道一行一把，单个渠道一行。 */
-export interface DirectKeyResult {
-  key_index: number
-  model: string
-  ok: boolean
-  secs: number
-  msg?: string
-}
-
-/** 直接测官方（不经 New API）：本服务按渠道类型构造对官方的原始请求，
- *  经渠道出口代理、用站点上的原始密钥逐一验证。model 留空取清单第一个，
- *  content 留空随机友好语。没有可用代理时不发送（暂时无法检测）。 */
-export function testChannelDirect(id: number, opts?: { model?: string; content?: string }) {
-  return request<ApiResponse<{ results: DirectKeyResult[] }>>({
-    url: `/api/v1/nasub/channels/${id}/test-direct`, method: 'post',
-    data: { model: opts?.model ?? '', content: opts?.content ?? '' }
-  })
 }
 
 export function listChannelTypes() {
@@ -604,7 +767,7 @@ export interface SettlementLogRow {
   by: string
   /** 期间时间（COALESCE(paid_at, created_at)）。 */
   madeAt: number
-  /** 结账渠道明细（冻结，可回溯）。 */
+  /** 结账明细（冻结，可回溯）：结清的批次账单 / 存量渠道账单 / 旧冻结明细。 */
   items: SettlementItemRow[]
 }
 
@@ -640,6 +803,120 @@ export function listAuditLogs(params: Record<string, unknown>) {
   )
 }
 
+// ---- 请求日志（供货管理 · 后台专用） ----
+
+/** 请求日志主表行（backend requestlog.SupplyLogRow）：一个上传批次在时间
+ *  范围内的消费汇总，只列有请求的批次。quota 是站点原始整数配额，used 是
+ *  按站点单位换算的美元（单位未知时为 0）。日志只落有归属的消费日志。 */
+export interface RequestLogSupplyRow {
+  supply_id: number
+  label: string
+  /** 批次下渠道的推送名（只列在用的）。 */
+  names: string[]
+  type: number
+  status: number
+  owner_user_id: number
+  owner_name: string
+  /** 时间范围内有请求的渠道数。 */
+  channels: number
+  requests: number
+  prompt_tokens: number
+  completion_tokens: number
+  quota: number
+  used: number
+  /** 平均耗时（秒）。 */
+  avg_use_time: number
+  /** 首 / 末一次请求的时间（unix 秒）。 */
+  first_at: number
+  last_at: number
+}
+
+/** 筛选结果的合计（主表页脚）：这些批次的数字加总。 */
+export interface RequestLogTotals {
+  supplies: number
+  channels: number
+  requests: number
+  prompt_tokens: number
+  completion_tokens: number
+  quota: number
+  used: number
+}
+
+/** 主表一页：list/count 是 useTable 读的两项，其余是页脚与明细弹窗要的。 */
+export interface RequestLogSuppliesPage {
+  list: RequestLogSupplyRow[]
+  /** 有请求的批次数（筛选后的全部，不是本页）。 */
+  count: number
+  total: RequestLogTotals
+  /** 实际生效的时间范围（unix 秒，左闭右开）。 */
+  start: number
+  end: number
+  /** true = 数字按模型收窄（改读明细，范围上限不变）。 */
+  by_model: boolean
+}
+
+/** 请求日志主表：start/end 必填（unix 秒），单次最多 15 天。 */
+export function listRequestLogSupplies(params: Record<string, unknown>) {
+  return request<ApiResponse<RequestLogSuppliesPage>>(
+    { url: '/api/v1/nasub/request-logs/supplies', method: 'get', params }
+  )
+}
+
+/** 请求日志明细行（backend requestlog.LogRow）：一条有归属的消费日志。 */
+export interface RequestLogRow {
+  pool_id: number
+  /** 站点自己的日志 id（无 id 的站点是负数的内容哈希）。 */
+  log_id: number
+  /** 请求时间（unix 秒）。 */
+  created_at: number
+  /** new-api 的日志类型；同步只落消费日志，所以恒为 2。 */
+  type: number
+  model_name: string
+  prompt_tokens: number
+  completion_tokens: number
+  quota: number
+  used: number
+  /** 耗时（秒）。 */
+  use_time: number
+  channel_id: number
+  /** 渠道的推送名（渠道删了也带着）。 */
+  channel_name: string
+}
+
+/** 续页游标 = 上一页最后一行的排序键，原样带回。 */
+export interface RequestLogCursor {
+  created_at: number
+  log_id: number
+  pool_id: number
+}
+
+/** 明细一页：时间倒序；next 为下一页游标（null = 没有了）。不提供总数。 */
+export interface RequestLogPage {
+  list: RequestLogRow[]
+  next: RequestLogCursor | null
+}
+
+/** 请求日志明细：supply_id/start/end 必填，续页带游标三项。 */
+export function listRequestLogs(params: Record<string, unknown>) {
+  return request<ApiResponse<RequestLogPage>>(
+    { url: '/api/v1/nasub/request-logs', method: 'get', params }
+  )
+}
+
+/** 供应商工作台 · 我的请求日志主表：同一份数据，服务端把归属写死为调用者（user_id 参数不被采信）。 */
+export function listOwnRequestLogSupplies(params: Record<string, unknown>) {
+  return request<ApiResponse<RequestLogSuppliesPage>>(
+    { url: '/api/v1/nasub/portal/request-logs/supplies', method: 'get', params }
+  )
+}
+
+/** 供应商工作台 · 我的请求日志明细：同上，归属写死为调用者。 */
+export function listOwnRequestLogs(params: Record<string, unknown>) {
+  return request<ApiResponse<RequestLogPage>>(
+    { url: '/api/v1/nasub/portal/request-logs', method: 'get', params }
+  )
+}
+
 // ---- 数据看板 ----
 
 export interface OwnSettlements {
@@ -657,14 +934,6 @@ export interface OwnSettlements {
 
 export function getOwnSettlements() {
   return request<ApiResponse<OwnSettlements>>({ url: '/api/v1/nasub/settlements', method: 'get' })
-}
-
-// ---- proof 与品牌 ----
-
-export function issueProof(data: { purpose: string; password: string }) {
-  return request<ApiResponse<{ proof: string; expires_in: number }>>({
-    url: '/api/v1/nasub/security/proof', method: 'post', data
-  })
 }
 
 // ---- 模板 ----
@@ -739,29 +1008,22 @@ export function listTemplates(params?: TemplateQuery) {
   })
 }
 
-export function addTemplate(data: TemplateControl, proof: string) {
+export function addTemplate(data: TemplateControl) {
   return request<ApiResponse<{ id: number }>>({
-    url: '/api/v1/nasub/templates', method: 'post', data,
-    headers: { 'X-NaSub-Proof': proof }
+    url: '/api/v1/nasub/templates', method: 'post', data
   })
 }
 
-export function updateTemplate(id: number, data: TemplateControl, proof: string) {
+export function updateTemplate(id: number, data: TemplateControl) {
   return request<ApiResponse<unknown>>({
-    url: '/api/v1/nasub/templates/' + id, method: 'put', data,
-    headers: { 'X-NaSub-Proof': proof }
+    url: '/api/v1/nasub/templates/' + id, method: 'put', data
   })
 }
 
-export function setTemplateStatus(id: number, enabled: boolean, proof: string) {
+export function setTemplateStatus(id: number, enabled: boolean) {
   return request<ApiResponse<unknown>>({
-    url: `/api/v1/nasub/templates/${id}/status`, method: 'put', data: { enabled },
-    headers: { 'X-NaSub-Proof': proof }
+    url: `/api/v1/nasub/templates/${id}/status`, method: 'put', data: { enabled }
   })
-}
-
-export function delTemplate(id: number) {
-  return request<ApiResponse<unknown>>({ url: '/api/v1/nasub/templates/' + id, method: 'delete' })
 }
 
 /** 站点远端 new-api 的分组列表（模板表单的分组下拉数据源）。 */
@@ -771,10 +1033,12 @@ export function listPoolGroups(poolId: number) {
 
 // ---- 可选模型（按供应商类型） ----
 
-/** One supplier type's selectable-model whitelist row; models is comma-joined. */
+/** One supplier type's selectable-model whitelist row; models/disabled are comma-joined. */
 export interface TypeModelsItem {
   channelType: number
   models: string
+  /** 停用中的模型（models 的子集）：清单不删除，停用即退出可选范围。 */
+  disabled: string
 }
 
 /** 已配置的类型清单（未配置的类型不在列表中 = 不限制）。 */
@@ -782,11 +1046,10 @@ export function listTypeModels() {
   return request<ApiResponse<TypeModelsItem[]>>({ url: '/api/v1/nasub/type-models', method: 'get' })
 }
 
-/** 保存一个类型的模型清单；models 为空即解除限制（该类型恢复自由填写）；需 proof。 */
-export function saveTypeModels(channelType: number, data: { models: string }, proof: string) {
+/** 保存一个类型的模型全量清单与停用名单（不提供删除）。 */
+export function saveTypeModels(channelType: number, data: { models: string; disabled: string }) {
   return request<ApiResponse<unknown>>({
-    url: `/api/v1/nasub/type-models/${channelType}`, method: 'put', data,
-    headers: { 'X-NaSub-Proof': proof }
+    url: `/api/v1/nasub/type-models/${channelType}`, method: 'put', data
   })
 }
 
@@ -810,35 +1073,31 @@ export function listChannelGroups() {
   return request<ApiResponse<ChannelGroupItem[]>>({ url: '/api/v1/nasub/channel-groups', method: 'get' })
 }
 
-/** 新建分组；需 proof。改折扣/范围只影响下一张账。 */
-export function createChannelGroup(data: { name: string; channelType: number; settleRate: number; models: string }, proof: string) {
+/** 新建分组。改折扣/范围只影响下一张账。 */
+export function createChannelGroup(data: { name: string; channelType: number; settleRate: number; models: string }) {
   return request<ApiResponse<unknown>>({
-    url: '/api/v1/nasub/channel-groups', method: 'post', data,
-    headers: { 'X-NaSub-Proof': proof }
+    url: '/api/v1/nasub/channel-groups', method: 'post', data
   })
 }
 
-/** 保存分组；需 proof。 */
-export function updateChannelGroup(id: number, data: { name: string; channelType: number; settleRate: number; models: string }, proof: string) {
+/** 保存分组。 */
+export function updateChannelGroup(id: number, data: { name: string; channelType: number; settleRate: number; models: string }) {
   return request<ApiResponse<unknown>>({
-    url: `/api/v1/nasub/channel-groups/${id}`, method: 'put', data,
-    headers: { 'X-NaSub-Proof': proof }
+    url: `/api/v1/nasub/channel-groups/${id}`, method: 'put', data
   })
 }
 
-/** 快捷启停分组；需 proof。 */
-export function setChannelGroupStatus(id: number, enabled: boolean, proof: string) {
+/** 快捷启停分组。 */
+export function setChannelGroupStatus(id: number, enabled: boolean) {
   return request<ApiResponse<unknown>>({
-    url: `/api/v1/nasub/channel-groups/${id}/status`, method: 'put', data: { enabled },
-    headers: { 'X-NaSub-Proof': proof }
+    url: `/api/v1/nasub/channel-groups/${id}/status`, method: 'put', data: { enabled }
   })
 }
 
-/** 删除分组：组内类型回到未分组态（折扣面价 1、模型可选按类型白名单）；需 proof。 */
-export function deleteChannelGroup(id: number, proof: string) {
+/** 删除分组：组内类型回到未分组态（折扣面价 1、模型可选按类型白名单）。 */
+export function deleteChannelGroup(id: number) {
   return request<ApiResponse<unknown>>({
-    url: `/api/v1/nasub/channel-groups/${id}`, method: 'delete',
-    headers: { 'X-NaSub-Proof': proof }
+    url: `/api/v1/nasub/channel-groups/${id}`, method: 'delete'
   })
 }
 
@@ -901,5 +1160,62 @@ export interface BoardEnvelope {
 export function getBoard(version?: number) {
   return request<ApiResponse<BoardEnvelope>>({
     url: '/api/v1/nasub/board', method: 'get', params: version ? { version } : undefined
+  })
+}
+
+// ---- 代理池（供货管理：出口代理集中管理 + 后台心跳保状态） ----
+
+/** 代理池一行：协议 http/https/socks5/socks5h（与出口代理机制同规则）。
+ *  凭据不回显——hasAuth 只标记有无；status 由后台心跳维护（0 未检测 /
+ *  1 可用 / 2 不可用），页面只读，lastCheckAt 为 0 表示从未检测。 */
+export interface ProxyPoolItem {
+  id: number
+  label: string
+  scheme: string
+  host: string
+  hasAuth: boolean
+  status: number
+  latencyMs: number
+  failCount: number
+  lastCheckAt: number
+  lastError: string
+  createBy: number
+  createdAt: number
+}
+
+/** 批量入库的一条代理：前端把「备注输入框 + 多行地址」解析成结构（备注
+ *  对整批复用），后端再校验并按 host:port 去重。 */
+export interface ProxyPoolAddItem {
+  label?: string
+  url: string
+}
+
+/** 入库结果：added 条落库；skipped 逐条带原因（格式非法 / 本批重复 / 已在池中）。 */
+export interface ProxyPoolAddResult {
+  added: number
+  skipped: { url: string; reason: string }[]
+}
+
+/** 代理池列表（服务端分页）；status 过滤取 alive / dead / unknown。 */
+export function listProxyPool(params?: Record<string, unknown>) {
+  return request<ApiResponse<{ list: ProxyPoolItem[]; count: number; pageIndex?: number; pageSize?: number }>>({
+    url: '/api/v1/nasub/proxy-pool', method: 'get', params
+  })
+}
+
+/** 批量入库：逐条校验 + 去重，成功后服务端唤醒心跳立即探测。 */
+export function addProxyPool(items: ProxyPoolAddItem[]) {
+  return request<ApiResponse<ProxyPoolAddResult>>({
+    url: '/api/v1/nasub/proxy-pool', method: 'post',
+    data: { items }
+  })
+}
+
+/** 删除一条代理（硬删，审计留档）。引用它的渠道立即迁到池内可用代理
+ *  （删除即更换，与心跳判死同一机制），返回迁移条数；池内没有可用替补
+ *  时引用渠道的代理重置为空（改为直连），返回清空条数。 */
+export function deleteProxyPool(id: number) {
+  return request<ApiResponse<{ migrated: number; cleared: number }>>({
+    url: `/api/v1/nasub/proxy-pool/${id}`, method: 'delete'
   })
 }

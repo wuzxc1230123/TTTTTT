@@ -2,46 +2,57 @@
   <el-dialog
     :model-value="visible"
     :title="$t('nasub.channels.keyTitle')"
-    width="880px"
+    width="960px"
     top="6vh"
+    append-to-body
     :close-on-click-modal="false"
     class="edit-dialog"
     @update:model-value="emit('update:visible', $event)"
   >
-    <div class="form-hint rate-context">{{ channelName }}</div>
+    <!-- 表单结构对齐渠道模板弹窗：顶部只读身份区（站点/模板/标识/类型），
+         配置主体在 Tabs 里——只允许修改配置数据，身份与归属不可改。 -->
     <el-form label-width="auto" @submit.prevent>
-      <!-- Tab 分区对齐渠道模板表单：基础配置（只读身份 + 密钥）/
-           路由与映射（类型附加 + 模型映射）/ 测试与运维（代理 RPM +
-           管理员高级覆盖） -->
+      <div class="form-hint rate-context">{{ channelName }}</div>
+
+      <!-- 只读身份区（模板弹窗同款顶部布局）：渠道不可改名/换模板/换站点，
+           标识是批次锚点（同步与找回按它），一律只读 -->
+      <el-form-item :label="$t('nasub.channels.label')">
+        <el-input :model-value="labelText" disabled />
+      </el-form-item>
+      <el-form-item :label="$t('nasub.channels.pool')">
+        <el-input :model-value="poolName" disabled />
+      </el-form-item>
+      <el-form-item :label="$t('nasub.channels.template')">
+        <el-input :model-value="templateName" disabled />
+      </el-form-item>
+      <el-form-item :label="$t('nasub.channels.type')">
+        <el-tag type="info" disable-transitions>{{ typeName(type) }}</el-tag>
+        <el-tag class="group-tag" type="success" disable-transitions>{{ group }}</el-tag>
+      </el-form-item>
+
+      <!-- 配置主体（可改的全部）：模型 / 密钥 / 类型附加 / 模型映射 /
+           RPM / 代理。模型映射 · RPM · 代理预填自批次主表（提交表单原样），
+           spec 冻结值兜底。 -->
       <el-tabs v-model="editTab" class="edit-tabs">
-        <!-- 基础配置：站点/模板/标识/类型只读（渠道不可改名改模板），
-             可用模型范围可改（与上号同一份模板清单勾选，服务端按模板校验），
-             密钥可改（留空 = 保持现有凭据）；模板拉取不到时回退只读展示 -->
         <el-tab-pane :label="$t('nasub.templates.tabBasic')" name="basic">
-          <el-form-item :label="$t('nasub.channels.pool')">
-            <el-input :model-value="poolName" disabled />
-          </el-form-item>
-          <el-form-item :label="$t('nasub.channels.template')">
-            <el-input :model-value="templateName" disabled />
-          </el-form-item>
-          <el-form-item :label="$t('nasub.channels.label')">
-            <el-input :model-value="labelText" disabled />
-          </el-form-item>
-          <el-form-item :label="$t('nasub.channels.type')">
-            <el-tag type="info" disable-transitions>{{ typeName(type) }}</el-tag>
-            <el-tag class="group-tag" type="success" disable-transitions>{{ group }}</el-tag>
-          </el-form-item>
-          <el-form-item :label="$t('nasub.channels.models')">
-            <ModelRangePanel
-              v-if="canEditRange"
-              v-model:selected="modelRange"
-              :models="templateModels"
-            />
-            <template v-else>
-              <el-input :model-value="models" type="textarea" :rows="2" readonly />
-              <div class="form-hint">{{ $t('nasub.channels.modelsFromTemplate') }}</div>
-            </template>
-            <div v-if="canEditRange" class="form-hint">{{ $t('nasub.channels.modelsRangeHint') }}</div>
+          <el-form-item :label="$t('nasub.channels.models')" required>
+            <!-- 模型候选 = 模板全量 ∪ 渠道现值（完整展示、可增删），模板弹窗
+                 同款多选下拉；候选拉不到时回退自由编辑的文本域（服务端仍按
+                 模板校验）——模型永远可改，不因基线缺失退化为只读 -->
+            <el-select
+              v-if="modelCandidates.length"
+              v-model="modelRange"
+              multiple
+              filterable
+              :reserve-keyword="false"
+              :loading="baselineLoading"
+              style="width: 100%"
+            >
+              <el-option v-for="m in modelCandidates" :key="m" :label="m" :value="m" />
+            </el-select>
+            <el-input v-else v-model="modelsText" type="textarea" :rows="2" placeholder="gpt-4o,gpt-4o-mini" />
+            <div v-if="modelCandidates.length" class="form-hint">{{ $t('nasub.channels.modelsRangeHint') }}</div>
+            <div v-else class="form-hint">{{ $t('nasub.channels.modelsFreeHint') }}</div>
           </el-form-item>
           <el-form-item :label="$t('nasub.channels.key')">
             <el-input
@@ -54,8 +65,8 @@
           </el-form-item>
         </el-tab-pane>
 
-        <!-- 路由与映射：类型附加配置（随类型 schema）+ 模型映射（双角色
-             可改，spec 冻结值回填，「填入默认选项」恢复模板基线） -->
+        <!-- 路由与映射：类型附加配置（随类型 schema，spec 现值回填）+ 模型
+             映射（预填自批次主表，双角色可改，空串保存 = 清除） -->
         <el-tab-pane :label="$t('nasub.templates.tabRouting')" name="routing">
           <ProviderFields
             v-if="editFields.length > 0"
@@ -70,17 +81,18 @@
               :rows="4"
               :templates="mmDefaults"
             />
-            <div class="form-hint">{{ $t('nasub.channels.editClearHint') }}</div>
+            <div class="form-hint">{{ $t('nasub.channels.supplyPrefillHint') }}</div>
           </el-form-item>
         </el-tab-pane>
 
-        <!-- 测试与运维：出口代理与 RPM（双角色）+ 高级覆盖（仅管理员）：
-             渠道级覆盖模板基线——出现的字段随本次修改下发（留空保存即
-             清除该覆盖），改的是这条渠道自己的 spec 快照。 -->
+        <!-- 测试与运维：出口代理与 RPM（双角色，预填自批次主表）。
+             管理员的高级基线覆盖（auto_ban/标签/状态码映射/参数与请求头
+             覆盖）不在本弹窗——渠道编辑只动自己的配置数据，模板基线保持
+             spec 冻结值（服务端：请求缺的键一律保留）。 -->
         <el-tab-pane :label="$t('nasub.templates.tabOps')" name="ops">
           <el-form-item :label="$t('nasub.upload.proxyLabel')">
             <el-input v-model="relay.proxy" :placeholder="$t('nasub.channels.relayProxyPh')" clearable />
-            <div class="form-hint">{{ $t('nasub.channels.relayProxyHint') }}</div>
+            <div class="form-hint">{{ $t('nasub.channels.supplyPrefillHint') }}</div>
           </el-form-item>
           <el-form-item :label="$t('nasub.upload.rpmEnable')">
             <el-switch v-model="relay.rpmEnabled" />
@@ -94,38 +106,6 @@
               <div class="form-hint">{{ $t('nasub.upload.rpmRampHint') }}</div>
             </el-form-item>
           </template>
-
-          <template v-if="props.admin">
-            <el-divider content-position="left">{{ $t('nasub.templates.advancedTitle') }}</el-divider>
-            <el-form-item :label="$t('nasub.templates.autoBan')">
-              <el-switch v-model="adv.autoBan" />
-              <div class="form-hint">{{ $t('nasub.templates.autoBanHint') }}</div>
-            </el-form-item>
-            <el-form-item :label="$t('nasub.templates.tag')">
-              <el-input v-model="adv.tag" maxlength="64" />
-              <div class="form-hint">{{ $t('nasub.channels.editClearHint') }}</div>
-            </el-form-item>
-            <el-form-item :label="$t('nasub.templates.statusCodeMapping')">
-              <CodeJsonEditor
-                v-model="adv.statusCodeMapping"
-                :rows="4"
-                :templates="scmTemplates"
-              />
-              <div class="form-hint">{{ $t('nasub.channels.editClearHint') }}</div>
-            </el-form-item>
-            <el-form-item :label="$t('nasub.templates.paramOverride')">
-              <CodeJsonEditor v-model="adv.paramOverride" :rows="4" />
-              <div class="form-hint">{{ $t('nasub.channels.editClearHint') }}</div>
-            </el-form-item>
-            <el-form-item :label="$t('nasub.templates.headerOverride')">
-              <CodeJsonEditor
-                v-model="adv.headerOverride"
-                :rows="4"
-                :templates="hoTemplates"
-              />
-              <div class="form-hint">{{ $t('nasub.channels.editClearHint') }}</div>
-            </el-form-item>
-          </template>
         </el-tab-pane>
       </el-tabs>
     </el-form>
@@ -136,8 +116,6 @@
       </el-button>
     </template>
   </el-dialog>
-
-  <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
 </template>
 
 <script setup lang="ts">
@@ -147,9 +125,6 @@ import { ElMessage } from 'element-plus'
 
 import ProviderFields from '@/components/nasub/ProviderFields.vue'
 import CodeJsonEditor from '@/components/nasub/CodeJsonEditor.vue'
-import ModelRangePanel from '@/components/nasub/ModelRangePanel.vue'
-import ProofDialog from '@/components/nasub/ProofDialog.vue'
-import { useProof, PROOF_REJECTED } from '@/composables/useProof'
 import {
   buildExtra, channelTypeOf, type ProviderField
 } from '@/constants/nasubChannelTypes'
@@ -158,18 +133,21 @@ import {
 } from '@/api/nasub'
 
 /**
- * 修改渠道弹窗（原 ChannelsPanel 的 keyDlg 抽出，后台与工作台共用）：
- * 站点/模板/标识/类型只读（渠道不可改名改模板），可用模型范围可改
- * （上号的模板清单勾选，服务端按同一把 pickModels 校验），密钥与上号
- * 时填的类型附加配置可改；留空的密钥保持现有凭据。远端全部投放同步
- * 替换；密钥不落库（新密钥随保存推送到全部投放站点）。模型映射双角色可改（初始值 = spec 冻结值，
- * 「填入默认选项」恢复模板基线）；管理员另带其余高级基线覆盖（键感知
- * 合并），供应商只带动态字段与模型映射——服务端角色即规则。
+ * 修改渠道弹窗（后台与工作台共用，表单风格对齐渠道模板弹窗：顶部只读
+ * 身份区 + 配置 Tabs）。只允许修改配置数据：可用模型 / 密钥 / 类型附加 /
+ * 模型映射 / RPM / 代理；标识、站点、模板、类型、分组只读——标识是批次
+ * 锚点，渠道不可改名换模板。模型映射 · RPM · 代理预填自批次主表
+ * （supply_config，提交表单原样），spec 冻结值兜底；管理员的高级基线
+ * 覆盖（auto_ban/标签/覆盖类）已移出本弹窗——请求不带这些键，服务端
+ * 保留 spec 冻结值。模型候选 = 模板全量 ∪ 渠道现值，多选下拉完整展示
+ * 可增删（模板弹窗同款）；候选拉不到时回退可自由编辑的文本域——模型
+ * 永远可改。密钥不落库（方案 B）：留空 = 保持各站点现有密钥，新密钥随
+ * 保存推送到全部投放站点，系统只存渠道与站点的 id 对应关系。
  */
 const props = withDefaults(defineProps<{
   /** 弹窗显隐（v-model:visible） */
   visible?: boolean
-  /** 管理员形态：带高级基线覆盖（供应商端服务端会强制忽略） */
+  /** 兼容保留：供应商/管理员现在共用同一份配置面（服务端角色即规则） */
   admin?: boolean
 }>(), { visible: false, admin: false })
 
@@ -193,16 +171,9 @@ const poolName = ref('')
 const templateName = ref('')
 const labelText = ref('')
 const group = ref('')
-const models = ref('')
-// 可用模型范围（可改）：templateModels 是模板的全量清单（勾选项来源，
-// 拉取不到则回退只读展示）；modelRange 为 null = 全选口径（模板全量）；
-// currentModels 是渠道现值（回填基准与「改动才下发」的比较对象）。
-const templateModels = ref<string[]>([])
-const modelRange = ref<string[] | null>(null)
-const currentModels = ref<string[]>([])
-const canEditRange = computed(() => templateModels.value.length > 0)
 const type = ref(0)
 const loading = ref(false)
+const baselineLoading = ref(false)
 const form = reactive<Record<string, unknown>>({ key: '' })
 const editTab = ref('basic')
 
@@ -228,23 +199,27 @@ const sameModels = (a: string[], b: string[]) => {
 /** 修改弹窗的类型附加字段：与上号同一份 schema（按渠道类型）。 */
 const editFields = computed<ProviderField[]>(() => channelTypeOf(type.value).fields)
 
-// ---- 高级选项（仅管理员）：spec 冻结值的本地编辑态 ----
-const adv = reactive(blankAdv())
+// ---- 模型：候选（模板全量 ∪ 现值）与勾选（可增删）----
+const modelCandidates = ref<string[]>([])
+const modelRange = ref<string[]>([])
+const currentModels = ref<string[]>([])
+/** 候选拉不到时的自由编辑口径（逗号分隔文本域）。 */
+const modelsText = ref('')
 
-// ---- 模型映射（双角色）与模板基线（「填入默认选项」数据源） ----
+// ---- 模型映射（双角色，主表预填）与「填入默认选项」基线 ----
 const modelMapping = ref('')
 const mmDefaults = ref<{ label: string; value: string }[]>([])
-/** 模板当前配置的 Vertex 部署区域基线（部署区域「填入默认选项」用）。 */
 const templateOther = ref('')
 const typeCache = ref<ChannelTypeView[]>([])
 
-/** 打开弹窗时按渠道的模板拉一次基线：模型清单与映射/区域基线供「填入
- *  默认选项」；拉取失败只是没有按钮且模型范围回退只读，不阻塞编辑。 */
+/** 打开弹窗时按渠道的模板拉一次基线：模型候选（模板全量 ∪ 现值）与
+ *  映射/区域基线供「填入默认选项」；拉取失败只是没有按钮且模型退回
+ *  自由编辑文本域，不阻塞编辑。 */
 async function loadTemplateBaseline(templateId?: number) {
   mmDefaults.value = []
   templateOther.value = ''
-  templateModels.value = []
   if (!templateId) return
+  baselineLoading.value = true
   try {
     if (typeCache.value.length === 0) {
       const res = await listChannelTypes()
@@ -252,41 +227,34 @@ async function loadTemplateBaseline(templateId?: number) {
     }
     const tpl = typeCache.value.find(tp => tp.template_id === templateId)
     const mm = tpl?.model_mapping?.trim() ?? ''
-    // 「填入默认选项」= 模板基线（有配置才有）+「填入示例」恒在（与上传
-    // 页/添加供货同口径）
     const list: { label: string; value: string }[] = []
     if (mm) list.push({ label: t('nasub.upload.vxFillDefault'), value: mm })
     list.push({ label: t('nasub.upload.fillExample'), value: '{"gpt-4o":"gpt-4o-2024-08-06"}' })
     mmDefaults.value = list
     templateOther.value = tpl?.other?.trim() ?? ''
-    // 可用模型范围的勾选项 = 模板全量；现值即模板全量时取全选口径（null），
-    // 否则按渠道现值回填子集（模板已不再提供的模型保留为选中项，不动则不下发）
-    templateModels.value = tpl ? splitModels(tpl.models) : []
-    modelRange.value = canEditRange.value && currentModels.value.length > 0 &&
-      !sameModels(currentModels.value, templateModels.value)
-      ? [...currentModels.value]
-      : null
-  } catch { /* 基线拉不到就没有按钮 */ }
-}
-
-// 编辑器的一键模板（new-api 同款示例；script 常量避免模板属性转义问题）
-const scmTemplates = [{ label: t('nasub.templates.scmTemplate'), value: '{"400":"500","429":"503"}' }]
-const hoTemplates = [{ label: t('nasub.templates.hoTemplate'), value: '{"X-Api-Key":"{api_key}"}' }]
-
-function blankAdv() {
-  return {
-    autoBan: true, tag: '',
-    statusCodeMapping: '', paramOverride: '', headerOverride: ''
+    // 候选 = 模板全量 ∪ 渠道现值（模板已移除但渠道还挂着的模型保留可选）
+    const tplModels = tpl ? splitModels(tpl.models) : []
+    for (const m of currentModels.value) {
+      if (!tplModels.includes(m)) tplModels.push(m)
+    }
+    modelCandidates.value = tplModels
+    modelRange.value = [...currentModels.value]
+  } catch { /* 基线拉不到就没有按钮，模型走自由编辑 */ } finally {
+    baselineLoading.value = false
+    if (modelCandidates.value.length === 0) {
+      modelsText.value = currentModels.value.join(',')
+    }
   }
 }
 
-// ---- 出口代理与 RPM（双角色）：渠道自己的 relay 出口，回填现值 ----
-const relay = reactive({ proxy: '', rpmEnabled: false, rpmLimit: 0, rpmRamp: 0 })
+/** 「填入默认选项」的模型映射模板（模板基线 + 常量示例）。 */
+const onFieldSet = (key: string, value: unknown) => {
+  form[key] = value
+}
 
-/** 行数据 → 弹窗初始值：密钥空（留空 = 保持），附加配置按远端现值回填。 */
+/** 行数据 → 弹窗初始值：密钥空（留空 = 保持），类型附加按 spec 现值回填。 */
 const prefill = (row: ChannelItem): Record<string, unknown> => {
   const model: Record<string, unknown> = { key: '' }
-  // 回填源优先 spec 冻结的 edit_extra（完整），远端行字段兜底（旧渠道）
   const src = row.edit_extra ?? {}
   let settings: Record<string, unknown> = {}
   try {
@@ -302,11 +270,8 @@ const prefill = (row: ChannelItem): Record<string, unknown> => {
   return model
 }
 
-const onFieldSet = (key: string, value: unknown) => {
-  form[key] = value
-}
-
-/** 打开弹窗并按行回填（父级不接触内部状态）。 */
+/** 打开弹窗并按行回填（父级不接触内部状态）。模型映射 · RPM · 代理的
+ *  预填源是批次主表（提交表单原样），spec 冻结值兜底（老路径无主表）。 */
 const open = (row: ChannelItem) => {
   channelId.value = row.id
   channelName.value = row.name || row.label
@@ -314,61 +279,53 @@ const open = (row: ChannelItem) => {
   templateName.value = row.template_name || `#${row.template_id ?? ''}`
   labelText.value = row.label
   group.value = row.group
-  models.value = row.models
   currentModels.value = splitModels(row.models)
+  if (currentModels.value.length === 0 && row.supply_config?.models) {
+    currentModels.value = splitModels(row.supply_config.models)
+  }
+  modelCandidates.value = [...currentModels.value]
+  modelRange.value = [...currentModels.value]
+  modelsText.value = currentModels.value.join(',')
   type.value = row.type
   Object.assign(form, prefill(row))
-  // 模型映射（双角色）：spec 冻结值回填（供应商端 edit_extra 现在带它）
-  modelMapping.value = row.edit_extra?.model_mapping || ''
+  // 模型映射（双角色）：批次主表预填优先，spec 冻结值兜底
+  modelMapping.value = row.supply_config?.model_mapping || row.edit_extra?.model_mapping || ''
   void loadTemplateBaseline(row.template_id)
-  // 高级选项（管理员）：spec 冻结值回填——基线字段（供应商端
-  // edit_extra 不带这些，adv 保持默认且不会被提交）
-  Object.assign(adv, blankAdv(), {
-    autoBan: row.edit_extra?.auto_ban == null ? true : row.edit_extra.auto_ban === 1,
-    tag: row.edit_extra?.tag || '',
-    statusCodeMapping: row.edit_extra?.status_code_mapping || '',
-    paramOverride: row.edit_extra?.param_override || '',
-    headerOverride: row.edit_extra?.header_override || ''
-  })
-  // 出口代理/RPM：spec 冻结值回填（edit_setting 为空 = 未配置，从零起步）
-  relay.proxy = row.edit_setting?.proxy || ''
-  relay.rpmEnabled = !!row.edit_setting?.rpm_limit
-  relay.rpmLimit = row.edit_setting?.rpm_limit || 0
-  relay.rpmRamp = row.edit_setting?.rpm_ramp_minutes || 0
+  // 出口代理/RPM：批次主表预填优先，spec 冻结值兜底（edit_setting 空 = 未配置）
+  const cfg = row.supply_config
+  relay.proxy = cfg?.proxy || row.edit_setting?.proxy || ''
+  relay.rpmEnabled = !!(cfg?.rpm_limit || row.edit_setting?.rpm_limit)
+  relay.rpmLimit = cfg?.rpm_limit || row.edit_setting?.rpm_limit || 0
+  relay.rpmRamp = cfg?.rpm_ramp_minutes || row.edit_setting?.rpm_ramp_minutes || 0
   editTab.value = 'basic'
   visible.value = true
 }
 
 defineExpose({ open })
 
-// ---- proof（channel.save）：管理员二验；供应商免（被拒时回退补验） ----
-const { proof, withProof, proofRun } = useProof('channel.save')
+// ---- 出口代理与 RPM（双角色）：主表预填，随保存下发 ----
+const relay = reactive({ proxy: '', rpmEnabled: false, rpmLimit: 0, rpmRamp: 0 })
 
-/** 可用模型范围的下发口径：勾选与现值相同 = 不动（缺省，服务端保留
- *  spec 冻结值）；不同才送出（全选口径显式送模板全量，模板新增的模型
- *  随之带入；服务端按同一把 pickModels 校验）。 */
+/** 模型的下发口径：与现值相同 = 不动（缺省，服务端保留 spec 冻结值）；
+ *  不同才送出（多选串或自由编辑串）。 */
 const rangeOpts = (): { models?: string } => {
-  if (!canEditRange.value) return {}
-  const wanted = modelRange.value === null ? templateModels.value : modelRange.value
-  return sameModels(wanted, currentModels.value) ? {} : { models: wanted.join(',') }
+  if (modelCandidates.value.length) {
+    return sameModels(modelRange.value, currentModels.value) ? {} : { models: modelRange.value.join(',') }
+  }
+  const text = modelsText.value.trim()
+  if (!text) return {}
+  return sameModels(splitModels(text), currentModels.value) ? {} : { models: text }
 }
 
-// 保存（模型范围、密钥、附加配置与管理员高级覆盖）
-const runKey = async(token: string) => {
+// 保存（模型、密钥、类型附加、模型映射、代理与 RPM）
+const runKey = async() => {
   loading.value = true
   try {
     const extra = buildExtra(editFields.value, form) ?? {}
-    // 模型映射双角色都随表单下发（服务端：表单值优先、空串清除）
+    // 模型映射双角色都随表单下发（服务端：表单值优先、空串清除）；
+    // 其余基线键不携带——服务端按「缺的保留」维持 spec 冻结值
     extra.model_mapping = modelMapping.value.trim()
-    if (props.admin) {
-      // 管理员表单带其余全量基线键：服务端「出现的替换、空串清除、缺的保留」
-      extra.status_code_mapping = String(adv.statusCodeMapping).trim()
-      extra.param_override = String(adv.paramOverride).trim()
-      extra.header_override = String(adv.headerOverride).trim()
-      extra.auto_ban = adv.autoBan ? 1 : 0
-      extra.tag = String(adv.tag).trim()
-    }
-    await setChannelKey(channelId.value, String(form.key ?? ''), extra, token, {
+    await setChannelKey(channelId.value, String(form.key ?? ''), extra, {
       ...rangeOpts(),
       proxy: relay.proxy.trim(),
       rpm_limit: relay.rpmEnabled ? relay.rpmLimit : 0,
@@ -377,12 +334,6 @@ const runKey = async(token: string) => {
     ElMessage.success(t('nasub.channels.keyOk'))
     visible.value = false
     emit('saved')
-  } catch(e) {
-    if (!props.admin && String((e as Error)?.message || '').includes(PROOF_REJECTED)) {
-      withProof(retryToken => void runKey(retryToken))
-      return
-    }
-    throw e
   } finally {
     loading.value = false
   }
@@ -400,12 +351,7 @@ const keyRun = () => {
       }
     }
   }
-  // 高级覆盖的 JSON 由编辑器就地校验（不合法不会回传），直接进 proof
-  if (props.admin) {
-    withProof(token => void runKey(token))
-  } else {
-    void runKey('')
-  }
+  void runKey()
 }
 </script>
 
@@ -414,10 +360,11 @@ const keyRun = () => {
 .group-tag { margin-left: 8px; }
 .rate-context { margin-bottom: 12px; }
 
-// 修改弹窗（Tab 分区，对齐渠道模板表单）：字段保持标准横向布局
-// （label 在左、控件在右）
+// 修改弹窗（渠道模板弹窗同款结构）：顶部只读身份区标准横向布局，
+// 配置主体在 Tabs 里
 .edit-tabs {
   width: 100%;
+  margin-top: 4px;
 }
 </style>
 

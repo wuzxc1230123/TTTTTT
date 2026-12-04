@@ -2,7 +2,7 @@
   <PageContainer>
     <el-row :gutter="16">
       <el-col :span="24" :xs="24">
-        <ProTable :table="table" row-key="userId" :actions-width="210">
+        <ProTable :table="table" row-key="userId" :actions-width="280">
           <template #search>
             <el-form-item :label="$t('nasub.users.username')">
               <el-input v-model="table.query.username" clearable />
@@ -38,23 +38,13 @@
             <template #default="{ row }">{{ fmtMinute(row.madeAt * 1000) }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.channels')" prop="channels" min-width="90" />
-          <!-- 已用/待结与对账同口径（含软删渠道）：在列表上就能排序盯住欠款 -->
-          <el-table-column :label="$t('nasub.users.used')" min-width="110">
-            <template #default="{ row }">{{ Number(row.used ?? 0).toFixed(5) }}</template>
-          </el-table-column>
-          <el-table-column :label="$t('nasub.users.settlement')" min-width="110">
-            <template #default="{ row }">{{ Number(row.settlement ?? 0).toFixed(5) }}</template>
-          </el-table-column>
-          <el-table-column :label="$t('nasub.users.pending')" min-width="110">
-            <template #default="{ row }">
-              <el-tooltip v-if="row.pending < 0" :content="$t('nasub.users.paidAhead')" placement="top">
-                <span class="pend-negative">{{ row.pending.toFixed(5) }}</span>
-              </el-tooltip>
-              <span v-else :class="{ 'pend-due': row.pending > 0 }">{{ row.pending.toFixed(5) }}</span>
-            </template>
-          </el-table-column>
 
           <template #actions="{ row }">
+            <!-- 渠道管理：弹窗看该供应商名下的上号批次（主表，总代由后端按
+                 家族展开，与行的家族合计同口径）；点标识进子表渠道明细 -->
+            <el-button link type="primary" @click="openSup(row)">
+              {{ $t('nasub.users.channelManage') }}
+            </el-button>
             <!-- 修改：昵称/密码/类型（含子供应商——其昵称与密码也可在此纠正） -->
             <el-button
               v-permisaction="['nasub:users:update']"
@@ -99,7 +89,7 @@
         <el-form-item :label="$t('nasub.users.username')" required>
           <el-input v-model="make.model.username" maxlength="64" />
         </el-form-item>
-        <el-form-item :label="$t('nasub.proof.password')" required>
+        <el-form-item :label="$t('nasub.users.password')" required>
           <el-input v-model="make.model.password" type="password" show-password maxlength="128" />
         </el-form-item>
         <el-form-item :label="$t('nasub.users.nickName')" required>
@@ -141,26 +131,26 @@
       </template>
     </el-dialog>
 
-    <!-- 第一步：登记结账 — 该供应商家族全部未结算的每日账单（日期/渠道/
-         模板/站点/面额/折扣/应付），多选要结的账单。应付 = 冻结面额 × 冻结
-         折扣，与列表待结同口径。1020px：九列合计约 900px，窄了会横向滚动
-         把勾选框挤出可视区 -->
-    <el-dialog v-model="settle.visible" :title="$t('nasub.users.settle')" width="1020px" top="5vh" :close-on-click-modal="false">
+    <!-- 第一步：登记结账 — 该供应商家族全部未结算的批次账单（上传批次 × 账单日：
+         账单日期/批次/渠道分类/渠道分组/面额/折扣/结算金额），多选要结的账单。
+         结算金额 = 出账时冻结的面额 × 折扣，与列表待结同口径。1000px：七列合计
+         约 800px，窄了会横向滚动把勾选框挤出可视区 -->
+    <el-dialog v-model="settle.visible" :title="$t('nasub.users.settle')" width="1000px" top="5vh" :close-on-click-modal="false">
       <div class="items-box">
-        <!-- 过滤条：名称/站点/模板，改变即回第一页重查 -->
+        <!-- 过滤条：批次标识/渠道分类/渠道分组，改变即回第一页重查 -->
         <div class="items-toolbar">
           <el-input
-            v-model="itemQuery.name"
+            v-model="itemQuery.label"
             clearable
-            :placeholder="$t('nasub.users.name')"
+            :placeholder="$t('nasub.channels.label')"
             class="filter-name"
             @change="searchItems"
           />
-          <el-select v-model="itemQuery.poolId" clearable filterable :placeholder="$t('nasub.channels.pool')" class="filter-select" @change="onItemsPoolChange">
-            <el-option v-for="p in poolOptions" :key="p.id" :value="p.id" :label="p.name ? `${p.name} (#${p.id})` : `#${p.id}`" />
+          <el-select v-model="itemQuery.type" clearable :placeholder="$t('nasub.upload.typePicker')" class="filter-select" @change="onItemsTypeChange">
+            <el-option v-for="tp in typeOptions" :key="tp.value" :value="tp.value" :label="tp.label" />
           </el-select>
-          <el-select v-model="itemQuery.templateId" clearable filterable :placeholder="$t('nasub.channels.template')" class="filter-select" @change="searchItems">
-            <el-option v-for="tp in templateOptions" :key="tp.id" :value="tp.id" :label="tp.name" />
+          <el-select v-model="itemQuery.groupId" clearable filterable :placeholder="$t('nasub.rates.group')" class="filter-select" @change="searchItems">
+            <el-option v-for="g in groupOptions" :key="g.id" :value="g.id" :label="g.name" />
           </el-select>
         </div>
         <div class="items-toolbar">
@@ -179,20 +169,31 @@
         >
           <!-- reserve-selection：跨页保留勾选 -->
           <el-table-column type="selection" width="42" reserve-selection />
-          <el-table-column :label="$t('nasub.bills.date')" width="100">
-            <template #default="{ row }">{{ row.billDate }}</template>
+          <el-table-column :label="$t('nasub.bills.date')" width="105">
+            <template #default="{ row }">
+              <!-- 账单日点开渠道消耗明细（出账时冻结的逐渠道面额与结算金额） -->
+              <el-link type="primary" :underline="false" class="time-link" @click="openBillDetail(row)">
+                {{ row.billDate }}
+              </el-link>
+            </template>
           </el-table-column>
-          <el-table-column label="#" prop="channelId" width="70" />
-          <el-table-column :label="$t('nasub.users.channelName')" prop="name" min-width="150" show-overflow-tooltip />
-          <el-table-column :label="$t('nasub.channels.template')" prop="template" min-width="110" show-overflow-tooltip />
-          <el-table-column :label="$t('nasub.channels.pool')" prop="pool" min-width="100" show-overflow-tooltip />
-          <el-table-column :label="$t('nasub.users.face')" width="95">
+          <el-table-column :label="$t('nasub.users.batch')" min-width="170" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span>{{ row.label }}</span>
+              <span class="sub-id">#{{ row.supplyId }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.upload.typePicker')" width="120">
+            <template #default="{ row }">{{ channelTypeOf(row.type).name }}</template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.rates.group')" prop="group" min-width="120" show-overflow-tooltip />
+          <el-table-column :label="$t('nasub.users.face')" width="110">
             <template #default="{ row }">{{ Number(row.faceUsd ?? 0).toFixed(5) }}</template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.channels.rateCol')" width="75">
+          <el-table-column :label="$t('nasub.channels.rateCol')" width="90">
             <template #default="{ row }">{{ row.rate }}</template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.users.remaining')" width="105">
+          <el-table-column :label="$t('nasub.users.remaining')" width="120">
             <template #default="{ row }">{{ row.payableUsd.toFixed(5) }}</template>
           </el-table-column>
         </el-table>
@@ -218,12 +219,13 @@
       </template>
     </el-dialog>
 
-    <!-- 第二步：结算确认 — 消耗/面额 + 汇率 → 支付金额（自动 = 面额 ÷ 汇率，
-         两位小数，允许修改），proof 后提交 -->
+    <!-- 第二步：结算确认 — 勾选账单的面额/应付合计 + 汇率 → 支付金额（自动 =
+         应付合计 ÷ 汇率，两位小数，允许修改）。消耗与面额随账单由服务端冻结，
+         这里只展示勾选的合计 -->
     <el-dialog v-model="settleConfirm.visible" :title="$t('nasub.users.settleSelected')" width="480px" :close-on-click-modal="false">
       <el-descriptions :column="2" border size="small" class="recon-card">
-        <el-descriptions-item :label="$t('nasub.users.settleChannels')">
-          {{ settleConfirm.channelCount }}
+        <el-descriptions-item :label="$t('nasub.users.settleBills')">
+          {{ settleConfirm.billCount }}
         </el-descriptions-item>
         <el-descriptions-item :label="$t('nasub.channels.usedQuota')">
           {{ checkedFace.toFixed(5) }}
@@ -269,9 +271,6 @@
         <el-button type="primary" :loading="settle.loading" @click="settleRun">{{ $t('common.dialogConfirm') }}</el-button>
       </template>
     </el-dialog>
-
-    <!-- proof 弹窗：登记结账动的是钱，与上号同一道密码二次验证（会话窗口内复用） -->
-    <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
 
     <!-- All recorded payments of one supplier, newest first, with a date
          filter and paging; the total follows the filter. 布局与「渠道模板」弹窗
@@ -332,68 +331,17 @@
       </el-row>
     </el-dialog>
 
-    <!-- 结账明细弹窗：这笔结账覆盖了哪些渠道——哪个渠道、哪一天、按什么
-         折扣结算了多少（账单口径行带账单日期；旧冻结明细无日期，退回窗口）。
-         由流水行的时间点击打开（替代原下拉展开）。 -->
-    <el-dialog v-model="detail.visible" :title="detailTitle" width="1020px" top="8vh">
-      <div v-if="detail.row">
-        <el-descriptions :column="2" border size="small" class="detail-desc">
-          <el-descriptions-item :label="$t('nasub.users.time')">
-            {{ fmtMinute((detail.row.paidAt || detail.row.createdAt) * 1000) }}
-          </el-descriptions-item>
-          <el-descriptions-item :label="$t('nasub.users.payAmount')" :span="2">
-            {{ netOf(detail.row).toFixed(2) }}
-          </el-descriptions-item>
-          <el-descriptions-item v-if="detail.row.usedUsd > 0" :label="$t('nasub.channels.usedQuota')">
-            {{ Number(detail.row.usedUsd || 0).toFixed(5) }}
-          </el-descriptions-item>
-          <el-descriptions-item v-if="detail.row.settleUsd > 0" :label="$t('nasub.users.face')">
-            {{ Number(detail.row.settleUsd || 0).toFixed(5) }}
-          </el-descriptions-item>
-          <el-descriptions-item v-if="detail.row.exchangeRate > 0" :label="$t('nasub.users.exchangeRate')">
-            {{ detail.row.exchangeRate }}
-          </el-descriptions-item>
-          <el-descriptions-item :label="$t('nasub.users.note')" :span="2">
-            {{ detail.row.note || '—' }}
-          </el-descriptions-item>
-        </el-descriptions>
-        <div v-if="detail.row.items?.length" class="items-detail">
-          <el-table :data="detailPaged" size="small" border>
-            <el-table-column v-if="detailHasBillDate" :label="$t('nasub.bills.date')" prop="billDate" width="110" />
-            <el-table-column label="#" prop="channelId" width="70" />
-            <el-table-column :label="$t('nasub.users.channelName')" prop="name" min-width="150" show-overflow-tooltip />
-            <el-table-column :label="$t('nasub.channels.template')" prop="template" min-width="120" show-overflow-tooltip />
-            <el-table-column :label="$t('nasub.channels.pool')" prop="pool" min-width="100" show-overflow-tooltip />
-            <el-table-column :label="$t('nasub.users.face')" width="95">
-              <template #default="{ row: r }">{{ Number(r.faceUsd ?? 0).toFixed(5) }}</template>
-            </el-table-column>
-            <el-table-column :label="$t('nasub.channels.rateCol')" width="75">
-              <template #default="{ row: r }">{{ r.rate }}</template>
-            </el-table-column>
-            <el-table-column :label="$t('nasub.users.remaining')" width="110">
-              <template #default="{ row: r }">{{ Number(r.payableUsd ?? 0).toFixed(5) }}</template>
-            </el-table-column>
-            <el-table-column v-if="!detailHasBillDate" :label="$t('nasub.settlementLog.window')" min-width="180">
-              <template #default="{ row: r }">
-                {{ r.windowStart ? fmtMinute(r.windowStart * 1000) : '—' }} ~ {{ fmtMinute(r.windowEnd * 1000) }}
-              </template>
-            </el-table-column>
-          </el-table>
-          <!-- items 是随行冻结的快照（前端分页）：渠道多时几十条，不分页会把弹窗撑出屏幕 -->
-          <el-pagination
-            v-model:current-page="detailPage"
-            v-model:page-size="detailPageSize"
-            :page-sizes="[10, 20, 50]"
-            :total="detailItems.length"
-            layout="total, sizes, prev, pager, next"
-            class="detail-pager"
-          />
-        </div>
-        <div v-else class="form-hint items-detail">
-          {{ $t('nasub.users.noItems') }}
-        </div>
-      </div>
-    </el-dialog>
+    <!-- 结账明细弹窗（流水行的时间点击打开）：共享组件
+         SettlementDetailDialog——这笔结账覆盖了哪些批次账单；批次行的账单日
+         可再展开渠道消耗明细（事件回页面自持的明细弹窗） -->
+    <SettlementDetailDialog v-model:visible="detail.visible" :payment="detail.row" enable-bill-detail @bill-open="openDetailItem" />
+
+    <!-- 账单渠道消耗明细弹窗（登记结账弹窗/结账明细的账单日点击打开） -->
+    <SettleBillChannelsDialog v-model:visible="billDetail.visible" :user-id="billDetail.userId" :bill="billDetail.bill" />
+
+    <!-- 名下批次弹窗（渠道管理）：与渠道管理页同一个主表面板
+         （SuppliesPanel），数据按该供应商 user_id 收窄（总代含家族） -->
+    <SupplierSuppliesDialog v-model:visible="sup.visible" :supplier="sup.supplier" />
   </PageContainer>
 </template>
 
@@ -405,13 +353,16 @@ import { ElMessage } from 'element-plus'
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
 import Pagination from '@/components/Pagination/index.vue'
-import ProofDialog from '@/components/nasub/ProofDialog.vue'
-import { useTable, useProof } from '@/composables'
+import SupplierSuppliesDialog from '@/components/nasub/SupplierSuppliesDialog.vue'
+import SettlementDetailDialog from '@/components/nasub/SettlementDetailDialog.vue'
+import SettleBillChannelsDialog from '@/components/nasub/SettleBillChannelsDialog.vue'
+import { useTable } from '@/composables'
+import { CHANNEL_TYPE_CATALOG, channelTypeOf } from '@/constants/nasubChannelTypes'
 import {
   listSuppliers, createSupplier, updateSupplier, recordSettlement, listSettlements,
-  listSettleItems, listPoolNames, listTemplates,
+  listSettleItems, listChannelGroups,
   type SettlementRow, type SettlementItemRow, type SupplierView,
-  type SettleBillRow, type SettleBillsResp, type TemplateItem
+  type SettleBillRow, type SettleBillsResp, type ChannelGroupItem
 } from '@/api/nasub'
 // Must match the menu_name the backend serves, or keep-alive silently misses
 defineOptions({ name: 'NaSubUsers' })
@@ -504,29 +455,29 @@ const editRun = async() => {
   }
 }
 
-// ── 登记结账（按每日账单勾选；应付 = 冻结面额 × 冻结折扣） ──────────
+// ── 登记结账（按批次账单勾选；应付 = 出账时冻结的面额 × 折扣） ────────
 const settle = reactive({
   visible: false, loading: false, userId: 0,
   model: {
     amountUsd: 0, note: '', paidAt: undefined as string | undefined,
-    // 美元兑人民币汇率（默认 6.7）：支付金额 = 结算金额合计 ÷ 汇率
+    // 美元兑人民币汇率（默认 6.7）：支付金额 = 应付合计 ÷ 汇率
     exchangeRate: 6.7
   }
 })
-// 按账单勾选结算：默认全选，金额随勾选的应付合计联动
+// 按账单勾选结算：金额随勾选的应付合计联动
 const settleItems = ref<SettleBillsResp | null>(null)
 const itemsTable = ref()
 const checkedRows = ref<SettleBillRow[]>([])
 // 弹窗账单表：过滤 + 服务端分页；勾选跨页保留（reserve-selection）
 const itemRows = computed(() => settleItems.value?.bills ?? [])
 const itemQuery = reactive({
-  name: '', poolId: undefined as number | undefined, templateId: undefined as number | undefined,
+  label: '', type: undefined as number | undefined, groupId: undefined as number | undefined,
   page: 1, pageSize: 10
 })
 const checkedPayable = computed(() =>
   checkedRows.value.reduce((s, r) => s + Number(r.payableUsd || 0), 0))
 const checkedRemaining = checkedPayable
-// 面额合计（美元，面额口径）：随流水冻结，回溯时与汇率一起还原换算
+// 面额合计（美元，面额口径）：确认页展示用（随流水冻结的值由服务端从账单算出）
 const checkedFace = computed(() =>
   checkedRows.value.reduce((s, r) => s + Number(r.faceUsd || 0), 0))
 const onItemsSel = (rows: SettleBillRow[]) => { checkedRows.value = rows }
@@ -551,51 +502,39 @@ const onItemsPage = ({ page, limit }: { page: number; limit: number }) => {
 const loadItems = async(): Promise<SettleBillsResp | null> => {
   if (!settle.userId) return null
   const res = await listSettleItems(settle.userId, {
-    name: itemQuery.name || undefined,
-    pool_id: itemQuery.poolId || undefined,
-    template_id: itemQuery.templateId || undefined,
+    label: itemQuery.label.trim() || undefined,
+    type: itemQuery.type || undefined,
+    group_id: itemQuery.groupId || undefined,
     pageIndex: itemQuery.page, pageSize: itemQuery.pageSize
   })
   settleItems.value = res.data ?? null
   return settleItems.value
 }
-// 过滤下拉数据：站点 + 模板（模板接口管理员可用；失败静默退化）
-const poolFilter = ref<{ id: number; name: string }[]>([])
-const templateFilter = ref<TemplateItem[]>([])
+// 过滤下拉数据：渠道分类（类型目录）+ 渠道分组（接口失败静默退化为空）
+const typeOptions = CHANNEL_TYPE_CATALOG.map(ct => ({ value: ct.id, label: ct.name }))
+const groupFilter = ref<ChannelGroupItem[]>([])
 
-/** 站点↔模板联动（与渠道页同规则，见 channel-filter-options）：模板只属于
- *  一个站点——选了站点，模板选项收窄到该站点的模板；选了模板，站点选项
- *  收窄到它所在的站点。模板按 id 去重（接口每页百条足够覆盖）。 */
-const templateOptions = computed(() => {
-  const poolId = itemQuery.poolId
-  const list = poolId ? templateFilter.value.filter(tp => tp.poolId === poolId) : templateFilter.value
-  const seen = new Map<number, string>()
-  for (const tp of list) if (!seen.has(tp.id)) seen.set(tp.id, tp.name)
-  return [...seen.entries()].map(([id, name]) => ({ id, name }))
-})
-const poolOptions = computed(() => {
-  const tpl = itemQuery.templateId
-    ? templateFilter.value.find(tp => tp.id === itemQuery.templateId)
-    : undefined
-  return tpl ? poolFilter.value.filter(p => p.id === tpl.poolId) : poolFilter.value
+// 分类筛选联动分组下拉：选了分类，分组只列该分类下的
+const groupOptions = computed(() => {
+  const type = itemQuery.type
+  return type ? groupFilter.value.filter(g => g.channelType === type) : groupFilter.value
 })
 
-/** 换站点后已选模板不属于它就清掉（清空站点不动模板，模板可单独筛）；
- *  换模板由 searchItems 直接重查——站点选项随 poolOptions 自己收窄。 */
-const onItemsPoolChange = () => {
-  const poolId = itemQuery.poolId
-  if (poolId && itemQuery.templateId &&
-    !templateFilter.value.some(tp => tp.id === itemQuery.templateId && tp.poolId === poolId)) {
-    itemQuery.templateId = undefined
+/** 换分类后已选分组不属于它就清掉（清空分类不动分组，分组可单独筛）；
+ *  换分组由 searchItems 直接重查——分组选项随 groupOptions 自己收窄。 */
+const onItemsTypeChange = () => {
+  const type = itemQuery.type
+  if (type && itemQuery.groupId &&
+    !groupFilter.value.some(g => g.id === itemQuery.groupId && g.channelType === type)) {
+    itemQuery.groupId = undefined
   }
   searchItems()
 }
 
 onMounted(async() => {
   try {
-    const [poolsRes, tplRes] = await Promise.all([listPoolNames(), listTemplates({ pageIndex: 1, pageSize: 100 })])
-    poolFilter.value = poolsRes.data ?? []
-    templateFilter.value = tplRes.data?.list ?? []
+    const res = await listChannelGroups()
+    groupFilter.value = res.data ?? []
   } catch {
     // interceptor 已提示；过滤下拉留空
   }
@@ -608,12 +547,12 @@ const openSettle = async(row: SupplierView) => {
   settleConfirm.visible = false
   settleItems.value = null
   checkedRows.value = []
-  itemQuery.name = ''
-  itemQuery.poolId = undefined
-  itemQuery.templateId = undefined
+  itemQuery.label = ''
+  itemQuery.type = undefined
+  itemQuery.groupId = undefined
   itemQuery.page = 1
   try {
-    // 渠道表（第一页）：该供应商的全部渠道，每渠道带各自水位与剩余结款。
+    // 账单表（第一页）：该供应商家族的全部未结算批次账单。
     // 打开即清空全部勾选：内容不随弹窗销毁且 reserve-selection 会留下上一
     // 轮的选择，旧的"默认全选"在重开时会把它反选掉（全选状态来回翻转）。
     await loadItems()
@@ -626,10 +565,10 @@ const openSettle = async(row: SupplierView) => {
 // ── 第二步：结算确认（结算金额 = 勾选应付合计；支付金额 = 合计 ÷ 汇率，
 //    汇率默认 6.7，金额允许修改） ────────────────────────────────────
 const settleConfirm = reactive({
-  visible: false, channelCount: 0,
+  visible: false, billCount: 0,
   autoAmount: 0
 })
-// 自动支付金额：面额 ÷ 汇率（保留两位小数）
+// 自动支付金额：应付合计 ÷ 汇率（保留两位小数）
 const autoPayment = computed(() => {
   const rate = Number(settle.model.exchangeRate) || 6.7
   return settleConfirm.autoAmount / rate
@@ -641,29 +580,25 @@ const applyAutoPayment = () => {
 watch(() => settle.model.exchangeRate, applyAutoPayment)
 
 const openSettleConfirm = () => {
-  settleConfirm.channelCount = checkedRows.value.length
-  // 面额 = 所选账单的面额×折扣之和（结算金额合计，5 位精度）
+  settleConfirm.billCount = checkedRows.value.length
+  // 应付合计 = 所选账单的面额×折扣之和（结算金额合计，5 位精度）
   settleConfirm.autoAmount = Number(checkedRemaining.value.toFixed(5))
   settle.model.exchangeRate = 6.7
   applyAutoPayment()
   settleConfirm.visible = true
 }
 
-// proof：与上号同一套凭证（后端 settlement.save），会话窗口内复用
-const { proof, withProof, proofRun } = useProof('settlement.save')
-
-const settleRun = () => withProof(async token => {
+const settleRun = async() => {
   settle.loading = true
   try {
+    // 消耗与面额不传：服务端从勾选账单的冻结值算出并随流水冻结
     await recordSettlement(settle.userId, {
       amountUsd: settle.model.amountUsd,
-      usedUsd: Number(checkedFace.value.toFixed(5)),
-      settleUsd: Number(checkedRemaining.value.toFixed(5)),
       exchangeRate: Number(settle.model.exchangeRate) || 6.7,
       note: settle.model.note,
       paidAt: settle.model.paidAt ? Number(settle.model.paidAt) : undefined,
       billIds: checkedRows.value.map(r => r.billId)
-    }, token)
+    })
     ElMessage.success(t('common.addSuccess'))
     // 结算完成：两步弹窗都关掉（确认页不关会叠在列表上）
     settleConfirm.visible = false
@@ -672,7 +607,7 @@ const settleRun = () => withProof(async token => {
   } finally {
     settle.loading = false
   }
-})
+}
 
 // ── 结账记录（该供应商的全部流水，时间过滤 + 分页） ────────────────
 const day = 86400
@@ -723,33 +658,46 @@ const openPayments = (row: SupplierView) => {
   void paymentsTable.search()
 }
 
-// ── 结账明细弹窗（点击流水时间打开）：这笔结账覆盖了哪些渠道 ──────────
+// ── 结账明细弹窗（点击流水时间打开）：这笔结账覆盖了哪些批次账单 ────────
 const detail = reactive<{ visible: boolean; row: SettlementRow | null }>({ visible: false, row: null })
 
-// 明细渠道表前端分页：items 随流水冻结，量大时控制弹窗高度
-const detailPage = ref(1)
-const detailPageSize = ref(10)
-const detailItems = computed<SettlementItemRow[]>(() => detail.row?.items ?? [])
-const detailPaged = computed(() =>
-  detailItems.value.slice((detailPage.value - 1) * detailPageSize.value, detailPage.value * detailPageSize.value)
-)
+// ── 名下批次弹窗（渠道管理）：按该供应商 user_id 取上号主表（总代由后端
+//    按家族展开，与行的家族合计同口径）；点标识进批次明细看子表渠道 ──
+const sup = reactive<{ visible: boolean; supplier: SupplierView | null }>({ visible: false, supplier: null })
 
-const detailTitle = computed(() => {
-  const row = detail.row
-  const when = row ? fmtMinute((row.paidAt || row.createdAt) * 1000) : ''
-  return `${t('nasub.users.itemsTitle')} · ${when}`
-})
+const openSup = (row: SupplierView) => {
+  sup.supplier = row
+  sup.visible = true
+}
 
+// 结账明细的明细表、分页与口径说明都在共享组件 SettlementDetailDialog 里
 const openDetail = (row: SettlementRow) => {
   detail.row = row
-  detailPage.value = 1
   detail.visible = true
 }
 
-// 明细行的口径标记：任一行带账单日期 = 账单口径（列头按图示展示
-// 账单日期+结算金额）；否则是旧冻结明细（无日期，退回结算窗口）。
-const detailHasBillDate = computed(() =>
-  (detail.row?.items ?? []).some(it => !!it.billDate))
+// ── 账单渠道消耗明细弹窗：登记结账弹窗的账单日点击展开；结账明细里的
+//    批次行（bill-open 事件）同样可开，userId 取该供应商 ──
+const billDetail = reactive<{ visible: boolean; userId: number; bill: SettleBillRow | null }>(
+  { visible: false, userId: 0, bill: null }
+)
+
+const openBillDetail = (row: SettleBillRow) => {
+  billDetail.userId = settle.userId
+  billDetail.bill = row
+  billDetail.visible = true
+}
+
+const openDetailItem = (item: SettlementItemRow) => {
+  if (!item.billId) return
+  billDetail.userId = payments.userId
+  billDetail.bill = {
+    billId: item.billId, billDate: item.billDate || '', supplyId: item.supplyId || 0,
+    label: item.name || '', type: item.type || 0, groupId: 0, group: item.group || '',
+    faceUsd: item.faceUsd, rate: item.rate, payableUsd: item.payableUsd
+  }
+  billDetail.visible = true
+}
 </script>
 
 <style lang="scss" scoped>
@@ -762,11 +710,6 @@ const detailHasBillDate = computed(() =>
 // 汇率框不占整行（el-form-item 内默认会被 input-number 撑开）
 .rate-input { width: 180px; }
 
-// 待结：欠款醒目，负数（预付结余）弱化为警示色
-.pend-due { color: var(--el-color-danger); font-weight: 500; }
-
-.pend-negative { color: var(--el-color-warning); }
-
 // 冲销行金额与标签
 .amt-reversal { color: var(--el-color-danger); }
 
@@ -774,23 +717,14 @@ const detailHasBillDate = computed(() =>
 
 .time-link { font-weight: 500; }
 
-.detail-desc { margin-bottom: 12px; }
-
-// 结账明细回溯
-.items-detail { margin-top: 12px; padding: 6px 12px 10px 8px; }
-
-.detail-pager {
-  justify-content: flex-end;
-  margin-top: 10px;
-}
-
-.items-detail-title {
-  margin-bottom: 6px;
+// 账单行里批次 id 的灰色附注
+.sub-id {
+  margin-left: 4px;
   color: var(--el-text-color-secondary);
   font-size: 12px;
 }
 
-// 按渠道勾选结算
+// 按批次账单勾选结算
 .items-box {
   margin-bottom: 14px;
   padding: 8px;

@@ -42,18 +42,18 @@
               </div>
             </template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.rates.enabledChannels')" prop="channels" width="110" />
           <el-table-column :label="$t('nasub.rates.refRate')" width="100">
             <template #default="{ row }">{{ rateText(row.refRate) }}</template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.rates.applyRate')" min-width="130">
+          <el-table-column :label="$t('nasub.rates.effective')" min-width="130">
             <template #default="{ row }">
               <!-- 生效折扣 ≠ 分组折扣 = 有通过的申请在计价；相等即无特殊折扣，
-                   账单按分组折扣走（后端 EffectiveRates 同一规则） -->
+                   账单按分组折扣走（后端 EffectiveRates 同一规则）。待审批标记
+                   带上申请中的折扣数字，避免被误读成生效折扣本身在待审批 -->
               <span v-if="hasAppliedRate(row)" class="rate-applied">{{ rateText(row.rate) }}</span>
               <span v-else class="rate-ref">{{ $t('nasub.rates.followRef') }}</span>
               <el-tag v-if="row.pending" type="warning" size="small" disable-transitions class="pending-tag">
-                {{ $t('nasub.rates.pending') }}
+                {{ $t('nasub.rates.pending') }} {{ rateText(row.pendingRate) }}
               </el-tag>
             </template>
           </el-table-column>
@@ -85,7 +85,6 @@
           <el-table-column :label="$t('nasub.rates.group')" min-width="130">
             <template #default="{ row }">{{ row.groupName || `#${row.channelGroupId}` }}</template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.rates.affected')" prop="affectedChannels" min-width="90" />
           <el-table-column :label="$t('nasub.rates.applyRate')" width="100">
             <template #default="{ row }">{{ row.rate }}</template>
           </el-table-column>

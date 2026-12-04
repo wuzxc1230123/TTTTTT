@@ -23,6 +23,7 @@ import (
 	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/newapi"
+	"go-admin/app/nasub/service/requestlog"
 	"go-admin/app/nasub/service/secret"
 	"go-admin/app/nasub/service/syncinfra"
 )
@@ -43,10 +44,29 @@ const (
 	// Near-realtime consume-log export rhythm when upstream exposes
 	// GET /api/log/export (1 call per 10s = 18 calls/180s).
 	realtimeEvery = 10 * time.Second
+	// The request-log sync keeps its own rhythm, one pass every ten minutes,
+	// off the realtime beat: the copy is for querying, minutes late at worst,
+	// and it must not add to the site's export load on the ten-second beat.
+	requestLogEvery = 10 * time.Minute
+	// requestLogStartDelay lets the worker's startup settle (pools, cursors)
+	// before the first pass.
+	requestLogStartDelay = 15 * time.Second
+	// requestLogBudget bounds one pool's pass, catching up included; what is
+	// left of a backlog resumes on the next pass, and so does the rollup
+	// after the pools.
+	requestLogBudget = 2 * time.Minute
+	// requestLogMaxWindows is the most exports one pool's pass makes. A
+	// backlog is read an hour an export (the sync's largest window), so this
+	// is how many hours one pass catches up at most.
+	requestLogMaxWindows = 12
 	// Maximum smooth token wait inside a pass/backlog loop before yielding.
 	smoothWaitCap = 2500 * time.Millisecond
 	// A full pass reads at most this many list pages per round.
 	statePages = 300
+	// auditReadCap is the most channels one audit poll reads by id: the page
+	// answers newest first and holds up to a hundred entries, and the spend
+	// path draws the same line (30). The rest wait for the regular round.
+	auditReadCap = 30
 	// Flush rows to MySQL every this many pages during a full pass (<=500 rows
 	// per batch) so memory stays flat and InnoDB transactions stay short.
 	passFlushPages = 5
@@ -122,6 +142,10 @@ type Pusher struct {
 	Egress  *syncinfra.EgressPool
 	Queue   *syncinfra.Queue
 	Cursors *syncinfra.CursorStore
+	// LogSync copies the site's export into the request-log tables, on the
+	// ten-minute loop; nil = the request log is off and the realtime path is
+	// exactly what it was.
+	LogSync *requestlog.Syncer
 
 	// Legacy fallback limiter kept for tests that inject stateRate directly.
 	stateRate rateWindow
@@ -170,8 +194,9 @@ type fullPass struct {
 	resumedPartial bool
 }
 
-// Run splits into the drain loop, the refresh loop, and the 10-second
-// near-realtime log-export loop until ctx ends.
+// Run splits into the drain loop, the refresh loop, the 10-second
+// near-realtime log-export loop, and (when the request log is synced) its
+// ten-minute loop, until ctx ends.
 func (p *Pusher) Run(ctx context.Context, every time.Duration) {
 	if p.Budget == nil && p.stateRate.limit <= 0 {
 		limit := p.StateCalls
@@ -187,7 +212,7 @@ func (p *Pusher) Run(ctx context.Context, every time.Duration) {
 		p.Cursors = syncinfra.NewCursorStore(p.Queue.Redis())
 	}
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		p.refreshLoop(ctx, every)
@@ -195,6 +220,10 @@ func (p *Pusher) Run(ctx context.Context, every time.Duration) {
 	go func() {
 		defer wg.Done()
 		p.realtimeLoop(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		p.requestLogLoop(ctx)
 	}()
 	p.drainLoop(ctx)
 	wg.Wait()
@@ -417,6 +446,12 @@ func (p *Pusher) auditPool(ctx context.Context, pool *connection.Pool, aud newap
 	if len(hitIDs) == 0 {
 		return
 	}
+	// A script editing channel after channel must not hold the ten-second loop
+	// for minutes, nor live off the pool's read budget: the newest auditReadCap
+	// are read now, the rest wait for the regular round.
+	if len(hitIDs) > auditReadCap {
+		hitIDs = hitIDs[:auditReadCap]
+	}
 	rows := map[int]*newapi.Channel{}
 	_, _ = p.readStates(ctx, pool, hitIDs, rows)
 	p.mergeLogQuota(ctx, pool, rows)
@@ -505,6 +540,181 @@ func (p *Pusher) realtimePool(ctx context.Context, pool *connection.Pool, exp ne
 		}
 		_ = p.applyRows(ctx, pool, want, rows)
 	}
+}
+
+// requestLogLoop runs the request-log sync: a first pass shortly after the
+// worker starts, then one every requestLogEvery. Nothing runs when the sync
+// is off (LogSync nil).
+func (p *Pusher) requestLogLoop(ctx context.Context) {
+	if p.LogSync == nil {
+		return
+	}
+	t := time.NewTimer(requestLogStartDelay)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		p.RequestLogTick(ctx)
+		t.Reset(requestLogEvery)
+	}
+}
+
+// RequestLogTick is one pass of the request-log sync: every live pool whose
+// client streams the export is brought up to now, one pool at a time, and
+// then the hour rollup the page reads is brought up to the rows. It keeps
+// its own rhythm (requestLogEvery) apart from the realtime spend tick: the
+// copy is for querying, so it is minutes late at worst — and it never adds
+// to the site's export load on the ten-second beat.
+func (p *Pusher) RequestLogTick(ctx context.Context) {
+	sync := p.LogSync
+	if sync == nil {
+		return
+	}
+	p.ensureMaps()
+	pools := p.Pools()
+	if pools == nil {
+		return
+	}
+	for _, pool := range pools.List() {
+		if ctx.Err() != nil {
+			return
+		}
+		p.mu.Lock()
+		off := p.exportDisabled[pool.ID]
+		p.mu.Unlock()
+		if pool.Reason != "" || pool.API == nil {
+			continue
+		}
+		stream, ok := pool.API.(newapi.LogStreamAPI)
+		if !ok {
+			continue // 该站点的客户端不能逐行导出：无从同步
+		}
+		if off {
+			// 实时刷新（或上一轮）已经探明这个站点没有导出：同一个接口，不再
+			// 问；原因记在游标行上，这个站点为什么没有日志有处可查。
+			if merr := requestlog.MarkUnsupported(ctx, p.DB, pool.ID); merr != nil {
+				log.Printf("request log sync: mark pool %d unsupported: %v", pool.ID, merr)
+			}
+			continue
+		}
+		p.syncRequestLogs(ctx, pool, stream, sync)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	// 汇总跟着行走：页面的数字最多比已入库的晚这一轮。
+	rctx, cancel := context.WithTimeout(ctx, requestLogBudget)
+	defer cancel()
+	if err := requestlog.RollupRound(rctx, p.DB, time.Now().Unix(), sync.Retention()); err != nil {
+		log.Printf("request log sync: roll up: %v", err)
+	}
+}
+
+// syncRequestLogs brings one pool's request log up to date: window after
+// window until the pool is current, the pass's budget is spent, or the site
+// refuses. The pool's lock is taken per window, the way the realtime tick
+// takes it per export: the two never export one pool at once (the site lets
+// a user run a single export), and between two windows the realtime tick
+// gets its turn — a pool it holds right now is left for the next pass, whose
+// window reaches back over this one.
+func (p *Pusher) syncRequestLogs(ctx context.Context, pool *connection.Pool, stream newapi.LogStreamAPI, sync *requestlog.Syncer) {
+	pctx, cancel := context.WithTimeout(ctx, requestLogBudget)
+	defer cancel()
+	for range requestLogMaxWindows {
+		if !p.logWindow(pctx, pool, stream, sync) {
+			return
+		}
+	}
+}
+
+// logWindow reads one window under the pool's lock and settles it. It
+// answers whether the pass goes on to the next window: after the row cap,
+// and while the pool is still behind. It is false once the pool is current,
+// when the window did not get through, or when the pool is held elsewhere.
+func (p *Pusher) logWindow(ctx context.Context, pool *connection.Pool, stream newapi.LogStreamAPI, sync *requestlog.Syncer) bool {
+	lk := p.poolLock(pool.ID)
+	if !lk.TryLock() {
+		return false
+	}
+	defer lk.Unlock()
+
+	now := time.Now().Unix()
+	plan, err := sync.Plan(ctx, pool.ID, now)
+	if err != nil {
+		log.Printf("request log sync: plan pool %d: %v", pool.ID, err)
+		return false
+	}
+	if plan.Hi <= plan.Lo {
+		return false
+	}
+	rctx, slot, ok := p.takeRead(ctx, pool.ID)
+	if !ok {
+		return false // 这一拍没有读额度了：下一轮从停下的地方接着读
+	}
+	stat, err := stream.StreamLogs(rctx, plan.Lo, plan.Hi, func(r newapi.LogRow) error {
+		return sync.Take(ctx, pool.ID, r)
+	})
+	if p.logWindowDone(ctx, pool, slot, sync, plan, stat, err, now) {
+		return false
+	}
+	switch {
+	case errors.Is(err, requestlog.ErrWindowFull):
+		return true // 触顶：剩下的从存档点起，由本轮下一个窗口接着读
+	case !stat.Complete():
+		return false // 没读全：站点报的行数和读到的不一样——再读一遍还是这些，下一轮从存档点接着
+	case plan.CatchUp:
+		return true // 这个窗口读全了，站点还欠着：读下一个
+	}
+	return false // 追上了
+}
+
+// logWindowDone settles one window and answers whether the pass ends here.
+// A site without the export is flagged for good. Any other outcome stores
+// what was read: whole, or checkpointed at its oldest row when the stream
+// did not get through (a break, the row cap) — nothing read is lost, and
+// the next window resumes behind the checkpoint. A stream that broke halves
+// the window and notes the reason, and the pass ends there: the next one
+// retries smaller. A stream that got through on a count of its own keeps
+// the window and only notes the reason.
+func (p *Pusher) logWindowDone(ctx context.Context, pool *connection.Pool, slot int, sync *requestlog.Syncer,
+	plan requestlog.Plan, stat newapi.ExportStat, err error, now int64) bool {
+	if errors.Is(err, newapi.ErrExportUnsupported) {
+		p.exportUnsupported(pool.ID)
+		if merr := requestlog.MarkUnsupported(ctx, p.DB, pool.ID); merr != nil {
+			log.Printf("request log sync: mark pool %d unsupported: %v", pool.ID, merr)
+		}
+		return true
+	}
+	broke := err != nil && !errors.Is(err, requestlog.ErrWindowFull)
+	if broke {
+		p.noteUpstreamErr(pool.ID, slot, err)
+	}
+	stored, cerr := sync.Commit(ctx, pool.ID, plan, stat.Served, err == nil && stat.Complete())
+	if cerr != nil {
+		log.Printf("request log sync: commit pool %d: %v", pool.ID, cerr)
+		sync.Fail(ctx, pool.ID, cerr)
+		return true
+	}
+	requestLogSynced.WithLabelValues(poolLabel(pool.ID)).Add(float64(stored))
+	requestLogLag.WithLabelValues(poolLabel(pool.ID)).Set(float64(max(now-sync.Cursor(pool.ID), 0)))
+	switch {
+	case broke:
+		sync.Fail(ctx, pool.ID, err)
+	case err == nil && !stat.Complete():
+		sync.Note(ctx, pool.ID, fmt.Errorf("站点报 %d 行，读到 %d 行", stat.Reported, stat.Lines))
+	}
+	return broke
+}
+
+// exportUnsupported flags a pool whose site has no /api/log/export, so the
+// request-log sync stops asking it.
+func (p *Pusher) exportUnsupported(poolID int64) {
+	p.mu.Lock()
+	p.exportDisabled[poolID] = true
+	p.mu.Unlock()
 }
 
 // Drain carries out due push jobs, batching pure status updates via

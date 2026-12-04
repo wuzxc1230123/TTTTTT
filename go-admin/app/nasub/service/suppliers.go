@@ -36,8 +36,8 @@ const workspaceMenuID = 9600
 // 供应商分三级（models.Level*）：管理员创建供应商与总代，总代在工作台
 // 创建子供应商——子供应商的 sys_user.create_by 即其总代，所有权链的那
 // 一列在这里兼任父子链。结算归属：管理员只与供应商/总代结算，子供应商
-// 的用量归结到其总代——结账行仍记在总代名下、明细仍按渠道冻结水位，
-// 变的只是读取口径（水位找谁名下的结账行）。
+// 的用量归结到其总代——结账行仍记在总代名下、明细是勾选的批次账单（冻结
+// 的批次增量），变的只是读取口径（账单按谁的名下找）。
 
 // profileLevelOf answers the account's portal tier: 0 when it is not a
 // supplier at all, otherwise 1/2/3 (legacy rows read as plain suppliers).
@@ -125,8 +125,10 @@ func familyChildrenOf(ctx context.Context, orm *gorm.DB, userIDs []int) map[int]
 // nickname (both fuzzy) and tier, with the total count: all of them on data
 // scope 1, the ones the caller created otherwise (design doc §4.4's resolver,
 // one query for the rows and one for the count). A master agent's row rolls
-// its family up: 渠道数/已用/已结/待结 cover itself and its sub-suppliers —
-// the same breadth its settle dialog prices.
+// its family up: 名下渠道 covers itself and its sub-suppliers — the same
+// breadth its settle dialog prices. 名下渠道 is the 渠道主表 (nasub_supply)
+// 的批次口径：只数活行，与 /nasub/admin/channels 主表视图一行一批完全对应。
+// 金额三列（已用/已结/待结）不随行下发，读侧结账弹窗与对账单现算。
 func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.SuppliersGetPageReq, list *[]dto.SupplierView, count *int64) error {
 	base := func() *gorm.DB {
 		db := e.Orm.Table("sys_user u").
@@ -151,21 +153,20 @@ func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.Suppliers
 	// 时间列直接扫 time.Time 再转 Unix 秒：UNIX_TIMESTAMP/CAST 是 MySQL 专有
 	// 写法，会把 service 层的 sqlite 测试基座排除在外。
 	var rows []struct {
-		UserId     int
-		Username   string
-		NickName   string
-		Status     string
-		CreateBy   int
-		Level      int
-		MadeAt     time.Time
-		Channels   int64
-		Settlement float64
+		UserId   int
+		Username string
+		NickName string
+		Status   string
+		CreateBy int
+		Level    int
+		MadeAt   time.Time
+		Channels int64
 	}
 	if err := base().
 		Select("u.user_id AS user_id, u.username, u.nick_name, u.status, u.create_by, " +
 			"COALESCE(p.level, 1) AS level, " +
 			"p.created_at AS made_at, " +
-			"(SELECT COUNT(*) FROM nasub_channel ch WHERE ch.owner_user_id = u.user_id) AS channels").
+			"(SELECT COUNT(*) FROM nasub_supply sp WHERE sp.owner_user_id = u.user_id AND sp.deleted_at = 0) AS channels").
 		Order("u.user_id").
 		Limit(q.GetPageSize()).
 		Offset((q.GetPageIndex() - 1) * q.GetPageSize()).
@@ -176,36 +177,23 @@ func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.Suppliers
 	for _, r := range rows {
 		*list = append(*list, dto.SupplierView{
 			UserId: r.UserId, Username: r.Username, NickName: r.NickName, Status: r.Status,
-			CreateBy: r.CreateBy, Level: r.Level, MadeAt: r.MadeAt.Unix(), Channels: r.Channels, Settlement: r.Settlement,
+			CreateBy: r.CreateBy, Level: r.Level, MadeAt: r.MadeAt.Unix(), Channels: r.Channels,
 		})
 	}
-	// 已用/已结按行补齐（面额口径，含软删渠道）；待结按折后口径 = Σ各渠道
-	// 剩余消耗×当前折扣——与登记结账弹窗的「剩余结款合计」同一个数。
-	// 一条聚合查询补齐整页（原来每行三组查询，50 行/页 ≈ 150 条）。
-	// 子供应商行的已结/待结按其总代的结账水位读（归结到总代结算）；
-	// 总代行再在下面把家族加总。
+	// 总代行 = 家族合计：名下渠道（批次数）把名下子供应商加总。
 	if len(*list) > 0 {
 		ids := make([]int, len(*list))
 		for i, r := range *list {
 			ids[i] = r.UserId
 		}
-		sums := settleSumsOf(ctx, e.Orm, ids)
-		for i := range *list {
-			(*list)[i].Used = sums[(*list)[i].UserId].used
-			(*list)[i].Settlement = sums[(*list)[i].UserId].settled
-			(*list)[i].Pending = sums[(*list)[i].UserId].pending
-		}
-		// 总代行 = 家族合计：渠道数与三列金额把名下子供应商加总。
+		counts := batchCountsOf(ctx, e.Orm, ids)
 		for parent, children := range familyChildrenOf(ctx, e.Orm, ids) {
 			for _, cid := range children {
 				for i := range *list {
 					if (*list)[i].UserId != parent {
 						continue
 					}
-					(*list)[i].Channels += sums[cid].channels
-					(*list)[i].Used += sums[cid].used
-					(*list)[i].Settlement += sums[cid].settled
-					(*list)[i].Pending += sums[cid].pending
+					(*list)[i].Channels += counts[cid]
 				}
 			}
 		}
@@ -214,10 +202,9 @@ func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.Suppliers
 }
 
 // ListSubSuppliers answers one page of the caller's sub-suppliers (the
-// create_by chain at tier 3) with the money columns the master manages:
-// usage is each child's own snapshot sum; settled/pending read the CALLER's
-// settlement rows (every child is settled through its master), so each row
-// agrees with the master's settle dialog.
+// create_by chain at tier 3); 名下渠道 counts each child's own batch rows —
+// money columns are not carried on the rows (settlement is read through the
+// master's settle dialog, whose bills agree by construction).
 func (e *Suppliers) ListSubSuppliers(ctx context.Context, caller int64, q dto.SubSuppliersGetPageReq, list *[]dto.SupplierView, count *int64) error {
 	if profileLevelOf(ctx, e.Orm, caller) != models.LevelMaster {
 		return ValidationError{errors.New("仅供应商总代可以管理子供应商")}
@@ -262,18 +249,15 @@ func (e *Suppliers) ListSubSuppliers(ctx context.Context, caller int64, q dto.Su
 			CreateBy: r.CreateBy, Level: models.LevelSub, MadeAt: r.MadeAt.Unix(),
 		})
 	}
-	// 三列金额 + 渠道数：水位固定按调用者（总代）的结账行读。
+	// 批次数（名下渠道列口径）。
 	if len(*list) > 0 {
 		ids := make([]int, len(*list))
 		for i, r := range *list {
 			ids[i] = r.UserId
 		}
-		sums := settleSumsOf(ctx, e.Orm, ids)
+		counts := batchCountsOf(ctx, e.Orm, ids)
 		for i := range *list {
-			(*list)[i].Channels = sums[(*list)[i].UserId].channels
-			(*list)[i].Used = sums[(*list)[i].UserId].used
-			(*list)[i].Settlement = sums[(*list)[i].UserId].settled
-			(*list)[i].Pending = sums[(*list)[i].UserId].pending
+			(*list)[i].Channels = counts[(*list)[i].UserId]
 		}
 	}
 	return nil
@@ -299,75 +283,22 @@ func homeUnitUsd() float64 {
 	return 0
 }
 
-// ownerSums is one owner's list-page figures: the channel count (soft-deleted
-// included, the list subselect's口径) and the three money columns in dollars.
-type ownerSums struct {
-	channels int64
-	used     float64
-	settled  float64
-	pending  float64
-}
-
-// settleSumsOf answers those figures for a whole page of owners in ONE round
-// of queries. 已用 reads the channel snapshots; 已结/待结 read the daily
-// settle bills each owner owns — the bill chain IS the settlement state, so
-// a master agent's family rollup and a sub-supplier's own row agree by
-// construction (every bill carries its owner).
-func settleSumsOf(ctx context.Context, orm *gorm.DB, userIDs []int) map[int]ownerSums {
-	out := make(map[int]ownerSums, len(userIDs))
+// batchCountsOf answers each owner's 名下渠道 count (the 渠道主表 nasub_supply's
+// live batch rows — the same口径 the 主表视图 shows, one row per submission)
+// for a whole page of owners in ONE query.
+func batchCountsOf(ctx context.Context, orm *gorm.DB, userIDs []int) map[int]int64 {
+	out := map[int]int64{}
 	if len(userIDs) == 0 {
 		return out
 	}
-	unit := homeUnitUsd()
-	// 渠道数：一条 GROUP BY（含软删，与列表子查询口径一致）
 	var cntRows []struct {
 		Owner int
 		N     int64
 	}
-	_ = orm.WithContext(ctx).Raw("SELECT owner_user_id AS owner, COUNT(*) AS n FROM nasub_channel "+
-		"WHERE owner_user_id IN ? GROUP BY owner_user_id", userIDs).Scan(&cntRows).Error
+	_ = orm.WithContext(ctx).Raw("SELECT owner_user_id AS owner, COUNT(*) AS n FROM nasub_supply "+
+		"WHERE owner_user_id IN ? AND deleted_at = 0 GROUP BY owner_user_id", userIDs).Scan(&cntRows).Error
 	for _, r := range cntRows {
-		out[r.Owner] = ownerSums{channels: r.N}
-	}
-	// 已用：一条 GROUP BY
-	var usedRows []struct {
-		Owner int
-		Sum   float64
-	}
-	_ = orm.WithContext(ctx).Unscoped().Model(&models.Channel{}).
-		Where("owner_user_id IN ?", userIDs).
-		Select("owner_user_id AS owner, COALESCE(SUM(cached_used_quota), 0) AS sum").
-		Group("owner_user_id").Scan(&usedRows).Error
-	for _, r := range usedRows {
-		v := out[r.Owner]
-		v.used = r.Sum * unit
-		out[r.Owner] = v
-	}
-	// 已结 + 待结：账单按 owner 一条 GROUP BY。已结 = 已结算账单的面额合计
-	// （已结算覆盖的消耗累计）；待结 = 已用 − 已结（纯差值，含当日未出账
-	// 尾差）——口径恒等式：待结 + 已结 = 累计消耗。
-	var billRows []struct {
-		Owner  int
-		Status int
-		Face   float64
-	}
-	_ = orm.WithContext(ctx).Model(&models.SettleBill{}).
-		Where("owner_user_id IN ?", userIDs).
-		Select("owner_user_id AS owner, status, COALESCE(SUM(face_usd), 0) AS face").
-		Group("owner_user_id, status").Scan(&billRows).Error
-	for _, r := range billRows {
-		if r.Status == models.BillSettled {
-			v := out[r.Owner]
-			v.settled += r.Face
-			out[r.Owner] = v
-		}
-	}
-	for id, v := range out {
-		v.pending = v.used - v.settled
-		if v.pending < 0 {
-			v.pending = 0 // 冲销/修正后的负残差不上屏
-		}
-		out[id] = v
+		out[r.Owner] = r.N
 	}
 	return out
 }
@@ -383,59 +314,13 @@ func settledOf(ctx context.Context, orm *gorm.DB, ownerIDs []int64) (usd float64
 	return sum
 }
 
-// pendingOf answers the family's 待结（美元，面额口径）: 累计消耗 − 已结，
-// 含当日尚未出账的尾差——口径恒等式：待结 + 已结 = 累计消耗。结算弹窗按
-// 账单的冻结折扣出「应付」，折扣 ≠ 1 时弹窗合计低于这里的面额待结。
-func pendingOf(ctx context.Context, orm *gorm.DB, ownerIDs []int64) (usd float64) {
-	var used float64
-	if err := orm.WithContext(ctx).Unscoped().Model(&models.Channel{}).
-		Where("owner_user_id IN ?", ownerIDs).
-		Select("COALESCE(SUM(cached_used_quota), 0)").Scan(&used).Error; err != nil {
-		return 0
-	}
-	return used*homeUnitUsd() - settledOf(ctx, orm, ownerIDs)
-}
-
-// ── 每日账单：结算的按渠道面额从这里来 ────────────────────────────
+// ── 每日账单：结算的面额从这里来 ────────────────────────────────────
 //
-// worker 每天 UTC 00:05 冻结前一天的渠道增量（FreezeDailyBills，bills.go），
-// 账单链就是水位：每条记录的期初读数 = 上一条记录的期末读数，节点按记录
-// 推进。待结 = 未结算账单的应付合计；已结 = 已结算账单的面额合计。渠道级
-// 的历史水位（channelWatermarks）只余一个用途：账单上线日的存量切换起点。
-
-// watermark is a channel's newest settlement cover under the pre-bill 口径:
-// the window end and the counter reading frozen there. Reversed settlements
-// do not cover — their window re-opens — but their frozen readings stay valid
-// observations. Legacy: only the daily bill job's cutover reads this.
-type watermark struct {
-	End  int64
-	Base float64
-}
-
-// channelWatermarks answers each channel's watermark from the newest
-// settlement item that still covers its channel: a settlement whose
-// reversals have netted it to zero no longer covers — its window reopens.
-// Partial reversals keep the coverage (conservative: the channel counts as
-// settled up to its watermark). A channel never settled has no entry (its
-// window starts at zero).
-func channelWatermarks(ctx context.Context, orm *gorm.DB, settleUserID int64) map[int]watermark {
-	var rows []models.SettlementItem
-	if err := orm.WithContext(ctx).Raw(`
-		SELECT i.* FROM nasub_settlement_item i
-		JOIN nasub_settlement s ON s.id = i.settlement_id
-		WHERE s.user_id = ? AND s.reverses_id = 0 AND s.deleted_at = 0
-		  AND EXISTS (SELECT 1 FROM nasub_settlement_item i2 WHERE i2.settlement_id = s.id)
-		  AND (COALESCE((SELECT SUM(r.amount_usd) FROM nasub_settlement r
-		                WHERE r.reverses_id = s.id), 0) + s.amount_usd) > -0.000000001
-		ORDER BY i.channel_id, i.window_end, i.id`, settleUserID).Scan(&rows).Error; err != nil {
-		return map[int]watermark{}
-	}
-	out := make(map[int]watermark, len(rows))
-	for _, r := range rows { // last per channel wins: ordered by window_end, id
-		out[r.ChannelId] = watermark{End: r.WindowEnd, Base: r.UsedQuota}
-	}
-	return out
-}
+// worker 每天 UTC 00:05 给有增量的上传批次落前一天的账单（FreezeDailyBills，
+// bills.go）：批次主行的出账水位是节点，每条账单的期初读数 = 上一次出账的
+// 期末读数。待结 = 未结算账单的应付合计；已结 = 已结算账单的面额合计。旧
+// 口径的渠道级水位只在口径切换的迁移里读过一次（初始化批次水位），运行时
+// 不再需要。
 
 // gateSupplier is the creator-chain gate the per-supplier reads share: the
 // account must be a supplier, and a non-allData caller may only read the ones
@@ -462,7 +347,7 @@ func (e *Suppliers) gateSupplier(ctx context.Context, c channels.Caller, userID 
 // Statement answers one supplier's period bill: the reconciliation figures
 // (used from the channel snapshots, settled/pending from the daily bills),
 // the payments whose period falls in [start, end) (reversals included), and
-// each channel's usage over that window aggregated from the bills the period
+// each batch's usage over that window aggregated from the bills the period
 // contains — every figure is frozen at record time, the bill says so rather
 // than recompute.
 func (e *Suppliers) Statement(ctx context.Context, c channels.Caller, userID int, start, end int64, out *dto.Statement) error {
@@ -499,26 +384,53 @@ func (e *Suppliers) Statement(ctx context.Context, c channels.Caller, userID int
 		out.PeriodSettledUsd += p.AmountUsd
 	}
 
-	// 期间渠道消耗：期间内的每日账单按渠道聚合（面额合计、应付合计，
-	// 折扣 = 应付/面额）。渠道按家族展开——总代的对账单覆盖名下子供应商
-	// 的账单，与头部的三数口径一致。名称用账单冻结的标签（软删仍可回溯）。
+	// 期间批次消耗：期间内的账单按批次聚合（面额合计、应付合计，折扣 = 应付/
+	// 面额）。渠道按家族展开——总代的对账单覆盖名下子供应商的账单，与头部的
+	// 三数口径一致。存量渠道口径的账单经渠道回链归到它所在的批次。名称用
+	// 批次的标识（软删仍可回溯）。已结转的旧行不计：它们的金额已经并进了
+	// 期初批次账单，再算一遍就是重复计数。
 	family := familyUserIDs(ctx, e.Orm, int64(userID))
 	var rows []struct {
-		ChannelId int
-		Name      string
-		Template  string
-		Pool      string
-		Face      float64
-		Payable   float64
+		SupplyId int
+		Name     string
+		Type     int
+		GroupId  int64
+		N        int64
+		Face     float64
+		Payable  float64
 	}
-	if err := e.Orm.WithContext(ctx).Model(&models.SettleBill{}).
-		Where("owner_user_id IN ? AND window_end >= ? AND window_end < ?", family, start, end).
-		Select("channel_id, MAX(channel_name) AS name, MAX(template_name) AS template, MAX(pool_name) AS pool, " +
-			"COALESCE(SUM(face_usd), 0) AS face, COALESCE(SUM(payable_usd), 0) AS payable").
-		Group("channel_id").Scan(&rows).Error; err != nil {
+	if err := e.Orm.WithContext(ctx).Raw(`SELECT COALESCE(NULLIF(b.supply_id, 0), c.supply_id) AS supply_id,
+			COALESCE(MAX(s.label), MAX(b.supply_label), MAX(b.channel_name)) AS name,
+			MAX(COALESCE(NULLIF(b.type, 0), s.type)) AS type,
+			MAX(COALESCE(NULLIF(b.group_id, 0), s.group_id)) AS group_id,
+			COUNT(*) AS n,
+			COALESCE(SUM(b.face_usd), 0) AS face, COALESCE(SUM(b.payable_usd), 0) AS payable
+		FROM nasub_settle_bill b
+		LEFT JOIN nasub_channel c ON c.id = b.channel_id
+		LEFT JOIN nasub_supply s ON s.id = COALESCE(NULLIF(b.supply_id, 0), c.supply_id)
+		WHERE b.owner_user_id IN ? AND b.window_end >= ? AND b.window_end < ? AND b.status <> ?
+		GROUP BY COALESCE(NULLIF(b.supply_id, 0), c.supply_id)`, family, start, end, models.BillRolled).
+		Scan(&rows).Error; err != nil {
 		return err
 	}
-	out.Channels = []dto.StatementChannel{}
+	names := map[int64]string{}
+	for _, r := range rows {
+		names[r.GroupId] = ""
+	}
+	if len(names) > 0 {
+		groupIDs := make([]int64, 0, len(names))
+		for id := range names {
+			groupIDs = append(groupIDs, id)
+		}
+		var groups []models.ChannelGroup
+		if err := e.Orm.WithContext(ctx).Where("id IN ?", groupIDs).Find(&groups).Error; err != nil {
+			return err
+		}
+		for _, g := range groups {
+			names[int64(g.Id)] = g.Name
+		}
+	}
+	out.Supplies = []dto.StatementSupply{}
 	for _, r := range rows {
 		if r.Face <= 0 && r.Payable <= 0 {
 			continue
@@ -527,19 +439,19 @@ func (e *Suppliers) Statement(ctx context.Context, c channels.Caller, userID int
 		if r.Face > 0 {
 			rate = r.Payable / r.Face
 		}
-		out.Channels = append(out.Channels, dto.StatementChannel{ChannelId: r.ChannelId, Name: r.Name,
-			Template: r.Template, Pool: r.Pool, UsedUsd: r.Face, Rate: rate, PayableUsd: r.Payable})
+		out.Supplies = append(out.Supplies, dto.StatementSupply{SupplyId: r.SupplyId, Label: r.Name,
+			Type: r.Type, Group: names[r.GroupId], Bills: int(r.N), UsedUsd: r.Face, Rate: rate, PayableUsd: r.Payable})
 		out.PeriodUsedUsd += r.Face
 		out.PeriodPayableUsd += r.Payable
 	}
 	return nil
 }
 
-// SettleItems answers the settle dialog's rows: the family's UNSETTLED daily
-// bills — each one a frozen per-channel increment priced at its record-time
+// SettleItems answers the settle dialog's rows: the family's UNSETTLED batch
+// bills — each one a frozen batch increment priced at its record-time
 // effective rate. 总代的弹窗列出家族账单（自己+名下子供应商），归结到总代
-// 结算。Filtered by name/pool/template and paged; the totals cover the whole
-// filtered set (not just the page).
+// 结算。Filtered by batch label / channel type / channel group and paged; the
+// totals cover the whole filtered set (not just the page).
 func (e *Suppliers) SettleItems(ctx context.Context, c channels.Caller, userID int, q dto.SettleItemsReq, out *dto.SettleBillsResp) error {
 	if err := e.gateSupplier(ctx, c, userID); err != nil {
 		return err
@@ -547,15 +459,15 @@ func (e *Suppliers) SettleItems(ctx context.Context, c channels.Caller, userID i
 	family := familyUserIDs(ctx, e.Orm, int64(userID))
 	base := func() *gorm.DB {
 		db := e.Orm.WithContext(ctx).Model(&models.SettleBill{}).
-			Where("owner_user_id IN ? AND status = ?", family, models.BillUnsettled)
-		if name := strings.TrimSpace(q.Name); name != "" {
-			db = db.Where("channel_name LIKE ?", "%"+name+"%")
+			Where("supply_id > 0 AND owner_user_id IN ? AND status = ?", family, models.BillUnsettled)
+		if label := strings.TrimSpace(q.Label); label != "" {
+			db = db.Where("supply_label LIKE ?", "%"+label+"%")
 		}
-		if q.PoolId > 0 {
-			db = db.Where("pool_id = ?", q.PoolId)
+		if q.Type > 0 {
+			db = db.Where("type = ?", q.Type)
 		}
-		if q.TemplateId > 0 {
-			db = db.Where("template_id = ?", q.TemplateId)
+		if q.GroupId > 0 {
+			db = db.Where("group_id = ?", q.GroupId)
 		}
 		return db
 	}
@@ -574,7 +486,7 @@ func (e *Suppliers) SettleItems(ctx context.Context, c channels.Caller, userID i
 	}
 	out.FaceTotal, out.PayableTotal = totals.Face, totals.Payable
 	var rows []models.SettleBill
-	if err := base().Order("bill_date DESC, channel_id"). // 最新账单在最前，同日按渠道归拢
+	if err := base().Order("bill_date DESC, supply_id"). // 最新账单在最前，同日按批次归拢
 								Limit(q.GetPageSize()).
 								Offset((q.GetPageIndex() - 1) * q.GetPageSize()).
 								Find(&rows).Error; err != nil {
@@ -583,10 +495,49 @@ func (e *Suppliers) SettleItems(ctx context.Context, c channels.Caller, userID i
 	out.PageIndex, out.PageSize = q.GetPageIndex(), q.GetPageSize()
 	out.Bills = make([]dto.SettleBillRow, 0, len(rows))
 	for _, b := range rows {
-		out.Bills = append(out.Bills, dto.SettleBillRow{BillId: b.Id, BillDate: b.BillDate,
-			ChannelId: b.ChannelId, Name: b.ChannelName, Template: b.TemplateName, Pool: b.PoolName,
-			FaceUsd: b.FaceUsd, Rate: b.Rate, PayableUsd: b.PayableUsd})
+		out.Bills = append(out.Bills, billRow(b))
 	}
+	return nil
+}
+
+// billRow is one batch bill as the settle dialog and the payment trail show it.
+func billRow(b models.SettleBill) dto.SettleBillRow {
+	return dto.SettleBillRow{BillId: b.Id, BillDate: b.BillDate, SupplyId: b.SupplyId,
+		Label: b.SupplyLabel, Type: b.Type, GroupId: b.GroupId, Group: b.GroupName,
+		FaceUsd: b.FaceUsd, Rate: b.Rate, PayableUsd: b.PayableUsd}
+}
+
+// SettleBillChannels answers one bill's per-channel consumption rows (the
+// settle dialog's 账单日 drill-down): gate the supplier as the settle items
+// do, then require the bill itself to belong to the caller's family — any
+// status answers, a settled bill's trail stays readable. Rate and payable
+// follow the bill's frozen discount, so the rows' payable sums to the bill's.
+func (e *Suppliers) SettleBillChannels(ctx context.Context, c channels.Caller, userID, billID int,
+	out *[]dto.SettleBillChannelRow,
+) error {
+	if err := e.gateSupplier(ctx, c, userID); err != nil {
+		return err
+	}
+	family := familyUserIDs(ctx, e.Orm, int64(userID))
+	var bill models.SettleBill
+	if err := e.Orm.WithContext(ctx).Where("id = ? AND supply_id > 0 AND owner_user_id IN ?",
+		billID, family).First(&bill).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errors.New("账单不存在") // 404-shaped: nothing about the bill is confirmed
+		}
+		return err
+	}
+	var rows []dto.SettleBillChannelRow
+	if err := e.Orm.WithContext(ctx).Model(&models.SettleBillChannel{}).
+		Where("bill_id = ?", billID).
+		Order("face_usd DESC, channel_id").Scan(&rows).Error; err != nil {
+		return err
+	}
+	for i := range rows { // 折扣与结算金额随账单冻结：行合计 = 账单应付
+		rows[i].Rate = bill.Rate
+		rows[i].PayableUsd = rows[i].FaceUsd * bill.Rate
+	}
+	*out = rows
 	return nil
 }
 
@@ -990,21 +941,24 @@ func (e *Suppliers) UpdateSupplier(ctx context.Context, req dto.SupplierUpdateRe
 
 // UnmakeSupplier drops the mark (A3's precondition): only an account with no
 // channel of its own — soft-deleted ones included, their records still
-// reconcile — no settlement and no sub-supplier may stop being a supplier
-// (a master agent with children would orphan the family's settlement path).
+// reconcile — no live upload batch (渠道主表), no settlement and no
+// sub-supplier may stop being a supplier (a master agent with children would
+// orphan the family's settlement path).
 func (e *Suppliers) UnmakeSupplier(ctx context.Context, id int, by int, byName string) error {
 	var account struct {
 		Profile    int64
 		Channels   int64
+		Supplies   int64
 		Settlement int64
 		Subs       int64
 	}
 	if err := e.Orm.Raw(`SELECT
 		(SELECT COUNT(*) FROM nasub_portal_profile p WHERE p.user_id = ?) AS profile,
 		(SELECT COUNT(*) FROM nasub_channel ch WHERE ch.owner_user_id = ?) AS channels,
+		(SELECT COUNT(*) FROM nasub_supply sp WHERE sp.owner_user_id = ? AND sp.deleted_at = 0) AS supplies,
 		(SELECT COUNT(*) FROM nasub_settlement s WHERE s.user_id = ?) AS settlement,
 		(SELECT COUNT(*) FROM nasub_portal_profile p JOIN sys_user u2 ON u2.user_id = p.user_id
-			WHERE p.level = ? AND u2.create_by = ?) AS subs`, id, id, id, models.LevelSub, id).
+			WHERE p.level = ? AND u2.create_by = ?) AS subs`, id, id, id, id, models.LevelSub, id).
 		Scan(&account).Error; err != nil {
 		return err
 	}
@@ -1014,6 +968,8 @@ func (e *Suppliers) UnmakeSupplier(ctx context.Context, id int, by int, byName s
 	switch {
 	case account.Subs > 0:
 		return ValidationError{errors.New("该总代名下还有子供应商，先移除子供应商再取消供应商身份")}
+	case account.Supplies > 0:
+		return ValidationError{errors.New("该供应商名下还有上传批次（渠道主表），不能取消供应商身份")}
 	case account.Channels > 0:
 		return ValidationError{errors.New("该供应商名下还有渠道（含已删除的），不能取消供应商身份")}
 	case account.Settlement > 0:
@@ -1113,42 +1069,54 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 				return rerr
 			}
 		}
-		// 勾选的每日账单：必须属于该家族且仍是未结算（给总代结账时，名下
-		// 子供应商的账单一并勾选）。不在集合内的 id 静默丢弃（不泄露归属），
-		// 一条都落不上就拒绝。
-		billIds := make([]int, 0, len(req.BillIds))
+		// 勾选的批次账单：必须整个属于该家族且仍是未结算（给总代结账时，名下
+		// 子供应商的账单一并勾选），全有或全无——少一条就整笔拒绝，不做部分
+		// 结算。本笔的消耗与面额由服务端从这些账单的冻结值算出，前端不传。
+		used, face := 0.0, 0.0
 		if len(req.BillIds) > 0 {
+			if req.ReversesId > 0 {
+				return ValidationError{errors.New("冲销不能同时勾选账单")}
+			}
+			billIds := uniqueIDs(req.BillIds)
 			family := familyUserIDs(ctx, tx, int64(req.Id))
-			var valid []models.SettleBill
-			if verr := tx.WithContext(ctx).Where("id IN ? AND status = ?", req.BillIds, models.BillUnsettled).
-				Find(&valid).Error; verr != nil {
-				return verr
+			var sums struct {
+				N       int64
+				Face    float64
+				Payable float64
 			}
-			fam := make(map[int64]bool, len(family))
-			for _, id := range family {
-				fam[id] = true
+			if serr := tx.WithContext(ctx).Model(&models.SettleBill{}).
+				Where("id IN ? AND supply_id > 0 AND owner_user_id IN ? AND status = ?",
+					billIds, family, models.BillUnsettled).
+				Select("COUNT(*) AS n, COALESCE(SUM(face_usd), 0) AS face, COALESCE(SUM(payable_usd), 0) AS payable").
+				Scan(&sums).Error; serr != nil {
+				return serr
 			}
-			for _, b := range valid {
-				if fam[int64(b.OwnerUserId)] {
-					billIds = append(billIds, b.Id)
-				}
-			}
-			if len(billIds) == 0 {
+			if int(sums.N) != len(billIds) {
 				return ValidationError{errors.New("勾选的账单不存在、不属于该供应商或已结算")}
 			}
+			used, face = sums.Face, sums.Payable
+			req.BillIds = billIds
+		} else {
+			req.BillIds = nil
 		}
 		row = models.Settlement{UserId: req.Id, AmountUsd: req.AmountUsd,
-			UsedUsd: req.UsedUsd, SettleUsd: req.SettleUsd, ExchangeRate: req.ExchangeRate,
+			UsedUsd: used, SettleUsd: face, ExchangeRate: req.ExchangeRate,
 			Note: strings.TrimSpace(req.Note), PaidAt: paidAt, ReversesId: req.ReversesId}
 		row.CreateBy = by
 		if err := tx.Create(&row).Error; err != nil {
 			return err
 		}
-		if len(billIds) > 0 {
-			if err := tx.Model(&models.SettleBill{}).Where("id IN ?", billIds).
+		if len(req.BillIds) > 0 {
+			// 带状态条件的批量更新：仍是未结算的才翻，影响行数必须等于勾选数
+			// ——被别处抢先结算一条就整笔回滚。
+			q := tx.Model(&models.SettleBill{}).Where("id IN ? AND status = ?", req.BillIds, models.BillUnsettled).
 				Updates(map[string]any{"status": models.BillSettled,
-					"settlement_id": row.Id, "settled_at": time.Now().Unix()}).Error; err != nil {
-				return err
+					"settlement_id": row.Id, "settled_at": time.Now().Unix()})
+			if q.Error != nil {
+				return q.Error
+			}
+			if q.RowsAffected != int64(len(req.BillIds)) {
+				return ValidationError{errors.New("勾选的账单已被结算，请刷新后重试")}
 			}
 		}
 		return nil
@@ -1163,14 +1131,29 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 	return nil
 }
 
+// uniqueIDs answers ids without duplicates and without non-positive values:
+// the bill count the settle transaction checks against must be the count of
+// distinct rows it can flip.
+func uniqueIDs(ids []int) []int {
+	out := make([]int, 0, len(ids))
+	seen := make(map[int]bool, len(ids))
+	for _, id := range ids {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // ListSettlements answers one page of a supplier's payments, newest first,
 // filtered by an optional [start, end) window in Unix seconds (the dialog's
 // date filter).
 
 // itemsBySettlement loads the frozen lines of the given settlements, grouped
-// by settlement id — the payment list's expandable trail. New settlements
-// trail their daily bills (nasub_settle_bill.settlement_id); legacy ones keep
-// their frozen settlement_item rows. A settlement carries either kind.
+// by settlement id — the payment list's trail. Three kinds ride along, each
+// marked by Kind: the batch bills the settlement cleared, the channel-grain
+// bills of the pre-batch era, and the older frozen settlement_item rows.
 func itemsBySettlement(ctx context.Context, orm *gorm.DB, ids []int) map[int][]dto.SettlementItemRow {
 	out := map[int][]dto.SettlementItemRow{}
 	if len(ids) == 0 {
@@ -1181,22 +1164,29 @@ func itemsBySettlement(ctx context.Context, orm *gorm.DB, ids []int) map[int][]d
 		return out
 	}
 	for _, it := range rows {
-		out[it.SettlementId] = append(out[it.SettlementId], dto.SettlementItemRow{ChannelId: it.ChannelId,
-			ChannelName: it.ChannelName, TemplateName: it.TemplateName, PoolName: it.PoolName,
+		out[it.SettlementId] = append(out[it.SettlementId], dto.SettlementItemRow{Kind: "item",
+			ChannelId: it.ChannelId, Name: it.ChannelName, Template: it.TemplateName, Pool: it.PoolName,
 			FaceUsd: it.FaceUsd, Rate: it.Rate, PayableUsd: it.PayableUsd,
 			WindowStart: it.WindowStart, WindowEnd: it.WindowEnd})
 	}
 	var bills []models.SettleBill
 	if err := orm.WithContext(ctx).Where("settlement_id IN ?", ids).
-		Order("bill_date DESC, channel_id").Find(&bills).Error; err != nil {
+		Order("bill_date DESC, id").Find(&bills).Error; err != nil {
 		return out
 	}
 	for _, b := range bills {
-		out[b.SettlementId] = append(out[b.SettlementId], dto.SettlementItemRow{ChannelId: b.ChannelId,
-			ChannelName: b.ChannelName, TemplateName: b.TemplateName, PoolName: b.PoolName,
-			BillDate: b.BillDate,
-			FaceUsd:  b.FaceUsd, Rate: b.Rate, PayableUsd: b.PayableUsd,
-			WindowStart: b.WindowStart, WindowEnd: b.WindowEnd})
+		it := dto.SettlementItemRow{Kind: "channel", BillId: b.Id, BillDate: b.BillDate,
+			ChannelId: b.ChannelId, Name: b.ChannelName, Template: b.TemplateName, Pool: b.PoolName,
+			FaceUsd: b.FaceUsd, Rate: b.Rate, PayableUsd: b.PayableUsd,
+			WindowStart: b.WindowStart, WindowEnd: b.WindowEnd}
+		if b.SupplyId > 0 {
+			it = dto.SettlementItemRow{Kind: "supply", BillId: b.Id, BillDate: b.BillDate,
+				SupplyId: b.SupplyId, Name: b.SupplyLabel, Type: b.Type, Group: b.GroupName,
+				ChannelCount: b.ChannelCount,
+				FaceUsd:      b.FaceUsd, Rate: b.Rate, PayableUsd: b.PayableUsd,
+				WindowStart: b.WindowStart, WindowEnd: b.WindowEnd}
+		}
+		out[b.SettlementId] = append(out[b.SettlementId], it)
 	}
 	return out
 }

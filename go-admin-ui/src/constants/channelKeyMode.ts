@@ -114,9 +114,61 @@ export function buildUploadPayload(input: UploadPayloadInput): Record<string, un
   return payload
 }
 
-export interface MatchPayloadInput {
-  /** 渠道分类（new-api 渠道类型号）；匹配在启用模板里按模型交集进行 */
+/** 渠道分组选项（上传页「分类→分组→模型」级联的第二级）：所选分类下启用
+ *  模板按 group_id 去重——后端 Types() 每个启用模板一行，分组字段随行下发
+ *  （group_id/group_name）。只有**启用模板带可选模型**的分组才可选：模板
+ *  models 为空的组匹配不出任何渠道（后端按模型无交集跳过），不该作为
+ *  方案出现——出现就是一个「点进去模型列表为空」的死胡同。 */
+export interface GroupOption {
+  id: number
+  name: string
+}
+
+export interface ChannelTypeRowLike {
   type: number
+  group_id?: number
+  group_name?: string
+  models?: string
+}
+
+export function groupOptions(typeRows: ChannelTypeRowLike[], type: number): GroupOption[] {
+  const names = new Map<number, string>()
+  const withModels = new Set<number>()
+  for (const r of typeRows) {
+    if (r.type !== type || !r.group_id) continue
+    if (!names.has(r.group_id)) {
+      names.set(r.group_id, r.group_name || `#${r.group_id}`)
+    }
+    if ((r.models || '').split(',').some(s => s.trim())) {
+      withModels.add(r.group_id)
+    }
+  }
+  const out: GroupOption[] = []
+  for (const [id, name] of names) {
+    if (withModels.has(id)) {
+      out.push({ id, name })
+    }
+  }
+  return out
+}
+
+/** 所选分组的模型候选：该分组启用模板 models 的并集（去重保序）。 */
+export function modelsOfGroup(typeRows: ChannelTypeRowLike[], type: number, groupId: number): string[] {
+  const out: string[] = []
+  for (const r of typeRows) {
+    if (r.type !== type || r.group_id !== groupId) continue
+    for (const m of (r.models || '').split(',').map(s => s.trim()).filter(Boolean)) {
+      if (!out.includes(m)) out.push(m)
+    }
+  }
+  return out
+}
+
+export interface MatchPayloadInput {
+  /** 渠道分类（new-api 渠道类型号）；匹配在所选分组的启用模板里按模型交集进行 */
+  type: number
+  /** 渠道分组（nasub_channel_group）：必选，匹配只在该分组的启用模板里进行 */
+  groupId: number
   /** 标识：留空后端自动生成 auto- 批次标识 */
   label: string
   key: string
@@ -124,7 +176,7 @@ export interface MatchPayloadInput {
   mode: UploadMode
   /** 多密钥聚合策略：random | polling（仅该模式携带） */
   multiKeyMode?: string
-  /** 勾选的模型清单：后端与每个启用模板求交集，交集非空即命中 */
+  /** 勾选的模型清单：后端与所选分组的启用模板求交集，交集非空即命中 */
   models: string[]
   /** 出口代理：匹配口径只有共用一行（命中数由系统算出，无行序可对应） */
   proxy?: string
@@ -133,11 +185,13 @@ export interface MatchPayloadInput {
   extra?: Record<string, unknown>
 }
 
-/** 组装匹配上号提交体（template_id=0 的匹配路径）：分类 + 模型是主键，
- *  模板由后端按模型交集挑选——每命中一个模板落一条渠道，配置存主表。 */
+/** 组装匹配上号提交体（template_id=0 的匹配路径）：分类 + 分组 + 模型是
+ *  主键，模板由后端在该分组的启用模板里按模型交集挑选——每命中一个模板
+ *  落一条渠道，配置存主表。 */
 export function buildMatchPayload(input: MatchPayloadInput): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     type: input.type,
+    group_id: input.groupId,
     template_id: 0,
     label: input.label.trim(),
     key: input.key,

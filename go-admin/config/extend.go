@@ -225,7 +225,12 @@ func (b ShutdownBudget) Overrun() int {
 //	      boardevery: 60           # 平台看板数据包同步间隔（秒），60–3600，默认 60
 //	      auditkeepdays: 90        # 审计保留期（天），7–1095，默认 90
 //	      statecalls: 240          # 每站点每 180s 读调用预算，30–2000，默认 240（调大须抬高上游 GLOBAL_API_RATE_LIMIT）
-//	      proofttl: 300            # proof 会话窗口（秒），60–1800，默认 300
+//	      proxyevery: 300          # 代理池心跳间隔（秒），30–3600，默认 300
+//	      proxyprobeurl: ""        # 代理池心跳探测目标 URL，默认 https://www.gstatic.com/generate_204
+//	      requestlog:             # 请求日志落库（每 10 分钟同步一轮），留空 = 开启、保留 15 天、不回填；见 RequestLog
+//	        enabled: true
+//	        keepdays: 15
+//	        backfilldays: 0
 //
 // The master key encrypts pool PATs and supplier channel keys (HKDF-derived
 // subkeys, field-bound AAD) and is not rotatable: losing it loses every
@@ -245,9 +250,16 @@ type NaSub struct {
 	// 否则全量对账会吃 429。大库（十万渠道）想压全量一圈到 5 分钟:预算 600
 	// 且上游 GA ≥ 900。
 	StateCalls int
-	// proof 会话窗口（秒）：一次验证后同 purpose 令牌在窗口内可复用，
-	// 免去管理员连续配置时逐动作重输密码。上限 1800 秒兜底重放面。
-	ProofTTL int
+	// 代理池心跳间隔（秒）：后台 worker 周期性对池内每条代理发探测请求
+	// 维护可用状态。零值 = 默认 300；下限 30 兜底别把代理方打成探测洪水。
+	ProxyEvery int
+	// 代理池心跳的探测目标 URL：代理可达且 HTTP < 400 即判可用。默认公网
+	// generate_204 端点；纯内网代理的部署换成内网可达地址，否则整池误判死。
+	ProxyProbeURL string
+	// 代理池允许内网/回环地址：默认拒绝（心跳与出口拨号都是服务器主动连
+	// 该地址，内网代理会变成内网主机端口的探针）。确有内网中转的部署显式
+	// 置真放行。
+	ProxyAllowPrivate bool
 	// Redis 调度与限流配置（可选；也支持环境变量 NASUB_REDIS_ADDR /
 	// NASUB_REDIS_PASS / NASUB_REDIS_DB）。配置后启用 Asynq 分布式任务队列
 	// 与 redis_rate 平滑限流；留空时退回进程内令牌桶与本地调度循环。
@@ -259,6 +271,33 @@ type NaSub struct {
 	// （默认 360/180s），配置 N 个出口代理后每个出口享有独立配额桶并支持
 	// 并发分片翻页——无需改动上游配置即可把十万渠道全量轮转压进 5 分钟。
 	SyncProxies []string
+	// RequestLog 是请求日志落库（「供货管理 · 请求日志」页的数据源）：worker
+	// 每 10 分钟一轮，自己发起导出把站点的请求日志抄进应用库（不搭十秒级
+	// 实时消耗那一拍），只保留 KeepDays 天，过期直接丢弃。
+	RequestLog RequestLog
+}
+
+// The request log's retention: the default, and the ceiling. One number for
+// the whole feature — the page's promise (只保存 15 天), what the partition
+// maintenance keeps, and the widest range a query may ask for.
+const (
+	DefaultRequestLogKeepDays = 15
+	MaxRequestLogKeepDays     = 15
+)
+
+// RequestLog 配置请求日志落库：
+//
+//	requestlog:
+//	  enabled: true       # 关闭后页面仍能查已有的数据，但不再同步、不再汇总
+//	  keepdays: 15        # 保留天数，1–15，留空默认 15
+//	  backfilldays: 7     # 每个站点首次同步时回填的天数，0–keepdays；留空 = 0，从启用时刻起记
+//
+// Enabled 是指针：nil = 默认开启，false = 显式关闭（与 RateLimit.InboundQPS
+// 区分「没配」和「配成关」是同一个原因）。
+type RequestLog struct {
+	Enabled      *bool
+	KeepDays     int
+	BackfillDays int
 }
 
 // MasterKeyEnv overrides extend.nasub.masterkey, so a deployment can keep the
@@ -280,11 +319,19 @@ type ResolvedNaSub struct {
 	BoardEvery    int // 秒
 	AuditKeepDays int // 天
 	StateCalls    int // 每站点每 180 秒的读调用预算
-	ProofTTL      int // 秒
-	RedisAddr     string
-	RedisPassword string
-	RedisDB       int
-	SyncProxies   []string
+	// 代理池心跳：间隔（秒，默认已填）与探测目标 URL（空 = 公网默认）。
+	ProxyEvery    int
+	ProxyProbeURL string
+	// 代理池允许内网/回环地址（默认 false = 拒绝）。
+	ProxyAllowPrivate bool
+	RedisAddr         string
+	RedisPassword     string
+	RedisDB           int
+	SyncProxies       []string
+	// 请求日志落库：开关、保留天数与首次回填天数（默认值已填）。
+	RequestLog             bool
+	RequestLogKeepDays     int
+	RequestLogBackfillDays int
 }
 
 // The tunables' defaults and bounds. The bounds keep a typo from quietly
@@ -296,7 +343,8 @@ const (
 	defaultBoardEvery    = 60
 	defaultAuditKeepDays = 90
 	defaultStateCalls    = 240
-	defaultProofTTL      = 300
+	defaultProxyEvery    = 300
+	defaultProxyProbeURL = "https://www.gstatic.com/generate_204"
 )
 
 // Resolve applies the env override and validates the result. Every problem is
@@ -306,9 +354,14 @@ const (
 func (n NaSub) Resolve() (ResolvedNaSub, error) {
 	out := ResolvedNaSub{MasterKey: []byte(n.MasterKey), TrustedProxies: n.TrustedProxies,
 		ChannelEvery: n.ChannelEvery, SiteEvery: n.SiteEvery, BoardEvery: n.BoardEvery,
-		AuditKeepDays: n.AuditKeepDays, StateCalls: n.StateCalls, ProofTTL: n.ProofTTL,
-		RedisAddr: strings.TrimSpace(n.RedisAddr), RedisPassword: n.RedisPassword,
-		RedisDB: n.RedisDB, SyncProxies: append([]string(nil), n.SyncProxies...)}
+		AuditKeepDays: n.AuditKeepDays, StateCalls: n.StateCalls,
+		ProxyEvery: n.ProxyEvery, ProxyProbeURL: strings.TrimSpace(n.ProxyProbeURL),
+		ProxyAllowPrivate: n.ProxyAllowPrivate,
+		RedisAddr:         strings.TrimSpace(n.RedisAddr), RedisPassword: n.RedisPassword,
+		RedisDB: n.RedisDB, SyncProxies: append([]string(nil), n.SyncProxies...),
+		RequestLog:             n.RequestLog.Enabled == nil || *n.RequestLog.Enabled,
+		RequestLogKeepDays:     n.RequestLog.KeepDays,
+		RequestLogBackfillDays: n.RequestLog.BackfillDays}
 	if v := os.Getenv(MasterKeyEnv); v != "" {
 		out.MasterKey = []byte(v)
 	}
@@ -339,8 +392,25 @@ func (n NaSub) Resolve() (ResolvedNaSub, error) {
 	if n.StateCalls != 0 && (n.StateCalls < 30 || n.StateCalls > 2000) {
 		problems = append(problems, "settings.extend.nasub.statecalls 须在 30–2000 之间（每站点每 180 秒的读调用预算，留空默认 240；调大须同步抬高上游 GLOBAL_API_RATE_LIMIT）")
 	}
-	if n.ProofTTL != 0 && (n.ProofTTL < 60 || n.ProofTTL > 1800) {
-		problems = append(problems, "settings.extend.nasub.proofttl 须在 60–1800 秒之间（留空默认 300）")
+	if n.ProxyEvery != 0 && (n.ProxyEvery < 30 || n.ProxyEvery > 3600) {
+		problems = append(problems, "settings.extend.nasub.proxyevery 须在 30–3600 秒之间（留空默认 300）")
+	}
+	if k := n.RequestLog.KeepDays; k != 0 && (k < 1 || k > MaxRequestLogKeepDays) {
+		problems = append(problems, fmt.Sprintf(
+			"settings.extend.nasub.requestlog.keepdays 须在 1–%d 之间（留空默认 %d；请求日志只保存这么多天）",
+			MaxRequestLogKeepDays, DefaultRequestLogKeepDays))
+	}
+	if b := n.RequestLog.BackfillDays; b != 0 && (b < 0 || b > MaxRequestLogKeepDays) {
+		problems = append(problems, fmt.Sprintf(
+			"settings.extend.nasub.requestlog.backfilldays 须在 0–%d 之间（留空默认 0，从启用时刻起记）",
+			MaxRequestLogKeepDays))
+	}
+	keep := n.RequestLog.KeepDays
+	if keep == 0 {
+		keep = DefaultRequestLogKeepDays
+	}
+	if n.RequestLog.BackfillDays > keep {
+		problems = append(problems, "settings.extend.nasub.requestlog.backfilldays 不得超过 requestlog.keepdays（回填的范围必须还在保留期内）")
 	}
 	if len(problems) > 0 {
 		return ResolvedNaSub{}, fmt.Errorf("nasub 配置不完整：%s", strings.Join(problems, "；"))
@@ -360,8 +430,14 @@ func (n NaSub) Resolve() (ResolvedNaSub, error) {
 	if out.StateCalls == 0 {
 		out.StateCalls = defaultStateCalls
 	}
-	if out.ProofTTL == 0 {
-		out.ProofTTL = defaultProofTTL
+	if out.ProxyEvery == 0 {
+		out.ProxyEvery = defaultProxyEvery
+	}
+	if out.ProxyProbeURL == "" {
+		out.ProxyProbeURL = defaultProxyProbeURL
+	}
+	if out.RequestLogKeepDays == 0 {
+		out.RequestLogKeepDays = DefaultRequestLogKeepDays
 	}
 	return out, nil
 }

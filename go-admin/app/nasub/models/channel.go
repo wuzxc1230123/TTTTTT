@@ -43,7 +43,7 @@ type Channel struct {
 	OwnerUserId     int `gorm:"index"` // the supplier list's scope filter
 	AdminId         int `gorm:"index"` // the admin "own chain" scope filter
 	TemplateId      *int
-	SupplyId        *int            `gorm:"index"` // 上传主表 (nasub_supply)：按模型交集匹配产生的子记录；旧路径 (AddSupplyDialog) 为 NULL
+	SupplyId        *int            `gorm:"index"` // 上传主表 (nasub_supply)：渠道必挂批次（无主表的存量已由迁移清理）；NULL 只在该批次行被硬删后出现
 	Label           string          `gorm:"size:64"`
 	Name            string          `gorm:"size:128"`
 	Spec            json.RawMessage `gorm:"type:json"`

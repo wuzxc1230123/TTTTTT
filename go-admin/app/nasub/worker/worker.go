@@ -9,8 +9,9 @@ import (
 	"gorm.io/gorm"
 
 		"go-admin/app/nasub/runtime"
-		"go-admin/app/nasub/service/channels"
-		"go-admin/app/nasub/service/secret"
+	"go-admin/app/nasub/service/channels"
+	"go-admin/app/nasub/service/requestlog"
+	"go-admin/app/nasub/service/secret"
 		"go-admin/app/nasub/service/syncinfra"
 	)
 
@@ -89,8 +90,15 @@ func runJobs(ctx context.Context, orm *gorm.DB, box *secret.Box, lock *singleWri
 			Budget:     runtime.Budget(),
 			Egress:     runtime.Egress(),
 			Queue:      q,
-			Cursors:    syncinfra.NewCursorStore(q.Redis()),
-		}
+		Cursors:    syncinfra.NewCursorStore(q.Redis()),
+	}
+	// 请求日志落库（extend.nasub.requestlog）：分区与保留期先就位，十分钟
+	// 一轮的同步才开始往里写——写方只有这一个，锁保证了不会两个副本同时
+	// 准备。
+	if tune := runtime.Tune(); tune.RequestLog {
+		prepareRequestLog(jobs, orm, tune)
+		pusher.LogSync = &requestlog.Syncer{DB: orm, Keep: tune.RequestLogKeep, Backfill: tune.RequestLogBackfill}
+	}
 		// 方案 B 的一次性清场：把历史版本密封进库的密钥清空（幂等）——密钥
 		// 从此只随请求飞行，不落任何存储。
 		if err := channels.WipeStoredKeys(jobs, orm); err != nil {
@@ -109,7 +117,13 @@ func runJobs(ctx context.Context, orm *gorm.DB, box *secret.Box, lock *singleWri
 
 	go boardLoop(jobs, orm)
 
+	go proxyPoolLoop(jobs, orm)
+
+	go resyncLoop(jobs, orm, pusher)
+
 	go auditPurgeLoop(jobs, orm)
+
+	go requestLogMaintainLoop(jobs, orm)
 
 	go dailyLoop(jobs, orm)
 

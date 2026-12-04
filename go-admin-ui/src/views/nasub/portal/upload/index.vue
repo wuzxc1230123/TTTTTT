@@ -1,17 +1,14 @@
 <template>
-  <PageContainer>
-    <!-- 添加供货：共享面板 UploadPanel 的供应商侧入口（后台复刻入口见
-         /nasub/admin/upload） -->
-    <UploadPanel />
-  </PageContainer>
+  <!-- 添加供货：整页复用后台「上号」页（/nasub/admin/upload）的实现——
+       面板的入口侧按当前路由推导，供应商侧结果卡回工作台「我的渠道」。 -->
+  <AdminUploadPage />
 </template>
 
 <script setup lang="ts">
-import PageContainer from '@/components/PageContainer/index.vue'
-import UploadPanel from '@/components/nasub/UploadPanel.vue'
+import AdminUploadPage from '@/views/nasub/admin/upload/index.vue'
 
-// The shared upload panel's workspace entry. Its name matches the seeded
-// menu (9610), so keep-alive holds it apart from the admin entry, which
-// renders the same panel with admin routing.
+// The workspace entry reuses the admin upload page component verbatim; only
+// this shell differs — its name must match the seeded menu (9610), so
+// keep-alive holds it apart from the admin entry it wraps.
 defineOptions({ name: 'NaSubPortalUpload' })
 </script>

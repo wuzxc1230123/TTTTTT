@@ -79,50 +79,7 @@ func (e *RateApplies) Own(ctx context.Context, caller int64, q dto.OwnRateApplie
 	if err != nil {
 		return err
 	}
-	// 生效折扣：每行带该分组当前的实际计价——自己的最新通过申请 > 总代
-	//（create_by）家族折扣 > 分组折扣 > 1，与折扣信息表/账单同一规则。
-	// 注意不能因「没有通过的申请」整块跳过：那会让生效折扣停在 0 而不是
-	// 回落分组折扣。
-	eff := map[int]float64{}
-	var approved []models.RateApply
-	if err := e.Orm.WithContext(ctx).Where("owner_user_id = ? AND status = ?", caller, models.RateApplyApproved).
-		Order("id").Find(&approved).Error; err == nil {
-		for _, a := range approved { // id 序：后写覆盖 = 最新
-			eff[a.ChannelGroupId] = a.Rate
-		}
-	}
-	var master struct{ CreateBy int }
-	if err := e.Orm.WithContext(ctx).Raw(`SELECT COALESCE(create_by, 0) AS create_by
-		FROM sys_user WHERE user_id = ?`, caller).Scan(&master).Error; err == nil && master.CreateBy > 0 && int64(master.CreateBy) != caller {
-		var family []models.RateApply
-		if err := e.Orm.WithContext(ctx).Where("owner_user_id = ? AND status = ?", master.CreateBy, models.RateApplyApproved).
-			Order("id").Find(&family).Error; err == nil {
-			for _, a := range family {
-				if _, ok := eff[a.ChannelGroupId]; !ok { // 自己的优先，家族只补位
-					eff[a.ChannelGroupId] = a.Rate
-				}
-			}
-		}
-	}
-	// 分组 → 兜底折扣：只认启用中的分组（停用组视同未分组，面价 1）
-	groupRates := map[int]float64{}
-	var groupRows []models.ChannelGroup
-	if err := e.Orm.WithContext(ctx).Where("enabled = ?", true).Find(&groupRows).Error; err == nil {
-		for _, g := range groupRows {
-			groupRates[g.Id] = g.SettleRate
-		}
-	}
-	for i := range rows {
-		r := rows[i]
-		r.EffectiveRate = 1
-		if tr := groupRates[r.ChannelGroupId]; tr > 0 {
-			r.EffectiveRate = tr
-		}
-		if v, ok := eff[r.ChannelGroupId]; ok && v > 0 {
-			r.EffectiveRate = v
-		}
-		rows[i] = r
-	}
+	// 生效折扣已由 loadRows 统一解析（最新通过申请 > 总代家族 > 分组折扣 > 1）。
 	*list = rows
 	return nil
 }
@@ -134,24 +91,23 @@ func (e *RateApplies) Own(ctx context.Context, caller int64, q dto.OwnRateApplie
 // the caller's channels of that group actually bill at — their own latest approved
 // application, else their master's (the family rule EffectiveRates bills by), else
 // the group rate — so 没有申请折扣就按分组折扣计费 holds here by construction.
-// Channels counts those enabled channels; Pending marks a group whose application
-// is still awaiting review (bills still run at Rate until it passes). Disabled
-// groups are listed nowhere: a disabled group is ungrouped (face value 1), there
-// is nothing to apply for.
+// Pending marks a group whose application is still awaiting review (bills still run
+// at Rate until it passes), and PendingRate carries that application's rate so the
+// page can show both apart. Disabled groups are listed nowhere: a disabled group is
+// ungrouped (face value 1), there is nothing to apply for.
 func (e *RateApplies) OwnGroups(ctx context.Context, caller int64, list *[]dto.RateApplyGroupRow) error {
 	var rows []struct {
 		GroupId     int     `gorm:"column:group_id"`
 		GroupName   string  `gorm:"column:group_name"`
 		ChannelType int     `gorm:"column:channel_type"`
 		RefRate     float64 `gorm:"column:ref_rate"`
-		Channels    int64   `gorm:"column:channels"`
 	}
 	// 启用按 want_status（供应商的开关意图）而非远端快照：折扣页关心的是
 	// 「我开着哪些渠道」，远端自动禁用是连通性问题，分组折扣不因它消失。
 	// 渠道经模板 INNER JOIN 绑定分组：模板已删/未绑定（存量行）或绑定了
 	// 停用分组的不进折扣视图（无折扣可谈），与账单解析的兜底一致。
 	if err := e.Orm.WithContext(ctx).Raw(`SELECT g.id AS group_id, g.name AS group_name,
-			g.channel_type AS channel_type, g.settle_rate AS ref_rate, COUNT(*) AS channels
+			g.channel_type AS channel_type, g.settle_rate AS ref_rate
 		FROM nasub_channel ch
 		JOIN nasub_template t ON t.id = ch.template_id
 		JOIN nasub_channel_group g ON g.id = t.group_id AND g.deleted_at = 0 AND g.enabled = 1
@@ -163,6 +119,7 @@ func (e *RateApplies) OwnGroups(ctx context.Context, caller int64, list *[]dto.R
 	out := make([]dto.RateApplyGroupRow, 0, len(rows))
 	// 生效折扣与待审批标记：一次拉自己的全部申请，id 序后写覆盖 = 最新一条。
 	own, pending := map[int]float64{}, map[int]bool{}
+	pendingRate := map[int]float64{}
 	var applies []models.RateApply
 	if err := e.Orm.WithContext(ctx).Where("owner_user_id = ?", caller).Order("id").Find(&applies).Error; err == nil {
 		for _, a := range applies {
@@ -171,6 +128,7 @@ func (e *RateApplies) OwnGroups(ctx context.Context, caller int64, list *[]dto.R
 				own[a.ChannelGroupId] = a.Rate
 			case models.RateApplyPending:
 				pending[a.ChannelGroupId] = true
+				pendingRate[a.ChannelGroupId] = a.Rate // id 序：最新一条待审批
 			}
 		}
 	}
@@ -190,7 +148,7 @@ func (e *RateApplies) OwnGroups(ctx context.Context, caller int64, list *[]dto.R
 	}
 	for _, r := range rows {
 		row := dto.RateApplyGroupRow{GroupId: r.GroupId, GroupName: r.GroupName, ChannelType: r.ChannelType,
-			RefRate: r.RefRate, Channels: r.Channels}
+			RefRate: r.RefRate}
 		rate := row.RefRate
 		if rate <= 0 {
 			rate = 1
@@ -203,6 +161,7 @@ func (e *RateApplies) OwnGroups(ctx context.Context, caller int64, list *[]dto.R
 		}
 		row.Rate = rate
 		row.Pending = pending[row.GroupId]
+		row.PendingRate = pendingRate[row.GroupId]
 		out = append(out, row)
 	}
 	*list = out
@@ -210,8 +169,8 @@ func (e *RateApplies) OwnGroups(ctx context.Context, caller int64, list *[]dto.R
 }
 
 // loadRows shapes one page of applications with the labels the pages show:
-// channel group（名 + 类型）, applicant account, reviewer name and how many of
-// the applicant's channels bound to that group the rate would hit.
+// channel group（名 + 类型）, applicant account, reviewer name, and the rate its
+// applicant bills that group at right now（生效折扣，审批参考现价）.
 func (e *RateApplies) loadRows(ctx context.Context, base func() *gorm.DB, pageIndex, pageSize int) ([]dto.RateApplyView, error) {
 	// 时间列直接扫 time.Time 再转 Unix 秒（UNIX_TIMESTAMP 是 MySQL 专有写法，
 	// 会把 sqlite 测试基座排除在外——与供应商列表同一路数）。分组 LEFT JOIN：
@@ -225,7 +184,6 @@ func (e *RateApplies) loadRows(ctx context.Context, base func() *gorm.DB, pageIn
 		Username         string
 		NickName         string `gorm:"column:nick_name"`
 		Rate             float64
-		AffectedChannels int64 `gorm:"column:affected_channels"`
 		Reason           string
 		Status           int
 		ReviewedByName   string `gorm:"column:reviewed_by_name"`
@@ -239,8 +197,6 @@ func (e *RateApplies) loadRows(ctx context.Context, base func() *gorm.DB, pageIn
 			"ra.owner_user_id AS owner_user_id, ra.rate, ra.reason, ra.status, " +
 			"u.username, u.nick_name, " +
 			"COALESCE((SELECT su.username FROM sys_user su WHERE su.user_id = ra.reviewed_by), '') AS reviewed_by_name, " +
-			"(SELECT COUNT(*) FROM nasub_channel ch WHERE ch.owner_user_id = ra.owner_user_id AND ch.template_id IN " +
-			"(SELECT t.id FROM nasub_template t WHERE t.group_id = ra.channel_group_id)) AS affected_channels, " +
 			"ra.created_at AS created_at, ra.reviewed_at AS reviewed_at").
 		Order("ra.id DESC").
 		Limit(pageSize).
@@ -252,7 +208,7 @@ func (e *RateApplies) loadRows(ctx context.Context, base func() *gorm.DB, pageIn
 	for _, r := range rows {
 		v := dto.RateApplyView{Id: r.Id, ChannelGroupId: r.ChannelGroupId, GroupName: r.GroupName,
 			ChannelType: r.ChannelType, OwnerUserId: r.OwnerUserId, Username: r.Username, NickName: r.NickName,
-			Rate: r.Rate, AffectedChannels: r.AffectedChannels, Reason: r.Reason, Status: r.Status,
+			Rate: r.Rate, Reason: r.Reason, Status: r.Status,
 			ReviewedByName: r.ReviewedByName, CreatedAt: r.CreatedAt.Unix()}
 		if r.ReviewedAt != nil {
 			t := *r.ReviewedAt
@@ -260,7 +216,87 @@ func (e *RateApplies) loadRows(ctx context.Context, base func() *gorm.DB, pageIn
 		}
 		out = append(out, v)
 	}
+	e.applyEffectiveRates(ctx, out)
 	return out, nil
+}
+
+// applyEffectiveRates fills each row's EffectiveRate with what its applicant
+// bills that group at right now: their latest approved application > their
+// master's (create_by，家族折扣与账单 EffectiveRates 同一条规则) > the enabled
+// group's settle rate > 1. 按页批量解析（distinct 申请人/分组，各一条查询），
+// admin 全量列表与 portal 我的申请共用；注意不能因「没有通过的申请」整块跳过
+// ——那会让生效折扣停在 0 而不是回落分组折扣。查询失败按兜底值展示，不阻塞列表。
+func (e *RateApplies) applyEffectiveRates(ctx context.Context, rows []dto.RateApplyView) {
+	if len(rows) == 0 {
+		return
+	}
+	userSet, groupSet := map[int]bool{}, map[int]bool{}
+	for _, r := range rows {
+		userSet[r.OwnerUserId] = true
+		groupSet[r.ChannelGroupId] = true
+	}
+	// 总代（create_by）的同分组通过申请为家族折扣——子代理没申请时按总代的
+	// 走，与自己的申请一并拉取。
+	masterOf := map[int]int{}
+	var masters []struct {
+		Id       int `gorm:"column:user_id"`
+		CreateBy int `gorm:"column:create_by"`
+	}
+	if err := e.Orm.WithContext(ctx).Table("sys_user").
+		Select("user_id, COALESCE(create_by, 0) AS create_by").
+		Where("user_id IN ?", intKeys(userSet)).Scan(&masters).Error; err == nil {
+		for _, m := range masters {
+			if m.CreateBy > 0 && m.CreateBy != m.Id {
+				masterOf[m.Id] = m.CreateBy
+				userSet[m.CreateBy] = true
+			}
+		}
+	}
+	// 最新通过的申请按人记账：id 序后写覆盖 = 最新一条生效。
+	rates := map[int]map[int]float64{}
+	var approved []models.RateApply
+	if err := e.Orm.WithContext(ctx).Where("owner_user_id IN ? AND status = ?", intKeys(userSet), models.RateApplyApproved).
+		Order("id").Find(&approved).Error; err == nil {
+		for _, a := range approved {
+			m := rates[a.OwnerUserId]
+			if m == nil {
+				m = map[int]float64{}
+				rates[a.OwnerUserId] = m
+			}
+			m[a.ChannelGroupId] = a.Rate
+		}
+	}
+	// 分组兜底折扣：只认启用中的分组（停用组视同未分组，面价 1）。
+	groupRates := map[int]float64{}
+	var groupRows []models.ChannelGroup
+	if err := e.Orm.WithContext(ctx).Where("enabled = ? AND id IN ?", true, intKeys(groupSet)).Find(&groupRows).Error; err == nil {
+		for _, g := range groupRows {
+			groupRates[g.Id] = g.SettleRate
+		}
+	}
+	for i := range rows {
+		r := rows[i]
+		r.EffectiveRate = 1
+		if tr := groupRates[r.ChannelGroupId]; tr > 0 {
+			r.EffectiveRate = tr
+		}
+		if v := rates[masterOf[r.OwnerUserId]][r.ChannelGroupId]; v > 0 {
+			r.EffectiveRate = v
+		}
+		if v := rates[r.OwnerUserId][r.ChannelGroupId]; v > 0 {
+			r.EffectiveRate = v
+		}
+		rows[i] = r
+	}
+}
+
+// intKeys answers the key list of a set for gorm IN clauses (order irrelevant).
+func intKeys(set map[int]bool) []int {
+	ks := make([]int, 0, len(set))
+	for k := range set {
+		ks = append(ks, k)
+	}
+	return ks
 }
 
 // Create files one application: the caller must be a supplier, the channel

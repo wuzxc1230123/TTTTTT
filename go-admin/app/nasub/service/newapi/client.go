@@ -75,18 +75,19 @@ func splitCredential(pat string) (user, pass string, loginMode bool) {
 }
 
 // proxyCtxKey carries a per-call egress proxy inside a request context: the
-// shared pool client's transport reads it and dials through that SOCKS5
+// shared pool client's transport reads it and dials through that proxy
 // instead of the environment default, so one pool's login session serves
 // per-channel egress without a client per proxy.
 type proxyCtxKey struct{}
 
-// WithProxy attaches a SOCKS5 egress address to the context of one call (or
-// a batch of them). socks5h (resolve DNS through the proxy) is accepted too,
-// as is the plain socks5://host:port with or without credentials.
+// WithProxy attaches an egress proxy address to the context of one call (or
+// a batch of them). Every scheme the transport dials natively is accepted —
+// http/https (CONNECT) and socks5/socks5h (h = resolve DNS through the
+// proxy), with or without credentials.
 func WithProxy(ctx context.Context, raw string) (context.Context, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "socks5" && u.Scheme != "socks5h") || u.Host == "" {
-		return ctx, errors.New("代理地址须为 socks5://host:port（可含账号密码）")
+	if err != nil || u.Host == "" || !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, u.Scheme) {
+		return ctx, errors.New("代理地址须为 http(s):// 或 socks5(h)://host:port（可含账号密码）")
 	}
 	return context.WithValue(ctx, proxyCtxKey{}, u), nil
 }
@@ -455,38 +456,38 @@ func (c *Client) callOnce(ctx context.Context, timeout time.Duration, method, pa
 		return envelope{}, fmt.Errorf("new-api %s %s: %w", method, path, err)
 	}
 	defer resp.Body.Close()
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-		if err != nil {
-			return envelope{}, fmt.Errorf("new-api %s %s: read body: %w", method, path, err)
-		}
-		var env envelope
-		jsonErr := json.Unmarshal(raw, &env)
-		// What new-api says can quote an upstream, and it goes on to callers and the audit log.
-		env.Message = MaskKeys(env.Message)
-		if resp.StatusCode < 200 || resp.StatusCode > 299 {
-			if resp.StatusCode == http.StatusTooManyRequests {
-				var retryAfter time.Duration
-				if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
-					if secs, perr := strconv.Atoi(ra); perr == nil && secs > 0 {
-						retryAfter = time.Duration(secs) * time.Second
-					}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil {
+		return envelope{}, fmt.Errorf("new-api %s %s: read body: %w", method, path, err)
+	}
+	var env envelope
+	jsonErr := json.Unmarshal(raw, &env)
+	// What new-api says can quote an upstream, and it goes on to callers and the audit log.
+	env.Message = MaskKeys(env.Message)
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			var retryAfter time.Duration
+			if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+				if secs, perr := strconv.Atoi(ra); perr == nil && secs > 0 {
+					retryAfter = time.Duration(secs) * time.Second
 				}
-				msg := env.Message
-				if jsonErr != nil || msg == "" {
-					msg = MaskKeys(strings.TrimSpace(string(raw[:min(len(raw), 200)])))
-				}
-				return envelope{}, &RateLimitedError{Method: method, Path: path, Msg: msg, RetryAfter: retryAfter}
-			}
-			// A 4xx in new-api's own words is a refusal like success=false, a PAT without the scope for one.
-			if resp.StatusCode/100 == 4 && jsonErr == nil && env.Message != "" {
-				return envelope{}, &Rejected{method, path, env.Message, resp.StatusCode}
 			}
 			msg := env.Message
 			if jsonErr != nil || msg == "" {
 				msg = MaskKeys(strings.TrimSpace(string(raw[:min(len(raw), 200)])))
 			}
-			return envelope{}, fmt.Errorf("new-api %s %s: HTTP %d: %s", method, path, resp.StatusCode, msg)
+			return envelope{}, &RateLimitedError{Method: method, Path: path, Msg: msg, RetryAfter: retryAfter}
 		}
+		// A 4xx in new-api's own words is a refusal like success=false, a PAT without the scope for one.
+		if resp.StatusCode/100 == 4 && jsonErr == nil && env.Message != "" {
+			return envelope{}, &Rejected{method, path, env.Message, resp.StatusCode}
+		}
+		msg := env.Message
+		if jsonErr != nil || msg == "" {
+			msg = MaskKeys(strings.TrimSpace(string(raw[:min(len(raw), 200)])))
+		}
+		return envelope{}, fmt.Errorf("new-api %s %s: HTTP %d: %s", method, path, resp.StatusCode, msg)
+	}
 	if jsonErr != nil {
 		return envelope{}, fmt.Errorf("new-api %s %s: invalid JSON response: %w", method, path, jsonErr)
 	}
@@ -650,24 +651,24 @@ func (c *Client) searchChannelsByKeyword(ctx context.Context, keyword string) ([
 	if err != nil {
 		return nil, err
 	}
-		// 两种版本形状:新版 data 是 {items:[...], total,...}(真机 18.139 部署
-		// 即此形),旧版 data 直接是数组。先按对象判形(空结果 {"items":[],"total":0}
-		// 也是合法的零命中,不应落入数组解码误报 JSON 错误)。
-		trimmed := bytes.TrimSpace(env.Data)
-		if bytes.HasPrefix(trimmed, []byte("{")) {
-			var paged struct {
-				Items []Channel `json:"items"`
-			}
-			if err := json.Unmarshal(trimmed, &paged); err != nil {
-				return nil, fmt.Errorf("new-api GET /api/channel/search: unexpected data: %w", err)
-			}
-			return paged.Items, nil
+	// 两种版本形状:新版 data 是 {items:[...], total,...}(真机 18.139 部署
+	// 即此形),旧版 data 直接是数组。先按对象判形(空结果 {"items":[],"total":0}
+	// 也是合法的零命中,不应落入数组解码误报 JSON 错误)。
+	trimmed := bytes.TrimSpace(env.Data)
+	if bytes.HasPrefix(trimmed, []byte("{")) {
+		var paged struct {
+			Items []Channel `json:"items"`
 		}
-		var rows []Channel
-		if err := json.Unmarshal(trimmed, &rows); err != nil {
+		if err := json.Unmarshal(trimmed, &paged); err != nil {
 			return nil, fmt.Errorf("new-api GET /api/channel/search: unexpected data: %w", err)
 		}
-		return rows, nil
+		return paged.Items, nil
+	}
+	var rows []Channel
+	if err := json.Unmarshal(trimmed, &rows); err != nil {
+		return nil, fmt.Errorf("new-api GET /api/channel/search: unexpected data: %w", err)
+	}
+	return rows, nil
 }
 
 // Data returns the data of a new-api response as it came. A response without
@@ -699,15 +700,20 @@ func (c *Client) UpdateChannel(ctx context.Context, id int, name, models string)
 // (other/settings/openai_organization/base_url) only when their strings are
 // non-empty — new-api's update is a patch (absent fields keep their values),
 // so a key-only edit cannot wipe the type config and vice versa. The current
-// name/models ride along as before.
+// name/models ride along as before. `setting` is the one exception: it is
+// always carried, empty included — a cleared egress proxy must reach the
+// site as an explicit "", because an omitted setting keeps the remote's
+// (stale proxy included).
 func (c *Client) SetKey(ctx context.Context, id int, key, name, models string, extra Extra) error {
+	setting := extra.Setting // shadowed below: rendered from the outer field
 	_, err := c.do(ctx, http.MethodPut, "/api/channel/", struct {
-		ID     int    `json:"id"`
-		Name   string `json:"name"`
-		Models string `json:"models"`
-		Key    string `json:"key,omitempty"`
+		ID      int     `json:"id"`
+		Name    string  `json:"name"`
+		Models  string  `json:"models"`
+		Key     string  `json:"key,omitempty"`
+		Setting *string `json:"setting"`
 		Extra
-	}{id, name, models, key, extra})
+	}{id, name, models, key, &setting, extra})
 	return err
 }
 
@@ -1051,7 +1057,10 @@ func (c *Client) ChannelKey(ctx context.Context, id int) (string, error) {
 
 // DirectClient answers an http.Client for direct-to-official calls whose
 // egress follows WithProxy contexts — the same dialing rule the pool client's
-// transport uses. The direct-official channel test builds one per call.
+// transport uses. Idle pools are sized for the proxy heartbeat's concurrency
+// (one in-flight call per probed proxy; the default MaxIdleConnsPerHost 2
+// would tear down and re-handshake most connections the moment a round peaks).
+// The direct-official channel test builds one per call.
 func DirectClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
@@ -1062,7 +1071,12 @@ func DirectClient(timeout time.Duration) *http.Client {
 				}
 				return http.ProxyFromEnvironment(req)
 			},
-			ForceAttemptHTTP2: true,
+			MaxIdleConns:          256,
+			MaxIdleConnsPerHost:   64,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: time.Second,
+			ForceAttemptHTTP2:     true,
 		},
 	}
 }

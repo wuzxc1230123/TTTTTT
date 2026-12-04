@@ -74,6 +74,13 @@ type LogExportAPI interface {
 	ExportConsumeLogs(ctx context.Context, start, end int64) ([]LogDelta, error)
 }
 
+// LogStreamAPI is LogExportAPI with every log type and a row callback
+// (StreamLogs): the export of the request-log sync, on its own ten-minute
+// rhythm. Optional like the rest — a fake without it syncs no logs.
+type LogStreamAPI interface {
+	StreamLogs(ctx context.Context, start, end int64, fn func(LogRow) error) (ExportStat, error)
+}
+
 // BatchStatusAPI updates multiple channels' status in a single call via
 // POST /api/channel/status/batch.
 type BatchStatusAPI interface {
@@ -91,6 +98,7 @@ var (
 	_ PoolAPI        = (*Client)(nil)
 	_ FastBulkAPI    = (*Client)(nil)
 	_ LogExportAPI   = (*Client)(nil)
+	_ LogStreamAPI   = (*Client)(nil)
 	_ BatchStatusAPI = (*Client)(nil)
 	_ AuditEventsAPI = (*Client)(nil)
 )

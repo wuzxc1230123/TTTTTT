@@ -29,8 +29,9 @@ func (e *Settlements) Own(ctx context.Context, c channels.Caller, out *dto.OwnSe
 // reconciliationOf answers one supplier's settlement figures. Both the
 // supplier's own page and the admin-side dialog run on it, so the two can
 // never disagree. 已用 includes soft-deleted channels (their usage still
-// owes); 已结 is the settled-consumption 口径 — the face sum of the family's
-// SETTLED daily bills, not the payments' money sum; 待结 = 已用 − 已结
+// owes) and is one SQL aggregate over the family's snapshots — never a load
+// of every channel row; 已结 is the settled-consumption 口径 — the face sum of
+// the family's SETTLED bills, not the payments' money sum; 待结 = 已用 − 已结
 // （面额口径，含当日未出账尾差）——恒等式：待结 + 已结 = 累计消耗。
 // 家族口径：账单按 familyUserIDs 展开（总代名下含其子供应商，每条账单
 // 挂着它的 owner）；结账行按结算归属人（settleOwnerOf——子供应商的结账
@@ -38,18 +39,20 @@ func (e *Settlements) Own(ctx context.Context, c channels.Caller, out *dto.OwnSe
 func reconciliationOf(ctx context.Context, orm *gorm.DB, userID int64, out *dto.OwnSettlements) error {
 	family := familyUserIDs(ctx, orm, userID)
 	settle := settleOwnerOf(ctx, orm, userID)
-	var rows []models.Channel
-	if err := orm.WithContext(ctx).Unscoped().Where("owner_user_id IN ?", family).Find(&rows).Error; err != nil {
+	var snap struct {
+		Quota float64
+		AsOf  *int64
+	}
+	if err := orm.WithContext(ctx).Unscoped().Model(&models.Channel{}).
+		Where("owner_user_id IN ?", family).
+		Select("COALESCE(SUM(cached_used_quota), 0) AS quota, MAX(cached_updated_at) AS as_of").
+		Scan(&snap).Error; err != nil {
 		return err
 	}
-	var used float64
-	for _, ch := range rows {
-		if ch.CachedUsedQuota != nil {
-			used += *ch.CachedUsedQuota
-		}
-	}
-	out.UsedUsd = used * homeUnitUsd()
+	out.UsedUsd = snap.Quota * homeUnitUsd()
 	out.SettledUsd = settledOf(ctx, orm, family)
+	out.PendingUsd = out.UsedUsd - out.SettledUsd // 待结+已结=累计消耗的口径恒等式
+	out.AsOf = snap.AsOf
 	// 最近一次结账：模型化扫描（MAX() 的裸列在 sqlite 里是字符串，无法
 	// 直接扫 time.Time——排序后取第一行让 gorm 做字段转换）。
 	var lastPay models.Settlement
@@ -60,15 +63,6 @@ func reconciliationOf(ctx context.Context, orm *gorm.DB, userID int64, out *dto.
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
 	}
-	out.PendingUsd = pendingOf(ctx, orm, family) // 待结+已结=累计消耗的口径恒等式在 pendingOf 定义
-	var asOf *int64
-	for _, ch := range rows {
-		if ch.CachedUpdatedAt != nil && (asOf == nil || *ch.CachedUpdatedAt > *asOf) {
-			t := *ch.CachedUpdatedAt
-			asOf = &t
-		}
-	}
-	out.AsOf = asOf
 	// 结账行：本人名下的行；子供应商再并入其结算归属人（总代）中覆盖了
 	// 本方渠道的行（新版看账单、旧版看冻结明细）——归结到总代结算，子
 	// 供应商在工作台能看到那些行（并仅限那些行）。

@@ -52,7 +52,6 @@ function mountPage() {
       plugins: [ElementPlus],
       stubs: {
         teleport: true,
-        ProofDialog: true,
         ProTable: { template: '<div class="protable-stub"><slot name="search" /><slot name="toolbar" /><slot name="empty" /></div>' },
         // 真 el-select 在 jsdom 里递归更新爆栈（导航/尺寸观察链，见
         // TemplatesPanel.spec 同款替身），行为无关本页断言，替身隔离
@@ -71,7 +70,7 @@ describe('channel-groups 新建分组', () => {
     mocks.listChannelGroups.mockReset().mockResolvedValue(noGroups)
   })
 
-  it('点击新建分组打开弹窗', async () => {
+  it('点击新建分组打开弹窗', async() => {
     const wrapper = mountPage()
     await flushPromises()
     await flushPromises()
@@ -87,7 +86,7 @@ describe('channel-groups 新建分组', () => {
     expect(dlg.exists(), '点击后弹窗出现').toBe(true)
   })
 
-  it('弹窗标题携带自动带入的类型（类型不再单独展示）', async () => {
+  it('弹窗标题携带自动带入的类型（类型不再单独展示）', async() => {
     const wrapper = mountPage()
     await flushPromises()
     await flushPromises()
@@ -102,7 +101,7 @@ describe('channel-groups 新建分组', () => {
     expect(dlg.findAll('input').some(i => (i.element as HTMLInputElement).disabled)).toBe(false)
   })
 
-  it('同类型可挂多个分组：已入组类型的新建按钮仍可用', async () => {
+  it('同类型可挂多个分组：已入组类型的新建按钮仍可用', async() => {
     mocks.listChannelGroups.mockResolvedValue({
       code: 200,
       data: [{ id: 9, name: '大厂A', channelType: 1, settleRate: 0.8, models: 'gpt-4o', enabled: true }]
@@ -116,7 +115,7 @@ describe('channel-groups 新建分组', () => {
     expect(btn!.attributes('disabled'), '多分组语义：已入组类型仍可再建').toBeUndefined()
   })
 
-  it('未选模型时确定被拦下（不发创建请求）', async () => {
+  it('未选模型时确定被拦下（不发创建请求）', async() => {
     const wrapper = mountPage()
     await flushPromises()
     await flushPromises()
@@ -137,7 +136,7 @@ describe('channel-groups 新建分组', () => {
     expect(dlg.exists(), '弹窗留在原地等待补选模型').toBe(true)
   })
 
-  it('点左侧其他类型即切换清单（不同类型的组不串台）', async () => {
+  it('点左侧其他类型即切换清单（不同类型的组不串台）', async() => {
     mocks.listChannelGroups.mockResolvedValue({
       code: 200,
       data: [{ id: 9, name: '大厂A', channelType: 1, settleRate: 0.8, models: 'gpt-4o', enabled: true }]

@@ -91,7 +91,3 @@ type TemplateStatusReq struct {
 	Id      int  `uri:"id"`
 	Enabled bool `json:"enabled"`
 }
-
-type TemplateDeleteReq struct {
-	Id int `uri:"id"`
-}

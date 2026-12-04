@@ -66,7 +66,7 @@ func RegisterBillCheck(ctx context.Context, orm *gorm.DB, poolID int64, newapiID
 			Updates(map[string]any{
 				"pool_id": poolID, "new_api_id": newapiID,
 				"first_seen": now, "until": now + int64(BillWatchWindow.Seconds()),
-				"due_at": now + int64(BillCheckEvery.Seconds()),
+				"due_at":     now + int64(BillCheckEvery.Seconds()),
 				"last_quota": 0, "stable_read": 0, "done": false,
 				"reason": reason, "target_name": name,
 			}).Error; uerr != nil {

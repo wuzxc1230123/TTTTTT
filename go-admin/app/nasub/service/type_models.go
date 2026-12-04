@@ -20,8 +20,9 @@ import (
 
 // TypeModels is the per-supplier-type model whitelist CRUD（配置页为母子表：
 // 左边供应商类型，右边该类型的模型清单）。一行一个渠道类型；无行 = 未
-// 配置（模板表单该类型可自由填写模型）。清单一旦配置不允许清空——
-// 「解除限制」已下线，可选范围只可调整、不可撤销。
+// 配置（模板表单该类型可自由填写模型）。清单只增不删：不要的模型停用
+//（Disabled 子集），停用即退出可选范围、随时可启用；空清单仍被拒——
+// 「解除限制」已下线，无行 = 未配置仍由迁移种子兜底。
 type TypeModels struct {
 	service.Service
 }
@@ -35,7 +36,7 @@ func (e *TypeModels) List() ([]dto.TypeModelsView, error) {
 	}
 	out := make([]dto.TypeModelsView, len(rows))
 	for i, r := range rows {
-		out[i] = dto.TypeModelsView{ChannelType: r.ChannelType, Models: r.Models}
+		out[i] = dto.TypeModelsView{ChannelType: r.ChannelType, Models: r.Models, Disabled: r.Disabled}
 	}
 	return out, nil
 }
@@ -44,10 +45,10 @@ func (e *TypeModels) List() ([]dto.TypeModelsView, error) {
 // 本身就该先治理（模板表单的多选框也不堪滚动）。
 const maxTypeModels = 200
 
-// Save 保存一个类型的清单：upsert（trim/去重后落库）。空清单被拒——
-// 「解除限制」已下线（可选范围只可调整、不可撤销），无行 = 未配置仍由
-// 迁移种子兜底。类型号段共用 models.AllowedChannelTypes（模板校验与迁
-// 移同源，别处不要另抄一份）。
+// Save 保存一个类型的清单：upsert（trim/去重后落库）。models 为全量名单，
+// 空清单被拒；disabled 为其中停用中的部分（不逐名校验即拒绝，不在清单里
+// 的名字忽略），全部停用被拒——至少留一个启用中的模型。类型号段共用
+// models.AllowedChannelTypes（模板校验与迁移同源，别处不要另抄一份）。
 func (e *TypeModels) Save(ctx context.Context, req dto.TypeModelsSaveReq, by int, byName string) error {
 	if !slices.Contains(models.AllowedChannelTypes, req.ChannelType) {
 		return ValidationError{errors.New("不支持的供应商类型（仅 OpenAI/Azure/Anthropic/OpenRouter/Gemini/AWS/VertexAI）")}
@@ -64,18 +65,39 @@ func (e *TypeModels) Save(ctx context.Context, req dto.TypeModelsSaveReq, by int
 	if len(names) == 0 {
 		return ValidationError{errors.New("清单不能为空：该类型必须保留可选模型（如需还原名单请重置数据）")}
 	}
+	// 停用名单 ⊆ 清单：校验过的名字收敛进集合，其余忽略（停用是清单的
+	// 子集状态，不是独立名单——保存永远以全量名单为准）
+	off := map[string]bool{}
+	for _, n := range channels.ModelList(req.Disabled) {
+		if err := validModelName(n); err != nil {
+			return err
+		}
+		if slices.Contains(names, n) {
+			off[n] = true
+		}
+	}
+	var offList []string
+	for _, n := range names {
+		if off[n] {
+			offList = append(offList, n)
+		}
+	}
+	if len(offList) >= len(names) {
+		return ValidationError{errors.New("至少保留一个启用中的模型：清单不允许全部停用")}
+	}
 	joined := strings.Join(names, ",")
+	joinedOff := strings.Join(offList, ",")
 	var row models.TypeModels
 	err := e.Orm.WithContext(ctx).Where("channel_type = ?", req.ChannelType).First(&row).Error
 	switch {
 	case err == nil:
-		row.Models = joined
+		row.Models, row.Disabled = joined, joinedOff
 		row.UpdateBy = by
 		if err := e.Orm.WithContext(ctx).Save(&row).Error; err != nil {
 			return err
 		}
 	case errors.Is(err, gorm.ErrRecordNotFound):
-		row = models.TypeModels{ChannelType: req.ChannelType, Models: joined}
+		row = models.TypeModels{ChannelType: req.ChannelType, Models: joined, Disabled: joinedOff}
 		row.CreateBy = by
 		if err := e.Orm.WithContext(ctx).Create(&row).Error; err != nil {
 			return err
@@ -85,7 +107,8 @@ func (e *TypeModels) Save(ctx context.Context, req dto.TypeModelsSaveReq, by int
 	}
 	_ = audit.Write(ctx, e.Orm, audit.Record{ActorID: by, ActorName: byName, Action: "type_models.save",
 		Target: "type_models", TargetID: itoa(req.ChannelType), Success: true,
-		Detail: audit.Detail{"channel_type": req.ChannelType, "models": joined, "count": len(names)}})
+		Detail: audit.Detail{"channel_type": req.ChannelType, "models": joined, "count": len(names),
+			"enabled": len(names) - len(offList), "disabled": len(offList)}})
 	return nil
 }
 
@@ -105,36 +128,46 @@ func validModelName(name string) error {
 // checkTypeModels answers whether the models a template claims are within
 // its bound group's scope. 模板绑定渠道分组：启用的绑定分组 → 按分组的
 // Models 校验（分组范围替代类型白名单，范围必选非空）；停用分组视同未
-// 分组 → 落回类型白名单（无行/空行 = 不限制，放行）。越界者点名报错。
-// Insert 与 Update 共用（模板保存时刻约束，存量行不回溯）。bound 由模板
-// 保存时 resolveGroup 解析——一个类型可挂多个分组，口径跟着绑定走。
+// 分组 → 落回类型白名单（无行/空行 = 不限制，放行）。两条口径都先把类型
+// 级停用模型摘出去——「可选模型」页只停用不删除，停用即该类型下不可选，
+// 与是否入组无关。越界者点名报错。Insert 与 Update 共用（模板保存时刻约
+// 束，存量行不回溯）。bound 由模板保存时 resolveGroup 解析——一个类型可
+// 挂多个分组，口径跟着绑定走。
 func checkTypeModels(orm *gorm.DB, bound models.ChannelGroup, claimed string) error {
+	var row models.TypeModels
+	err := orm.Where("channel_type = ?", bound.ChannelType).First(&row).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	disabled := map[string]bool{}
+	if err == nil {
+		for _, m := range channels.ModelList(row.Disabled) {
+			disabled[m] = true
+		}
+	}
 	var allowed []string
 	source := ""
 	if bound.Enabled {
 		allowed, source = channels.ModelList(bound.Models), "group"
 	}
 	if len(allowed) == 0 {
-		var row models.TypeModels
-		err := orm.Where("channel_type = ?", bound.ChannelType).First(&row).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
 		allowed = channels.ModelList(row.Models)
 	}
-	if len(allowed) == 0 {
-		return nil
-	}
 	for _, m := range channels.ModelList(claimed) {
-		if !slices.Contains(allowed, m) {
+		if disabled[m] {
 			if source == "group" {
-				return ValidationError{fmt.Errorf("模型 %s 不在渠道分组的可用模型范围内（可在「渠道分组」页调整）", m)}
+				return ValidationError{fmt.Errorf("模型 %s 已在「可选模型」页停用（如需选用请先到该页启用）", m)}
 			}
-			return ValidationError{fmt.Errorf("模型 %s 不在该供应商类型的可选模型清单中（可在「可选模型」页调整）", m)}
+			return ValidationError{fmt.Errorf("模型 %s 已停用（可在「可选模型」页启用）", m)}
 		}
+		// 无行/空行 = 未配置不限制，放行（Save 保证停用 ⊆ 清单，此路停用集为空）
+		if len(allowed) == 0 || slices.Contains(allowed, m) {
+			continue
+		}
+		if source == "group" {
+			return ValidationError{fmt.Errorf("模型 %s 不在渠道分组的可用模型范围内（可在「渠道分组」页调整）", m)}
+		}
+		return ValidationError{fmt.Errorf("模型 %s 不在该供应商类型的可选模型清单中（可在「可选模型」页调整）", m)}
 	}
 	return nil
 }

@@ -7,7 +7,7 @@ import TemplatesPanel from '@/components/nasub/TemplatesPanel.vue'
 
 /**
  * 渠道模板表单（添加 = 修改同一弹窗）的 Tab 分区与 JSON 配置走一遍真实
- * 渲染（真 ElementPlus，只有 ProTable / ProofDialog / API 打桩）：四个 Tab
+ * 渲染（真 ElementPlus，只有 ProTable / API 打桩）：四个 Tab
  * 的归属、JSON 字段全部为代码编辑器（无可视化）、测试模型与标签确实下线、
  * 编辑器的非法 JSON 防线（不合法不回传）——这几处是重构后最容易接错线的
  * 地方。
@@ -29,7 +29,7 @@ const mocks = vi.hoisted(() => ({
     { id: 7, name: '官方直连', channelType: 1, settleRate: 1, models: 'gpt-4o,gpt-4o-mini', enabled: true }
   ] })),
   addTemplate: vi.fn(), updateTemplate: vi.fn(),
-  setTemplateStatus: vi.fn(), delTemplate: vi.fn()
+  setTemplateStatus: vi.fn()
 }))
 
 vi.mock('@/api/nasub', () => mocks)
@@ -66,7 +66,6 @@ async function openDialog() {
         // 默认插槽是 el-table-column（真 el-table-column 离开 el-table 会
         // 在 setup 里炸），只渲染 search / toolbar 两个具名插槽
         ProTable: { template: '<div class="protable-stub"><slot name="search" /><slot name="toolbar" /></div>' },
-        ProofDialog: true,
         // 真 el-select 在 jsdom 里递归更新到爆栈（导航/尺寸观察链），这里
         // 只需要「有下拉、占位符对得上、change 能触发」——行为替身即可，
         // 其余组件全用真的

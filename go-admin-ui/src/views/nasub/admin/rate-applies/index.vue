@@ -35,7 +35,6 @@
               </div>
             </template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.rates.affected')" prop="affectedChannels" min-width="90" />
           <el-table-column :label="$t('nasub.rates.applyRate')" width="90">
             <template #default="{ row }">{{ row.rate }}</template>
           </el-table-column>
@@ -74,9 +73,6 @@
     </el-row>
 
     <el-alert type="info" :closable="false" class="hint">{{ $t('nasub.rates.reviewHint') }}</el-alert>
-
-    <!-- proof 弹窗：审批动的是计价（下一张每日账单起生效），与结算同一道密码二次验证 -->
-    <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
   </PageContainer>
 </template>
 
@@ -87,8 +83,7 @@ import { ElMessage } from 'element-plus'
 
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
-import ProofDialog from '@/components/nasub/ProofDialog.vue'
-import { useTable, useProof } from '@/composables'
+import { useTable } from '@/composables'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
 import { listRateApplies, reviewRateApply, listChannelGroups, type RateApplyView, type ChannelGroupItem } from '@/api/nasub'
 // Must match the menu_name the backend serves, or keep-alive silently misses
@@ -127,23 +122,20 @@ const statusTag = (status: number) => (
         : 'warning'
 )
 
-// ── 审批（proof：rate.review，会话窗口内复用） ─────────────────────
+// ── 审批 ──────────────────────────────────────────────────────────
 const review = reactive({ loading: false, id: 0, approve: false })
-const { proof, withProof, proofRun } = useProof('rate.review')
 
-const reviewRow = (row: RateApplyView, approve: boolean) => {
+const reviewRow = async(row: RateApplyView, approve: boolean) => {
   review.id = row.id
   review.approve = approve
-  withProof(async token => {
-    review.loading = true
-    try {
-      await reviewRateApply(row.id, approve ? 'approve' : 'reject', token)
-      ElMessage.success(t(approve ? 'nasub.rates.approveOk' : 'nasub.rates.rejectOk'))
-      await table.getList()
-    } finally {
-      review.loading = false
-    }
-  })
+  review.loading = true
+  try {
+    await reviewRateApply(row.id, approve ? 'approve' : 'reject')
+    ElMessage.success(t(approve ? 'nasub.rates.approveOk' : 'nasub.rates.rejectOk'))
+    await table.getList()
+  } finally {
+    review.loading = false
+  }
 }
 
 /** Timestamp to the minute — applied/reviewed times are minute precision. */

@@ -24,23 +24,25 @@ type SettlementRow struct {
 	Items        []SettlementItemRow `json:"items" gorm:"-"`   // 结账渠道明细（冻结，可回溯；非持久化字段）
 }
 
-// SettlementItemRow 一次结账覆盖的一个渠道的冻结明细：面额、当时折扣、应付、
-// 结算窗口——每一笔支付都能回溯到它覆盖了哪些渠道。Watermark 是该渠道
-// 结算前的水位（上次结款时间）。FaceAllUsd 仅弹窗预览用：全周期当前消耗。
-// BillDate：账单口径明细（新版，一条 = 某渠道某天的账单）才有；旧冻结明细为空。
+// SettlementItemRow 一次结账覆盖的一条冻结明细，Kind 说明口径：
+//   - supply：批次账单——一条 = 某上传批次某天的账单（渠道主表口径）；
+//   - channel：存量渠道账单——批次口径之前出的账单，只读历史；
+//   - item：更早的冻结明细（渠道 × 结算窗口）。
 type SettlementItemRow struct {
-	ChannelId    int     `json:"channelId"`
-	ChannelName  string  `json:"name"`
-	TemplateName string  `json:"template"`
-	PoolName     string  `json:"pool"`
-	PoolId       int64   `json:"poolId"`               // 弹窗过滤用
-	TemplateId   int64   `json:"templateId,omitempty"` // 弹窗过滤用
-	BillDate     string  `json:"billDate,omitempty"`   // 账单日期（2006-01-02；仅账单口径明细）
-	FaceUsd      float64 `json:"faceUsd"`              // 结算窗口内面额（= 本次结算依据）
-	FaceAllUsd   float64 `json:"faceAllUsd"`           // 全周期当前消耗（仅预览）
-	Rate         float64 `json:"rate"`                 // 当时折扣
-	PayableUsd   float64 `json:"payableUsd"`           // 应付 = 面额 × 折扣（剩余结款）
+	Kind         string  `json:"kind"`
+	BillId       int     `json:"billId,omitempty"`
+	BillDate     string  `json:"billDate,omitempty"` // 账单日期（2006-01-02；仅账单口径明细）
+	SupplyId     int     `json:"supplyId,omitempty"` // 批次（渠道主表行）
+	Name         string  `json:"name"`               // 批次标识 / 渠道名
+	Type         int     `json:"type,omitempty"`     // 渠道分类（批次账单）
+	Group        string  `json:"group,omitempty"`    // 渠道分组（批次账单）
+	ChannelCount int     `json:"channelCount,omitempty"`
+	ChannelId    int     `json:"channelId,omitempty"` // 渠道（渠道口径明细；软删后仍可回溯）
+	Template     string  `json:"template,omitempty"`
+	Pool         string  `json:"pool,omitempty"`
+	FaceUsd      float64 `json:"faceUsd"`    // 面额（= 本次结算依据）
+	Rate         float64 `json:"rate"`       // 当时折扣
+	PayableUsd   float64 `json:"payableUsd"` // 应付 = 面额 × 折扣
 	WindowStart  int64   `json:"windowStart"`
 	WindowEnd    int64   `json:"windowEnd"`
-	Watermark    int64   `json:"watermark,omitempty"` // 上次结款时间（0 = 从未结过）
 }

@@ -31,6 +31,10 @@ func TestPathShapesRegister(t *testing.T) {
 		{"DELETE", "/api/v1/nasub/channels/:id/placements/:pool_id"},
 		{"GET", "/api/v1/nasub/channel-types"}, {"GET", "/api/v1/nasub/pool-names"},
 		{"GET", "/api/v1/nasub/type-models"}, {"PUT", "/api/v1/nasub/type-models/:channel_type"},
+		// request-logs（后台）：主表挂在明细的子路径下，两段都是静态段
+		{"GET", "/api/v1/nasub/request-logs"}, {"GET", "/api/v1/nasub/request-logs/supplies"},
+		// request-logs（工作台）：只读自己名下，归属由服务端写死
+		{"GET", "/api/v1/nasub/portal/request-logs"}, {"GET", "/api/v1/nasub/portal/request-logs/supplies"},
 		{"GET", "/api/v1/nasub/ping"},
 	}
 	for _, s := range shapes {

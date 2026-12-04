@@ -283,18 +283,18 @@ func TestMassDisableUsesBulkRecentDisabled(t *testing.T) {
 // and AuditEventsAPI to verify fast-path acceleration and automatic fallback.
 type fastPoolAPI struct {
 	*multiPageAPI
-	bulkItems     []newapi.ListedChannel
-	bulkTotal     int
-	bulkCalls     int
-	exportDeltas  []newapi.LogDelta
-	exportErr     error
-	exportCalls   int
-	auditSum      newapi.ChannelAuditSummary
-	auditErr      error
-	auditCalls    int
-	batchCalls    int
-	batchIDs      []int
-	batchStatus   int
+	bulkItems    []newapi.ListedChannel
+	bulkTotal    int
+	bulkCalls    int
+	exportDeltas []newapi.LogDelta
+	exportErr    error
+	exportCalls  int
+	auditSum     newapi.ChannelAuditSummary
+	auditErr     error
+	auditCalls   int
+	batchCalls   int
+	batchIDs     []int
+	batchStatus  int
 }
 
 func (f *fastPoolAPI) ChannelAuditEvents(ctx context.Context, start, end int64) (newapi.ChannelAuditSummary, error) {
@@ -501,5 +501,55 @@ func TestRealtimeAuditDetectsManualDisableAndDowngrades(t *testing.T) {
 	p.RealtimeTick(context.Background())
 	if !p.auditDisabled[100] || api.auditCalls != 1 {
 		t.Fatalf("expected auditDisabled=true after 1 probe, got disabled=%v calls=%d", p.auditDisabled[100], api.auditCalls)
+	}
+}
+
+// auditReadAPI notes which channels the audit poll read by id.
+type auditReadAPI struct {
+	*fastPoolAPI
+	read []int
+}
+
+func (f *auditReadAPI) Channel(ctx context.Context, id int) (newapi.Channel, error) {
+	f.read = append(f.read, id)
+	return f.fastPoolAPI.Channel(ctx, id)
+}
+
+// One audit page names up to a hundred channels; one poll reads at most
+// auditReadCap of them, newest first — the rest wait for the regular round,
+// so a script editing channel after channel cannot hold the ten-second loop.
+func TestRealtimeAuditCapsItsPointReads(t *testing.T) {
+	rows := map[int]*newapi.Channel{}
+	var ids []int
+	for i := 1; i <= auditReadCap+10; i++ { // the page answers newest first
+		ids = append(ids, 1000+i)
+		rows[1000+i] = &newapi.Channel{ID: 1000 + i, Status: 1, UsedQuota: 5}
+	}
+	api := &auditReadAPI{fastPoolAPI: &fastPoolAPI{
+		multiPageAPI: &multiPageAPI{rows: rows},
+		exportErr:    newapi.ErrExportUnsupported,
+		auditSum:     newapi.ChannelAuditSummary{ChannelIDs: ids},
+	}}
+	pool := &connection.Pool{ID: 100, Name: "p100", QuotaPerUnit: 500000, API: api}
+	set := connection.Fixed(pool)
+	p := &Pusher{
+		DB:     refreshDB(t),
+		Pools:  func() *connection.Pools { return set },
+		Budget: syncinfra.NewStrictBudget(500, time.Hour),
+		Egress: syncinfra.NewEgressPool(nil),
+	}
+	for i, id := range ids {
+		seedPlacement(t, p.DB, 9400+i, 100, "created", idPtr(id))
+	}
+
+	p.RealtimeTick(context.Background())
+
+	if len(api.read) != auditReadCap {
+		t.Fatalf("read %d channels by id, want the cap %d", len(api.read), auditReadCap)
+	}
+	for i, id := range api.read {
+		if id != ids[i] {
+			t.Fatalf("read #%d = channel %d, want %d (the newest entries first)", i, id, ids[i])
+		}
 	}
 }

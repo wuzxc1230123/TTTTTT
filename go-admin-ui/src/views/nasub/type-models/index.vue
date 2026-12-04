@@ -29,7 +29,9 @@
             </el-table-column>
             <el-table-column :label="$t('nasub.typeModels.models')" width="120" align="center">
               <template #default="{ row }">
-                <el-tag v-if="row.models" type="info" disable-transitions>{{ row.models.length }}</el-tag>
+                <el-tag v-if="row.models" type="info" disable-transitions>
+                  {{ row.disabled > 0 ? `${row.models.length - row.disabled}/${row.models.length}` : row.models.length }}
+                </el-tag>
                 <el-tag v-else type="warning" disable-transitions>{{ $t('nasub.typeModels.unconfigured') }}</el-tag>
               </template>
             </el-table-column>
@@ -38,12 +40,19 @@
       </el-col>
 
       <!-- 子表：所选类型的模型清单。users 列表同款 ProTable（搜索卡片 +
-           表格卡片）；每个改动即时落库，没有草稿也没有保存按钮 -->
+           表格卡片）；每个改动即时落库，没有草稿也没有保存按钮。清单只
+           增不删（渠道分组同款启停）：不要的模型停用即可，随时可启用 -->
       <el-col :span="16" :xs="24">
-        <ProTable :table="table" row-key="name" selection :actions-width="120">
+        <ProTable :table="table" row-key="name" selection :actions-width="80">
           <template #search>
             <el-form-item :label="$t('nasub.typeModels.model')">
               <el-input v-model="table.query.name" clearable />
+            </el-form-item>
+            <el-form-item :label="$t('nasub.typeModels.status')">
+              <el-select v-model="table.query.enabled" clearable>
+                <el-option :label="$t('nasub.typeModels.statusOn')" value="enabled" />
+                <el-option :label="$t('nasub.typeModels.statusOff')" value="disabled" />
+              </el-select>
             </el-form-item>
           </template>
 
@@ -55,11 +64,18 @@
             >{{ $t('common.add') }}</el-button>
             <el-button
               v-permisaction="['nasub:type-models:edit']"
-              type="danger"
+              type="primary"
               plain
               :disabled="table.multiple"
-              @click="batchRemove"
-            >{{ $t('nasub.typeModels.batchDelete') }}</el-button>
+              @click="batchSet(true)"
+            >{{ $t('nasub.typeModels.batchEnable') }}</el-button>
+            <el-button
+              v-permisaction="['nasub:type-models:edit']"
+              type="warning"
+              plain
+              :disabled="table.multiple"
+              @click="batchSet(false)"
+            >{{ $t('nasub.typeModels.batchDisable') }}</el-button>
             <!-- 当前类型随工具条展示（左侧高亮行之外，右栏也自明身份） -->
             <span class="panel-title">{{ current?.name }}</span>
             <el-tag v-if="current" size="small" type="info" disable-transitions>
@@ -68,6 +84,16 @@
           </template>
 
           <el-table-column :label="$t('nasub.typeModels.model')" prop="name" min-width="200" show-overflow-tooltip />
+          <el-table-column :label="$t('nasub.typeModels.status')" width="90">
+            <template #default="{ row }">
+              <el-switch
+                v-permisaction="['nasub:type-models:edit']"
+                :model-value="row.enabled"
+                :disabled="toggling"
+                @change="toggle(row, $event as boolean)"
+              />
+            </template>
+          </el-table-column>
 
           <template #actions="{ row }">
             <el-button
@@ -76,12 +102,6 @@
               type="primary"
               @click="openEdit(row)"
             >{{ $t('common.edit') }}</el-button>
-            <el-button
-              v-permisaction="['nasub:type-models:edit']"
-              link
-              type="danger"
-              @click="removeRow(row)"
-            >{{ $t('nasub.typeModels.remove') }}</el-button>
           </template>
 
           <template #empty>
@@ -91,7 +111,7 @@
       </el-col>
     </el-row>
 
-    <!-- 新增模型：逗号分隔批量；确定即落库（首次需 proof 验证） -->
+    <!-- 新增模型：逗号分隔批量；确定即落库，新模型默认启用 -->
     <el-dialog
       v-model="add.visible"
       :title="$t('nasub.typeModels.addTitle')"
@@ -119,7 +139,8 @@
       </template>
     </el-dialog>
 
-    <!-- 修改模型（就地改名）：重名/空白拦在确定键上，确定即落库 -->
+    <!-- 修改模型（就地改名）：重名/空白拦在确定键上，确定即落库；改名不
+         改变启停状态（停用中的模型改名后仍停用） -->
     <el-dialog
       v-model="edit.visible"
       :title="$t('nasub.typeModels.editTitle')"
@@ -140,20 +161,17 @@
       </template>
     </el-dialog>
 
-    <!-- proof 弹窗（改动落库前）：会话窗口内复用，见 composables/useProof -->
-    <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
   </PageContainer>
 </template>
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
-import ProofDialog from '@/components/nasub/ProofDialog.vue'
-import { useProof, useTable } from '@/composables'
+import { useTable } from '@/composables'
 import type { ApiResponse, PageResult } from '@/types/api'
 import { CHANNEL_TYPE_CATALOG, PROVIDER_CATEGORY_ORDER, type ProviderCategory } from '@/constants/nasubChannelTypes'
 import { listTypeModels, listChannelGroups, saveTypeModels } from '@/api/nasub'
@@ -169,19 +187,24 @@ interface TypeRow {
   name: string
   category: ProviderCategory
   models: string[] | null
+  disabled: number
   grouped: boolean
 }
 
 const whitelist = ref(new Map<number, string[]>())
+const disabledMap = ref(new Map<number, Set<string>>())
 const groupedTypes = ref(new Set<number>())
 
 async function load() {
   const res = await listTypeModels()
   const map = new Map<number, string[]>()
+  const off = new Map<number, Set<string>>()
   for (const item of res.data ?? []) {
     map.set(item.channelType, item.models.split(',').map(s => s.trim()).filter(Boolean))
+    off.set(item.channelType, new Set(item.disabled.split(',').map(s => s.trim()).filter(Boolean)))
   }
   whitelist.value = map
+  disabledMap.value = off
   // 已入组类型的可选模型由分组的范围接管（本页清单不再生效），仅作标记
   try {
     const res = await listChannelGroups()
@@ -193,42 +216,53 @@ async function load() {
 
 const typeRows = computed<TypeRow[]>(() =>
   PROVIDER_CATEGORY_ORDER.flatMap(category =>
-    CHANNEL_TYPE_CATALOG.filter(ty => ty.category === category).map(ty => ({
-      id: ty.id, name: ty.name, category,
-      models: whitelist.value.get(ty.id) ?? null,
-      grouped: groupedTypes.value.has(ty.id)
-    }))
+    CHANNEL_TYPE_CATALOG.filter(ty => ty.category === category).map(ty => {
+      const models = whitelist.value.get(ty.id) ?? null
+      return {
+        id: ty.id, name: ty.name, category,
+        models,
+        disabled: models ? disabledMap.value.get(ty.id)?.size ?? 0 : 0,
+        grouped: groupedTypes.value.has(ty.id)
+      }
+    })
   )
 )
 
 // ── 选中与当前清单：改动即时落库，左边换行即换清单 ────────────────
 const typeTable = ref()
 const currentId = ref(CHANNEL_TYPE_CATALOG[0]?.id ?? 0)
-// 当前类型的清单：表格数据的唯一来源，落库成功后随白名单一起刷新
+// 当前类型的清单（全量名单）：表格数据与新增/改名的基底，落库成功后随
+// 白名单一起刷新；停用名单是它的子集状态（只停用、不删除）
 const models = ref<string[]>([])
 
 const current = computed(() => typeRows.value.find(r => r.id === currentId.value))
+
+const disabledOf = (id: number) => disabledMap.value.get(id) ?? new Set<string>()
 
 function syncModels() {
   models.value = [...(whitelist.value.get(currentId.value) ?? [])]
 }
 
-// ── 子表（ProTable）：清单在前端，接口按查询词过滤后切页——表格的
+// ── 子表（ProTable）：清单在前端，接口按查询词/状态过滤后切页——表格的
 //    搜索/分页/勾选/加载态全部由 ProTable 驱动，与本页其余部分无异 ──
-const table = useTable<{ name: string }, { name?: string }>({
+const table = useTable<{ name: string; enabled: boolean }, { name?: string; enabled?: string }>({
   api: async q => {
     const kw = (q.name || '').trim().toLowerCase()
-    const list = models.value.filter(n => !kw || n.toLowerCase().includes(kw))
+    const off = disabledOf(currentId.value)
+    let rows = models.value.map(n => ({ name: n, enabled: !off.has(n) }))
+    if (kw) rows = rows.filter(r => r.name.toLowerCase().includes(kw))
+    if (q.enabled === 'enabled') rows = rows.filter(r => r.enabled)
+    if (q.enabled === 'disabled') rows = rows.filter(r => !r.enabled)
     const start = (q.pageIndex - 1) * q.pageSize
     return {
       data: {
-        list: list.slice(start, start + q.pageSize).map(n => ({ name: n })),
-        count: list.length
+        list: rows.slice(start, start + q.pageSize),
+        count: rows.length
       }
-    } as ApiResponse<PageResult<{ name: string }>>
+    } as ApiResponse<PageResult<{ name: string; enabled: boolean }>>
   },
   idKey: 'name',
-  defaultQuery: () => ({ name: undefined }),
+  defaultQuery: () => ({ name: undefined, enabled: undefined }),
   immediate: false
 })
 
@@ -240,30 +274,40 @@ async function onCurrentChange(row: TypeRow | null) {
   await table.search()
 }
 
-// ── 落库：写接口只有全量保存一种，每个改动即时提交新清单。proof 的
-//    会话窗口内连续改动只输一次密码（composables/useProof） ─────────
+// ── 落库：写接口只有全量保存一种，每个改动即时提交（全量名单 + 停用
+//    名单） ────────────────────────────────────────────────────────
 const persisting = ref(false)
 
-// 后端拒绝空清单（「解除限制」已下线）：删空就地拦下，不去碰接口
-function ensureNotAllRemoved(count: number) {
-  if (count >= models.value.length) {
-    ElMessage.warning(t('nasub.typeModels.lastModel'))
+// 后端拒绝全部停用（至少留一个启用）：停满就地拦下，不去碰接口
+function ensureNotAllDisabled(next: Set<string>) {
+  if (next.size >= models.value.length) {
+    ElMessage.warning(t('nasub.typeModels.lastEnabled'))
     return false
   }
   return true
 }
 
-async function persist(list: string[], token: string) {
+async function persist(list: string[], disabled: string[]) {
   persisting.value = true
   try {
-    await saveTypeModels(currentId.value, { models: list.join(',') }, token)
+    await saveTypeModels(currentId.value, { models: list.join(','), disabled: disabled.join(',') })
     // 换掉整张白名单触发母表计数刷新，再同步当前清单、重查当前页
-    const next = new Map(whitelist.value)
-    next.set(currentId.value, [...list])
-    whitelist.value = next
+    const nextWl = new Map(whitelist.value)
+    nextWl.set(currentId.value, [...list])
+    whitelist.value = nextWl
+    const nextOff = new Map(disabledMap.value)
+    nextOff.set(currentId.value, new Set(disabled))
+    disabledMap.value = nextOff
     syncModels()
-    // 删到当前页超出末页时拨回第一页（useTable 不管页码越界）
-    const maxPage = Math.max(1, Math.ceil(list.length / table.query.pageSize))
+    // 停用/筛选把当前页挤空时拨回第一页（useTable 不管页码越界）：按当前
+    // 搜索词与状态过滤数一遍可见行
+    const kw = (table.query.name || '').trim().toLowerCase()
+    const off = disabledOf(currentId.value)
+    const remain = models.value
+      .filter(n => !kw || n.toLowerCase().includes(kw))
+      .filter(n => table.query.enabled !== 'enabled' || !off.has(n))
+      .filter(n => table.query.enabled !== 'disabled' || off.has(n)).length
+    const maxPage = Math.max(1, Math.ceil(remain / table.query.pageSize))
     if (table.query.pageIndex > maxPage) table.query.pageIndex = maxPage
     await table.getList()
   } finally {
@@ -271,13 +315,10 @@ async function persist(list: string[], token: string) {
   }
 }
 
-// proof（typemodels.save）：窗口内有缓存令牌时 withProof 直接执行，
-// 否则弹密码窗——连续改动只输一次密码（composables/useProof）
-const { proof, withProof, proofRun } = useProof('typemodels.save')
+// ── 子表操作：新增/编辑走弹窗；启停（单个开关/批量）即时落库，清单
+//    不提供删除 ────────────────────────────────────────────────────
 
-// ── 子表操作：新增/编辑走弹窗，移除与批量删除先确认再落库 ─────────
-
-// 新增（逗号分隔批量）
+// 新增（逗号分隔批量，新模型默认启用）
 const add = reactive({ visible: false, model: { names: '' }})
 
 const addParts = computed(() =>
@@ -309,14 +350,16 @@ function confirmAdd() {
     ElMessage.warning(t('nasub.typeModels.addDup', { names: dups.join(', ') }))
   }
   if (addedNames.length === 0) return
-  withProof(async token => {
-    await persist([...models.value, ...addedNames], token)
+  void (async() => {
+    const nextList = [...models.value, ...addedNames]
+    // 新模型默认启用：停用名单原样带回（新名字不在其中）
+    await persist(nextList, nextList.filter(n => disabledOf(currentId.value).has(n)))
     ElMessage.success(t('nasub.typeModels.addOk', { n: addedNames.length }))
     add.visible = false
-  })
+  })()
 }
 
-// 修改（就地改名，保持原位置）：重名与原名都拦在确定键上
+// 修改（就地改名，保持原位置与启停状态）：重名与原名都拦在确定键上
 const edit = reactive({ visible: false, original: '', model: { name: '' }})
 
 const editDup = computed(() => {
@@ -338,50 +381,65 @@ const openEdit = (row: { name: string }) => {
 function confirmEdit() {
   if (!editReady.value) return
   const name = edit.model.name.trim()
-  withProof(async token => {
-    await persist(models.value.map(n => (n === edit.original ? name : n)), token)
+  const off = disabledOf(currentId.value)
+  // 改名不改状态：原名在停用名单里就跟着挪到新名下
+  const nextOff = new Set(off)
+  if (off.has(edit.original)) {
+    nextOff.delete(edit.original)
+    nextOff.add(name)
+  }
+  void (async() => {
+    const nextList = models.value.map(n => (n === edit.original ? name : n))
+    await persist(nextList, nextList.filter(n => nextOff.has(n)))
     ElMessage.success(t('common.editSuccess'))
     edit.visible = false
-  })
+  })()
 }
 
-// 移除（单行）：立即生效，先当面确认
-async function removeRow(row: { name: string }) {
-  if (persisting.value || !ensureNotAllRemoved(1)) return
-  try {
-    await ElMessageBox.confirm(t('nasub.typeModels.removeConfirm', { name: row.name }), {
-      confirmButtonText: t('common.dialogConfirm'),
-      cancelButtonText: t('common.dialogCancel'),
-      type: 'warning'
-    })
-  } catch {
-    return
-  }
-  withProof(async token => {
-    await persist(models.value.filter(n => n !== row.name), token)
-    ElMessage.success(t('nasub.typeModels.removeOk', { name: row.name }))
-  })
+// ── 启停（渠道分组同款）：开关与批量共用一条落库路径，
+//    期间禁用开关，失败/取消都回读不错位 ──────────────────────────
+const toggling = ref(false)
+
+// 停用名单按清单序落库（后端也会收敛，这里保持口径一致）
+function orderedDisabled(next: Set<string>) {
+  return models.value.filter(n => next.has(n))
 }
 
-// 批量删除：一次确认删全部勾选（勾选只在当前页，不带出看不见的行）
-async function batchRemove() {
-  const names = table.selection.map(r => r.name)
-  if (names.length === 0 || persisting.value) return
-  if (!ensureNotAllRemoved(names.length)) return
-  try {
-    await ElMessageBox.confirm(t('nasub.typeModels.batchDeleteConfirm', { n: names.length }), {
-      confirmButtonText: t('common.dialogConfirm'),
-      cancelButtonText: t('common.dialogCancel'),
-      type: 'warning'
-    })
-  } catch {
-    return
+function toggle(row: { name: string }, enabled: boolean) {
+  const next = new Set(disabledOf(currentId.value))
+  if (enabled) next.delete(row.name)
+  else next.add(row.name)
+  if (!ensureNotAllDisabled(next)) return
+  void (async() => {
+    toggling.value = true
+    try {
+      await persist(models.value, orderedDisabled(next))
+      ElMessage.success(enabled ? t('nasub.typeModels.enableOk', { name: row.name }) : t('nasub.typeModels.disableOk', { name: row.name }))
+    } finally {
+      toggling.value = false
+    }
+  })()
+}
+
+// ── 批量启停（勾选行；已在目标态的行跳过） ─────────────────────────
+function batchSet(enabled: boolean) {
+  const targets = table.selection.filter(r => r.enabled !== enabled).map(r => r.name)
+  if (targets.length === 0 || persisting.value) return
+  const next = new Set(disabledOf(currentId.value))
+  for (const n of targets) {
+    if (enabled) next.delete(n)
+    else next.add(n)
   }
-  const doomed = new Set(names)
-  withProof(async token => {
-    await persist(models.value.filter(n => !doomed.has(n)), token)
-    ElMessage.success(t('nasub.typeModels.batchDeleteOk', { n: names.length }))
-  })
+  if (!ensureNotAllDisabled(next)) return
+  void (async() => {
+    toggling.value = true
+    try {
+      await persist(models.value, orderedDisabled(next))
+      ElMessage.success(enabled ? t('nasub.typeModels.batchEnableOk', { n: targets.length }) : t('nasub.typeModels.batchDisableOk', { n: targets.length }))
+    } finally {
+      toggling.value = false
+    }
+  })()
 }
 
 onMounted(async() => {

@@ -3,6 +3,7 @@ package channels
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -141,17 +142,16 @@ func TestCreateChannelsRecordsSupplyWithChildren(t *testing.T) {
 		}
 	}
 
-	// 老的单模板路径（supply nil）：渠道照常落库，supply_id 保持 NULL。
-	ids2, err := createChannels(ctx, db, []NewChannel{{OwnerUserID: 7, AdminID: 7, TemplateID: 3,
-		Label: "旧路径", Name: "旧-1", Spec: json.RawMessage(`{}`), PoolID: 9, NewAPIID: 503}}, nil)
-	if err != nil {
-		t.Fatalf("createChannels(legacy): %v", err)
+	// 不挂批次的提交被拒绝（旧的单模板路径已下线）：渠道必须有主表行。
+	var before int64
+	db.Model(&models.Channel{}).Count(&before)
+	if _, err := createChannels(ctx, db, []NewChannel{{OwnerUserID: 7, AdminID: 7, TemplateID: 3,
+		Label: "旧路径", Name: "旧-1", Spec: json.RawMessage(`{}`), PoolID: 9, NewAPIID: 503}}, nil); !errors.Is(err, ErrNoBatch) {
+		t.Fatalf("createChannels without a batch = %v; want ErrNoBatch", err)
 	}
-	var legacy models.Channel
-	if err := db.First(&legacy, ids2[0]).Error; err != nil {
-		t.Fatal(err)
-	}
-	if legacy.SupplyId != nil {
-		t.Errorf("老路径 supply_id 应为 NULL, got %d", *legacy.SupplyId)
+	var after int64
+	db.Model(&models.Channel{}).Count(&after)
+	if after != before {
+		t.Fatalf("a refused submission still recorded channels: %d -> %d", before, after)
 	}
 }

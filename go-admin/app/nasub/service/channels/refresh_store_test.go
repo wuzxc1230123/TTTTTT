@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
-	"time"
 	"testing"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -166,7 +166,7 @@ func TestStaleDisabledSuppressesDisabledAndDeleted(t *testing.T) {
 	seed(t, db, 601, 91, "created", np(22)) // disabled just now (within horizon: NOT suppressed)
 	seed(t, db, 602, 91, "created", np(23)) // deleted (cache cleared) long ago
 	seed(t, db, 603, 91, "created", np(24)) // enabled: never suppressed
-	horizon := time.Now().Add(-20*60).Unix()
+	horizon := time.Now().Add(-20 * 60).Unix()
 	db.Exec("UPDATE nasub_channel SET cached_status = 3, cached_updated_at = ? WHERE id = 600", horizon-10)
 	db.Exec("UPDATE nasub_channel SET cached_status = 2, cached_updated_at = ? WHERE id = 601", horizon+60)
 	db.Exec("UPDATE nasub_channel_placement SET state_json = NULL, state_at = ? WHERE channel_id = 602", horizon-10)
@@ -176,29 +176,29 @@ func TestStaleDisabledSuppressesDisabledAndDeleted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-		if !stale[21] || stale[22] || !stale[23] || stale[24] {
-			t.Fatalf("stale = %v, want {21 deleted-confirm, 23 old-disabled}; not 22 fresh, not 24 enabled", stale)
-		}
+	if !stale[21] || stale[22] || !stale[23] || stale[24] {
+		t.Fatalf("stale = %v, want {21 deleted-confirm, 23 old-disabled}; not 22 fresh, not 24 enabled", stale)
 	}
+}
 
-	func TestCacheStatesBatchesOver500Rows(t *testing.T) {
-		db := refreshStoreDB(t)
-		rows := make(map[int]*newapi.Channel, 520)
-		for i := 1; i <= 520; i++ {
-			seed(t, db, 1000+i, 95, "created", np(i))
-			rows[i] = &newapi.Channel{ID: i, Status: 1, UsedQuota: int64(i * 10)}
+func TestCacheStatesBatchesOver500Rows(t *testing.T) {
+	db := refreshStoreDB(t)
+	rows := make(map[int]*newapi.Channel, 520)
+	for i := 1; i <= 520; i++ {
+		seed(t, db, 1000+i, 95, "created", np(i))
+		rows[i] = &newapi.Channel{ID: i, Status: 1, UsedQuota: int64(i * 10)}
+	}
+	if err := CacheStates(context.Background(), db, 95, rows); err != nil {
+		t.Fatalf("batched CacheStates: %v", err)
+	}
+	for _, id := range []int{1, 250, 500, 501, 520} {
+		var pl models.ChannelPlacement
+		if err := db.Where("channel_id = ?", 1000+id).First(&pl).Error; err != nil {
+			t.Fatalf("read %d: %v", id, err)
 		}
-		if err := CacheStates(context.Background(), db, 95, rows); err != nil {
-			t.Fatalf("batched CacheStates: %v", err)
-		}
-		for _, id := range []int{1, 250, 500, 501, 520} {
-			var pl models.ChannelPlacement
-			if err := db.Where("channel_id = ?", 1000+id).First(&pl).Error; err != nil {
-				t.Fatalf("read %d: %v", id, err)
-			}
-			c, err := CachedRow(Placement{NewAPIID: id, Cached: pl.StateJson, CachedAt: pl.StateAt})
-			if err != nil || c == nil || c.UsedQuota != int64(id*10) {
-				t.Fatalf("row %d: got %+v err=%v, want UsedQuota=%d", id, c, err, id*10)
-			}
+		c, err := CachedRow(Placement{NewAPIID: id, Cached: pl.StateJson, CachedAt: pl.StateAt})
+		if err != nil || c == nil || c.UsedQuota != int64(id*10) {
+			t.Fatalf("row %d: got %+v err=%v, want UsedQuota=%d", id, c, err, id*10)
 		}
 	}
+}

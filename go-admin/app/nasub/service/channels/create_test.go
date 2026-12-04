@@ -2,12 +2,15 @@ package channels
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"slices"
+	"errors"
+	"net/http"
 	"strings"
 	"testing"
 
 	"go-admin/app/nasub/models"
+	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/newapi"
 )
 
@@ -73,15 +76,20 @@ func TestAutoLabel(t *testing.T) {
 	}
 }
 
-func TestDedupKeys(t *testing.T) {
-	out, dropped := dedupKeys([]string{"a", "b", "a", "c", "b", "a"})
-	want := []string{"a", "b", "c"}
-	if !slices.Equal(out, want) || dropped != 3 {
-		t.Errorf("dedupKeys = %v (dropped %d); want %v (dropped 3)", out, dropped, want)
+// 单模板上号已下线：渠道必须挂在渠道主表（上传批次）下才有出账与结算的
+// 归属。传了 template_id 直接 400——不碰库、不碰站点。
+func TestCreateRefusesRetiredTemplatePath(t *testing.T) {
+	_, err := Create(context.Background(), nil, 1, true, CreateRequest{TemplateID: 5, Key: "k"})
+	var ce *connection.Error
+	if !errors.As(err, &ce) || ce.Status != http.StatusBadRequest {
+		t.Fatalf("Create with template_id = %v; want a 400", err)
 	}
-	out, dropped = dedupKeys([]string{"a", "b"})
-	if !slices.Equal(out, []string{"a", "b"}) || dropped != 0 {
-		t.Errorf("dedupKeys without duplicates = %v (dropped %d)", out, dropped)
+}
+
+// 不挂批次的渠道不落库：createChannels 没拿到主表行就拒绝。
+func TestCreateChannelsRefuseNoBatch(t *testing.T) {
+	if _, err := createChannels(context.Background(), nil, []NewChannel{{Label: "x"}}, nil); !errors.Is(err, ErrNoBatch) {
+		t.Fatalf("createChannels without a batch = %v; want ErrNoBatch", err)
 	}
 }
 

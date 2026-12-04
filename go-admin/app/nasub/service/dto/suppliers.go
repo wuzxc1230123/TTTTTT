@@ -3,18 +3,16 @@ package dto
 import "go-admin/common/dto"
 
 // SupplierView 是名下供应商列表的一行：账号本身与 nasub 侧的计数。
+// 已用/已结/待结（美元）不随行下发（金额三列不落库、列表不再聚合）。
 type SupplierView struct {
-	UserId     int     `json:"userId"`
-	Username   string  `json:"username"`
-	NickName   string  `json:"nickName"`
-	Status     string  `json:"status"`
-	CreateBy   int     `json:"createBy"`
-	Level      int     `json:"level"`      // 1 供应商 / 2 总代 / 3 子供应商（0 = 旧数据，按供应商读）
-	MadeAt     int64   `json:"madeAt"`     // 成为供应商的时间（profile.CreatedAt，Unix 秒）
-	Channels   int64   `json:"channels"`   // 名下渠道数（含软删）；总代行 = 家族合计
-	Settlement float64 `json:"settlement"` // 已结合计 = 全部结账流水金额之和（增量口径）；0 = 从未结算；总代行 = 家族合计
-	Used       float64 `json:"used"`       // 已用（美元）：与对账同口径，含软删渠道；总代行 = 家族合计
-	Pending    float64 `json:"pending"`    // 待结 = 已用 − 已结；负数 = 预付结余；总代行 = 家族合计；子供应商行按总代结账水位
+	UserId   int    `json:"userId"`
+	Username string `json:"username"`
+	NickName string `json:"nickName"`
+	Status   string `json:"status"`
+	CreateBy int    `json:"createBy"`
+	Level    int    `json:"level"`    // 1 供应商 / 2 总代 / 3 子供应商（0 = 旧数据，按供应商读）
+	MadeAt   int64  `json:"madeAt"`   // 成为供应商的时间（profile.CreatedAt，Unix 秒）
+	Channels int64  `json:"channels"` // 名下渠道数 = 渠道主表（nasub_supply）批次活行数；总代行 = 家族合计
 }
 
 // SuppliersGetPageReq 供应商列表搜索（服务端分页，账号/昵称模糊匹配）。
@@ -75,31 +73,50 @@ type SubSuppliersGetPageReq struct {
 type SettlementReq struct {
 	Id        int     `uri:"id"`
 	AmountUsd float64 `json:"amountUsd"` // 支付金额 = 面额 ÷ 汇率（两位小数）
-	// UsedUsd/SettleUsd/ExchangeRate 冻结本笔的换算口径：消耗（原始面额之
-	// 和）、面额（面额×折扣之和）与登记时采用的美元兑人民币汇率。冲销行不填。
-	UsedUsd      float64 `json:"usedUsd"`
-	SettleUsd    float64 `json:"settleUsd"`
+	// UsedUsd/SettleUsd（消耗 = 所结账单面额之和、面额 = 应付之和）由服务端从
+	// 勾选账单的冻结值算出，前端不传；ExchangeRate 是登记时采用的美元兑人民币
+	// 汇率，随流水冻结。
 	ExchangeRate float64 `json:"exchangeRate"`
 	Note         string  `json:"note"`
 	PaidAt       int64   `json:"paidAt"`     // 结算期间（Unix 秒）；0 = 录入即期间
 	ReversesId   int     `json:"reversesId"` // >0：本笔冲销那一行（金额须为负）
-	// BillIds 勾选结清的每日账单：服务端置为已结算并指向本笔流水
-	// （须属于该供应商/其家族，且仍是未结算状态）。
+	// BillIds 勾选结清的批次账单：服务端置为已结算并指向本笔流水
+	// （须整个属于该供应商/其家族，且仍是未结算状态——全有或全无）。
 	BillIds []int `json:"billIds"`
 }
 
-// SettleBillRow 结账弹窗的一行：一条未结算的每日账单（记账时点冻结的
-// 渠道增量与其生效折扣）。BillId 是结算勾选的键。
+// SettleBillRow 结账弹窗的一行：一条未结算的批次账单（记账时点冻结的
+// 批次增量与其生效折扣）。BillId 是结算勾选的键；逐渠道的展开见
+// SettleBillChannelRow。
 type SettleBillRow struct {
 	BillId     int     `json:"billId"`
 	BillDate   string  `json:"billDate"` // UTC 日期（2006-01-02）
-	ChannelId  int     `json:"channelId"`
-	Name       string  `json:"name"`
-	Template   string  `json:"template"`
-	Pool       string  `json:"pool"`
+	SupplyId   int     `json:"supplyId"` // 渠道主表行
+	Label      string  `json:"label"`    // 批次标识（冻结）
+	Type       int     `json:"type"`     // 渠道分类
+	GroupId    int64   `json:"groupId"`  // 结算折扣所依的渠道分组
+	Group      string  `json:"group"`
 	FaceUsd    float64 `json:"faceUsd"`
 	Rate       float64 `json:"rate"`
 	PayableUsd float64 `json:"payableUsd"`
+}
+
+// SettleBillChannelRow 一张账单的逐渠道消耗明细（出账时点冻结的面额，
+// nasub_settle_bill_channel）：一张账单的明细面额之和等于账单面额；折扣随
+// 账单冻结，结算金额 = 面额 × 折扣，行合计 = 账单应付。
+type SettleBillChannelRow struct {
+	ChannelId   int     `json:"channelId"`
+	ChannelName string  `json:"channelName"`
+	Label       string  `json:"label"`
+	FaceUsd     float64 `json:"faceUsd"`
+	Rate        float64 `json:"rate"`
+	PayableUsd  float64 `json:"payableUsd"`
+}
+
+// SettleBillChannelsReq 账单明细读接口的路径参数。
+type SettleBillChannelsReq struct {
+	Id     int `uri:"id"`
+	BillId int `uri:"billId"`
 }
 
 // SettleBillsResp 登记结账弹窗的账单列表：合计覆盖全部筛选行（非仅本页）。
@@ -152,7 +169,7 @@ type SettlementAllRow struct {
 	Items        []SettlementItemRow `json:"items" gorm:"-"` // 结账渠道明细（冻结；非持久化字段）
 }
 
-// Statement 一个供应商一个期间的对账单：汇总 + 期间结账明细 + 期间渠道消耗。
+// Statement 一个供应商一个期间的对账单：汇总 + 期间结账明细 + 期间批次消耗。
 type Statement struct {
 	Username         string             `json:"username"`
 	NickName         string             `json:"nickName"`
@@ -165,30 +182,31 @@ type Statement struct {
 	LastSettledAt    *int64             `json:"lastSettledAt,omitempty"`
 	AsOf             *int64             `json:"asOf,omitempty"`
 	Payments         []StatementPayment `json:"payments"`
-	// 期间渠道消耗（快照水位插值口径）：面额、折扣、应付。
-	PeriodUsedUsd    float64            `json:"periodUsedUsd"`
-	PeriodPayableUsd float64            `json:"periodPayableUsd"`
-	Channels         []StatementChannel `json:"channels"`
-	Notes            []string           `json:"notes,omitempty"`
+	// 期间批次消耗：期间内的账单按批次聚合——面额、折扣、应付。
+	PeriodUsedUsd    float64           `json:"periodUsedUsd"`
+	PeriodPayableUsd float64           `json:"periodPayableUsd"`
+	Supplies         []StatementSupply `json:"supplies"`
+	Notes            []string          `json:"notes,omitempty"`
 }
 
-// StatementChannel 对账单里一条渠道的期间消耗行（快照水位口径）。
-type StatementChannel struct {
-	ChannelId  int     `json:"channelId"`
-	Name       string  `json:"name"`
-	Template   string  `json:"template"`
-	Pool       string  `json:"pool"`
-	UsedUsd    float64 `json:"usedUsd"`    // 期间面额（快照读数差 × 单位）
-	Rate       float64 `json:"rate"`       // 该渠道的结算折扣（覆盖>模板>1）
+// StatementSupply 对账单里一个批次的期间消耗行（账单冻结值聚合）。
+type StatementSupply struct {
+	SupplyId   int     `json:"supplyId"`
+	Label      string  `json:"label"`      // 批次标识
+	Type       int     `json:"type"`       // 渠道分类
+	Group      string  `json:"group"`      // 渠道分组
+	Bills      int     `json:"bills"`      // 期间内并入的账单数
+	UsedUsd    float64 `json:"usedUsd"`    // 期间面额
+	Rate       float64 `json:"rate"`       // 期间折扣（应付 ÷ 面额）
 	PayableUsd float64 `json:"payableUsd"` // 应付 = 面额 × 折扣
 }
 
 // SettleItemsReq 登记结账弹窗的账单表：过滤 + 分页。
 type SettleItemsReq struct {
 	dto.Pagination `search:"-"`
-	Name           string `form:"name"`
-	PoolId         int64  `form:"pool_id"`
-	TemplateId     int64  `form:"template_id"`
+	Label          string `form:"label"`    // 批次标识模糊
+	Type           int    `form:"type"`     // 渠道分类
+	GroupId        int64  `form:"group_id"` // 渠道分组
 }
 
 // StatementPayment 对账单里一条期间内的结账（含冲销）。

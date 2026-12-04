@@ -11,7 +11,10 @@
 > 提交配置存主表 `nasub_supply`，渠道挂 `supply_id` 作子表，结果卡按
 > 逐命中回执（matches）展示。本文 §2/§3 的三级选择、模板芯片、模型范围
 > （ModelRangePanel）等节已被取代，仅存档；「我的渠道」部分仍然有效。
-> 渠道管理页的「添加供货」弹窗（AddSupplyDialog）保留老的模板选择路径。
+> 2026-12-05：渠道管理页原来的「添加供货」弹窗（AddSupplyDialog，老的
+> 单模板选择路径）已下线并删除——页内按钮与空态按钮都跳到上传页
+> （`/portal/upload`、后台 `/nasub/admin/upload`）；`POST /nasub/channels`
+> 传 `template_id` 直接 400。
 
 `portal-ux-refactor.md` 的落地细化：那份方案里的 P1-1（上号独立页）、
 P1-2（分组视图 + 列表精简）、P1-3（ChannelsPanel 拆分）、P1-5（上号反馈

@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -106,7 +105,7 @@ func extraModel(channelType int, x *dto.TemplateExtra) *models.TemplateExtra {
 // else), the tag fits its column, auto_ban is a bool here so 0/1 comes free.
 func validateExtra(x dto.TemplateExtra) error {
 	for name, v := range map[string]string{
-		"model_mapping":      x.ModelMapping,
+		"model_mapping":       x.ModelMapping,
 		"status_code_mapping": x.StatusCodeMapping,
 		"header_override":     x.HeaderOverride,
 		"param_override":      x.ParamOverride,
@@ -131,12 +130,13 @@ func validateExtra(x dto.TemplateExtra) error {
 	return nil
 }
 
-// validProxyURL checks the egress address before it is sealed: socks5 only,
-// host required (credentials allowed — they ride inside the ciphertext).
+// validProxyURL checks the egress address before it is sealed: host required
+// (credentials allowed — they ride inside the ciphertext). Same schemes as
+// the dialing mechanism (newapi.WithProxy): http/https/socks5/socks5h.
 func validProxyURL(raw string) error {
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "socks5" && u.Scheme != "socks5h") || u.Host == "" {
-		return errors.New("出口代理须为 socks5:// 地址，如 socks5://user:pass@host:1080")
+	if err != nil || u.Host == "" || !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, u.Scheme) {
+		return errors.New("出口代理须为 http(s):// 或 socks5(h):// 地址，如 socks5://user:pass@host:1080")
 	}
 	return nil
 }
@@ -363,7 +363,7 @@ func fields(c dto.TemplateControl, by int, group models.ChannelGroup) map[string
 	}
 	return map[string]any{"name": c.Name, "group_id": group.Id, "channel_type": group.ChannelType,
 		"base_url": strings.TrimSpace(c.BaseURL),
-		"models": c.Models, "group_name": strings.TrimSpace(c.GroupName),
+		"models":   c.Models, "group_name": strings.TrimSpace(c.GroupName),
 		"pool_id": c.PoolId, "priority": c.Priority, "weight": c.Weight,
 		"extra": extra, "update_by": by}
 }
@@ -400,9 +400,9 @@ func (e *Templates) Insert(ctx context.Context, c dto.TemplateControl, by int, b
 	}
 	row := models.Template{Name: c.Name, GroupId: g.Id, ChannelType: g.ChannelType,
 		BaseUrl: strings.TrimSpace(c.BaseURL),
-		Models: c.Models, GroupName: strings.TrimSpace(c.GroupName), PoolId: c.PoolId,
+		Models:  c.Models, GroupName: strings.TrimSpace(c.GroupName), PoolId: c.PoolId,
 		Priority: c.Priority, Weight: c.Weight, Enabled: true,
-		Extra: extraModel(g.ChannelType, c.Extra),
+		Extra:       extraModel(g.ChannelType, c.Extra),
 		ProxySealed: proxySealed}
 	row.CreateBy = by
 	if err := e.Orm.WithContext(ctx).Create(&row).Error; err != nil {
@@ -499,51 +499,6 @@ func (e *Templates) SetEnabled(ctx context.Context, req dto.TemplateStatusReq, b
 	_ = audit.Write(ctx, e.Orm, audit.Record{ActorID: by, ActorName: byName, Action: "template.status",
 		Target: "template", TargetID: itoa(req.Id), Success: true, Detail: audit.Detail{"to": req.Enabled}})
 	return nil
-}
-
-// Remove 删模板。被任何存活渠道引用时拒绝：置空引用会让那些渠道的结算
-// 折扣在下一张账静默跳回原价——要删先把渠道指向其他模板。软删渠道不计
-// （与插件过滤一致）。软删行仍占 name 的唯一索引：改名释放，同名模板才能
-// 重建。
-func (e *Templates) Remove(ctx context.Context, id int, by int, byName string) error {
-	var row models.Template
-	if err := e.Orm.First(&row, "id = ?", id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ValidationError{errors.New("模板不存在")}
-		}
-		return err
-	}
-	var refs int64
-	if err := e.Orm.WithContext(ctx).Model(&models.Channel{}).
-		Where("template_id = ?", id).Count(&refs).Error; err != nil {
-		return err
-	}
-	if refs > 0 {
-		return ValidationError{fmt.Errorf("该模板被 %d 个渠道引用，请先将这些渠道指向其他模板再删除", refs)}
-	}
-	err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// 软删行仍占 name 的唯一索引：改名释放，同名模板才能重建。
-		if err := tx.Model(&models.Template{}).Where("id = ?", id).
-			Update("name", releaseName(row.Name, id)).Error; err != nil {
-			return err
-		}
-		return tx.Delete(&models.Template{}, "id = ?", id).Error
-	})
-	if err != nil {
-		return err
-	}
-	e.auditDetail(ctx, by, byName, "template.delete", id, audit.Detail{"name": row.Name})
-	return nil
-}
-
-// releaseName renames a soft-deleted row out of the unique index's way: the
-// deleted name must be free for a same-named template to be created again.
-func releaseName(name string, id int) string {
-	const keep = 90 // name 列 varchar(128)，留足 "del@<id>@" 与毫秒的余量
-	if len(name) > keep {
-		name = string([]rune(name)[:keep])
-	}
-	return fmt.Sprintf("%s(del@%d@%d)", name, id, time.Now().UnixMilli())
 }
 
 func (e *Templates) audit(ctx context.Context, by int, byName, action string, id int, c dto.TemplateControl, group models.ChannelGroup) {

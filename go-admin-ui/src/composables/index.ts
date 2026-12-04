@@ -22,6 +22,3 @@ export type { ExportOptions, UseExportReturn } from './useExport'
 
 export { useTreePicker } from './useTreePicker'
 export type { UseTreePickerOptions, UseTreePickerReturn } from './useTreePicker'
-
-export { useProof } from './useProof'
-export type { ProofState, UseProofReturn } from './useProof'

@@ -23,6 +23,6 @@ func registerTypeModelsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMid
 		Use(nasubmw.SupplierGuard()).Use(nasubmw.Audit())
 	{
 		r.GET("", api.List)
-		r.PUT("/:channel_type", nasubmw.RequireProof("typemodels.save"), api.Save)
+		r.PUT("/:channel_type", api.Save)
 	}
 }

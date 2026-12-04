@@ -1,14 +1,16 @@
 <template>
-  <!-- 添加供货/上号（匹配口径）：不再选站点与模板——渠道分类 + 模型是主键，
-       提交后由后端按「请求模型 ∩ 启用模板模型」挑模板，每个交集非空的模板
-       落一条渠道（配置存主表，渠道挂 supply_id 作子表）。Tab 双口径与
-       new-api 渠道创建对齐：批量上传（聚合）= 多密钥并成一把（multi_to_single，
-       策略随机/轮询），单个上传 = 单密钥。供应商工作台（/portal/upload）与
-       供货管理后台（/nasub/admin/upload）共用本面板，差异只在结果卡的
-       「去渠道列表」去向与按钮文案（admin prop）。 -->
+  <!-- 添加供货/上号（匹配口径）：不再选站点与模板——渠道分类 + 分组 +
+       模型是主键，分组随分类自动带出；提交后由后端只在所选分组的启用模板
+       里按「请求模型 ∩ 模板模型」挑模板，每个交集非空的模板落一条渠道
+       （配置存主表，渠道挂 supply_id 作子表）。Tab 双口径与 new-api 渠道
+       创建对齐：批量上传（聚合）= 多密钥并成一把（multi_to_single，策略
+       随机/轮询），单个上传 = 单密钥。供应商工作台（/portal/upload，复用
+       /nasub/admin/upload 的页面组件）与供货管理后台共用本面板，入口侧按
+       当前路由推导，结果卡的「去渠道列表」随之回各自的管理页。 -->
   <div class="upload-page">
-    <!-- 提交后的结果卡：只说创建了几个渠道 + 推送进度，不显示命中了哪些
-         模板/站点（供应商可见面不透模板信息；失败只报数量不点名） -->
+    <!-- 提交后的结果卡：只给主表信息（批次标识 + 命中/失败数量），不展示
+         子表渠道明细（渠道名称/推送状态不下发给用户）；明细与运维入口在
+         管理端「渠道管理」页 -->
     <div v-if="result.visible" class="result-card">
       <div class="result-head">
         <el-icon class="result-icon"><CircleCheckFilled /></el-icon>
@@ -20,40 +22,13 @@
               · {{ $t('nasub.upload.resultFailed', { failed: failedCount }) }}
             </template>
           </div>
+          <div class="result-batch">{{ $t('nasub.upload.resultMainOnly') }}</div>
         </div>
       </div>
 
-      <!-- 已落库渠道的推送进度（结果卡轮询；失败的命中不产生渠道行） -->
-      <el-table v-if="result.ids.length > 0" :data="result.rows" row-key="id" size="small">
-        <el-table-column :label="$t('nasub.channels.channelId')" prop="id" width="110" />
-        <el-table-column :label="$t('nasub.channels.pushState')" min-width="120">
-          <template #default="{ row }">
-            <StatusTag :label-key="statusLabelKey(row)" :tag="statusTag(row)" />
-          </template>
-        </el-table-column>
-        <el-table-column :label="$t('nasub.channels.testActions')" width="110">
-          <template #default="{ row }">
-            <el-button
-              v-if="row.push_state === 'failed'"
-              link
-              type="warning"
-              size="small"
-              @click="retryRow(row)"
-            >{{ $t('nasub.channels.retry') }}</el-button>
-            <el-button
-              v-else-if="row.push_state === 'done'"
-              link
-              type="primary"
-              size="small"
-              @click="testRow(row)"
-            >{{ $t('nasub.channels.test') }}</el-button>
-            <span v-else class="muted">—</span>
-          </template>
-        </el-table-column>
-      </el-table>
       <div class="result-actions">
         <el-button @click="continueAdd">{{ $t('nasub.upload.continue') }}</el-button>
-        <el-button type="primary" @click="goChannels">{{ $t(props.admin ? 'nasub.upload.goChannelsAdmin' : 'nasub.upload.goChannels') }}</el-button>
+        <el-button type="primary" @click="goChannels">{{ $t(isAdminEntry ? 'nasub.upload.goChannelsAdmin' : 'nasub.upload.goChannels') }}</el-button>
       </div>
     </div>
 
@@ -93,7 +68,36 @@
             {{ $t('nasub.upload.typeRequired') }}
           </div>
 
-          <!-- 模型（必选）：候选 = 所选分类下启用模板模型的并集；提交后按
+          <!-- 渠道分组 = 方案胶囊（参考 tokenrio 上传页设计）：分类选完自动
+               带出，单选一枚；分组是运营定的口径单元（结算折扣/模型范围），
+               提交后只在该分组的启用模板里匹配 -->
+          <div v-if="pickedType > 0" class="scheme-block">
+            <div class="scheme-label">
+              {{ $t('nasub.upload.groupPicker') }}
+              <span class="scheme-required">{{ $t('nasub.upload.requiredMark') }}</span>
+            </div>
+            <div
+              v-if="groups.length > 0"
+              class="scheme-row"
+              :class="{ 'is-error': groupTouched && pickedGroup === 0 }"
+            >
+              <button
+                v-for="g in groups"
+                :key="g.id"
+                type="button"
+                class="scheme-chip"
+                :class="{ 'is-active': g.id === pickedGroup }"
+                @click="onPickGroup(g.id)"
+              >{{ g.name }}</button>
+            </div>
+            <div v-else class="form-hint">{{ $t('nasub.upload.groupEmpty') }}</div>
+            <div v-if="groupTouched && pickedGroup === 0" class="form-hint scheme-error-hint">
+              {{ $t('nasub.upload.groupRequired') }}
+            </div>
+            <div v-else-if="groups.length > 0" class="form-hint">{{ $t('nasub.upload.groupHint') }}</div>
+          </div>
+
+          <!-- 模型（必选）：候选 = 所选分组启用模板模型的并集；提交后按
                交集匹配，选得越准命中越准 -->
           <el-form-item
             :label="$t('nasub.upload.modelsPicker')"
@@ -107,8 +111,8 @@
               filterable
               collapse-tags
               collapse-tags-tooltip
-              :placeholder="$t('nasub.upload.modelsPh')"
-              :disabled="pickedType === 0"
+              :placeholder="pickedGroup === 0 ? $t('nasub.upload.modelsLockedPh') : $t('nasub.upload.modelsPh')"
+              :disabled="pickedType === 0 || pickedGroup === 0"
               @update:model-value="modelsTouched = true"
             >
               <el-option v-for="m in candidateModels" :key="m" :label="m" :value="m" />
@@ -245,19 +249,12 @@
         </el-button>
       </div>
     </div>
-
-    <!-- proof 弹窗（供应商免；会话过期被拒时回退补验。管理员侧由后端
-         强制，提交被拒后在这里补验重跑） -->
-    <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
-
-    <!-- 结果卡 / 详情入口的渠道测试 -->
-    <ChannelTestDialog v-model:visible="test.visible" :channel="test.channel" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { CircleCheckFilled, PriceTag } from '@element-plus/icons-vue'
@@ -266,20 +263,15 @@ import CategoryPicker from '@/components/nasub/CategoryPicker.vue'
 import ChannelKeyInput from '@/components/nasub/ChannelKeyInput.vue'
 import CodeJsonEditor from '@/components/nasub/CodeJsonEditor.vue'
 import ProviderFields from '@/components/nasub/ProviderFields.vue'
-import ProofDialog from '@/components/nasub/ProofDialog.vue'
-import StatusTag from '@/components/nasub/StatusTag.vue'
-import ChannelTestDialog from '@/components/nasub/ChannelTestDialog.vue'
-import { useProof, PROOF_REJECTED } from '@/composables/useProof'
 import {
-  buildMatchPayload, scanKeys, vertexJsonBadAt
+  buildMatchPayload, groupOptions, modelsOfGroup, scanKeys, vertexJsonBadAt
 } from '@/constants/channelKeyMode'
-import { isPushing } from '@/constants/channelStatus'
 import {
   blankProviderModel, buildExtra, channelTypeOf, providerFieldsReady
 } from '@/constants/nasubChannelTypes'
 import {
-  addChannel, listChannelTypes, listChannels, retryPlacement,
-  type ChannelItem, type ChannelMatchOutcome, type ChannelTypeView
+  addChannel, listChannelTypes,
+  type ChannelMatchOutcome, type ChannelTypeView
 } from '@/api/nasub'
 
 /**
@@ -292,14 +284,16 @@ import {
  * 不变：没有地址输入（Azure 逐资源地址随密钥走）、模型只能选启用模板清单
  * 里出现过的名字、提交体由后端按命中模板合并基线。
  *
- * 两侧入口共用：供应商工作台 /portal/upload（供应商免 proof）与供货管理
- * 后台 /nasub/admin/upload（管理员保留二次验证，被拒后回退补验重跑）；
- * admin prop 只切结果卡的「去渠道列表」去向与按钮文案。
+ * 两侧入口共用同一份页面（工作台 /portal/upload 直接复用 /nasub/admin/upload
+ * 的页面组件）：入口侧按当前路由推导，不靠调用方传 prop——结果卡的
+ * 「去渠道列表」随之回各自的管理页（后台渠道管理 / 工作台我的渠道）。
  */
-const props = withDefaults(defineProps<{ admin?: boolean }>(), { admin: false })
-
 const router = useRouter()
+const route = useRoute()
 const { t } = useI18n()
+
+/** 入口侧：管理端入口（/nasub/admin 前缀）= 后台上号页，其余 = 工作台。 */
+const isAdminEntry = computed(() => route.path.startsWith('/nasub/admin'))
 
 // ---- 可选方案（各取一次，失败可重试）----
 const types = ref<ChannelTypeView[]>([])
@@ -310,10 +304,13 @@ async function loadOnce() {
 }
 void loadOnce()
 
-// ---- Tab 与目标选择：分类必选、模型必选，模板由后端按交集挑 ----
+// ---- Tab 与目标选择：分类必选、分组必选（随分类带出）、模型必选，模板由
+// 后端在所选分组的启用模板里按交集挑 ----
 const activeTab = ref<'batch' | 'single'>('single')
 const pickedType = ref(0)
 const typeTouched = ref(false)
+const pickedGroup = ref(0)
+const groupTouched = ref(false)
 const pickedModels = ref<string[]>([])
 const modelsTouched = ref(false)
 const providerModel = reactive<Record<string, unknown>>({})
@@ -322,16 +319,11 @@ const providerModel = reactive<Record<string, unknown>>({})
 const mode = computed(() => (activeTab.value === 'batch' ? 'multi_to_single' : 'single'))
 const multiKeyMode = ref('random')
 
-/** 所选分类下启用模板的模型并集（去重保序）——模型多选的候选源。 */
-const candidateModels = computed(() => {
-  const out: string[] = []
-  for (const tp of types.value.filter(tp => tp.type === pickedType.value)) {
-    for (const m of (tp.models || '').split(',').map(s => s.trim()).filter(Boolean)) {
-      if (!out.includes(m)) out.push(m)
-    }
-  }
-  return out
-})
+/** 所选分类下挂启用模板的分组（随分类自动带出）——级联第二级。 */
+const groups = computed(() => groupOptions(types.value, pickedType.value))
+
+/** 所选分组启用模板的模型并集（去重保序）——模型多选的候选源。 */
+const candidateModels = computed(() => modelsOfGroup(types.value, pickedType.value, pickedGroup.value))
 
 const currentType = computed(() => channelTypeOf(pickedType.value))
 const isVertex = computed(() => currentType.value.id === 41)
@@ -404,9 +396,11 @@ function onFieldSet(key: string, value: unknown) {
   providerModel[key] = value
 }
 
-/** 换分类后按 schema 重置动态字段、模型选择与映射（标识保留）。 */
+/** 换分类后重置分组、模型，并按 schema 重置动态字段与映射（标识保留）。 */
 watch(pickedType, () => {
   typeTouched.value = true
+  pickedGroup.value = 0
+  groupTouched.value = false
   pickedModels.value = []
   modelsTouched.value = false
   Object.assign(providerModel, blankProviderModel(channelFields.value))
@@ -414,6 +408,18 @@ watch(pickedType, () => {
   modelMapping.value = ''
   resetRelay()
 })
+
+/** 换分组重置模型选择：模型候选随分组收窄，跨组沿用没有意义。 */
+watch(pickedGroup, () => {
+  pickedModels.value = []
+  modelsTouched.value = false
+})
+
+/** 点方案胶囊：选中即标 touched（就地表单校验），模型清空交给上面的 watch。 */
+function onPickGroup(id: number) {
+  groupTouched.value = true
+  pickedGroup.value = id
+}
 
 /** RPM 回到默认（关闭保护、上限 1000、爬坡 5 分钟）；代理从零填写。 */
 function resetRelay() {
@@ -430,12 +436,10 @@ const submitting = ref(false)
 const modelsOk = computed(() => pickedModels.value.length > 0)
 
 const ready = computed(() =>
-  pickedType.value > 0 && modelsOk.value && keyOk.value &&
+  pickedType.value > 0 && pickedGroup.value > 0 && modelsOk.value && keyOk.value &&
   providerFieldsReady(channelFields.value, providerModel))
 
-const { proof, withProof, proofRun } = useProof('channel.save')
-
-async function runSubmit(token: string) {
+async function runSubmit() {
   submitting.value = true
   try {
     // 类型附加配置 + 高级选项的模型映射（模板基线由服务端按命中模板补缺）
@@ -444,6 +448,7 @@ async function runSubmit(token: string) {
     if (mm) extra.model_mapping = mm
     const payload = buildMatchPayload({
       type: pickedType.value,
+      groupId: pickedGroup.value,
       label: label.value,
       key: keyRaw.value,
       mode: mode.value,
@@ -454,17 +459,9 @@ async function runSubmit(token: string) {
       rpm_ramp_minutes: rpmEnabled.value ? rpmRamp.value : 0,
       extra
     })
-    const res = await addChannel(payload, token)
+    const res = await addChannel(payload)
     const data = (res.data ?? {}) as { ids?: number[]; label?: string; deduped?: number; matches?: ChannelMatchOutcome[] }
-    startResult(data.matches ?? [], data.ids ?? [], data.label ?? label.value.trim())
-  } catch(e) {
-    // 供应商免 proof：会话过期被拒时回退补验（同旧上号表单）；管理员本就
-    // 每次提交都要 proof，被拒后弹窗补验、动作自动重跑
-    if (String((e as Error)?.message || '').includes(PROOF_REJECTED)) {
-      withProof(retryToken => void runSubmit(retryToken))
-      return
-    }
-    throw e
+    startResult(data.matches ?? [], data.label ?? label.value.trim())
   } finally {
     submitting.value = false
   }
@@ -472,6 +469,7 @@ async function runSubmit(token: string) {
 
 function submit() {
   typeTouched.value = true
+  groupTouched.value = true
   modelsTouched.value = true
   // 匹配口径代理只有共用一行：多行没有可对应的命中序，弹窗拦截
   if (proxyLines.value.length > 1) {
@@ -494,84 +492,26 @@ function submit() {
     ElMessage.error(t('nasub.upload.tooMany'))
     return
   }
-  void runSubmit('')
+  void runSubmit()
 }
 
 // ---- 结果卡：逐命中回执 + 轮询本批渠道的推送状态，全部落定或超时即停 ----
 const result = reactive({
   visible: false, label: '',
-  ids: [] as number[],
-  matches: [] as ChannelMatchOutcome[],
-  rows: [] as ChannelItem[],
-  timer: null as ReturnType<typeof setInterval> | null,
-  startedAt: 0
+  matches: [] as ChannelMatchOutcome[]
 })
 
 const okCount = computed(() => result.matches.filter(m => m.ok).length)
 const failedCount = computed(() => result.matches.filter(m => !m.ok).length)
 
-function startResult(matches: ChannelMatchOutcome[], ids: number[], label: string) {
+function startResult(matches: ChannelMatchOutcome[], label: string) {
   result.visible = true
   result.matches = matches
-  result.ids = ids
   result.label = label
-  result.rows = []
-  result.startedAt = Date.now()
-  void pollResult()
-  result.timer = setInterval(() => void pollResult(), 5000)
-}
-
-async function pollResult() {
-  try {
-    const res = await listChannels({ name: result.label, pageIndex: 1, pageSize: 200 })
-    const list = ((res.data as unknown as { list: ChannelItem[] }).list) ?? []
-    const want = new Set(result.ids)
-    result.rows = list.filter(r => want.has(r.id))
-    const settled = result.rows.length > 0 && !result.rows.some(r => isPushing(r))
-    if (settled || Date.now() - result.startedAt > 120000) stopPoll()
-  } catch { /* 单次轮询失败不打断，下个周期再试 */ }
-}
-
-function stopPoll() {
-  if (result.timer) {
-    clearInterval(result.timer)
-    result.timer = null
-  }
-}
-
-onBeforeUnmount(stopPoll)
-
-function statusLabelKey(row: ChannelItem): string {
-  if (row.push_state === 'done') return 'nasub.channels.pushDone'
-  return ({
-    failed: 'nasub.channels.pushFailed', partial: 'nasub.channels.pushPartial',
-    pushing: 'nasub.channels.pushPushing', pending: 'nasub.channels.pushPending'
-  } as Record<string, string>)[row.push_state] ?? 'nasub.channels.pushPending'
-}
-
-function statusTag(row: ChannelItem): 'success' | 'info' | 'warning' | 'danger' {
-  return row.push_state === 'done' ? 'success' : row.push_state === 'failed' ? 'danger' : 'warning'
-}
-
-// ---- 结果卡上的行动作 ----
-const test = reactive<{ visible: boolean; channel: ChannelItem | null }>({ visible: false, channel: null })
-
-function testRow(row: ChannelItem) {
-  test.channel = row
-  test.visible = true
-}
-
-async function retryRow(row: ChannelItem) {
-  const poolId = row.placements?.[0]?.pool_id
-  if (!poolId) return
-  await retryPlacement(row.id, poolId)
-  ElMessage.success(t('nasub.channels.retryOk'))
-  void pollResult()
 }
 
 // ---- 结果卡的动作与重置 ----
 function continueAdd() {
-  stopPoll()
   result.visible = false
   keyRaw.value = ''
   label.value = ''
@@ -581,9 +521,9 @@ function continueAdd() {
 }
 
 /** 结果卡的「去渠道列表」：供应商回工作台「我的渠道」，管理员回后台
- *  「渠道管理」（菜单路径即路由路径，与种子一致）。 */
+ *  「渠道管理」（菜单路径即路由路径，与种子一致；入口侧按路由推导）。 */
 function goChannels() {
-  void router.push({ path: props.admin ? '/nasub/admin/channels' : '/portal/channels', query: result.label ? { keyword: result.label } : {}})
+  void router.push({ path: isAdminEntry.value ? '/nasub/admin/channels' : '/portal/channels', query: result.label ? { keyword: result.label } : {}})
 }
 
 function resetForm() {
@@ -669,6 +609,68 @@ function resetForm() {
 .pane { min-width: 0; }
 
 .type-required { color: var(--el-color-danger); }
+
+// 方案胶囊（渠道分组，参考 tokenrio 上传页设计）：分类卡片下方一行圆角
+// 胶囊按钮，选中 = 主色填充反白；分组必选，未选时提交前就地报错。
+// 上下留足间距，与分类卡片提示、模型字段之间拉开呼吸感
+.scheme-block {
+  margin-top: 36px;
+  margin-bottom: 18px;
+}
+
+.scheme-label {
+  margin-bottom: 12px;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--el-text-color-primary);
+}
+
+.scheme-required {
+  margin-left: 4px;
+  color: var(--el-text-color-secondary);
+  font-weight: 400;
+  font-size: 12px;
+}
+
+.scheme-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.scheme-block .form-hint { margin-top: 10px; }
+
+.scheme-chip {
+  padding: 7px 18px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 999px;
+  background: var(--el-bg-color);
+  color: var(--el-text-color-regular);
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color 0.2s, background 0.2s, color 0.2s, box-shadow 0.2s;
+
+  &:hover {
+    border-color: var(--el-color-primary-light-5);
+    color: var(--el-color-primary);
+  }
+
+  &.is-active {
+    background: var(--el-color-primary);
+    border-color: var(--el-color-primary);
+    color: #fff;
+    font-weight: 600;
+    box-shadow: 0 2px 8px var(--el-color-primary-light-7);
+  }
+}
+
+.scheme-row.is-error .scheme-chip:not(.is-active) {
+  border-color: var(--el-color-danger-light-5);
+}
+
+.scheme-error-hint { color: var(--el-color-danger); }
 
 .models-item {
   margin-top: 16px;

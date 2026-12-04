@@ -49,11 +49,7 @@ const KNOWN: Record<string, number> = {
   'src/components/Breadcrumb/index.vue': 1,
 
   // Trailing `//` comments after code -- the stripper only removes whole-line
-  // comments, and these lines are code first, note second. The proof-rejection
-  // matcher string -- the backend's fixed error text ('需要先验证身份'),
-  // data rather than copy -- lives in composables/useProof.ts as the shared
-  // exportable constant, and every caller (ChannelsPanel, the 修改 dialog,
-  // AddSupplyDialog) imports it instead of inlining the literal.
+  // comments, and these lines are code first, note second.
   'src/components/nasub/ChannelsPanel.vue': 2,
   'src/layout/components/Sidebar/Logo.vue': 1,
   // The template management moved wholesale into this shared panel (the route
@@ -78,12 +74,7 @@ const KNOWN: Record<string, number> = {
   // The frozen dictionary seed labels (正常/停用, 显示/隐藏). They are data,
   // not copy -- the DB rows they replace were Chinese in every language, and
   // en-US translates them at render time through lang/backend.ts.
-  'src/composables/useDict.ts': 4,
-
-  // The backend's proof-rejection message this composable matches to re-prompt
-  // after a stale session token. Data, not copy: the server error text is the
-  // only discriminator the response envelope carries.
-  'src/composables/useProof.ts': 1
+  'src/composables/useDict.ts': 4
 }
 
 const CJK = /[一-鿿]/

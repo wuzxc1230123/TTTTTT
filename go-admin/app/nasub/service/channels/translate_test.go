@@ -17,9 +17,9 @@ func TestTranslateRemotePolicyHitsWrappedRejection(t *testing.T) {
 	rej := &newapi.Rejected{Method: "POST", Path: "/api/channel/44/status",
 		Message: "Suppliers cannot delete or manually disable channels. To withdraw or disable a channel, contact the platform administrator."}
 	for name, err := range map[string]error{
-		"raw Rejected":          rej,
-		"UpstreamErr wrapped":   UpstreamErr(rej),
-		"masked key variant":    UpstreamErr(&newapi.Rejected{Message: "channel cannot be manually disabled by this role"}),
+		"raw Rejected":        rej,
+		"UpstreamErr wrapped": UpstreamErr(rej),
+		"masked key variant":  UpstreamErr(&newapi.Rejected{Message: "channel cannot be manually disabled by this role"}),
 	} {
 		got := translateRemotePolicy(err)
 		var ce *connection.Error

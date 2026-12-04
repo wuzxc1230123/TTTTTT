@@ -174,13 +174,21 @@ describe('stores/user', () => {
       expect(storage.clear).toHaveBeenCalled()
     })
 
-    it('keeps state intact when the logout request fails', async() => {
+    it('clears the local session even when the logout request fails', async() => {
+      // 服务端登出失败也必须清本地：await logout() 一抛错，token/cookie 会
+      // 一直躺到 jwt 超期（真机部署实测踩坑，见 stores/user.ts 的注释）。
       api.logout.mockRejectedValue(new Error('network'))
       store.token = 'tok'
+      store.roles = ['admin']
+      store.permisaction = ['p1']
 
-      await expect(store.LogOut()).rejects.toThrow('network')
-      expect(store.token).toBe('tok')
-      expect(storage.clear).not.toHaveBeenCalled()
+      await expect(store.LogOut()).resolves.toBeUndefined()
+
+      expect(store.token).toBe('')
+      expect(store.roles).toEqual([])
+      expect(store.permisaction).toEqual([])
+      expect(auth.removeToken).toHaveBeenCalled()
+      expect(storage.clear).toHaveBeenCalled()
     })
   })
 

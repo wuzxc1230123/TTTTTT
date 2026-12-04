@@ -22,9 +22,9 @@ func registerChannelGroupsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWT
 		Use(nasubmw.SupplierGuard()).Use(nasubmw.Audit())
 	{
 		r.GET("", api.List)
-		r.POST("", nasubmw.RequireProof("channelgroups.save"), api.Create)
-		r.PUT("/:id", nasubmw.RequireProof("channelgroups.save"), api.Update)
-		r.PUT("/:id/status", nasubmw.RequireProof("channelgroups.save"), api.Status)
-		r.DELETE("/:id", nasubmw.RequireProof("channelgroups.save"), api.Remove)
+		r.POST("", api.Create)
+		r.PUT("/:id", api.Update)
+		r.PUT("/:id/status", api.Status)
+		r.DELETE("/:id", api.Remove)
 	}
 }

@@ -126,11 +126,9 @@
       </template>
     </el-dialog>
 
-    <!-- proof 弹窗（保存/开关前）：会话窗口内复用，见 composables/useProof -->
-    <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
-
-    <!-- 渠道模板：本站点模板的就地管理（列表/新建/启停/删除全在弹窗里）。
-         v-if 每次打开重建面板——换站点即换过滤，状态不串。 -->
+    <!-- 渠道模板：本站点模板的就地管理（列表/新建/启停全在弹窗里；模板
+         只增不删，不要的停用即可）。v-if 每次打开重建面板——换站点即换
+         过滤，状态不串。 -->
     <el-dialog
       v-model="tpl.visible"
       :title="$t('nasub.pools.templatesOf', { pool: tpl.poolName })"
@@ -151,9 +149,8 @@ import { CircleCheckFilled, CircleCloseFilled } from '@element-plus/icons-vue'
 
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
-import ProofDialog from '@/components/nasub/ProofDialog.vue'
 import TemplatesPanel from '@/components/nasub/TemplatesPanel.vue'
-import { useTable, useProof } from '@/composables'
+import { useTable } from '@/composables'
 import {
   listPools, listPoolDialects, getPool, addPool, updatePool, testPool,
   type PoolView, type PoolControl, type PoolTestStep, type PoolDialect
@@ -173,9 +170,6 @@ const table = useTable<PoolView, { name?: string; all?: string }>({
   idKey: 'id',
   defaultQuery: () => ({ name: undefined, all: 'enabled' })
 })
-
-// ── proof（pool.save）：会话窗口内复用，连续开关/保存只输一次密码 ──
-const { proof, withProof, proofRun } = useProof('pool.save')
 
 // ── 方言清单（后端注册表下发，前端不写死类型） ──────────────────
 const dialects = ref<PoolDialect[]>([])
@@ -226,7 +220,7 @@ const addressChanged = computed(() => {
   return !!saved && form.model.base_url.replace(/\/$/, '') !== saved.base_url.replace(/\/$/, '')
 })
 
-const save = () => withProof(async token => {
+const save = async() => {
   // 改地址先当面确认（原表单底部复选框太容易漏看，保存被拒才知道）：
   // 取消则留在表单，确认后带上 confirm_address_change 再提交
   if (form.id && addressChanged.value) {
@@ -255,9 +249,9 @@ const save = () => withProof(async token => {
       ? `${model.patUser}:${model.patPass}`
       : ''
     if (form.id) {
-      await updatePool(form.id, model, token)
+      await updatePool(form.id, model)
     } else {
-      await addPool(model, token)
+      await addPool(model)
     }
     ElMessage.success(form.id ? t('common.editSuccess') : t('common.addSuccess'))
     form.visible = false
@@ -265,21 +259,21 @@ const save = () => withProof(async token => {
   } finally {
     saving.value = false
   }
-})
+}
 
-// ── 启用/禁用（先过 proof；期间禁用开关，失败/取消都回读不错位） ──
+// ── 启用/禁用（期间禁用开关，失败/取消都回读不错位） ───────────────
 const toggling = ref(false)
 
-const toggleAccept = (row: PoolView, acceptNew: boolean) => withProof(async token => {
+const toggleAccept = async(row: PoolView, acceptNew: boolean) => {
   toggling.value = true
   try {
-    await updatePool(row.id, { name: row.name, accept_new: acceptNew, base_url: row.base_url, pat: '' }, token)
+    await updatePool(row.id, { name: row.name, accept_new: acceptNew, base_url: row.base_url, pat: '' })
     ElMessage.success(acceptNew ? t('nasub.pools.enableOk') : t('nasub.pools.disableOk'))
   } finally {
     toggling.value = false
     await table.getList()
   }
-})
+}
 
 // ── 测试连接 ──────────────────────────────────────────────────────
 const test = reactive<{ visible: boolean; steps: PoolTestStep[] }>({ visible: false, steps: [] })

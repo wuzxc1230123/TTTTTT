@@ -43,9 +43,12 @@ nasub = **供应商上号 + 结算系统**:管理员在「站点(new-api 实例)
 | 9526 | 数据预警 | /nasub/alerts | views/nasub/alerts/index.vue | super/admin |
 | 9528 | 模型配置 | /nasub/type-models | views/nasub/type-models/index.vue | super |
 | 9538 | 折扣模板 | /nasub/type-rates | views/nasub/type-rates/index.vue | super |
+| 9540 | 代理池 | /nasub/admin/proxy-pool | → ProxyPoolPanel | super/admin(入库/删除走 proof `proxypool.save`,无按钮位) |
+| 9541 | 请求日志 | /nasub/admin/request-logs | → RequestLogsPanel | super/admin(只读,后台专用) |
 | 9600 | 供应商工作台 | /portal | 目录 | portal |
 | 9601 | 我的渠道 | /portal/channels | → ChannelsPanel(非 admin) | portal |
 | 9605 | 结账记录 | /portal/settlements | views/nasub/settlements/index.vue | portal |
+| 9615 | 请求日志 | /nasub/portal/request-logs | → RequestLogsPanel(portal) | portal(只读,仅名下,归属服务端写死) |
 
 **按钮权限点(F 级,= v-permisaction 值)**:
 `nasub:pools:add/edit/delete/test`(9502-9505)、
@@ -153,7 +156,7 @@ toggling 时跳过)。搜索:名称、站点、模板、状态、**归属(仅 ad
 | 按钮/控件 | i18n key | 动作 | 可见 | API |
 |---|---|---|---|---|
 | 顶部消耗汇总条 | nasub.channels.usageSummary | 只读 | 全部 | — |
-| 上号 | nasub.channels.addTitle | `openCreate` | nasub:channels:add | — |
+| 添加供货 | nasub.channels.addTitle | `goUpload`:跳整页表单(后台 /nasub/admin/upload、工作台 /portal/upload);空态里的同一个按钮也走它 | nasub:channels:add | — |
 | 行内启停开关 | nasub.channels.enabled | `toggleStatus`→withProof;平台管控站点被远端拒→警示 tag 并 localStorage 记忆 | **仅 admin**(portal 只读 tag;status=3 附「!」tooltip 状态原因) | setChannelStatus(+proof 供应商豁免) |
 | 重试投放 | nasub.channels.retry(v-if push_state=failed) | `retryPush` | 全部 | retryPlacement |
 | 生效折扣列(只读) | — | 类型折扣申请>类型默认折扣>1,改价走「折扣申请」审批 | 全部可见(admin 列) | — |
@@ -164,16 +167,10 @@ toggling 时跳过)。搜索:名称、站点、模板、状态、**归属(仅 ad
 (done/failed/partial/pushing/pending)+平台管控/禁用失败警示、消耗美元、
 归属、折扣(类型折扣申请 vs 类型默认折扣)。
 
-**上号表单**(680px):站点(仅接收新渠道,选定过滤模板并默认第一个)→
-模板分组下拉(数据 `listChannelTypes`:供应商不见 base_url;带 `other` —
-**模板已提供区域时 Vertex 地区/Azure 版本降为选填**,填了覆盖模板)→
-标识 label(1–40,留空自动 `auto-…` 同批共享)→ ProviderFields 动态配置
-(schema 驱动:Azure Endpoint 必填+API 版本+responses 版本、OpenRouter
-企业开关、AWS 密钥类型/调用方式 radio、Vertex 密钥类型+**JSON 凭证文件
-上传拖放区**+项目 ID+区域必填、OpenAI 组织)→ 模型只读随模板 → 密钥
-(多行=批量≤50 批内去重;Vertex JSON 逐段校验)→ 模式(单个/批量/多密
-钥聚合 random|polling;Vertex api_key 模式只允许单个)→ 保存
-(`badVertexJsonAt` 校验→admin withProof/portal 直发)→ `addChannel`。
+**单模板上号弹窗已下线**(原 AddSupplyDialog / ModelRangePanel 已删):渠道
+管理页不再有页内上号表单,「添加供货」只保留整页入口(§4.2 的 /portal/upload
+与 /nasub/admin/upload,共用 UploadPanel,按渠道分组匹配上号);`POST
+/nasub/channels` 带 `template_id` 直接 400(提示改传 `group_id`)。
 
 ### 4.4 渠道测试弹窗(ChannelTestDialog)
 
@@ -217,37 +214,45 @@ other/settings/组织三字段(基线含 header_override 凭据不回显)。修�
 
 ### 4.7 供应商管理与结算(users)
 
-**数据源**:`listSuppliers`。列:用户名/昵称/设为供应商时间/渠道数/已用
-(面额)/已结/待结。提示条 `nasub.users.makeHint`。
+**数据源**:`listSuppliers`。列:用户名/昵称/类型/设为供应商时间/名下渠道
+(批次数,总代行 = 家族合计)。提示条 `nasub.users.makeHint`。
 
 | 按钮 | i18n key | 权限 | 动作 |
 |---|---|---|---|
-| 创建供应商 | nasub.users.createTitle | nasub:users:supplier | 一步建账号+工作台角色+profile(用户名/密码/昵称;`createSupplier` **免 proof**——不触碰既有账号) |
-| 登记结账 | nasub.users.settle | nasub:users:settle | 两步弹窗 |
+| 渠道管理 | nasub.users.channelManage | — | SupplierSuppliesDialog:按该供应商 user_id 复用主表面板 SuppliesPanel |
+| 创建供应商 | nasub.users.createTitle | nasub:users:supplier | 一步建账号+工作台角色+profile(用户名/密码/昵称/类型) |
+| 登记结账 | nasub.users.settle | nasub:users:settle | 两步弹窗(子供应商行的账归结到总代,不给入口) |
 | 结账记录 | nasub.users.payments | nasub:users:settle | 支付记录弹窗 |
 
-**登记结账两步弹窗**:
-1. 勾选渠道:过滤(名称/站点/模板下拉联动)、勾选表格(reserve-selection
-   +分页),行=渠道/上次结算/当前消耗/剩余/折扣;
-   数据 `listSettleItems`;「结算所选」(:disabled=无勾选)。
-2. 确认:descriptions(渠道数/剩余结款合计)+金额
-   (`nasub.users.resetAuto`「恢复自动值」link)+支付时间(可补记过去)
-   +备注≤200 → withProof(settlement.save)→ `recordSettlement`(带
-   channelIds)。事务内冻结 SettlementItem(面额/折扣/应付/水位窗口)。
+**登记结账两步弹窗**(账单的粒度是上传批次):
+1. 勾选账单:过滤(批次标识模糊/渠道分类/渠道分组,分类联动分组下拉)、
+   勾选表格(reserve-selection 跨页保留 + 服务端分页),一行 = 一个批次在
+   一个账单日的增量:账单日/批次(标识 · #id)/渠道分类/渠道分组/渠道数/
+   面额/折扣/应付(都是出账时点冻结的值);数据 `listSettleItems`
+   (`label` / `type` / `group_id` 与后端 form 标签同名),合计覆盖全部筛选行;
+   「结算所选」(:disabled=无勾选)。
+2. 确认:descriptions(结算账单数/勾选面额合计)+汇率(默认 6.7)+支付金额
+   (= 应付合计 ÷ 汇率,两位小数,可改;`nasub.users.resetAuto`「恢复自动」)
+   +结算期间(可补记过去)+备注≤200 → `recordSettlement`(带 billIds)。
+   **消耗与面额前端不传**:服务端从勾选账单的冻结值算出并随流水冻结;全有或
+   全无(混进别家的/已结算的/不存在的账单整笔拒绝)。
 
-**结账记录弹窗**:时间范围+搜索;行**可展开**看冻结渠道明细;合计条;
-「导出对账单」(blob 下载 CSV `statement-谁-时间戳.csv`,三段:汇总/结账
-明细含冲销/渠道消耗;审计 settlement.statement)。
+**结账记录弹窗**:时间范围+搜索;点流水时间弹**结账明细**(共享组件
+SettlementDetailDialog:这笔结账覆盖了哪些批次账单);合计条。
 
-**冲销弹窗**(行内「冲销」link,v-if 非冲销行且金额>0):负数金额全额
-预填+备注 → withProof → `recordSettlement`(reversesId)。后端校验:同
-供应商、非冲销行、累计不超原额(容差 1e-9)。
+**冲销**:后端支持(`recordSettlement` 带 `reversesId`:负数金额、同供应商的
+普通行、累计不超原额,容差 1e-9;冲销不回退账单的已结算状态),列表里原行
+标「已冲销」、冲销行标「冲销 #id」;**页面暂无冲销入口**。对账单 CSV
+(`GET /nasub/users/:id/statement`,期间批次消耗 + 结账流水)同样只有接口、
+页面暂无入口。
 
 ### 4.8 结账日志(settlement-log,后台只读)
 
-筛选:供应商下拉/昵称/时间范围;行**展开**显示该笔冻结渠道明细
-(渠道 ID/名称/模板/站点/面额/折扣/应付);窗口合计条。
-数据:`listAllSettlements`(super=全部,admin=名下)。
+筛选:供应商下拉/昵称/时间范围;点流水时间弹**结账明细**(共享组件
+SettlementDetailDialog:账单日/批次 · #id/分类 · 分组/渠道数/面额/折扣/
+应付,均为冻结值;存量渠道账单显示模板与站点;更早的冻结明细没有账单日,
+退回结算窗口列);窗口合计条。数据:`listAllSettlements`(super=全部,
+admin=名下)。
 
 ### 4.9 数据预警(alerts,后台只读)
 
@@ -273,9 +278,40 @@ el-input-number（4 位小数，0.0001–1000）+ 行内「保存」（:disabled
 
 ### 4.12 结账记录(portal/settlements,只读)
 
-时间范围筛选;顶部 descriptions 汇总(已用/已结/待结/最近结账/快照时间
-= `getOwnSettlements`);行展开明细+最近 200 笔支付含冲销标记
+时间范围筛选;顶部 descriptions 汇总(已用/已结/待结/快照时间 =
+`getOwnSettlements`:已用 = 家族渠道快照合计,已结 = 已结算账单面额,
+待结 = 已用 − 已结)+结算说明(出账时间 UTC 00:05 按批次出账、结算逻辑、
+折扣、数字口径;家族一条仅总代可见);行点时间弹**结账明细**(与结账日志
+同一个 SettlementDetailDialog);净额口径,含冲销/补记标记
 (`listAllSettlements` 服务端过滤本人)。
+
+### 4.13 请求日志(admin/request-logs,后台只读)
+
+主表 = **批次 × 时间范围**的请求汇总:一行一个上传批次(请求数 / 有请求的
+渠道数 / Tokens 入出 / 已用额度 $ / 平均耗时 / 首末请求时间),只列时间范围内
+有请求的批次、消耗多的在前;页脚是筛选结果的合计。子表 = 点批次弹
+**请求明细**(RequestLogDetailDialog):该批次的逐条消费日志(时间 / 类型 /
+模型 / Tokens 入出 / 额度 / 耗时 / 渠道),时间倒序,游标翻页、不提供总数。
+
+- 筛选(主表 search 槽):时间范围(必填,默认就是整段保留期即最近 15 天;单次
+  最多 15 天,按模型时一样——超了按终点收窄并提示,更早于 15 天的日期不可选)、
+  归属人(`user_id`,总代含名下家族)、批次标识(模糊)、类型、状态、模型(精确;
+  填了主表改读明细)。
+- 明细弹窗沿用主表**实际生效**的时间范围与模型筛选(模型可在弹窗里清掉),
+  另可按该批次的渠道收窄;每页 20/50/100/200。
+- 数据是 worker 每 10 分钟一轮从站点 `/api/log/export` 抄进应用库的**有归属的
+  消费日志**(页面上的数字最多晚十几分钟),只保留 15 天
+  (`extend.nasub.requestlog`,默认开启);不进任何金额口径(见
+  docs/architecture.md「请求日志落库」)。美元列按站点单位换算,单位未知时为 0。
+- API:`GET /nasub/request-logs/supplies`(start/end 必填)、`GET /nasub/request-logs`
+  (supply_id/start/end 必填,续页带 cursor_at/cursor_log_id/cursor_pool_id)。
+  SupplierGuard 挡供应商;「按人」只收窄调用者的可见集。
+- 工作台入口(9615,/nasub/portal/request-logs):同一面板 `portal` 模式——同一份
+  数据、同一套筛选,**归属由服务端写死为调用者本人**(`GET
+  /nasub/portal/request-logs/supplies`、`GET /nasub/portal/request-logs`,接口
+  不采信 user_id 参数),没有归属人筛选与归属人账号表;明细弹窗没有渠道筛选
+  (渠道列表接口是后台专用)。总代也只见自己名下的,不含家族。casbin/菜单授
+  nasub_portal 与 nasub_portal_master(1803600000000)。
 
 ---
 
@@ -291,11 +327,15 @@ el-input-number（4 位小数，0.0001–1000）+ 行内「保存」（:disabled
       ∩ 请求模型,交集非空即命中 → shapeMatched 逐命中定型(模板基线垫底,
       失败只判该命中)→ 逐命中同步推送(命中级 all-or-nothing 补偿)→
       nasub_supply 主表一行(提交配置,密钥不存)+ 渠道挂 supply_id 落库
-      → 响应 {supply_id, ids, matches}:逐命中回执(模板/站点/交集/状态)
+      → 响应 {supply_id, ids, matches}:逐命中回执(模板/站点/交集/状态)。
+      单模板上号(template_id>0)已下线:直接 400
 修改:PUT /:id/key → overlay/merge 合并 → 同步全部投放(离线标 dirty)
       → UpdateChannelEdit 重写 spec(代理快照保留)
-结算:勾选渠道 → 冻结 SettlementItem(水位窗口)→ append-only,
-      冲销=负数行(reversesId);对账单 CSV 冻结当时折扣
+出账:worker 每天 UTC 00:05 → FreezeDailyBills:批次合计 − 主表出账水位 =
+      增量 → 账单(批次 × 账单日,冻结面额/折扣/应付)与水位推进同事务,
+      分块提交、台账(nasub_settle_run)断点续跑
+结算:勾选批次账单 → 账单置为已结算并指向流水(全有或全无)→ append-only,
+      消耗/面额由服务端从账单冻结值算出;冲销=负数行(reversesId)
 测试:POST /:id/test → 远端渠道测试;带代理的渠道测试同走出口
 状态同步:worker 5min Refresh 拉远端列表 diff 快照 → 金额回落→数据预警
 ```
@@ -306,7 +346,7 @@ el-input-number（4 位小数，0.0001–1000）+ 行内「保存」（:disabled
 |---|---|---|
 | listPoolDialects | GET /nasub/pool-dialects(免鉴权) | pools、TemplatesPanel |
 | listPools / getPool / addPool / updatePool / testPool | /nasub/pools…(+proof) | pools |
-| listTemplates / addTemplate / updateTemplate / setTemplateStatus / delTemplate | /nasub/templates…(+proof,删除无) | TemplatesPanel、users 过滤 |
+| listTemplates / addTemplate / updateTemplate / setTemplateStatus / delTemplate | /nasub/templates…(+proof,删除无) | TemplatesPanel |
 | listPoolGroups | GET /nasub/pools/:id/groups | TemplatesPanel |
 | listTypeModels / saveTypeModels | /nasub/type-models…(+proof) | type-models、TemplatesPanel |
 | listTypeRates / saveTypeRate | /nasub/type-rates…(+proof) | type-rates |
@@ -315,9 +355,12 @@ el-input-number（4 位小数，0.0001–1000）+ 行内「保存」（:disabled
 | setChannelStatus / setChannelKey / setChannelRate / retryPlacement | /nasub/channels/:id…(+proof) | ChannelsPanel |
 | listChannelTypes / listPoolNames | GET /nasub/channel-types、/pool-names | ChannelsPanel、users |
 | listSuppliers / createSupplier | GET、POST /nasub/users | users、ChannelsPanel 归属、settlement-log |
-| listSettleItems / listSettlements / recordSettlement / downloadStatement | /nasub/users/:id…(+proof) | users |
+| listSettleItems / listSettlements / recordSettlement | /nasub/users/:id/settle-items(label/type/group_id)、/settlements | users(登记结账、结账记录) |
+| downloadStatement | GET /nasub/users/:id/statement(CSV) | 接口在,页面暂无入口 |
 | listAllSettlements / getOwnSettlements | GET /nasub/settlements/all、/settlements | settlement-log、settlements |
 | listAlerts | GET /nasub/alerts | alerts |
+| listRequestLogSupplies / listRequestLogs | GET /nasub/request-logs/supplies、/nasub/request-logs | request-logs(请求日志) |
+| listOwnRequestLogSupplies / listOwnRequestLogs | GET /nasub/portal/request-logs/supplies、/nasub/portal/request-logs | request-logs(请求日志,工作台入口:同一份数据,归属服务端写死为调用者) |
 | issueProof | POST /nasub/security/proof | useProof(全部敏感操作) |
 
 ## 7. 数据模型速览(nasub_ 前缀)
@@ -327,24 +370,36 @@ el-input-number（4 位小数，0.0001–1000）+ 行内「保存」（:disabled
 test_model+proxy_sealed;settle_rate 列已删——折扣按类型配置)、
 `pool`(pat 密封+dialect)、
 `portal_profile`(供应商唯一判据,level 三级)、`settlement`/`settlement_item`、
-`settle_bill`(每日结算记录,UTC 00:05 冻结)、`rate_apply`(特殊折扣申请,
-按渠道类型;template_id 列已删)、`type_rates`(类型默认折扣)
-(append-only+水位窗口)、`api_token`(ptl_ SHA-256,programapi 用)、
-`audit_log`(只写)、`auth_flow`(proof 令牌)、`data_alert`、
+`supply`(渠道主表/上传批次:提交配置 + 分组 + **出账水位** billed_quota/
+billed_at)、`settle_bill`(批次账单:批次 × 账单日,冻结面额/折扣/应付;
+状态 1 未结算 / 2 已结算 / 3 已结转;存量渠道账单靠 channel_id 回链)、
+`settle_run`(每日出账的运行台账,按账单日唯一,带游标/心跳/尝试次数)、
+`rate_apply`(特殊折扣申请,按渠道分组)、`channel_group`(渠道分组:折扣/
+可用模型范围/启停)、`audit_log`(只写)、`auth_flow`(proof 令牌)、`data_alert`、
 `type_models`。渠道本地 id 从 10000 起(与远端 id 不混淆)。
+请求日志三张表(只插不改、无自增 id、无软删):`request_log`(明细:站点消费
+日志的副本,主键 `(pool_id, created_at, log_id)` 是幂等键,MySQL 上按天分区,
+15 天过期整分区丢弃)、`request_log_hour`(小时汇总:批次 × 小时 × 渠道,主表读
+它;每轮同步后从明细整段重写)、`request_log_cursor`(每站点的同步游标 / 汇总进度 /
+丢弃的缺口 / 最近一次错误,与行同事务推进)。
 
 ## 8. worker 与审计
 
 单写者锁(nasub_worker)下:Pusher(5s Drain:推送/调和/补偿删孤儿)、
 Refresh(5min 快照+预警)、retryLoop(30s 重开站点)、siteLoop(5min
-单位巡检)、auditPurgeLoop(90 天保留期)。指标
-`nasub_placement_pending/push_failures_total/pool_up`。
+单位巡检)、auditPurgeLoop(90 天保留期)、dailyLoop(每天 UTC 00:05 出账,
+失败后每 10 分钟重试)、Pusher 的请求日志同步(启动 15 秒后第一轮、此后每 10
+分钟一轮:各站点读至现在后重写小时汇总)、requestLogMaintainLoop(每小时维护
+请求日志的按天分区与保留期)。指标
+`nasub_placement_pending/push_failures_total/pool_up`、
+`nasub_request_log_synced_total{pool}`/`nasub_request_log_lag_seconds{pool}`。
 
 审计 Action 全集:pool.create/update、template.create/update/delete/
 status、channel.create(v1/token)/test/rate/status/edit/delete/
 placement_retry/push/create_compensate、user.*(supplier/create_supplier/
 unsupplier/backend_forbidden/supplier_role_mismatch)、
-settlement.create/statement、auth.proof(失败)、type_models.save。
+settlement.create/statement、settle.cutover(口径切换迁移,Detail 是清理与
+结转的报告)、auth.proof(失败)、type_models.save。
 **只记键名不记值**(extra_keys/proxy set-clear)。
 
 ## 9. 设计原则(红线)
@@ -369,5 +424,5 @@ settlement.create/statement、auth.proof(失败)、type_models.save。
 
 `nasub.pools / users / channels(+channels.tf 类型动态字段)/
 settlements / settlementLog / alerts / templates(+templates.category)/
-typeModels / proof`。公共按钮文案走 `common.*`(add/edit/delete/
+typeModels / proof / requestLogs(请求日志页)`。公共按钮文案走 `common.*`(add/edit/delete/
 dialogCancel/dialogConfirm/dialogBack/search/save/refresh/close…)。

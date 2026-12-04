@@ -80,7 +80,7 @@ func fanOutOK(e *api.Api, pending []int64) {
 //	@Param        status       query  int     false  "1 启用 / 2 停用"
 //	@Param        owner        query  string  false  "self：仅管理员自上的号"
 //	@Param        owner_name   query  string  false  "归属用户名模糊匹配（管理员）"
-//	@Param        user_id      query  int     false  "按供应商过滤（管理员任意；供应商限本人或总代名下家族）"
+//	@Param        user_id      query  int     false  "按供应商过滤（管理员任意，总代含名下家族；供应商限本人或总代名下家族）"
 //	@Param        pageIndex    query  int     false  "页码，从 1 起"
 //	@Param        pageSize     query  int     false  "每页条数"
 //	@Security    Bearer
@@ -97,25 +97,27 @@ func (e Channels) GetChannelsList(c *gin.Context) {
 		e.Error(400, nil, "无效的 user_id")
 		return
 	}
-	list, count, usage, err := s.List(c.Request.Context(), nasubCaller(c), channels.ListQuery{
+	list, count, usage, supplies, err := s.List(c.Request.Context(), nasubCaller(c), channels.ListQuery{
 		OwnerSelf: req.OwnerSelf == "self", UserID: req.UserID, OwnerName: req.OwnerName,
 		Name: req.Name, PoolID: req.PoolID, TemplateID: req.TemplateID, Type: req.Type, Status: req.Status,
+		SupplyID:  int(req.SupplyID),
 		PageIndex: req.GetPageIndex(), PageSize: req.GetPageSize(),
 	})
 	if err != nil {
 		clientErr(&e.Api, err, "获取渠道列表失败")
 		return
 	}
-	// PageOK 的信封定长 {list,count,pageIndex,pageSize}；消耗汇总挂同级
-	// usage 字段（useTable 只读 list/count，面板多读 usage）。
+	// PageOK 的信封定长 {list,count,pageIndex,pageSize}；消耗汇总与上传
+	// 主表（批次）的子表汇总挂同级 usage/supplies 字段（useTable 只读
+	// list/count，面板多读 usage/supplies）。
 	e.OK(gin.H{"list": list, "count": count, "pageIndex": req.GetPageIndex(),
-		"pageSize": req.GetPageSize(), "usage": usage}, "ok")
+		"pageSize": req.GetPageSize(), "usage": usage, "supplies": supplies}, "ok")
 }
 
 // InsertChannel
 //
 //	@Summary      提交渠道（上号）
-//	@Description  按模板校验后在请求内同步推送到站点并落库（密钥不落库，随请求飞行）；batch 一行一个渠道（本批重复行去重）；标识留空自动生成 auto- 前缀批次标识；template_id=0 为匹配上号：按模型交集匹配启用模板，每命中一条渠道（配置存主表 nasub_supply，渠道挂 supply_id），matches 逐命中回执
+//	@Description  匹配上号（template_id 须为 0，传非 0 即 400——单模板上号已下线）：按模型交集匹配所选渠道分组的启用模板，每命中一条渠道，请求内同步推送到站点并落库（密钥不落库，随请求飞行）；配置存主表 nasub_supply，渠道挂 supply_id，matches 逐命中回执；标识留空自动生成 auto- 前缀批次标识
 //	@Tags         nasub-channels
 //	@Accept       json
 //	@Param        body  body  channels.CreateRequest  true  "上号表单"
@@ -146,24 +148,120 @@ func (e Channels) InsertChannel(c *gin.Context) {
 		idStrs[i] = strconv.Itoa(m.ID)
 	}
 	// The supplier reads their own audit log: it names no owner or template.
-	detail := audit.Detail{"count": len(made.Channels), "deduped": made.Deduped, "type": req.Type, "mode": req.Mode}
-	if made.SupplyID != 0 { // 匹配上号：主表行与逐命中结果进审计
-		matched, failed := 0, 0
-		for _, m := range made.Matches {
-			if m.OK {
-				matched++
-			} else {
-				failed++
-			}
+	detail := audit.Detail{"count": len(made.Channels), "type": req.Type, "mode": req.Mode}
+	matched, failed := 0, 0
+	for _, m := range made.Matches { // 主表行与逐命中结果进审计
+		if m.OK {
+			matched++
+		} else {
+			failed++
 		}
-		detail["supply_id"] = made.SupplyID
-		detail["matched"], detail["failed"] = matched, failed
 	}
+	detail["supply_id"], detail["matched"], detail["failed"] = made.SupplyID, matched, failed
 	_ = audit.Write(c.Request.Context(), runtime.Orm(), audit.Record{ActorID: int(cl.UserID), ActorName: cl.Username,
 		Action: "channel.create", Target: "channel", TargetID: strings.Join(idStrs, ","), Success: true,
 		Detail: detail})
-	e.OK(gin.H{"ids": ids, "label": made.Label, "deduped": made.Deduped,
-		"supply_id": made.SupplyID, "matches": made.Matches}, "提交成功，后台推送中")
+	e.OK(gin.H{"ids": ids, "label": made.Label, "supply_id": made.SupplyID, "matches": made.Matches},
+		"提交成功，后台推送中")
+}
+
+// SetSupplyStatus
+//
+//	@Summary      批次启停（主表状态级联子表）
+//	@Description  意图先行：主表 status 与全部子表渠道 want_status/投放脏标志同事务落库，推送由 worker 收敛（失联渠道页对账）
+//	@Tags         nasub-channels
+//	@Accept       json
+//	@Param        id    path  int  true  "批次（上传主表）id"
+//	@Param        body  body  object  true  "{\"status\":1}"
+//	@Security    Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/supplies/{id}/status [post]
+func (e Channels) SetSupplyStatus(c *gin.Context) {
+	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	id, err := pathID(c)
+	if err != nil || id <= 0 {
+		e.Error(400, nil, "无效的批次 id")
+		return
+	}
+	var req struct {
+		Status int `json:"status"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	cl := nasubCaller(c)
+	n, err := channels.Service{}.SetSupplyStatus(c.Request.Context(), cl, id, req.Status, int(cl.UserID), cl.Username)
+	if err != nil {
+		clientErr(&e.Api, err, "批次启停失败")
+		return
+	}
+	e.OK(gin.H{"channels": n}, "批次状态已下发，渠道由推送服务收敛")
+}
+
+// UpdateSupply
+//
+//	@Summary      批次修改（改主表 + 重新匹配 + 子表三态同步）
+//	@Description  按所选分组重跑交集匹配：仍匹配的原位改（新配置随推送下发，密钥留空保持现有密钥）；不再匹配的停用（意图先行，worker 收敛远端）；新命中的新建并同步推送（需密钥）。返回 updated/disabled/added 与逐模板回执
+//	@Tags         nasub-channels
+//	@Accept       json
+//	@Param        id    path  int  true  "批次（上传主表）id"
+//	@Param        body  body  channels.UpdateRequest  true  "批次修改表单"
+//	@Security    Bearer
+//	@Success     200  {object} response.Response
+//	@Router       /api/v1/nasub/supplies/{id} [put]
+func (e Channels) UpdateSupply(c *gin.Context) {
+	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	id, err := pathID(c)
+	if err != nil || id <= 0 {
+		e.Error(400, nil, "无效的批次 id")
+		return
+	}
+	req := channels.UpdateRequest{}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	cl := nasubCaller(c)
+	res, err := channels.Service{}.UpdateSupply(c.Request.Context(), cl, id, req, int(cl.UserID), cl.Username)
+	if err != nil {
+		e.Logger.Error("nasub supply update: ", err)
+		clientErr(&e.Api, err, "批次修改失败")
+		return
+	}
+	msg := "批次已更新"
+	if res.Disabled > 0 || len(res.PendingPools) > 0 {
+		msg += "，停用与未送达站点由推送服务收敛"
+	}
+	e.OK(gin.H{"updated": res.Updated, "disabled": res.Disabled, "added": res.Added,
+		"matches": res.Matches, "pending_pools": res.PendingPools}, msg)
+}
+
+// LostSync
+//
+//	@Summary      失联渠道（批次意图与子表/远端状态未收敛）
+//	@Description  批次 status ≠ 渠道 want、远端快照 ≠ want、或存在未送达（脏标志）/在途/失败的投放——推送收敛的对账页
+//	@Tags         nasub-channels
+//	@Security    Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/channels/lost-sync [get]
+func (e Channels) LostSync(c *gin.Context) {
+	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	list, truncated, err := channels.Service{}.LostChannels(c.Request.Context(), nasubCaller(c), 200)
+	if err != nil {
+		clientErr(&e.Api, err, "获取失联渠道失败")
+		return
+	}
+	e.OK(gin.H{"list": list, "count": len(list), "truncated": truncated}, "ok")
 }
 
 // TestChannel
@@ -379,6 +477,44 @@ func (e Channels) PoolNames(c *gin.Context) {
 	e.OK(s.PoolNames(c.Request.Context()), "ok")
 }
 
+// Supplies
+//
+//	@Summary      上传主表（批次）列表（分页）
+//	@Description  一次上号提交一行：配置 + 子表渠道汇总（渠道数与已用/已结/待结）；点标识按 supply_id 取子表渠道明细
+//	@Tags         nasub-channels
+//	@Param        label      query  string  false  "标识模糊匹配"
+//	@Param        type       query  int     false  "渠道分类"
+//	@Param        status     query  int     false  "批次意向状态：1 启用 / 2 停用"
+//	@Param        user_id    query  int     false  "按供应商过滤（管理员任意，总代含名下家族；供应商限本人或总代名下家族）"
+//	@Param        lost       query  bool    false  "只看失联批次：存在主表/子表/远端状态未收敛的渠道（失联渠道页）"
+//	@Param        pageIndex  query  int     false  "页码，从 1 起"
+//	@Param        pageSize   query  int     false  "每页条数"
+//	@Security    Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/supplies [get]
+func (e Channels) Supplies(c *gin.Context) {
+	s := channels.Service{}
+	req := dto.SuppliesGetPageReq{}
+	if err := e.MakeContext(c).MakeOrm().Bind(&req, binding.Query).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if req.UserID < 0 {
+		e.Error(400, nil, "无效的 user_id")
+		return
+	}
+	list, count, err := s.ListSupplies(c.Request.Context(), nasubCaller(c), channels.SuppliesQuery{
+		Label: req.Label, Type: req.Type, Status: req.Status, UserID: req.UserID,
+		LostOnly: req.Lost, PageIndex: req.GetPageIndex(), PageSize: req.GetPageSize(),
+	})
+	if err != nil {
+		clientErr(&e.Api, err, "获取上传批次失败")
+		return
+	}
+	e.OK(gin.H{"list": list, "count": count, "pageIndex": req.GetPageIndex(),
+		"pageSize": req.GetPageSize()}, "ok")
+}
+
 func pathID(c *gin.Context) (int, error) {
 	return strconv.Atoi(c.Param("id"))
 }
@@ -403,4 +539,47 @@ func idAndPool(c *gin.Context) (id, poolID int, err error) {
 		}
 	}
 	return id, poolID, nil
+}
+
+// ResyncStart
+//
+//	@Summary      触发全量复刻
+//	@Description  一次性批量回读全部站点的渠道实况（状态+消耗）进快照列；同一时刻一个任务，worker 的复刻执行器执行
+//	@Tags         nasub-channels
+//	@Security    Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/channels/resync [post]
+func (e Channels) ResyncStart(c *gin.Context) {
+	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	cl := nasubCaller(c)
+	job, err := channels.Service{}.ResyncStart(c.Request.Context(), cl, int(cl.UserID), cl.Username)
+	if err != nil {
+		clientErr(&e.Api, err, "触发全量复刻失败")
+		return
+	}
+	e.OK(gin.H{"job": job}, "全量复刻已开始，worker 的复刻执行器按站点×页铺开")
+}
+
+// ResyncStatus
+//
+//	@Summary      全量复刻进度
+//	@Description  最近一次全量复刻任务的台账（running/done/failed 与页级进度）
+//	@Tags         nasub-channels
+//	@Security    Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/channels/resync [get]
+func (e Channels) ResyncStatus(c *gin.Context) {
+	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	job, err := channels.Service{}.ResyncStatus(c.Request.Context(), nasubCaller(c))
+	if err != nil {
+		clientErr(&e.Api, err, "获取全量复刻进度失败")
+		return
+	}
+	e.OK(gin.H{"job": job}, "ok")
 }

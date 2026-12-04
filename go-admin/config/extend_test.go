@@ -211,18 +211,36 @@ func TestNaSubTunablesDefaultsAndBounds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("zero tunables: %v", err)
 	}
-	if got.ChannelEvery != 300 || got.SiteEvery != 300 || got.AuditKeepDays != 90 || got.ProofTTL != 300 {
-		t.Errorf("zero tunables = %d/%d/%d/%d, want defaults 300/300/90/300",
-			got.ChannelEvery, got.SiteEvery, got.AuditKeepDays, got.ProofTTL)
+	if got.ChannelEvery != 300 || got.SiteEvery != 300 || got.AuditKeepDays != 90 {
+		t.Errorf("zero tunables = %d/%d/%d, want defaults 300/300/90",
+			got.ChannelEvery, got.SiteEvery, got.AuditKeepDays)
 	}
 
-	got, err = base(func(n *NaSub) { n.ChannelEvery, n.SiteEvery, n.AuditKeepDays, n.ProofTTL = 120, 600, 30, 1200 }).Resolve()
+	got, err = base(func(n *NaSub) { n.ChannelEvery, n.SiteEvery, n.AuditKeepDays = 120, 600, 30 }).Resolve()
 	if err != nil {
 		t.Fatalf("explicit tunables: %v", err)
 	}
-	if got.ChannelEvery != 120 || got.SiteEvery != 600 || got.AuditKeepDays != 30 || got.ProofTTL != 1200 {
-		t.Errorf("explicit tunables = %d/%d/%d/%d, want 120/600/30/1200",
-			got.ChannelEvery, got.SiteEvery, got.AuditKeepDays, got.ProofTTL)
+	if got.ChannelEvery != 120 || got.SiteEvery != 600 || got.AuditKeepDays != 30 {
+		t.Errorf("explicit tunables = %d/%d/%d, want 120/600/30",
+			got.ChannelEvery, got.SiteEvery, got.AuditKeepDays)
+	}
+
+	// 代理池心跳：间隔与探测 URL 的默认/显式取值。
+	got, err = base(func(*NaSub) {}).Resolve()
+	if err != nil {
+		t.Fatalf("zero proxy tunables: %v", err)
+	}
+	if got.ProxyEvery != 300 || got.ProxyProbeURL != "https://www.gstatic.com/generate_204" {
+		t.Errorf("zero proxy tunables = %d/%s, want 300/gstatic generate_204",
+			got.ProxyEvery, got.ProxyProbeURL)
+	}
+	got, err = base(func(n *NaSub) { n.ProxyEvery, n.ProxyProbeURL = 120, "https://internal.example/ping" }).Resolve()
+	if err != nil {
+		t.Fatalf("explicit proxy tunables: %v", err)
+	}
+	if got.ProxyEvery != 120 || got.ProxyProbeURL != "https://internal.example/ping" {
+		t.Errorf("explicit proxy tunables = %d/%s, want 120/https://internal.example/ping",
+			got.ProxyEvery, got.ProxyProbeURL)
 	}
 
 	for _, tc := range []struct {
@@ -236,8 +254,59 @@ func TestNaSubTunablesDefaultsAndBounds(t *testing.T) {
 		{"siteevery too slow", func(n *NaSub) { n.SiteEvery = 7200 }, "siteevery"},
 		{"auditkeepdays too short", func(n *NaSub) { n.AuditKeepDays = 6 }, "auditkeepdays"},
 		{"auditkeepdays too long", func(n *NaSub) { n.AuditKeepDays = 1096 }, "auditkeepdays"},
-		{"proofttl too short", func(n *NaSub) { n.ProofTTL = 59 }, "proofttl"},
-		{"proofttl too long", func(n *NaSub) { n.ProofTTL = 1801 }, "proofttl"},
+		{"proxyevery too fast", func(n *NaSub) { n.ProxyEvery = 29 }, "proxyevery"},
+		{"proxyevery too slow", func(n *NaSub) { n.ProxyEvery = 3601 }, "proxyevery"},
+	} {
+		if _, err := base(tc.mod).Resolve(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error = %v, want it to name %s", tc.name, err, tc.want)
+		}
+	}
+}
+
+func TestNaSubRequestLogDefaultsAndBounds(t *testing.T) {
+	base := func(mod func(*NaSub)) NaSub {
+		n := NaSub{MasterKey: strings.Repeat("k", 32)}
+		mod(&n)
+		return n
+	}
+
+	// 留空：默认开启，保留 15 天，不回填（从启用时刻起记）。
+	got, err := base(func(*NaSub) {}).Resolve()
+	if err != nil {
+		t.Fatalf("zero request log config: %v", err)
+	}
+	if !got.RequestLog || got.RequestLogKeepDays != DefaultRequestLogKeepDays || got.RequestLogBackfillDays != 0 {
+		t.Errorf("defaults = %v/%d/%d, want on/%d/0", got.RequestLog, got.RequestLogKeepDays, got.RequestLogBackfillDays, DefaultRequestLogKeepDays)
+	}
+
+	// 显式关闭是真的关：与「没配」区分开。
+	off := false
+	got, err = base(func(n *NaSub) { n.RequestLog = RequestLog{Enabled: &off} }).Resolve()
+	if err != nil {
+		t.Fatalf("switched off: %v", err)
+	}
+	if got.RequestLog {
+		t.Errorf("enabled: false still resolved to on")
+	}
+
+	got, err = base(func(n *NaSub) { n.RequestLog = RequestLog{KeepDays: 7, BackfillDays: 7} }).Resolve()
+	if err != nil {
+		t.Fatalf("explicit request log config: %v", err)
+	}
+	if !got.RequestLog || got.RequestLogKeepDays != 7 || got.RequestLogBackfillDays != 7 {
+		t.Errorf("explicit = %v/%d/%d, want on/7/7", got.RequestLog, got.RequestLogKeepDays, got.RequestLogBackfillDays)
+	}
+
+	for _, tc := range []struct {
+		name string
+		mod  func(*NaSub)
+		want string
+	}{
+		{"keepdays zero-wide", func(n *NaSub) { n.RequestLog.KeepDays = -1 }, "keepdays"},
+		{"keepdays past the ceiling", func(n *NaSub) { n.RequestLog.KeepDays = MaxRequestLogKeepDays + 1 }, "keepdays"},
+		{"backfilldays negative", func(n *NaSub) { n.RequestLog.BackfillDays = -1 }, "backfilldays"},
+		{"backfilldays past the ceiling", func(n *NaSub) { n.RequestLog.BackfillDays = MaxRequestLogKeepDays + 1 }, "backfilldays"},
+		{"backfill beyond the retention", func(n *NaSub) { n.RequestLog.KeepDays, n.RequestLog.BackfillDays = 7, 8 }, "keepdays"},
 	} {
 		if _, err := base(tc.mod).Resolve(); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: error = %v, want it to name %s", tc.name, err, tc.want)

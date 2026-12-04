@@ -18,10 +18,16 @@ var (
 	poolUp = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "nasub_pool_up", Help: "1 while a pool answers, 0 while its Reason is set",
 	}, []string{"pool"})
+	requestLogSynced = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "nasub_request_log_synced_total", Help: "request log rows stored by the sync, by pool",
+	}, []string{"pool"})
+	requestLogLag = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "nasub_request_log_lag_seconds", Help: "how far a pool's request-log sync is behind now",
+	}, []string{"pool"})
 )
 
 func init() {
-	prometheus.MustRegister(placementPending, pushFailures, poolUp)
+	prometheus.MustRegister(placementPending, pushFailures, poolUp, requestLogSynced, requestLogLag)
 }
 
 // setPlacementCounts is the Pusher's once-a-round queue depth.

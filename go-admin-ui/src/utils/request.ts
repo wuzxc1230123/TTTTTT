@@ -60,7 +60,7 @@ service.interceptors.request.use(
     return config
   },
   (error: AxiosError) => {
-    // The AxiosError object carries config.headers (Authorization, X-NaSub-Proof):
+    // The AxiosError object carries config.headers (Authorization):
     // never logged, not even in dev.
     return Promise.reject(error)
   }

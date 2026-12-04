@@ -6,7 +6,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	sdkservice "github.com/go-admin-team/go-admin-core/v2/sdk/service"
 	"github.com/glebarez/sqlite"
@@ -73,69 +72,21 @@ func TestTemplateExtraModel(t *testing.T) {
 	}
 }
 
-// validProxyURL：只认 socks5/socks5h,必须有 host,凭据允许。
+// validProxyURL：与拨号机制同一规则（http/https/socks5/socks5h），必须有
+// host，凭据允许。
 func TestValidProxyURL(t *testing.T) {
-	for _, s := range []string{"socks5://h:1080", "socks5h://h:1080", "socks5://u:p@10.0.0.1:1080"} {
+	for _, s := range []string{
+		"socks5://h:1080", "socks5h://h:1080", "socks5://u:p@10.0.0.1:1080",
+		"http://h:8080", "https://u:p@h:443",
+	} {
 		if err := validProxyURL(s); err != nil {
 			t.Errorf("%q 应通过: %v", s, err)
 		}
 	}
-	for _, s := range []string{"", "http://h:80", "socks5://", "socks5:", "not a url"} {
+	for _, s := range []string{"", "ftp://h:21", "socks5://", "socks5:", "http://", "not a url"} {
 		if err := validProxyURL(s); err == nil {
 			t.Errorf("%q 应被拒绝", s)
 		}
-	}
-}
-
-// Remove 的引用守卫：被存活渠道引用的模板拒绝删除（引用置空会让那些渠道的
-// 结算折扣在下一张账静默跳回原价），无引用的正常删除；软删渠道不计数。
-func TestTemplateRemoveRefuseReferenced(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open(sqliteTestDSN(t)), &gorm.Config{
-	})
-	if err != nil {
-		t.Fatalf("open db: %v", err)
-	}
-	if err := db.AutoMigrate(&models.Template{}, &models.Channel{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	s := Templates{Service: sdkservice.Service{Orm: db}}
-
-	tpl := models.Template{Name: "tpl"}
-	if err := db.Create(&tpl).Error; err != nil {
-		t.Fatalf("seed template: %v", err)
-	}
-	referencing := models.Channel{Label: "used", TemplateId: &tpl.Id}
-	if err := db.Create(&referencing).Error; err != nil {
-		t.Fatalf("seed channel: %v", err)
-	}
-	softDeleted := models.Channel{Label: "gone", TemplateId: &tpl.Id}
-	if err := db.Create(&softDeleted).Error; err != nil {
-		t.Fatalf("seed deleted channel: %v", err)
-	}
-	if err := db.Model(&models.Channel{}).Where("id = ?", softDeleted.Id).
-		Update("deleted_at", time.Now().UnixMilli()).Error; err != nil {
-		t.Fatalf("soft delete channel: %v", err)
-	}
-
-	if err := s.Remove(context.Background(), tpl.Id, 1, "tester"); err == nil {
-		t.Fatalf("被引用的模板必须拒绝删除")
-	}
-
-	// 引用移走后即可删除
-	if err := db.Model(&models.Channel{}).Where("id = ?", referencing.Id).
-		Update("template_id", nil).Error; err != nil {
-		t.Fatalf("clear reference: %v", err)
-	}
-	if err := s.Remove(context.Background(), tpl.Id, 1, "tester"); err != nil {
-		t.Fatalf("无引用模板应可删除: %v", err)
-	}
-	// 系统软删约定：行保留，deleted_at 打毫秒标记
-	var row models.Template
-	if err := db.Unscoped().First(&row, "id = ?", tpl.Id).Error; err != nil {
-		t.Fatalf("reload: %v", err)
-	}
-	if row.DeletedAt == 0 {
-		t.Fatalf("模板应已打软删标记")
 	}
 }
 
@@ -176,7 +127,9 @@ func TestTemplateBindGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	if err := db.AutoMigrate(&models.Template{}, &models.ChannelGroup{}, &models.Pool{}); err != nil {
+	// TypeModels 也在列：checkTypeModels 现在无条件读类型停用集（「可选
+	// 模型」页只停用不删除），生产库里该表由迁移保证存在
+	if err := db.AutoMigrate(&models.Template{}, &models.ChannelGroup{}, &models.Pool{}, &models.TypeModels{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	s := Templates{Service: sdkservice.Service{Orm: db}}

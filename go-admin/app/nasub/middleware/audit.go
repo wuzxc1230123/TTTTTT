@@ -52,7 +52,6 @@ var auditRoutes = map[string]auditRoute{
 	"POST /api/v1/nasub/templates":           {action: "template.create", target: "template", covered: true},
 	"PUT /api/v1/nasub/templates/:id":        {action: "template.update", target: "template", idParam: "id", covered: true},
 	"PUT /api/v1/nasub/templates/:id/status": {action: "template.status", target: "template", idParam: "id", covered: true},
-	"DELETE /api/v1/nasub/templates/:id":     {action: "template.delete", target: "template", idParam: "id", covered: true},
 	// users（供应商身份/结算，后台）
 	"POST /api/v1/nasub/users":            {action: "user.create_supplier", target: "user", covered: true},
 	"POST /api/v1/nasub/users/:id/supplier":   {action: "user.supplier", target: "user", idParam: "id", covered: true},
@@ -60,6 +59,9 @@ var auditRoutes = map[string]auditRoute{
 	"POST /api/v1/nasub/users/:id/settlements": {action: "settlement.create", target: "settlement", covered: true},
 	// type-models（后台）
 	"PUT /api/v1/nasub/type-models/:channel_type": {action: "type_models.save", target: "type_model", idParam: "channel_type", covered: true},
+	// proxy-pool（后台）：入库/删除服务层已记（proxy_pool.save/delete）
+	"POST /api/v1/nasub/proxy-pool":       {action: "proxy_pool.save", target: "proxy", covered: true},
+	"DELETE /api/v1/nasub/proxy-pool/:id": {action: "proxy_pool.delete", target: "proxy", idParam: "id", covered: true},
 }
 
 // auditPrefix 是 nasub 路由模板的公共前缀：中间件只看本模块的路由。

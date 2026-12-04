@@ -155,7 +155,7 @@ func (e Suppliers) MakeSupplier(c *gin.Context) {
 // UnmakeSupplier
 //
 //	@Summary      取消供应商
-//	@Description  前置校验：名下无渠道（含软删）且无结账记录
+//	@Description  前置校验：名下无渠道（含软删）、无上传批次且无结账记录
 //	@Tags         nasub-users
 //	@Param        id  path  int  true  "sys_user id"
 //	@Security    Bearer
@@ -215,7 +215,7 @@ func (e Suppliers) RecordSettlement(c *gin.Context) {
 // ExportStatement
 //
 //	@Summary      导出对账单（CSV）
-//	@Description  一个供应商一个期间：汇总（期间消耗/期间结账/全周期待结）+ 期间结账明细（含冲销）+ 期间渠道消耗
+//	@Description  一个供应商一个期间：汇总（期间消耗/期间结账/全周期待结）+ 期间结账明细（含冲销）+ 期间批次消耗
 //	@Tags         nasub-users
 //	@Param        id     path  int   true  "sys_user id"
 //	@Param        start  query int   true  "起始 Unix 秒（含）"
@@ -259,7 +259,7 @@ func (e Suppliers) ExportStatement(c *gin.Context) {
 	row("生成时间", day(time.Now().Unix()))
 	row("")
 	row("汇总")
-	row("期间消耗（面额，快照口径）", f6(out.PeriodUsedUsd))
+	row("期间消耗（面额，账单冻结值）", f6(out.PeriodUsedUsd))
 	row("期间应付（面额×各渠道折扣）", f6(out.PeriodPayableUsd))
 	row("期间结账（净额，含冲销）", f6(out.PeriodSettledUsd))
 	row("全周期已用", f6(out.UsedUsd))
@@ -283,10 +283,11 @@ func (e Suppliers) ExportStatement(c *gin.Context) {
 	}
 	row("")
 
-	row("期间渠道消耗（快照口径）")
-	row("渠道ID", "名称", "模板", "站点", "面额（美元）", "折扣", "应付（美元）")
-	for _, ch := range out.Channels {
-		row(strconv.Itoa(ch.ChannelId), ch.Name, ch.Template, ch.Pool, f6(ch.UsedUsd), f6(ch.Rate), f6(ch.PayableUsd))
+	row("期间批次消耗（账单冻结值）")
+	row("批次ID", "标识", "分类", "分组", "账单数", "面额（美元）", "折扣", "应付（美元）")
+	for _, sp := range out.Supplies {
+		row(strconv.Itoa(sp.SupplyId), sp.Label, strconv.Itoa(sp.Type), sp.Group, strconv.Itoa(sp.Bills),
+			f6(sp.UsedUsd), f6(sp.Rate), f6(sp.PayableUsd))
 	}
 	for _, n := range out.Notes {
 		row("注意", n)
@@ -301,11 +302,11 @@ func (e Suppliers) ExportStatement(c *gin.Context) {
 // GetSettleItems
 //
 //	@Summary      未结算账单列表（登记结账弹窗勾选用）
-//	@Description  家族口径的未结算每日账单：日期/渠道/模板/站点/面额/折扣/应付；过滤 + 分页
+//	@Description  家族口径的未结算批次账单：账单日/批次标识/分类/分组/面额/折扣/应付；过滤 + 分页
 //	@Param        id          path  int     true  "sys_user id"
-//	@Param        name        query string  false "渠道名模糊"
-//	@Param        pool_id     query int     false "站点 id"
-//	@Param        template_id query int     false "模板 id"
+//	@Param        label       query string  false "批次标识模糊"
+//	@Param        type        query int     false "渠道分类"
+//	@Param        group_id    query int     false "渠道分组 id"
 //	@Param        pageIndex   query int     false "页码，从 1 起"
 //	@Param        pageSize    query int     false "每页条数"
 //	@Security    Bearer
@@ -325,6 +326,34 @@ func (e Suppliers) GetSettleItems(c *gin.Context) {
 		return
 	}
 	if err := s.SettleItems(c.Request.Context(), supplierCaller(c), uri.Id, q, &out); err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(out, "ok")
+}
+
+// GetSettleBillChannels
+//
+//	@Summary      账单的渠道消耗明细（登记结账弹窗点账单日展开）
+//	@Description  一张批次账单出账时冻结的逐渠道读数与面额（nasub_settle_bill_channel）；已结算账单同样可查
+//	@Param        id      path  int  true  "sys_user id"
+//	@Param        billId  path  int  true  "账单 id"
+//	@Security    Bearer
+//	@Success     200  {object} response.Response
+//	@Router       /api/v1/nasub/users/{id}/settle-items/{billId}/channels [get]
+func (e Suppliers) GetSettleBillChannels(c *gin.Context) {
+	s := service.Suppliers{}
+	uri := dto.SettleBillChannelsReq{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindUri(&uri); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	var out []dto.SettleBillChannelRow
+	if err := s.SettleBillChannels(c.Request.Context(), supplierCaller(c), uri.Id, uri.BillId, &out); err != nil {
 		nasubBizErr(&e.Api, err)
 		return
 	}
@@ -370,7 +399,7 @@ func (e Suppliers) ListSettlements(c *gin.Context) {
 //
 //	@Summary      子供应商列表（总代工作台，分页）
 //	@Description  仅供应商总代可访问：名下（create_by 链）level=3 的子供应商，
-//	@Description  带渠道数/已用/已结/待结（水位按总代的结账行，与结算弹窗同口径）
+//	@Description  带名下渠道（主表批次数）/已用/已结/待结（水位按总代的结账行，与结算弹窗同口径）
 //	@Tags         nasub-subs
 //	@Param        username   query  string  false  "账号模糊匹配"
 //	@Param        nick_name  query  string  false  "昵称模糊匹配"

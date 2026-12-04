@@ -193,6 +193,11 @@ go run -tags sqlite3 . server  -c config/settings.sqlite.yml
 文件名前 13 位为毫秒时间戳版本号,不合规的名字会在启动时 panic 并报出该文件名。
 **已执行过的迁移文件不可修改**——`sys_migration` 表按版本号去重,改动不会重跑,
 只能新增一个迁移来修正。
+**版本号必须全局唯一**:注册进 `migration.Migrate` 的是一张 map,两个文件取同
+一个版本号时后注册的会**静默覆盖**先注册的——先注册的那个迁移从此永远不被
+执行,数据库却一切正常(版本行照写)。新建迁移前 `ls cmd/migrate/migration/
+version/ | grep <版本前缀>` 查重;字面量 id(如 sys_api 的 `Id: 9590`)同样要
+查,它们不经过 `nasubApiP2Base + n` 的算术,grep 偏移量会漏。
 
 | 目录 | 用途 | 是否入库 |
 |---|---|---|
@@ -239,9 +244,27 @@ go run -tags sqlite3 . server  -c config/settings.sqlite.yml
   `dialectRegistry`/`buildPoolAPI` 注册(注册表同时决定该类型模板可选的
   渠道类型)+ 前端 `CHANNEL_TYPE_CATALOG` 补 schema。描述符框架与 sub2api
   方言已退役,不要再引入"改 JSON 加方言"的路径。
+- **账单的粒度是上传批次**(`nasub_supply`,渠道主表):渠道必挂批次(无主表
+  的存量渠道已由迁移 `1803400000000` 清理),主表的 `billed_quota`/`billed_at`
+  是出账水位;worker 每天 UTC 00:05(`worker/daily.go`)调
+  `service.FreezeDailyBills`,把「批次下全部渠道(含软删)快照合计 − 水位」
+  记成一条账单,账单落库与水位推进同事务(带比较的 UPDATE)。台账
+  `nasub_settle_run` 按账单日唯一、游标续跑——同一天不要给一个批次出两次
+  账,也不要在别处推进水位。
 - **结算 append-only**:`nasub_settlement` 只有插入,没有更新/删除路径;冲正
-  写负数行(`ReversesId` 指向原行);明细在结账时冻结当时折扣。不要给结算加
+  写负数行(`ReversesId` 指向原行);登记结账勾选的是批次账单(`billIds`),
+  全有或全无,消耗/面额由服务端从账单冻结值算出(前端不传)。不要给结算加
   "编辑"能力。
+- **请求日志是只读副本**(`service/requestlog/`):只落**有归属的消费日志**
+  (类型 2,且站点渠道 id 对得上本系统的投放),错误/退款/充值/管理日志与
+  别人渠道的日志入库前就丢;不进任何金额口径(结算与对账的「已用」仍是
+  渠道快照)。同步是 worker 里**独立的 10 分钟一轮**,实时消耗那一拍照旧走
+  自己的消费导出——不要把同步并回十秒级的实时循环,也不要在实时循环里逐行
+  拉流。
+- **单模板上号已下线**:`POST /nasub/channels` 只接受按渠道分组匹配
+  (`group_id`;`template_id` 须为 0,非 0 直接 400)。不要再给
+  `channels.Create` 加无批次的落库路径——`createChannels` 对 nil 批次返回
+  `ErrNoBatch`。
 - **本地渠道 id 从 10000 起**(迁移设的 AUTO_INCREMENT 起点),防止与站点自身的
   new-api 渠道 id 混淆。任何 id 比较逻辑都要记得这两个 id 空间不同。
 - **programapi 挂在引擎根**(不在 `/api/v1` 下),`ptl_` Bearer 自鉴权——

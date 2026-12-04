@@ -65,14 +65,22 @@ settings:
   extend: # 扩展项使用说明
     # nasub（app/nasub，供应商上号系统）的运行前提。masterKey 建议只经
     # 环境变量 NASUB_MASTER_KEY 注入（≥32 字节，openssl rand -hex 32），
-    # 不随配置文件落盘；不可轮换，丢失即丢失全部密文。站点日志副本落
-    # 在应用库 nasub_site_log 表（30 天保留，worker 定期清理），不再需要
-    # 独立的 MongoDB。
+    # 不随配置文件落盘；不可轮换，丢失即丢失全部密文。站点的请求日志副本
+    # 落在应用库 nasub_request_log 表（MySQL 上按天分区，只保留 requestlog
+    # .keepdays 天、默认 15，worker 维护并整段丢弃过期分区），不需要独立的
+    # MongoDB；只落有归属的消费日志，不进任何金额口径。
     # trustedProxies 是逗号分隔的 CIDR，审计里的真实客户端 IP 从这里
     # 信任的代理解析。
     nasub:
       #masterKey: ""
       #trustedProxies: ""
+      # 请求日志落库（「供货管理 · 请求日志」页的数据源，worker 每 10 分钟同步
+      # 一轮）。留空 = 开启、保留 15 天、不回填；backfilldays 只对某个站点的
+      # 首次同步生效。
+      #requestlog:
+      #  enabled: true
+      #  keepdays: 15
+      #  backfilldays: 0
     # rateLimit 全局入站限流。不配置时为 200 QPS，与此前写死在
     # common/middleware/sentinel.go 里的值一致，升级不会改变行为。
     # 填 0 关闭限流——部署在自带限流的网关后面时用得上。

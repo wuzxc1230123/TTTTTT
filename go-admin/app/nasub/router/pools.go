@@ -25,8 +25,8 @@ func registerPoolsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddlewa
 		r.GET("", api.GetPage)
 		r.GET("/:id", api.Get)
 		r.GET("/:id/groups", api.Groups)
-		r.POST("", nasubmw.RequireProof("pool.save"), api.Insert)
-		r.PUT("/:id", nasubmw.RequireProof("pool.save"), api.Update)
+		r.POST("", api.Insert)
+		r.PUT("/:id", api.Update)
 		r.POST("/test", api.Test)
 	}
 }

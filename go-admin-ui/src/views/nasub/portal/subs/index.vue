@@ -26,16 +26,6 @@
             <template #default="{ row }">{{ fmtMinute(row.madeAt * 1000) }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.channels')" prop="channels" min-width="90" />
-          <!-- 已用/已结/待结与总代结算弹窗同口径：水位按本总代的结账行 -->
-          <el-table-column :label="$t('nasub.users.used')" min-width="110">
-            <template #default="{ row }">{{ Number(row.used ?? 0).toFixed(5) }}</template>
-          </el-table-column>
-          <el-table-column :label="$t('nasub.users.settlement')" min-width="110">
-            <template #default="{ row }">{{ Number(row.settlement ?? 0).toFixed(5) }}</template>
-          </el-table-column>
-          <el-table-column :label="$t('nasub.users.pending')" min-width="110">
-            <template #default="{ row }">{{ Number(row.pending ?? 0).toFixed(5) }}</template>
-          </el-table-column>
 
           <template #actions="{ row }">
             <!-- 渠道：弹窗看该子供应商名下的全部渠道（后端按 user_id 收窄，
@@ -63,7 +53,7 @@
         <el-form-item :label="$t('nasub.users.username')" required>
           <el-input v-model="make.model.username" maxlength="64" />
         </el-form-item>
-        <el-form-item :label="$t('nasub.proof.password')" required>
+        <el-form-item :label="$t('nasub.users.password')" required>
           <el-input v-model="make.model.password" type="password" show-password maxlength="128" />
         </el-form-item>
         <el-form-item :label="$t('nasub.users.nickName')" required>
@@ -195,7 +185,7 @@ const table = useTable<SupplierView, { username?: string; nickName?: string }>({
   defaultQuery: () => ({ username: undefined, nickName: undefined })
 })
 
-// ── 创建子供应商（建号+档案一步；免 proof，与管理员建供应商同） ─────
+// ── 创建子供应商（建号+档案一步，与管理员建供应商同） ───────────────
 const make = reactive({
   visible: false, loading: false,
   model: { username: '', password: '', nickName: '' }

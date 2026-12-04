@@ -11,11 +11,13 @@
     <div class="list-head">
       <h2 class="list-title">{{ $t('nasub.channels.panelTitle') }}</h2>
       <div class="list-actions">
-        <!-- 上号：后台与工作台都开放，按钮随权限（nasub:channels:add）显隐 -->
+        <!-- 上号：后台与工作台都走各自的添加供货页（/nasub/admin/upload、
+             /portal/upload，按渠道分组匹配上号）；按钮随权限
+             （nasub:channels:add）显隐。旧的单模板上号弹窗已下线 -->
         <el-button
           v-permisaction="['nasub:channels:add']"
           type="primary"
-          @click="openCreate"
+          @click="goUpload"
         >{{ $t('nasub.channels.addTitle') }}</el-button>
         <el-button :loading="table.loading" @click="refresh">
           {{ $t('nasub.portal.refresh') }}
@@ -111,6 +113,45 @@
       >{{ $t('nasub.portal.batchDisable') }}</el-button>
     </div>
 
+    <!-- 批次汇总（渠道主表）：本页渠道挂的每次上号提交一行——已用 = 批次
+         下全部渠道（含软删）的消耗实时汇总，已结 = 已结算批次账单的面额
+         合计，待结 = 已用 − 已结；三数读时现算、不落库。点标识即按该批次
+         过滤。渠道必挂批次，没有批次外渠道 -->
+    <el-collapse v-if="supplies.length > 0" v-model="supplyOpen" class="supply-summary">
+      <el-collapse-item name="open">
+        <template #title>
+          <span class="supply-title">{{ $t('nasub.channels.supplySummary', { count: supplies.length }) }}</span>
+        </template>
+        <el-table :data="supplies" size="small" class="supply-table">
+          <el-table-column :label="$t('nasub.upload.label')" min-width="150" show-overflow-tooltip>
+            <template #default="{ row }">
+              <el-link type="primary" :underline="false" @click="filterBySupply(row)">{{ row.label }}</el-link>
+            </template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.portal.colType')" min-width="100">
+            <template #default="{ row }">
+              <el-tag type="info" size="small" disable-transitions>{{ typeName(row.type) }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.channels.supplyKeys')" width="80">
+            <template #default="{ row }">{{ row.key_count }}</template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.channels.supplyChannels')" width="90">
+            <template #default="{ row }">{{ row.channels }}</template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.channels.supplyUsed')" min-width="110">
+            <template #default="{ row }">${{ Number(row.used ?? 0).toFixed(5) }}</template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.channels.supplySettled')" min-width="110">
+            <template #default="{ row }">${{ Number(row.settlement ?? 0).toFixed(5) }}</template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.channels.supplyPending')" min-width="110">
+            <template #default="{ row }">${{ Number(row.pending ?? 0).toFixed(5) }}</template>
+          </el-table-column>
+        </el-table>
+      </el-collapse-item>
+    </el-collapse>
+
     <ProTable :table="table" row-key="id" selection :actions-width="280">
       <!-- 渠道ID：本地 id 主显（系统内沟通/筛选都用它），远端 new-api 的
            id 次行小字——在远端平台操作时才需要它 -->
@@ -194,17 +235,13 @@
         <el-empty
           :description="hasFilter ? $t('nasub.portal.emptyFiltered') : $t('nasub.portal.emptyTitle')"
         >
-          <el-button v-if="!hasFilter" v-permisaction="['nasub:channels:add']" type="primary" @click="openCreate">
+          <el-button v-if="!hasFilter" v-permisaction="['nasub:channels:add']" type="primary" @click="goUpload">
             {{ $t('nasub.channels.addTitle') }}
           </el-button>
           <el-button v-else link @click="clearFilters">{{ $t('nasub.portal.clearFilters') }}</el-button>
         </el-empty>
       </template>
     </ProTable>
-
-    <!-- 添加供货弹窗：公共组件（/portal/channels 与后台渠道管理共用），
-         逻辑与 /portal/upload 同一套，Tab 分区对齐渠道模板表单 -->
-    <AddSupplyDialog v-model:visible="form.visible" :admin="props.admin" @saved="refresh" />
 
     <!-- 修改渠道：共享弹窗（ChannelEditDialog，工作台与后台同源）——
          密钥/类型附加配置/模型范围可改，管理员另带高级基线覆盖 -->
@@ -217,9 +254,6 @@
 
     <!-- 渠道测试：选模型，跑 new-api 的测试并展示结果（弹窗内完成） -->
     <ChannelTestDialog v-model:visible="test.visible" :channel="test.channel" />
-
-    <!-- proof 弹窗（上号/启停/折扣前）：会话窗口内复用，见 composables/useProof -->
-    <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
 
     <!-- 详情弹窗：行内放不下的信息 -->
     <ChannelDetailDialog
@@ -244,20 +278,18 @@ import ProTable from '@/components/ProTable/index.vue'
 import ChannelsStats from '@/components/nasub/ChannelsStats.vue'
 import ChannelStatusCell from '@/components/nasub/ChannelStatusCell.vue'
 import ChannelEditDialog from '@/components/nasub/ChannelEditDialog.vue'
-import AddSupplyDialog from '@/components/nasub/AddSupplyDialog.vue'
 import ChannelTestDialog from '@/components/nasub/ChannelTestDialog.vue'
 import ChannelDetailDialog from '@/components/nasub/ChannelDetailDialog.vue'
-import ProofDialog from '@/components/nasub/ProofDialog.vue'
 import {
   poolOptionsOf, templateKeptAfterPoolChange, templateOptionsOf
 } from '@/components/nasub/channel-filter-options'
 import { useTable } from '@/composables'
-import { useProof, PROOF_REJECTED } from '@/composables/useProof'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
 import {
   listChannels, setChannelStatus, retryPlacement, testChannel,
   listChannelTypes, listPoolNames, listSuppliers,
-  type ChannelItem, type ChannelTypeView, type ChannelsUsageSummary, type SupplierView
+  type ChannelItem, type ChannelTypeView, type ChannelsUsageSummary,
+  type SupplyRollup, type SupplierView
 } from '@/api/nasub'
 
 /**
@@ -265,8 +297,7 @@ import {
  * /portal/channels 同一套结构（统计卡 + 横排筛选 + 批量条 + 精简列表 +
  * 详情弹窗），后台独有的部分保留——配置详情展开行、模板/归属筛选、
  * 结算折扣、30s 自动刷新；工作台有而这里补齐的：类型筛选、批量测试
- * 与批量启停、手动刷新、详情弹窗。启停与折扣是敏感
- * 操作，先过 proof（channel.save）；启停先改 new-api、成功后再落库。
+ * 与批量启停、手动刷新、详情弹窗。启停先改 new-api、成功后再落库。
  */
 const props = withDefaults(defineProps<{ admin?: boolean }>(), { admin: false })
 
@@ -287,6 +318,10 @@ const suppliers = ref<SupplierView[]>([])
 // 防护：只有最后一次请求能写 usage（搜索与 30s 自动刷新交叠时，过期
 // 响应的汇总会压在新过滤集的表上——那数字是结算口径）。
 const usage = ref<ChannelsUsageSummary | null>(null)
+// 批次汇总随每次列表回答回来（supplies 挂在分页信封同级），竞态防护与
+// usage 同一把序号锁：只有最后一次请求能写。
+const supplies = ref<SupplyRollup[]>([])
+const supplyOpen = ref<string[]>(['open'])
 let usageReqSeq = 0
 const table = useTable<ChannelItem, {
   name?: string; type?: number; poolId?: number; templateId?: number; status?: number; ownerId?: number
@@ -298,7 +333,10 @@ const table = useTable<ChannelItem, {
       status: q.status, user_id: q.ownerId || undefined,
       pageIndex: q.pageIndex, pageSize: q.pageSize
     })
-    if (seq === usageReqSeq) usage.value = res.data?.usage ?? null
+    if (seq === usageReqSeq) {
+      usage.value = res.data?.usage ?? null
+      supplies.value = res.data?.supplies ?? []
+    }
     return res
   },
   idKey: 'id',
@@ -312,6 +350,14 @@ const table = useTable<ChannelItem, {
 const hasFilter = computed(() =>
   !!(table.query.name || table.query.type || table.query.poolId || table.query.templateId ||
     table.query.ownerId || table.query.status !== 1))
+
+/** 批次汇总点标识 → 按该批次过滤：标识是推送名前缀（批次内每个渠道名都以
+ *  它开头），关键字搜索即命中最新的这批渠道（与结果卡「去渠道列表」同一
+ *  通道）。 */
+function filterBySupply(row: SupplyRollup) {
+  table.query.name = row.label
+  table.search()
+}
 
 // ---- 筛选选项：类型去重；站点与模板联动（channel-filter-options） ----
 const typeOptions = ref<{ value: number; label: string }[]>([])
@@ -339,7 +385,7 @@ const onPoolFilterChange = () => {
 const AUTO_REFRESH_MS = 30000
 let autoTimer: number | undefined
 const anyDialogOpen = () =>
-  editVisible.value || [form, proof, test, detail].some(d => d.visible)
+  editVisible.value || [test, detail].some(d => d.visible)
 onMounted(() => {
   autoTimer = window.setInterval(() => {
     if (anyDialogOpen() || toggling.value || batchRunning.value || batchStatusRunning.value) return
@@ -400,34 +446,26 @@ const forgetDisableFailed = (id: number) => {
 // ---- 行操作：启停（开关 / 详情弹窗，缺省取「当前非启用即启用」） ----
 const toggling = ref(false)
 
-/** 启停先改 new-api、成功后再落库；会话过期被拒时回退补验。远端平台对
- *  登录凭据账号的禁用拒绝 → 持久警示引导联系平台。 */
-function toggleRow(row: ChannelItem, enable = row.status !== 1) {
-  const run = async(token: string) => {
-    toggling.value = true
-    try {
-      await setChannelStatus(row.id, enable ? 1 : 2, token)
-      ElMessage.success(t(enable ? 'nasub.channels.enableOk' : 'nasub.channels.disableOk'))
-      if (!enable) forgetDisableFailed(row.id)
-    } catch(e) {
-      const msg = String((e as Error)?.message || '')
-      if (msg.includes(PROOF_REJECTED)) {
-        withProof(retryToken => void run(retryToken))
-        return
-      }
-      // 远端平台对登录凭据账号禁用/删除渠道的拒绝 → 持久警示（同工作台）
-      if (/Suppliers cannot|manually disable/i.test(msg)) {
-        rememberDisableFailed(row.id)
-        ElMessage({ message: t('nasub.channels.platformManagedBlock'), type: 'warning', duration: 6000, showClose: true })
-        return
-      }
-      throw e
-    } finally {
-      toggling.value = false
-      await table.getList() // 失败/取消都回读，开关不留在错位状态
+/** 启停先改 new-api、成功后再落库。远端平台对登录凭据账号的禁用拒绝 →
+ *  持久警示引导联系平台。 */
+async function toggleRow(row: ChannelItem, enable = row.status !== 1) {
+  toggling.value = true
+  try {
+    await setChannelStatus(row.id, enable ? 1 : 2)
+    ElMessage.success(t(enable ? 'nasub.channels.enableOk' : 'nasub.channels.disableOk'))
+    if (!enable) forgetDisableFailed(row.id)
+  } catch(e) {
+    // 远端平台对登录凭据账号禁用/删除渠道的拒绝 → 持久警示（同工作台）
+    if (/Suppliers cannot|manually disable/i.test(String((e as Error)?.message || ''))) {
+      rememberDisableFailed(row.id)
+      ElMessage({ message: t('nasub.channels.platformManagedBlock'), type: 'warning', duration: 6000, showClose: true })
+      return
     }
+    throw e
+  } finally {
+    toggling.value = false
+    await table.getList() // 失败/取消都回读，开关不留在错位状态
   }
-  void run('')
 }
 
 async function retryRow(row: ChannelItem) {
@@ -438,10 +476,11 @@ async function retryRow(row: ChannelItem) {
   await table.getList()
 }
 
-// ---- 添加供货：显隐在组件外（AddSupplyDialog 承载全部表单逻辑） ----
-const form = reactive({ visible: false })
-
-const openCreate = () => { form.visible = true }
+// ---- 添加供货：整页表单在添加供货页（两侧各一份入口页，共用 UploadPanel）；
+//      这里只负责跳过去。单模板上号弹窗已下线 ----
+function goUpload() {
+  void router.push(props.admin ? '/nasub/admin/upload' : '/portal/upload')
+}
 
 // ---- 修改渠道：共享弹窗 ChannelEditDialog（工作台与后台同源） ──────
 const editVisible = ref(false)
@@ -466,9 +505,6 @@ function openDetail(row: ChannelItem) {
   detail.channel = row
   detail.visible = true
 }
-
-// ---- proof（channel.save）：启停/折扣前二验，会话窗口内复用 ----
-const { withProof, proof, proofRun } = useProof('channel.save')
 
 // ---- 批量操作：勾选渠道并发 5 逐个调用，汇总成功/失败数 ───────────
 const batchRunning = ref(false)
@@ -514,45 +550,31 @@ async function runBatchTest() {
 
 /**
  * 批量启停：与状态列开关同一接口与口径——平台管控远端拒绝禁用记持久
- * 警示计失败；proof 被拒整批回退补验重跑。已是目标态的行跳过，不空发
- * 请求。
+ * 警示计失败。已是目标态的行跳过，不空发请求。
  */
-function batchSetStatus(enable: boolean) {
+async function batchSetStatus(enable: boolean) {
   const rows = table.selection.filter(r => (enable ? r.status !== 1 : r.status !== 2))
   if (rows.length === 0) return
-  const run = async(token: string) => {
-    batchStatusRunning.value = true
-    let needProof = false
-    try {
-      const [ok, fail] = await runPool(rows, async row => {
-        try {
-          await setChannelStatus(row.id, enable ? 1 : 2, token)
-          if (!enable) forgetDisableFailed(row.id)
-          return true
-        } catch(e) {
-          const msg = String((e as Error)?.message || '')
-          if (msg.includes(PROOF_REJECTED)) {
-            needProof = true
-            return false
-          }
-          if (!enable && /Suppliers cannot|manually disable/i.test(msg)) {
-            rememberDisableFailed(row.id)
-            return false
-          }
-          throw e
+  batchStatusRunning.value = true
+  try {
+    const [ok, fail] = await runPool(rows, async row => {
+      try {
+        await setChannelStatus(row.id, enable ? 1 : 2)
+        if (!enable) forgetDisableFailed(row.id)
+        return true
+      } catch(e) {
+        if (!enable && /Suppliers cannot|manually disable/i.test(String((e as Error)?.message || ''))) {
+          rememberDisableFailed(row.id)
+          return false
         }
-      })
-      if (needProof) {
-        withProof(retryToken => void run(retryToken))
-        return
+        throw e
       }
-      ElMessage({ message: t('nasub.portal.batchStatusDone', { ok, fail }), type: fail > 0 ? 'warning' : 'success', duration: 5000, showClose: true })
-    } finally {
-      batchStatusRunning.value = false
-      await table.getList()
-    }
+    })
+    ElMessage({ message: t('nasub.portal.batchStatusDone', { ok, fail }), type: fail > 0 ? 'warning' : 'success', duration: 5000, showClose: true })
+  } finally {
+    batchStatusRunning.value = false
+    await table.getList()
   }
-  void run('')
 }
 
 // ---- 空态与筛选复位 ----
@@ -620,6 +642,22 @@ function clearFilters() {
   margin-bottom: 10px;
   background: var(--el-color-primary-light-9);
   border-radius: 4px;
+}
+
+// 批次汇总（上传主表的子表汇总）：折叠面板 + 紧凑小表，金额 5 位小数与
+// 渠道列表的消耗列同口径
+.supply-summary {
+  margin-bottom: 12px;
+
+  :deep(.el-collapse-item__header) { font-size: 13px; }
+
+  :deep(.el-collapse-item__content) { padding-bottom: 10px; }
+}
+
+.supply-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
 }
 
 .batch-count {

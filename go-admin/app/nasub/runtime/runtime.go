@@ -36,9 +36,9 @@ type rt struct {
 
 // Tunables are the worker's rhythms, read once from extend.nasub at Setup:
 // the channel-snapshot interval, the site-pass interval, the board-package
-// interval, the audit retention, the per-pool read-call budget and the proof
-// session window. Zero fields answer their defaults, so a Setup that never
-// ran (tests) still gets sane numbers.
+// interval, the audit retention and the per-pool read-call budget. Zero
+// fields answer their defaults, so a Setup that never ran (tests) still gets
+// sane numbers.
 type Tunables struct {
 	ChannelEvery time.Duration
 	SiteEvery    time.Duration
@@ -47,8 +47,20 @@ type Tunables struct {
 	// StateCalls 是每站点每 180 秒的读调用预算（渠道列表翻页/逐 id 点读/
 	// 日志尾随/探针共用）。零值 = 240。上限受上游 GA 桶约束。
 	StateCalls  int
-	ProofTTL    time.Duration
 	SyncProxies []string
+	// 代理池心跳：节奏与探测目标 URL（extend.nasub.proxyevery /
+	// proxyprobeurl；零值/空 = 默认 5 分钟 / 公网 generate_204）。
+	ProxyEvery    time.Duration
+	ProxyProbeURL string
+	// 代理池允许内网/回环代理入池（extend.nasub.proxyallowprivate；默认
+	// false = 拒绝，SSRF 硬化）。
+	ProxyAllowPrivate bool
+	// 请求日志落库（extend.nasub.requestlog）：开关、保留期与每个站点首次
+	// 同步的回填天数。RequestLog 零值 = 关闭——Setup 把配置的默认（开启）
+	// 显式填进来，没跑过 Setup 的进程（测试）不会去同步日志。
+	RequestLog         bool
+	RequestLogKeep     time.Duration
+	RequestLogBackfill time.Duration
 }
 
 // Tune answers the current tunables with per-field defaults filled in.
@@ -69,8 +81,14 @@ func Tune() Tunables {
 	if t.StateCalls <= 0 {
 		t.StateCalls = 240
 	}
-	if t.ProofTTL <= 0 {
-		t.ProofTTL = 5 * time.Minute
+	if t.ProxyEvery <= 0 {
+		t.ProxyEvery = 5 * time.Minute
+	}
+	if t.ProxyProbeURL == "" {
+		t.ProxyProbeURL = "https://www.gstatic.com/generate_204"
+	}
+	if t.RequestLogKeep <= 0 {
+		t.RequestLogKeep = ext.DefaultRequestLogKeepDays * 24 * time.Hour
 	}
 	return t
 }
@@ -99,8 +117,13 @@ func Setup(ctx context.Context) error {
 			BoardEvery:   time.Duration(cfg.BoardEvery) * time.Second,
 			AuditKeep:    time.Duration(cfg.AuditKeepDays) * 24 * time.Hour,
 			StateCalls:   cfg.StateCalls,
-			ProofTTL:     time.Duration(cfg.ProofTTL) * time.Second,
 			SyncProxies:  cfg.SyncProxies,
+			ProxyEvery:   time.Duration(cfg.ProxyEvery) * time.Second,
+			ProxyProbeURL: cfg.ProxyProbeURL,
+			ProxyAllowPrivate: cfg.ProxyAllowPrivate,
+			RequestLog:         cfg.RequestLog,
+			RequestLogKeep:     time.Duration(cfg.RequestLogKeepDays) * 24 * time.Hour,
+			RequestLogBackfill: time.Duration(cfg.RequestLogBackfillDays) * 24 * time.Hour,
 		}
 		if q, qerr := syncinfra.OpenQueue(ctx, syncinfra.RedisConfig{
 			Addr:     cfg.RedisAddr,

@@ -82,13 +82,12 @@
           <el-table-column :label="$t('nasub.channelGroups.rate')" width="110">
             <template #default="{ row }">{{ formatRate(row.settleRate) }}</template>
           </el-table-column>
-          <!-- 渠道类型列随列表按选中类型过滤而冗余，不再展示 -->
-          <el-table-column :label="$t('nasub.channelGroups.models')" min-width="150" show-overflow-tooltip>
+          <!-- 渠道类型列随列表按选中类型过滤而冗余，不再展示；模型范围
+               直接列名字（超宽截断由 show-overflow-tooltip 接管悬停看全量） -->
+          <el-table-column :label="$t('nasub.channelGroups.models')" min-width="240" show-overflow-tooltip>
             <template #default="{ row }">
               <span v-if="!row.models" class="form-hint">{{ $t('nasub.channelGroups.modelsUnlimited') }}</span>
-              <el-tooltip v-else :content="row.models" placement="top">
-                <span>{{ $t('nasub.channelGroups.modelsCount', { n: row.models.split(',').length }) }}</span>
-              </el-tooltip>
+              <span v-else>{{ row.models }}</span>
             </template>
           </el-table-column>
           <el-table-column :label="$t('nasub.channelGroups.status')" width="90">
@@ -158,9 +157,6 @@
         <el-button type="primary" :loading="saving" @click="save">{{ $t('common.dialogConfirm') }}</el-button>
       </template>
     </el-dialog>
-
-    <!-- proof 弹窗（保存/启停前）：会话窗口内复用，见 composables/useProof -->
-    <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
   </PageContainer>
 </template>
 
@@ -171,8 +167,7 @@ import { ElMessage } from 'element-plus'
 
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
-import ProofDialog from '@/components/nasub/ProofDialog.vue'
-import { useProof, useTable } from '@/composables'
+import { useTable } from '@/composables'
 import { CHANNEL_TYPE_CATALOG, PROVIDER_CATEGORY_ORDER, channelTypeOf } from '@/constants/nasubChannelTypes'
 import {
   listChannelGroups, createChannelGroup, updateChannelGroup, setChannelGroupStatus,
@@ -211,6 +206,8 @@ const table = useTable<ChannelGroupItem, { name?: string; enabled?: string }>({
   defaultQuery: () => ({ name: undefined, enabled: undefined })
 })
 
+// 各类型的可选项 = 类型白名单去掉停用模型（「可选模型」页只停用不删除，
+// 停用即退出该类型的可选范围）：分组范围的下拉选项与回填剪枝共用这张表
 const typeModels = ref(new Map<number, string[]>())
 
 async function loadTypeModels() {
@@ -218,7 +215,8 @@ async function loadTypeModels() {
     const res = await listTypeModels()
     const map = new Map<number, string[]>()
     for (const item of res.data ?? []) {
-      map.set(item.channelType, item.models.split(',').map(s => s.trim()).filter(Boolean))
+      const off = new Set(item.disabled.split(',').map(s => s.trim()).filter(Boolean))
+      map.set(item.channelType, item.models.split(',').map(s => s.trim()).filter(n => n && !off.has(n)))
     }
     typeModels.value = map
   } catch {
@@ -304,9 +302,6 @@ const openEdit = (row: ChannelGroupItem) => {
   form.visible = true
 }
 
-// ── proof（channelgroups.save）：会话窗口内复用，连续保存只输一次密码 ──
-const { proof, withProof, proofRun } = useProof('channelgroups.save')
-
 const saving = ref(false)
 
 const save = () => {
@@ -328,13 +323,13 @@ const save = () => {
     return
   }
   const body = { name: form.name, channelType: form.channelType, settleRate: form.settleRate, models: form.models.join(',') }
-  withProof(async token => {
+  void (async() => {
     saving.value = true
     try {
       if (form.id) {
-        await updateChannelGroup(form.id, body, token)
+        await updateChannelGroup(form.id, body)
       } else {
-        await createChannelGroup(body, token)
+        await createChannelGroup(body)
       }
       ElMessage.success(t('nasub.channelGroups.saveOk'))
       form.visible = false
@@ -342,40 +337,40 @@ const save = () => {
     } finally {
       saving.value = false
     }
-  })
+  })()
 }
 
-// ── 批量启停（勾选行；已在目标态的行跳过；整批共用一次 proof） ────
+// ── 批量启停（勾选行；已在目标态的行跳过） ─────────────────────────
 const batchSet = (enabled: boolean) => {
   const targets = table.selectedIds.filter((id): id is number => typeof id === 'number' && allGroups.value.some(r => r.id === id && r.enabled !== enabled))
   if (targets.length === 0) return
-  withProof(async token => {
+  void (async() => {
     toggling.value = true
     try {
       for (const id of targets) {
-        await setChannelGroupStatus(id, enabled, token)
+        await setChannelGroupStatus(id, enabled)
       }
       ElMessage.success(enabled ? t('nasub.channelGroups.batchEnableOk', { n: targets.length }) : t('nasub.channelGroups.batchDisableOk', { n: targets.length }))
     } finally {
       toggling.value = false
       await table.getList()
     }
-  })
+  })()
 }
 
-// ── 启用/禁用（先过 proof；期间禁用开关，失败/取消都回读不错位） ──
+// ── 启用/禁用（期间禁用开关，失败/取消都回读不错位） ───────────────
 const toggling = ref(false)
 
-const toggle = (row: ChannelGroupItem, enabled: boolean) => withProof(async token => {
+const toggle = async(row: ChannelGroupItem, enabled: boolean) => {
   toggling.value = true
   try {
-    await setChannelGroupStatus(row.id, enabled, token)
+    await setChannelGroupStatus(row.id, enabled)
     ElMessage.success(enabled ? t('nasub.channelGroups.enableOk') : t('nasub.channelGroups.disableOk'))
   } finally {
     toggling.value = false
     await table.getList()
   }
-})
+}
 
 onMounted(() => {
   loadTypeModels()

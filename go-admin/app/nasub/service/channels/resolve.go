@@ -15,7 +15,6 @@ import (
 	"sync"
 	"time"
 
-
 	"gorm.io/gorm"
 
 	"go-admin/app/nasub/runtime"
@@ -432,7 +431,6 @@ func scale(quota int64, factor float64) int64 {
 	}
 	return int64(math.Round(float64(quota) * factor))
 }
-
 
 // UpstreamErr turns a failed new-api call into a 502. new-api's own refusal,
 // from which the client has hidden any quoted key, is passed on so the user

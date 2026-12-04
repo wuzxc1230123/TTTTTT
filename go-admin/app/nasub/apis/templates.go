@@ -125,29 +125,6 @@ func (e Templates) Update(c *gin.Context) {
 	e.OK(nil, "修改模板成功")
 }
 
-// Remove
-//
-//	@Summary      删除模板
-//	@Description  渠道的模板引用置空，投放不受影响
-//	@Tags         nasub-templates
-//	@Param        id  path  int  true  "模板 id"
-//	@Security    Bearer
-//	@Success      200  {object} response.Response
-//	@Router       /api/v1/nasub/templates/{id} [delete]
-func (e Templates) Remove(c *gin.Context) {
-	s := service.Templates{}
-	req := dto.TemplateDeleteReq{}
-	if err := e.MakeContext(c).MakeOrm().Bind(&req, nil).MakeService(&s.Service).Errors; err != nil {
-		e.Errors = err
-		return
-	}
-	if err := s.Remove(c.Request.Context(), req.Id, user.GetUserId(c), user.GetUserName(c)); err != nil {
-		nasubBizErr(&e.Api, err)
-		return
-	}
-	e.OK(nil, "ok")
-}
-
 var _ = strconv.Itoa
 
 // Status
