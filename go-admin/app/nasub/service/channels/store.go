@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -153,8 +154,88 @@ func ClaimJob(ctx context.Context, orm *gorm.DB, skip []int64) (Job, error) {
 	if !found {
 		return Job{}, ErrNotFound
 	}
-	return j, nil
-}
+		return j, nil
+	}
+
+	// ClaimStatusBatch atomically claims up to limit pure status-dirty jobs
+	// belonging to the SAME (pool_id, want_status) so the worker can deliver them
+	// in a single POST /api/channel/status/batch call. Returns nil when fewer than
+	// 2 eligible jobs exist (callers fall back to ClaimJob).
+	func ClaimStatusBatch(ctx context.Context, orm *gorm.DB, skip []int64, limit int) ([]Job, error) {
+		if limit < 2 {
+			limit = 2
+		}
+		now := time.Now().Unix()
+		leaseUntil := now + int64(jobLease.Seconds())
+		var jobs []Job
+		err := orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			skipCond, args := "", []any{now}
+			if len(skip) > 0 {
+				skipCond = " AND q.pool_id NOT IN (?)"
+				args = append(args, skip)
+			}
+			// Pick the hottest (pool_id, want_status) bucket with >=2 pure status jobs.
+			var bucket struct {
+				PoolId     int64
+				WantStatus int
+			}
+			if err := tx.Raw(`
+				SELECT q.pool_id, c.want_status FROM nasub_channel_placement q
+				JOIN nasub_channel c ON c.id = q.channel_id
+				WHERE q.next_attempt_at <= ? AND q.deleted_at = 0`+skipCond+`
+				  AND q.state = 'created' AND q.newapi_channel_id > 0
+				  AND q.status_dirty = 1 AND q.config_dirty = 0 AND q.keys_dirty = 0
+				GROUP BY q.pool_id, c.want_status
+				HAVING COUNT(*) >= 2
+				ORDER BY MIN(q.next_attempt_at)
+				LIMIT 1`, args...).Scan(&bucket).Error; err != nil || bucket.PoolId == 0 {
+				return err
+			}
+			var picked []struct {
+				ChannelId       int
+				PoolId          int64
+				Seq             int
+				NewapiChannelId int
+				Remark          string
+				Attempts        int
+				AttemptStarted  int64
+				Name            string
+				Spec            json.RawMessage
+				WantStatus      int
+			}
+			if err := tx.Raw(`
+				SELECT q.channel_id, q.pool_id, q.seq, q.newapi_channel_id, q.remark,
+				       q.attempts, q.attempt_started_at AS attempt_started,
+				       c.name, c.spec, c.want_status
+				FROM nasub_channel_placement q
+				JOIN nasub_channel c ON c.id = q.channel_id
+				WHERE q.pool_id = ? AND c.want_status = ? AND q.next_attempt_at <= ? AND q.deleted_at = 0
+				  AND q.state = 'created' AND q.newapi_channel_id > 0
+				  AND q.status_dirty = 1 AND q.config_dirty = 0 AND q.keys_dirty = 0
+				ORDER BY q.next_attempt_at, q.channel_id
+				LIMIT ? FOR UPDATE SKIP LOCKED`, bucket.PoolId, bucket.WantStatus, now, limit).Scan(&picked).Error; err != nil {
+				return err
+			}
+			if len(picked) < 2 {
+				return nil
+			}
+			chIDs := make([]int, len(picked))
+			jobs = make([]Job, len(picked))
+			for i, r := range picked {
+				chIDs[i] = r.ChannelId
+				jobs[i] = Job{
+					ChannelID: r.ChannelId, PoolID: r.PoolId, Seq: r.Seq, State: "created",
+					NewAPIID: r.NewapiChannelId, Remark: r.Remark, Attempts: r.Attempts,
+					StartedAt: r.AttemptStarted, StatusDirty: true,
+					Name: r.Name, Spec: r.Spec, WantStatus: r.WantStatus, Lease: leaseUntil,
+				}
+			}
+			return tx.Exec(`
+				UPDATE nasub_channel_placement SET next_attempt_at = ?, updated_at = NOW(3)
+				WHERE pool_id = ? AND channel_id IN ?`, leaseUntil, bucket.PoolId, chIDs).Error
+		})
+		return jobs, err
+	}
 
 // MarkCreated records the new-api channel a create made, with the status it was
 // sent with: a want_status that moved on since leaves status_dirty. A
@@ -204,7 +285,7 @@ func Backoff(ctx context.Context, orm *gorm.DB, channelID int, poolID int64, aft
 		UPDATE nasub_channel_placement SET
 		  state = CASE WHEN state = 'pushing' THEN 'pending' ELSE state END,
 		  next_attempt_at = ?, last_error = ?,
-		  attempts = attempts + CASE WHEN ? THEN 1 ELSE 0 END, updated_at = NOW(3)
+		  attempts = attempts + CASE WHEN ? THEN 1 ELSE 0 END, updated_at = CURRENT_TIMESTAMP
 		WHERE channel_id = ? AND pool_id = ? AND state IN ('pushing', 'created')`,
 		time.Now().Add(after).Unix(), msg, counted, channelID, poolID).Error
 }
@@ -216,10 +297,32 @@ func ClearDirty(ctx context.Context, orm *gorm.DB, j Job) error {
 	db := orm.WithContext(ctx).Exec(`
 		UPDATE nasub_channel_placement SET
 		  status_dirty = (status_dirty AND NOT ?), config_dirty = (config_dirty AND NOT ?),
-		  keys_dirty = (keys_dirty AND NOT ?), last_error = '', next_attempt_at = ?, updated_at = NOW(3)
+		  keys_dirty = (keys_dirty AND NOT ?), last_error = '', next_attempt_at = ?, updated_at = CURRENT_TIMESTAMP
 		WHERE channel_id = ? AND pool_id = ? AND next_attempt_at = ?`,
 		j.StatusDirty, j.ConfigDirty, j.KeysDirty, time.Now().Unix(),
 		j.ChannelID, j.PoolID, j.Lease)
+	if db.Error != nil {
+		return db.Error
+	}
+	if db.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// GiveUpDirty 停掉一条补推：连续 pushMaxAttempts 次没送达站点（或站点明确
+// 拒绝）后，定时重试到此为止——脏标记原样保留（渠道在站点上的实际状态与
+// want_status 仍不一致，这个事实不能被冲掉），last_error 留给页面与对账；
+// next_attempt_at 停到 park 之后，不再按节奏空转。运营侧下一次 MarkDirty
+// （重新编辑/启停该渠道）把 next_attempt_at 拉回当下，自然再试一轮。
+// ErrNotFound：该投放已被新一轮标脏（lease 变了），本轮放弃作废，交给新
+// 任务正常退避。
+func GiveUpDirty(ctx context.Context, orm *gorm.DB, j Job, park time.Duration, msg string) error {
+	db := orm.WithContext(ctx).Exec(`
+		UPDATE nasub_channel_placement SET
+		  next_attempt_at = ?, last_error = ?, attempts = attempts + 1, updated_at = CURRENT_TIMESTAMP
+		WHERE channel_id = ? AND pool_id = ? AND next_attempt_at = ?`,
+		time.Now().Add(park).Unix(), msg, j.ChannelID, j.PoolID, j.Lease)
 	if db.Error != nil {
 		return db.Error
 	}
@@ -297,9 +400,24 @@ func RetryPlacement(ctx context.Context, orm *gorm.DB, channelID int, poolID int
 		Updates(map[string]any{"state": "pending", "attempts": 0, "last_error": "", "next_attempt_at": time.Now().Unix()}))
 }
 
+// cacheStateBatch bounds how many placements one CASE UPDATE touches at a time,
+// eliminating multi-second single-row-loop transactions on large pools while
+// staying well inside driver placeholder limits.
+const cacheStateBatch = 500
+
 // CacheStates stores what was read of a pool's new-api channels: by new-api
-// id, the channel row as JSON, or nil for one new-api no longer has.
+// id, the channel row as JSON, or nil for one new-api no longer has. Written
+// in 500-row batched CASE statements (matching WriteSnapshots), keeping InnoDB
+// row locks short and avoiding 24k-statement transactions on large pools.
 func CacheStates(ctx context.Context, orm *gorm.DB, poolID int64, rows map[int]*newapi.Channel) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	type item struct {
+		id  int
+		raw []byte
+	}
+	items := make([]item, 0, len(rows))
 	for id, c := range rows {
 		var raw []byte
 		if c != nil {
@@ -308,14 +426,80 @@ func CacheStates(ctx context.Context, orm *gorm.DB, poolID int64, rows map[int]*
 				return err
 			}
 		}
-		db := orm.WithContext(ctx).Model(&models.ChannelPlacement{}).
-			Where("pool_id = ? AND newapi_channel_id = ?", poolID, id).
-			Updates(map[string]any{"state_json": raw, "state_at": time.Now().Unix()})
-		if db.Error != nil {
-			return db.Error
+		items = append(items, item{id: id, raw: raw})
+	}
+	now := time.Now().Unix()
+	for len(items) > 0 {
+		batch := items
+		if len(batch) > cacheStateBatch {
+			batch = batch[:cacheStateBatch]
+		}
+		items = items[len(batch):]
+
+		var sb strings.Builder
+		args := make([]any, 0, 3*len(batch)+2)
+		sb.WriteString("UPDATE nasub_channel_placement SET state_json = CASE newapi_channel_id")
+		for _, it := range batch {
+			if it.raw == nil {
+				sb.WriteString(" WHEN ? THEN NULL")
+				args = append(args, it.id)
+			} else {
+				sb.WriteString(" WHEN ? THEN ?")
+				args = append(args, it.id, it.raw)
+			}
+		}
+		sb.WriteString(" ELSE state_json END, state_at = ? WHERE pool_id = ? AND newapi_channel_id IN (")
+		args = append(args, now, poolID)
+		for i, it := range batch {
+			if i > 0 {
+				sb.WriteString(",")
+			}
+			sb.WriteString("?")
+			args = append(args, it.id)
+		}
+		sb.WriteString(")")
+		if err := orm.WithContext(ctx).Exec(sb.String(), args...).Error; err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// PoolIndexEntry is the light shape the refresh pass matches a pool's list
+// pages and log tail against: a created placement's two ids and the
+// channel's name (bill-watch rows carry it for the audit page), none of the
+// fat cached columns.
+type PoolIndexEntry struct {
+	ChannelID int
+	NewAPIID  int
+	Name      string
+}
+
+// PoolIndex answers a pool's created placements as index entries. The
+// event-driven refresh starts here: it is the only whole-pool read left, an
+// index-only scan under (pool_id, newapi_channel_id) — channel_id rides
+// along in the primary key — instead of the mappings load (Spec and
+// StateJson included) it replaced. Raw, like ClaimJob's scan: the builder
+// form mangles the argument count against the soft-delete clause.
+func PoolIndex(ctx context.Context, orm *gorm.DB, poolID int64) ([]PoolIndexEntry, error) {
+	var rows []struct {
+		ChannelID       int
+		NewapiChannelID *int
+		Name            string
+	}
+	if err := orm.WithContext(ctx).Raw(`SELECT p.channel_id, p.newapi_channel_id, c.name FROM nasub_channel_placement p
+		JOIN nasub_channel c ON c.id = p.channel_id
+		WHERE p.pool_id = ? AND p.state = 'created' AND p.newapi_channel_id IS NOT NULL AND p.newapi_channel_id > 0 AND p.deleted_at = 0`,
+		poolID).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]PoolIndexEntry, 0, len(rows))
+	for _, r := range rows {
+		if r.NewapiChannelID != nil {
+			out = append(out, PoolIndexEntry{ChannelID: r.ChannelID, NewAPIID: *r.NewapiChannelID, Name: r.Name})
+		}
+	}
+	return out, nil
 }
 
 // Mapping records a channel's owner and placements, the read model of the
@@ -335,10 +519,8 @@ type Mapping struct {
 	// CachedUsedQuota 是最后一次 Refresh 从站点同步的已使用额度：
 	// 站点读不到时列表用它兜底。
 	CachedUsedQuota *float64
-	// SettleRate 本渠道结算折扣覆盖；nil = 随模板（定价查找 渠道>模板>1）。
-	SettleRate *float64
-	Spec       json.RawMessage
-	Placements []Placement
+	Spec            json.RawMessage
+	Placements      []Placement
 }
 
 // Placement is a channel in one pool. NewAPIID is its id there, 0 until State
@@ -360,9 +542,14 @@ type Placement struct {
 
 // Filter selects mappings; zero fields mean "any".
 type Filter struct {
-	AdminID     int64
-	UserID      int64
-	OwnerLike   string // 归属用户名模糊匹配（owner 或 self-onboarded admin）
+	AdminID int64
+	UserID  int64
+	// UserIDs is the multi-owner form of UserID: the supplier-family reads
+	// (a master agent's settlement view covering its sub-suppliers) select
+	// several owners in one filter. Both set → UserID wins is undefined;
+	// callers set exactly one.
+	UserIDs    []int64
+	OwnerLike  string // 归属用户名模糊匹配（owner 或 self-onboarded admin）
 	OwnKeys     bool   // only channels no supplier owns
 	ActiveOnly  bool
 	DeletedOnly bool
@@ -372,7 +559,11 @@ type Filter struct {
 	// row that was deleted).
 	IncludeDeleted bool
 	ChannelID      int
-	Name           string // 推送名（标识是其前缀）模糊匹配
+	// IDs selects exactly these channels; the worker's refresh pass loads
+	// only the channels its round touched through it (the full-table read it
+	// replaced was the read amplifier of a large pool). Empty means "any".
+	IDs   []int
+	Name  string // 推送名（标识是其前缀）模糊匹配
 	PoolID         int64  // 投放所在站点
 	TemplateID     int64  // 上号所用模板
 	Type           int    // 渠道类型：经模板过滤（一个模板一个类型；工作台按类型筛）
@@ -393,6 +584,9 @@ func (f Filter) scope(db *gorm.DB) *gorm.DB {
 	if f.UserID > 0 {
 		db = db.Where("owner_user_id = ?", f.UserID)
 	}
+	if len(f.UserIDs) > 0 {
+		db = db.Where("owner_user_id IN ?", f.UserIDs)
+	}
 	if f.OwnerLike != "" {
 		// 归属 as the pages show it: the supplier, else the admin who
 		// self-onboarded -- either name matching counts.
@@ -401,6 +595,9 @@ func (f Filter) scope(db *gorm.DB) *gorm.DB {
 	}
 	if f.ChannelID > 0 {
 		db = db.Where("id = ?", f.ChannelID)
+	}
+	if len(f.IDs) > 0 {
+		db = db.Where("id IN ?", f.IDs)
 	}
 	if f.ChannelID < 0 {
 		// 负数显式匹配不存在：调用方要求一个 id 却给了非法值时，宁可不命中
@@ -479,7 +676,7 @@ func Mappings(ctx context.Context, orm *gorm.DB, f Filter) ([]Mapping, error) {
 		}
 		out[i] = Mapping{ChannelID: c.Id, OwnerUserID: int64(c.OwnerUserId), AdminID: int64(c.AdminId),
 			Label: c.Label, Name: c.Name, CreatedAt: c.CreatedAt.Unix(), DeletedAt: deleted, TemplateID: tplID64(c.TemplateId),
-			WantStatus: c.WantStatus, CachedUsedQuota: c.CachedUsedQuota, SettleRate: c.SettleRate, Spec: c.Spec}
+			WantStatus: c.WantStatus, CachedUsedQuota: c.CachedUsedQuota, Spec: c.Spec}
 		byID[c.Id] = &out[i]
 	}
 	var ps []models.ChannelPlacement
@@ -502,6 +699,43 @@ func Mappings(ctx context.Context, orm *gorm.DB, f Filter) ([]Mapping, error) {
 			Cached: p.StateJson, CachedAt: p.StateAt})
 	}
 	fillNames(ctx, orm, out)
+	return out, nil
+}
+
+// StaleDisabledIDs answers the pool's created placements whose absence from
+// the enabled pages is already confirmed — a snapshot saying disabled (2
+// manual / 3 auto) or a cache cleared by a point read that found the channel
+// deleted — in both cases confirmed longer than horizon seconds ago. New-api
+// ids only. The refresh loop's backlog skips these: their state was
+// confirmed by a successful read (a FAILED read leaves both the snapshot and
+// the cache row untouched, so they stay in the backlog and are retried), and
+// re-reading them every pass would spend the budget on rows that cannot
+// move. A channel re-enabled later re-enters the rotation set on its own —
+// either its pool writes status 1 back through us (the snapshot flips and
+// the filter stops matching) or it simply reappears on the enabled pages.
+func StaleDisabledIDs(ctx context.Context, orm *gorm.DB, poolID int64, horizon int64) (map[int]bool, error) {
+	var rows []struct {
+		NewapiChannelID *int
+	}
+	if err := orm.WithContext(ctx).Raw(`SELECT p.newapi_channel_id FROM nasub_channel_placement p
+		JOIN nasub_channel c ON c.id = p.channel_id
+		WHERE p.pool_id = ? AND p.state = 'created' AND p.deleted_at = 0
+		  AND p.newapi_channel_id IS NOT NULL AND p.newapi_channel_id > 0
+		  AND (
+		    (COALESCE(NULLIF(c.cached_status, 0), 0) IN (2, 3)
+		      AND c.cached_updated_at IS NOT NULL AND c.cached_updated_at < ?)
+		    OR
+		    ((p.state_json IS NULL OR p.state_json = 'null') AND p.state_at > 0 AND p.state_at < ?)
+		  )`,
+		poolID, horizon, horizon).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make(map[int]bool, len(rows))
+	for _, r := range rows {
+		if r.NewapiChannelID != nil {
+			out[*r.NewapiChannelID] = true
+		}
+	}
 	return out, nil
 }
 

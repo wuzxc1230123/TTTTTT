@@ -454,6 +454,8 @@ func extraRules(channelType int, extra newapi.Extra, tplBase string) (extraOutco
 // on behalf of a supplier, that the supplier is in the caller's chain: their
 // own create_by, or anything for a caller that may see all data. AdminID is
 // the owner's create_by, or the owner themself when nobody created them.
+// 供应商（含总代）一律只能为自己上号：渠道归属自己，总代的家族经营体现在
+// 视野/折扣/结算口径上，不在代上号。
 func resolveOwner(ctx context.Context, orm *gorm.DB, caller int64, allData bool, requested int64) (Owner, error) {
 	var n int64
 	if err := orm.WithContext(ctx).Table("sys_user").Where("user_id = ?", caller).Count(&n).Error; err != nil {

@@ -52,9 +52,9 @@ type Channel struct {
 	CachedStatus    *int            ``
 	CachedUsedQuota *float64        `gorm:"type:decimal(18,6)"`
 	CachedUpdatedAt *int64          // Unix seconds of the snapshot
-	// SettleRate 本渠道结算折扣（应付 = 面额 × 折扣）：NULL = 随模板。每个人的
-	// 每个渠道可以各自定价——定价查找是渠道覆盖 > 模板 > 1。
-	SettleRate *float64 `gorm:"type:decimal(18,6)"`
+	// 结算折扣不落在渠道上：每渠道随其模板价计价，供应商可按模板申请特殊
+	// 折扣（nasub_rate_apply，管理员通过后生效）——生效价解析见
+	// service/channels 的 EffectiveRates。旧 settle_rate 列由迁移删除。
 	models.ControlBy
 	models.ModelTime
 }
@@ -81,9 +81,9 @@ const (
 // (idempotency: a lost response must not create the channel twice).
 type ChannelPlacement struct {
 	ChannelId        int    `gorm:"primaryKey"`
-	PoolId           int64  `gorm:"primaryKey"`
+	PoolId           int64  `gorm:"primaryKey;index:idx_nasub_placement_pool_newapi,priority:1"`
 	Seq              int    `` // template's pool order; lead pool = lowest live seq
-	NewapiChannelId  *int   // the pool's own id; set iff State is created
+	NewapiChannelId  *int   `gorm:"index:idx_nasub_placement_pool_newapi,priority:2"` // the pool's own id; set iff State is created
 	State            string `gorm:"size:16;index"`
 	Remark           string `gorm:"size:64"`
 	Attempts         int    ``

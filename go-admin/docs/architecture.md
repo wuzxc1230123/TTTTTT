@@ -125,6 +125,68 @@ sub2api 方言与描述符框架(声明式 JSON + 通用驱动 + bridge 适配)�
 本地渠道 id 从 10000 起——与站点自身的 new-api 渠道 id 是**两个 id 空间**,
 任何比较逻辑都要先想清楚比的是哪个。
 
+### 渠道同步（启用集合轮转 + 账单核对 + 对账兜底）
+
+worker 的读侧(`worker/pusher.go` 的 Refresh)按三类集合分层,预算随集合走:
+
+- **轮转集合 = 启用渠道**(`RecentEnabled`,列表接口自带的 status=1 过滤):
+  游标分页续读,每 5 页(≤500 行)分批 `CASE` 落库(消灭长事务与大 `IN` 列表)。
+  进行中的全量轮转**绝不因中途新漂移被清零重置**(改为置位 `dirtyAgain`,
+  扫完尾部页面后再连开下一圈,尾部渠道永不饿死)。配置多出口 SOCKS5 代理
+  (`extend.nasub.syncproxies`)时按出口并发分片翻页。
+- **转禁用/删除 = 自适应缺席检测**:对账完成时,「本圈启用页没见到的自有 id」
+  进 backlog。批量禁用(>20 条且 `disabledTotal/100 < len(backlog)`)先走
+  `RecentDisabled`(status=0, 100 条/次)批量收回状态,仅残余疑似删除走逐 id 点读。
+  **压制只认成功的读**:点读失败的 id 留在 backlog 下圈重试;长已确认禁用
+  (`StaleDisabledIDs`)被跳过。无论同步禁用/软删(`applyStatus`)、异步补推
+  (`reconcile`)还是远端被动禁用(`drainBacklog`),统一登记账单核对。
+- **账单核对**(`nasub_bill_check` 表,`channel_id` 唯一索引 + `(pool_id,done,due_at)`
+  按站点隔离索引):渠道转禁用后每 2 分钟经 Asynq `high` 队列读一次
+  log-stat(type=2 全量 SUM),同步写回 `placement.state_json` 并按所有投放合并重算
+  快照(后续快照轮绝不覆盖回退);读数稳定**且距禁用 ≥3 分钟**才收官(20 分钟硬截止)。
+  单位未知的站点不落快照且**绝不关闭核对行**,延期重试等单位就绪。每日账单冻结
+  (`FreezeDailyBills`)与快照同步均带 `IncludeDeleted: true`,软删渠道照常出账平账。
+- **全量对账与日志尾随**:指纹漂移、重启、6 小时兜底走全量;稳态走消耗日志尾随
+  (按过滤 `channel==0` 前的 `RawCount < 100` 判尾,大流量触发成本熔断直切全量,
+  页帽截断按 `Oldest` 缩窗推进不死循环)。
+- **Redis + Asynq + `redis_rate` 基础设施**(`service/syncinfra/`):
+  配置 `extend.nasub.redisaddr` 后启用 Asynq 四档优先级队列(`critical > high > default > low`、
+  `TaskID` 无滞留去重)、`go-redis/redis_rate` GCRA 全链路统一平滑限流(`Budget.Wait` 匀速发包 +
+  解析上游 HTTP 429 精确 `Retry-After` 退避，pusher 读写 / board / site 共用)以及每站点游标、
+  `pass_seen` Redis Set 和 `backlog` 持久化(重启秒级续传且零误判缺席风暴;MySQL 仍是账单/快照
+  唯一真相源,启动时自动将未结 `BillCheck` 补种入队)。未配 Redis 时自动退回进程内 `x/time/rate`。
+- **new-api 原生高速通道(自动能力探测 + 老版本/受限角色静默降级)**:
+  不改上游一行代码,通过可选能力接口(`newapi/{FastBulkAPI,LogExportAPI,BatchStatusAPI,AuditEventsAPI}`)
+  自动启用四条提速路径:
+  1. `GET /api/log/export` 10 秒级 NDJSON 流式消耗同步(1 次 GA 配额、零分页截断,无权限自动降级 `LogTailPage`);
+  2. `GET /api/audit` 10 秒级人工操作审计感知(单渠道改/禁/删秒级点读,批量/Tag 变动即时唤醒全量,无权限静默降级);
+  3. `GET /api/channel/search` 按 `type` 分片 2000 行大页直拉(50× 提速;若魔改版截断 ≤100 自动降级 `RecentEnabled`);
+  4. `POST /api/channel/status/batch` 50 条聚合批量启停(100× 写提速;老版 404 自动回退单条 `SetStatus`)。
+- **预算与五分钟契约**:读预算 `extend.nasub.statecalls`(每出口每 180s,
+  默认 240,界 30–2000)。上游 GA 桶默认 360/180s 按源 IP 计(**不改上游**),
+  支持高速通道的标准站点单出口几十秒完成 10 万渠道校对 + 10 秒级准实时消耗更新;
+  受限站点走标准分页时,配置 3 个 `syncproxies` SOCKS5 出口即可将 10 万渠道压进 ~4 分钟。
+  Drain / Refresh / Realtime 独立 goroutine,每池互斥锁防重入。
+
+### 看板数据同步（同一逻辑）
+
+boardLoop(60s 一轮)按同一模式收口:
+
+- **抓取事件化**:`/api/log/stat` 的窗口聚合答案(quota/rpm/tpm)是站点的
+  变化指纹——指纹没动且小时边界未滚(序列切片的边界全在整点),上一轮的
+  29 天用量序列(`/api/data/`,重查询)原样复用,静默站点每轮只花一次
+  stat 调用。
+- **写侧守卫**:包内容(站点行 × 字段)没变就不重写、不换版本——
+  `generated_at` 从"每轮刷新"改为**内容版本**(只在数据变化时移动),读侧
+  轮询 `version` 命中即回 `{unchanged:true}`,零载荷;整包 JSON 不再每分钟
+  重写一次。
+- **心跳判活**:版本不随轮次移动后,"没有新包"不再等于"链路停了"。worker
+  每轮 touch 缓存行的 `updated_at`(`board.Touch`),读侧按服务端时钟算
+  `worker_stale`(>5×boardevery)随响应下发,前端据此提示——不受客户端
+  时钟偏差影响,也不再把静默误报成停摆。
+- 顺带修掉折叠 Top-N 的存量 flaky:并列配额时排序不稳定,同一份数据
+  轮与轮可折出不同的模型名集合(也会假触发内容守卫),并列改按名字定序。
+
 ### 用量口径（日志同步已下线）
 
 日志同步链路（nasub_site_log 表、pool_sync 游标、冲突队列、站点日志导出）
@@ -135,11 +197,12 @@ sub2api 方言与描述符框架(声明式 JSON + 通用驱动 + bridge 适配)�
 不勾渠道的手工金额提交也可（只记结账行，无明细）。
 
 快照口径是站点渠道行的 used_quota，个别站点部署的中继从不回写该列（恒 0，
-消耗日志却照记）。worker 每轮快照对 0 值渠道追加一次 `/api/log/stat`
-（type=2，不限时间窗——与「实时账单」合计同源同数），取大者修正 placement
-缓存行，列表、汇总与结算随之一致；该读取与渠道行读取共享站点级读限速，
-且只对 0 值渠道发起——正常站点不多花一次调用。状态、名称、模型等其余
-字段仍以渠道行为准，照常整行同步。
+消耗日志却照记）。worker 对**活跃集合**（本轮日志尾随/逐 id 读到的渠道）中
+的 0 值行追加一次 `/api/log/stat`（type=2，不限时间窗——与「实时账单」合计
+同源同数），取大者修正 placement 缓存行，列表、汇总与结算随之一致；该读取
+与渠道行读取共享站点级读限速，且只对活跃的 0 值渠道发起——正常站点不多花
+一次调用（全量对账轮不再对所有 0 值渠道逐个 stat：十万渠道的库上那是几天
+的调用量）。状态、名称、模型等其余字段仍以渠道行为准，照常整行同步。
 
 ### 主密钥盒
 
@@ -176,22 +239,59 @@ new-api 文本先过 `MaskKeys`。
 (站点客户的令牌名)对供应商恒空(`RequestLogs`)——前者是运营方基础设施,
 后者是站点客户标识。
 
+### 供应商家族(供应商/总代/子供应商)
+
+供应商分三级,档案行 `nasub_portal_profile.level` 记层级(1 供应商 / 2 总代 /
+3 子供应商),**父子链复用 `sys_user.create_by`**(总代创建子供应商时,
+子供应商的 create_by 即总代)——所有权链那一列兼任家族链,不加冗余父列:
+
+- **建号与角色矩阵**:管理员经 `POST /nasub/users` 建供应商(1)与总代(2);
+  总代经工作台 `POST /nasub/portal/subs` 建子供应商(3)。该路由组**不挂
+  SupplierGuard**(调用者是供应商),「仅总代」由 casbin 与服务内层级校验
+  双重把守。三个工作台角色按矩阵下发菜单:
+  `nasub_portal`(供应商)=全部基础页(我的渠道/添加供货/实时账单/结账
+  记录/操作记录/折扣申请);`nasub_portal_master`(总代)=再含「子供应商
+  管理」;`nasub_portal_sub`(子供应商)=仅 添加供货/我的渠道/实时账单
+  (建子供应商即赋此角色,存量 level=3 由迁移批量降级)
+- **家族查询**:`familyUserIDs`(总代=自己+名下子供应商)、
+  `settleOwnerOf`(子供应商→其总代,其余=自己)、`profileLevelOf`
+  (service/suppliers.go)
+- **总代的渠道视野=家族**:`Caller{Level, FamilyUserIDs}` → `Scope()`
+  对总代返回家族 owner 集合——「我的渠道」/实时账单/渠道操作覆盖名下
+  子供应商的渠道(归属列下发 owner);普通供应商与子供应商只看自己
+- **家族操作面**:上号归属不放开——供应商(含总代)一律只能为自己上号
+  (resolveOwner);**折扣申请覆盖家族**(EffectiveRates 候选:渠道 owner 的
+  最新通过申请 > 其总代的同模板申请 > 模板价 > 1——子代理无需重复申请,
+  子代理自己的申请仍优先);**对账单(Statement)的期间渠道消耗按家族账单
+  聚合**,与三数口径一致
+
 ### 结算体系
 
-- **append-only**:`nasub_settlement` 只有插入;冲正写负数行(`ReversesId`
-  指向被冲销原行,只能冲普通行、不得把原行冲成负)。已结 = SUM(全部行),
-  冲销自动净额化
-- **明细冻结**:结账时按与弹窗预览同一条定价路径计算每渠道
-  面额/折扣/应付,同事务写入 `nasub_settlement_item`,永不更新——改价只影响
-  下一张账
-- **折扣查找**:渠道级覆盖 > 模板 > 1(原价);应付 = 面额 × 折扣,
-  面额按快照水位口径,永不改写
+- **每日账单(nasub_settle_bill)**:worker 每天 UTC 00:05 冻结前一天的
+  按渠道增量(`FreezeDailyBills`,worker/daily.go 只管节奏)——每条记录
+  面额/折扣/应付在记账时点冻结,永不更新;状态 1 未结算 / 2 已结算,
+  结算后 `settlement_id` 指向结账流水。**账单链就是水位**:每条的
+  `quota_start` = 上一条的 `quota_end`,节点按记录推进;上线日的存量
+  渠道以旧口径结算水位为切换起点(`legacyWatermarkBases`);(channel,
+  bill_date) 唯一,同日重跑幂等;站点重置读数跌破节点不记账(涨回后再计)
+- **折扣**:渠道表不再存折扣。生效价 = 最新通过的 (owner, template)
+  **特殊折扣申请**(`nasub_rate_apply`,供应商按模板发起、管理员审批
+  `rate.review` proof)> 模板价 > 1(`channels.EffectiveRates`);
+  改价只影响下一张账单
+- **append-only 流水**:`nasub_settlement` 只有插入;冲正写负数行
+  (`ReversesId` 指向被冲销原行,只能冲普通行、不得把原行冲成负)。
+  冲销是钱的更正,不回退账单的已结算状态
+- **结算动作**:管理员在结账弹窗勾选未结算账单(可部分)→ proof →
+  落一笔流水 + 账单置为已结算(`RecordSettlement`);不再写
+  `nasub_settlement_item`(账单即冻结明细,流水回放 items ∪ bills 兼容旧数据)
 - **期间**:`paid_at` 是该笔自身的结算期间(nil = 录入即期间),期间过滤一律
-  `COALESCE(paid_at, created_at)`
-- **渠道水位**:每渠道的"已结到哪里"= 明细行 `window_end` 的最大值(被完全
-  冲销的结账其明细被忽略,窗口重开);`settle-items` 的"剩余面额"从水位起算
+  `COALESCE(paid_at, created_at)`;对账单(`Statement`)的期间渠道消耗按
+  期间内账单聚合
 - 对账三数(`reconciliationOf`):已用(快照列求和,软删渠道在内)/
-  已结(SUM)/ 待结(差,负数=预付)
+  已结(已结算账单面额合计)/ 待结(未结算账单应付合计)
+- **家族归属**:管理员只与供应商/总代结算,子供应商归结到其总代——
+  账单挂在各自 owner 名下,总代的结算弹窗按家族账单展开;对子供应商
+  直接登记结账被拒,总代行名下还有子供应商不得取消
 
 ### 数据预警(nasub_data_alert)
 

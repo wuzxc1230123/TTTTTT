@@ -32,14 +32,15 @@
           :placeholder="$t('nasub.portal.keywordPh')"
           class="filter-keyword"
           @keyup.enter="table.search()"
+          @clear="table.search()"
         />
-        <el-select v-model="table.query.type" clearable :placeholder="$t('nasub.portal.filterType')" class="filter-select">
+        <el-select v-model="table.query.type" clearable :placeholder="$t('nasub.portal.filterType')" class="filter-select" @change="table.search()">
           <el-option v-for="tp in typeOptions" :key="tp.value" :label="tp.label" :value="tp.value" />
         </el-select>
-        <el-select v-model="table.query.poolId" clearable :placeholder="$t('nasub.channels.pool')" class="filter-select">
+        <el-select v-model="table.query.poolId" clearable :placeholder="$t('nasub.channels.pool')" class="filter-select" @change="table.search()">
           <el-option v-for="p in poolOptions" :key="p.id" :label="p.name" :value="p.id" />
         </el-select>
-        <el-select v-model="table.query.status" class="filter-select">
+        <el-select v-model="table.query.status" class="filter-select" @change="table.search()">
           <el-option :label="$t('nasub.channels.enabled')" :value="1" />
           <el-option :label="$t('nasub.channels.disabled')" :value="2" />
           <el-option :label="$t('nasub.channels.allStatus')" :value="0" />
@@ -84,15 +85,16 @@
             <el-tag type="info" size="small" disable-transitions>{{ typeName(row.type) }}</el-tag>
           </template>
         </el-table-column>
+        <!-- 归属人：总代的渠道视野覆盖名下子供应商（家族经营），该列分辨
+             渠道是谁的；普通供应商整列都是自己 -->
+        <el-table-column :label="$t('nasub.channels.owner')" min-width="110" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.owner?.username || '—' }}</template>
+        </el-table-column>
         <el-table-column :label="$t('nasub.channels.pool')" min-width="110">
           <template #default="{ row }">{{ row.pool_name || (row.pool_id ? '#' + row.pool_id : '—') }}</template>
         </el-table-column>
-        <el-table-column :label="$t('nasub.portal.colModels')" min-width="80">
-          <template #default="{ row }">
-            <el-tooltip :content="row.models" placement="top">
-              <span>{{ $t('nasub.portal.modelCount', { count: modelCount(row) }) }}</span>
-            </el-tooltip>
-          </template>
+        <el-table-column :label="$t('nasub.portal.colModels')" min-width="200" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.models || '—' }}</template>
         </el-table-column>
         <el-table-column :label="$t('nasub.portal.colStatus')" min-width="170">
           <template #default="{ row }">
@@ -176,7 +178,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 
@@ -212,10 +214,11 @@ defineOptions({ name: 'NaSubPortalChannels' })
 const addSupply = reactive({ visible: false })
 
 const route = useRoute()
+const router = useRouter()
 const { t } = useI18n()
 
 const typeName = (id: number) => channelTypeOf(id).name
-const modelCount = (row: ChannelItem) => (row.models || '').split(',').filter(Boolean).length
+
 const formatTime = (sec?: number) => (sec ? new Date(sec * 1000).toLocaleString() : '—')
 
 // ---- 列表（默认仅启用，服务端分页；usage 汇总随页带回） ----
@@ -497,6 +500,10 @@ function clearFilters() {
   table.query.type = undefined
   table.query.poolId = undefined
   table.query.status = 1
+  if (route.query.keyword) {
+    void router.replace({ path: route.path })
+  }
+  void table.search()
 }
 </script>
 

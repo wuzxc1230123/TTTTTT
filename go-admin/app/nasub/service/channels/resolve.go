@@ -18,7 +18,6 @@ import (
 
 	"gorm.io/gorm"
 
-	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/newapi"
@@ -146,21 +145,78 @@ type Snapshot struct {
 	UsedQuota int64
 }
 
-// WriteSnapshot stores the merged status/used quota of a channel in its row
-// (D16): the list page reads only local columns, at most five minutes behind.
-// Status 0 means the read could not tell (light list rows carry no status):
-// persisting it would flip a just-pushed channel out of the 已启用 filter
-// until the next full read, so 0 keeps the last known status instead.
-// Failures are logged, not returned: a stale list beats a failed write over
-// a value the next refresh corrects anyway.
+// SnapshotRow is one channel's snapshot on its way to the columns.
+type SnapshotRow struct {
+	ChannelID int
+	Snapshot  Snapshot
+}
+
+// snapshotBatch is how many channels one WriteSnapshots statement covers.
+// A round's changed set is at most a few thousand rows; 500 keeps the CASE
+// statement and its placeholder list well inside every driver's limits.
+const snapshotBatch = 500
+
+// WriteSnapshot stores the merged status/used quota of one channel in its
+// row (D16). Status 0 means the read could not tell (light list rows carry
+// no status): persisting it would flip a just-pushed channel out of the
+// 已启用 filter until the next full read, so 0 keeps the last known status
+// instead. Failures are logged, not returned: a stale list beats a failed
+// write over a value the next refresh corrects anyway.
 func WriteSnapshot(ctx context.Context, orm *gorm.DB, channelID int, s Snapshot) {
-	upd := map[string]any{"cached_used_quota": s.UsedQuota, "cached_updated_at": time.Now().Unix()}
-	if s.Status > 0 {
-		upd["cached_status"] = s.Status
-	}
-	if err := orm.WithContext(ctx).Model(&models.Channel{}).Where("id = ?", channelID).Updates(upd).Error; err != nil {
+	if err := WriteSnapshots(ctx, orm, []SnapshotRow{{ChannelID: channelID, Snapshot: s}}); err != nil {
 		log.Printf("snapshot channel %d: %v", channelID, err)
 	}
+}
+
+// WriteSnapshots stores many channels' merged snapshots in one statement per
+// snapshotBatch rows — a CASE over `id IN (...)`, each batch committed alone.
+// The per-row loop it replaced was neither atomic (a failure mid-batch left
+// half a round applied) nor able to keep up with a full pass of a large pool.
+// A status of 0 keeps the column's current value (the CASE arm reads the
+// column itself), exactly as WriteSnapshot always did.
+func WriteSnapshots(ctx context.Context, orm *gorm.DB, rows []SnapshotRow) error {
+	now := time.Now().Unix()
+	for len(rows) > 0 {
+		batch := rows
+		if len(batch) > snapshotBatch {
+			batch = batch[:snapshotBatch]
+		}
+		rows = rows[len(batch):]
+
+		var sb strings.Builder
+		args := make([]any, 0, 3*len(batch)+len(batch)+1)
+		sb.WriteString("UPDATE nasub_channel SET cached_status = CASE id")
+		for _, r := range batch {
+			sb.WriteString(" WHEN ? THEN ")
+			args = append(args, r.ChannelID)
+			if r.Snapshot.Status > 0 {
+				sb.WriteString("?")
+				args = append(args, r.Snapshot.Status)
+			} else {
+				sb.WriteString("cached_status") // unknown: keep the last known
+			}
+		}
+		sb.WriteString(" ELSE cached_status END, cached_used_quota = CASE id")
+		for _, r := range batch {
+			sb.WriteString(" WHEN ? THEN ?")
+			args = append(args, r.ChannelID, r.Snapshot.UsedQuota)
+		}
+		sb.WriteString(" ELSE cached_used_quota END, cached_updated_at = ? WHERE id IN (")
+		args = append(args, now)
+		for i, r := range batch {
+			if i > 0 {
+				sb.WriteString(",")
+			}
+			sb.WriteString("?")
+			args = append(args, r.ChannelID)
+		}
+		sb.WriteString(")")
+
+		if err := orm.WithContext(ctx).Exec(sb.String(), args...).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // live is a placement whose new-api channel is there.

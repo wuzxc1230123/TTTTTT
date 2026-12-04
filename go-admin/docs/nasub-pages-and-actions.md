@@ -59,6 +59,12 @@ nasub = **供应商上号 + 结算系统**:管理员在「站点(new-api 实例)
 渠道页后台/工作台是**同一组件** `ChannelsPanel.vue`(`props.admin` 分叉),
 两侧交互不漂移。
 
+**admin(系统管理员)的菜单同样走角色配置**(1800700000000):「admin 返回
+全量菜单」的代码旁路已删,`getByRoleName` 一律按 `sys_role_menu` 查——
+初始授权= 系统管理 + 供货管理全部,唯独不含供应商工作台 9600 子树;此后
+增减 admin 菜单在「角色管理」里配(API 层 admin 仍走 Casbin 旁路,不受
+影响)。
+
 ---
 
 ## 3. 安全骨架(按钮背后的三道闸)
@@ -74,7 +80,8 @@ nasub = **供应商上号 + 结算系统**:管理员在「站点(new-api 实例)
    ChannelsPanel=`channel.save`、users=`settlement.save`、
    type-models=`typemodels.save`。
    **供应商在渠道族豁免**(`RequireProofUnlessSupplier`):上号/启停/改
-   Key 后端直放;`settle-rate`(定价)用 `RequireProof` 不豁免。
+   Key 后端直放(定价已下线渠道覆盖列,折扣走特殊折扣申请审批流,
+   审批 `rate.review` 用 `RequireProof`)。
    前端配合:portal 的 save/runKey 以空 token 直发,被拒时自动补弹
    proof(fallback)。
 5. **密文**(secret.Box AES-256-GCM,AAD 绑字段,页面永不回显):渠道密钥
@@ -148,7 +155,7 @@ toggling 时跳过)。搜索:名称、站点、模板、状态、**归属(仅 ad
 | 上号 | nasub.channels.addTitle | `openCreate` | nasub:channels:add | — |
 | 行内启停开关 | nasub.channels.enabled | `toggleStatus`→withProof;平台管控站点被远端拒→警示 tag 并 localStorage 记忆 | **仅 admin**(portal 只读 tag;status=3 附「!」tooltip 状态原因) | setChannelStatus(+proof 供应商豁免) |
 | 重试投放 | nasub.channels.retry(v-if push_state=failed) | `retryPush` | 全部 | retryPlacement |
-| 折扣 | nasub.channels.rateAction | `openRate` 弹窗(数字+「清除回随模板」link) | **仅 admin** | setChannelRate(+proof 不豁免) |
+| 生效折扣列(只读) | — | 模板特殊折扣>模板价>1,改价走「折扣申请」审批 | 全部可见(admin 列) | — |
 | 修改 | nasub.channels.keyAction | `openKey`(§4.5) | 全部 | — |
 | 测试 | nasub.channels.test | `openTest`(§4.4) | 全部 | — |
 
@@ -315,10 +322,11 @@ API:`GET /nasub/channels/:id/logs`(9566,三角色共授,范围由 Caller 定);
 
 ## 7. 数据模型速览(nasub_ 前缀)
 
-`channel`(spec json+key_sealed+快照列+settle_rate)、
+`channel`(spec json+key_sealed+快照列;折扣列已删)、
 `channel_placement`(state 机+dirty 标志+租约)、`template`(extra json+
 test_model+proxy_sealed+settle_rate)、`pool`(pat 密封+dialect)、
-`portal_profile`(供应商唯一判据)、`settlement`/`settlement_item`
+`portal_profile`(供应商唯一判据,level 三级)、`settlement`/`settlement_item`、
+`settle_bill`(每日结算记录,UTC 00:05 冻结)、`rate_apply`(特殊折扣申请)
 (append-only+水位窗口)、`api_token`(ptl_ SHA-256,programapi 用)、
 `audit_log`(只写)、`auth_flow`(proof 令牌)、`data_alert`、
 `type_models`。渠道本地 id 从 10000 起(与远端 id 不混淆)。

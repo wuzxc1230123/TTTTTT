@@ -14,3 +14,8 @@ go-admin-ui/artifacts/
 new-api-main/
 new-api-deploy/
 sub2api-main/
+
+# 本地测试环境与产物（含密码/密钥，不入库）
+nasub-test/
+nasub-release/
+gui-test-screenshots/

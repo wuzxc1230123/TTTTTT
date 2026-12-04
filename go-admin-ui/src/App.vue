@@ -4,7 +4,10 @@
        the app is wrapped like this. Passing `locale` to app.use(ElementPlus)
        fixes it at boot instead. -->
   <el-config-provider :locale="elementLocale">
-    <div id="app">
+    <!-- 根容器不再用 id="app":挂载点(index.html)已占用该 id,这里重复
+         会让 DOM 出现两个 #app,任何按 id 的查询(getElementById/
+         querySelector('#app'))都只命中外层挂载点。 -->
+    <div class="app-root">
       <router-view />
     </div>
   </el-config-provider>

@@ -66,6 +66,14 @@
             min-width="85"
             show-overflow-tooltip
           />
+          <el-table-column
+            :label="$t('admin.sysUser.roleColumn')"
+            prop="roleId"
+            min-width="90"
+            show-overflow-tooltip
+          >
+            <template #default="{ row }">{{ roleNameOf(row.roleId) }}</template>
+          </el-table-column>
           <el-table-column :label="$t('admin.sysUser.status')" prop="status" width="96" sortable="custom">
             <template #default="{ row }">
               <el-switch
@@ -284,6 +292,12 @@ const { sys_normal_disable } = useDict('sys_normal_disable')
 // that had not changed.
 const roleOptions = ref<SysRole[]>([])
 const initPassword = ref('')
+
+// The list endpoint returns only roleId, and the form already loads every
+// role on mount -- mapping through that list costs nothing extra, and a
+// deleted role or a user without one degrades to '-' instead of a number.
+const roleNameOf = (roleId?: number) =>
+  roleOptions.value.find(role => role.roleId === roleId)?.roleName ?? '-'
 
 onMounted(async() => {
   const [roles, config] = await Promise.allSettled([

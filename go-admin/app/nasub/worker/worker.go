@@ -8,10 +8,11 @@ import (
 
 	"gorm.io/gorm"
 
-	"go-admin/app/nasub/runtime"
-	"go-admin/app/nasub/service/channels"
-	"go-admin/app/nasub/service/secret"
-)
+		"go-admin/app/nasub/runtime"
+		"go-admin/app/nasub/service/channels"
+		"go-admin/app/nasub/service/secret"
+		"go-admin/app/nasub/service/syncinfra"
+	)
 
 // Start is the worker: it takes the single-writer lock, and while it holds it
 // runs the pusher, the log syncer and the pool-retry pass. A replica that
@@ -78,13 +79,27 @@ func runJobs(ctx context.Context, orm *gorm.DB, box *secret.Box, lock *singleWri
 		}
 	}()
 
-	pusher := &Pusher{DB: orm, Pools: runtime.Pools, Box: box, Every: runtime.Tune().ChannelEvery}
-	// 方案 B 的一次性清场：把历史版本密封进库的密钥清空（幂等）——密钥
-	// 从此只随请求飞行，不落任何存储。
-	if err := channels.WipeStoredKeys(jobs, orm); err != nil {
-		log.Printf("nasub worker: wipe stored keys: %v", err)
-	}
-	go pusher.Run(jobs, drainEvery)
+		q := runtime.Queue()
+		pusher := &Pusher{
+			DB:         orm,
+			Pools:      runtime.Pools,
+			Box:        box,
+			Every:      runtime.Tune().ChannelEvery,
+			StateCalls: runtime.Tune().StateCalls,
+			Budget:     runtime.Budget(),
+			Egress:     runtime.Egress(),
+			Queue:      q,
+			Cursors:    syncinfra.NewCursorStore(q.Redis()),
+		}
+		// 方案 B 的一次性清场：把历史版本密封进库的密钥清空（幂等）——密钥
+		// 从此只随请求飞行，不落任何存储。
+		if err := channels.WipeStoredKeys(jobs, orm); err != nil {
+			log.Printf("nasub worker: wipe stored keys: %v", err)
+		}
+		if q != nil {
+			go runAsynq(jobs, orm, q, pusher)
+		}
+		go pusher.Run(jobs, drainEvery)
 
 	go sessionRenewLoop(jobs, orm)
 
@@ -95,6 +110,8 @@ func runJobs(ctx context.Context, orm *gorm.DB, box *secret.Box, lock *singleWri
 	go boardLoop(jobs, orm)
 
 	go auditPurgeLoop(jobs, orm)
+
+	go dailyLoop(jobs, orm)
 
 	updateRuntimeMetrics(jobs, orm)
 	<-monitor

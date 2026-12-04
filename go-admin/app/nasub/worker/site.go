@@ -60,14 +60,18 @@ func siteRound(ctx context.Context, orm *gorm.DB) {
 	for _, r := range rows {
 		byID[int64(r.Id)] = r
 	}
-	open := dataalert.OpenMap(ctx, orm, dataalert.KindQuotaPerUnitDrop, ids)
-	for _, p := range live {
-		if ctx.Err() != nil {
-			break
-		}
-		if p.Reason != "" || p.API == nil {
-			continue
-		}
+		open := dataalert.OpenMap(ctx, orm, dataalert.KindQuotaPerUnitDrop, ids)
+		budget := runtime.Budget()
+		for _, p := range live {
+			if ctx.Err() != nil {
+				break
+			}
+			if p.Reason != "" || p.API == nil {
+				continue
+			}
+			if budget != nil && (budget.IsCooling(p.ID, 0) || !budget.Allow(ctx, p.ID, 0, 1)) {
+				continue
+			}
 		row, ok := byID[p.ID]
 		if !ok {
 			continue

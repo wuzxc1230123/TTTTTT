@@ -33,7 +33,7 @@ func TestMergeLogQuotaRepairsZeroRows(t *testing.T) {
 		57: {ID: 57, UsedQuota: 0},   // the site never moved this one: repaired
 		58: {ID: 58, UsedQuota: 500}, // the site keeps this one: left alone
 	}
-	p := &Pusher{}
+	p := &Pusher{stateRate: *budget(10)}
 	p.mergeLogQuota(context.Background(), pool, rows)
 	if rows[57].UsedQuota != 300 {
 		t.Fatalf("channel 57: quota = %d, want the log sum 300", rows[57].UsedQuota)
@@ -53,7 +53,7 @@ func TestMergeLogQuotaNilRowAndSmallStat(t *testing.T) {
 		57: nil,
 		58: {ID: 58, UsedQuota: 0},
 	}
-	p := &Pusher{}
+	p := &Pusher{stateRate: *budget(10)}
 	p.mergeLogQuota(context.Background(), pool, rows)
 	if rows[58].UsedQuota != 0 {
 		t.Fatalf("channel 58: quota = %d, want 0 kept", rows[58].UsedQuota)
@@ -72,7 +72,7 @@ func TestMergeLogQuotaStopsAtBudgetAndError(t *testing.T) {
 		58: {ID: 58, UsedQuota: 0},
 		59: {ID: 59, UsedQuota: 0},
 	}
-	p := &Pusher{}
+	p := &Pusher{stateRate: *budget(10)}
 	p.mergeLogQuota(context.Background(), pool, rows)
 	if api.calls != 1 {
 		t.Fatalf("stat called %d times, want one try then stop at the error", api.calls)

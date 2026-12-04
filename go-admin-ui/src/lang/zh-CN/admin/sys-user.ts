@@ -24,6 +24,7 @@ export default {
   userId: '编号',
   loginName: '登录名',
   nickNameColumn: '昵称',
+  roleColumn: '角色',
   // Shorter than the form's 手机号码, because the column is 110px wide
   phoneColumn: '手机号',
 

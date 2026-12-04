@@ -224,6 +224,7 @@ func (b ShutdownBudget) Overrun() int {
 //	      siteevery: 300           # 站点巡检间隔（秒），60–3600，默认 300
 //	      boardevery: 60           # 平台看板数据包同步间隔（秒），60–3600，默认 60
 //	      auditkeepdays: 90        # 审计保留期（天），7–1095，默认 90
+//	      statecalls: 240          # 每站点每 180s 读调用预算，30–2000，默认 240（调大须抬高上游 GLOBAL_API_RATE_LIMIT）
 //	      proofttl: 300            # proof 会话窗口（秒），60–1800，默认 300
 //
 // The master key encrypts pool PATs and supplier channel keys (HKDF-derived
@@ -238,14 +239,35 @@ type NaSub struct {
 	SiteEvery     int // 站点巡检间隔（秒）
 	BoardEvery    int // 平台看板数据包同步间隔（秒）
 	AuditKeepDays int // 审计保留期（天）
+	// 每站点每 180 秒的读调用预算（列表翻页/逐 id 点读/日志尾随/探针共用）。
+	// 零值 = 默认 240。上限受上游 new-api 的 GA 桶约束（GLOBAL_API_RATE_LIMIT，
+	// 默认 360 次/180s 按源 IP 计）:预算 + 推送 60 + 巡检/看板 ≈ 40 不得超过它,
+	// 否则全量对账会吃 429。大库（十万渠道）想压全量一圈到 5 分钟:预算 600
+	// 且上游 GA ≥ 900。
+	StateCalls int
 	// proof 会话窗口（秒）：一次验证后同 purpose 令牌在窗口内可复用，
 	// 免去管理员连续配置时逐动作重输密码。上限 1800 秒兜底重放面。
 	ProofTTL int
+	// Redis 调度与限流配置（可选；也支持环境变量 NASUB_REDIS_ADDR /
+	// NASUB_REDIS_PASS / NASUB_REDIS_DB）。配置后启用 Asynq 分布式任务队列
+	// 与 redis_rate 平滑限流；留空时退回进程内令牌桶与本地调度循环。
+	RedisAddr     string
+	RedisPassword string
+	RedisDB       int
+	// SyncProxies 是同步专用的多出口 SOCKS5 代理列表（如
+	// socks5://user:pass@host:1080）。上游 new-api 的 GA 限流按源 IP 计
+	// （默认 360/180s），配置 N 个出口代理后每个出口享有独立配额桶并支持
+	// 并发分片翻页——无需改动上游配置即可把十万渠道全量轮转压进 5 分钟。
+	SyncProxies []string
 }
 
 // MasterKeyEnv overrides extend.nasub.masterkey, so a deployment can keep the
 // key out of the settings file entirely.
-const MasterKeyEnv = "NASUB_MASTER_KEY"
+const (
+	MasterKeyEnv     = "NASUB_MASTER_KEY"
+	RedisAddrEnv     = "NASUB_REDIS_ADDR"
+	RedisPasswordEnv = "NASUB_REDIS_PASS"
+)
 
 // ResolvedNaSub is the configuration after the environment overrides have been
 // applied and the invariants checked.
@@ -257,7 +279,12 @@ type ResolvedNaSub struct {
 	SiteEvery     int // 秒
 	BoardEvery    int // 秒
 	AuditKeepDays int // 天
+	StateCalls    int // 每站点每 180 秒的读调用预算
 	ProofTTL      int // 秒
+	RedisAddr     string
+	RedisPassword string
+	RedisDB       int
+	SyncProxies   []string
 }
 
 // The tunables' defaults and bounds. The bounds keep a typo from quietly
@@ -268,6 +295,7 @@ const (
 	defaultSiteEvery     = 300
 	defaultBoardEvery    = 60
 	defaultAuditKeepDays = 90
+	defaultStateCalls    = 240
 	defaultProofTTL      = 300
 )
 
@@ -278,9 +306,17 @@ const (
 func (n NaSub) Resolve() (ResolvedNaSub, error) {
 	out := ResolvedNaSub{MasterKey: []byte(n.MasterKey), TrustedProxies: n.TrustedProxies,
 		ChannelEvery: n.ChannelEvery, SiteEvery: n.SiteEvery, BoardEvery: n.BoardEvery,
-		AuditKeepDays: n.AuditKeepDays, ProofTTL: n.ProofTTL}
+		AuditKeepDays: n.AuditKeepDays, StateCalls: n.StateCalls, ProofTTL: n.ProofTTL,
+		RedisAddr: strings.TrimSpace(n.RedisAddr), RedisPassword: n.RedisPassword,
+		RedisDB: n.RedisDB, SyncProxies: append([]string(nil), n.SyncProxies...)}
 	if v := os.Getenv(MasterKeyEnv); v != "" {
 		out.MasterKey = []byte(v)
+	}
+	if v := strings.TrimSpace(os.Getenv(RedisAddrEnv)); v != "" {
+		out.RedisAddr = v
+	}
+	if v := os.Getenv(RedisPasswordEnv); v != "" {
+		out.RedisPassword = v
 	}
 
 	var problems []string
@@ -300,6 +336,9 @@ func (n NaSub) Resolve() (ResolvedNaSub, error) {
 	if n.AuditKeepDays != 0 && (n.AuditKeepDays < 7 || n.AuditKeepDays > 1095) {
 		problems = append(problems, "settings.extend.nasub.auditkeepdays 须在 7–1095 天之间（留空默认 90）")
 	}
+	if n.StateCalls != 0 && (n.StateCalls < 30 || n.StateCalls > 2000) {
+		problems = append(problems, "settings.extend.nasub.statecalls 须在 30–2000 之间（每站点每 180 秒的读调用预算，留空默认 240；调大须同步抬高上游 GLOBAL_API_RATE_LIMIT）")
+	}
 	if n.ProofTTL != 0 && (n.ProofTTL < 60 || n.ProofTTL > 1800) {
 		problems = append(problems, "settings.extend.nasub.proofttl 须在 60–1800 秒之间（留空默认 300）")
 	}
@@ -317,6 +356,9 @@ func (n NaSub) Resolve() (ResolvedNaSub, error) {
 	}
 	if out.AuditKeepDays == 0 {
 		out.AuditKeepDays = defaultAuditKeepDays
+	}
+	if out.StateCalls == 0 {
+		out.StateCalls = defaultStateCalls
 	}
 	if out.ProofTTL == 0 {
 		out.ProofTTL = defaultProofTTL

@@ -21,7 +21,10 @@ html {
   box-sizing: border-box;
 }
 
-#app {
+// App.vue 的根容器是 .app-root（挂载点已占用 #app id，避免重复），
+// 全屏页（登录页等）的 min-height:100% 依赖这条高度链，断了会露出 body 底色。
+#app,
+.app-root {
   height: 100%;
 }
 

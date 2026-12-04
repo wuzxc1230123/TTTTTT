@@ -182,27 +182,38 @@ const addInput = ref('')
 
 function add() {
   const names = addInput.value.split(',').map(s => s.trim()).filter(Boolean)
-  if (names.length === 0) return
+  if (names.length === 0) {
+    ElMessage.warning(t('nasub.typeModels.addEmpty'))
+    return
+  }
   if (names.some(n => /\s/.test(n))) {
     ElMessage.error(t('nasub.typeModels.modelInvalid'))
     return
   }
   let added = 0
+  const dups: string[] = []
   for (const n of names) {
     if (!draft.value.includes(n)) {
       draft.value.push(n)
       added++
+    } else {
+      dups.push(n)
     }
   }
   if (added > 0) {
     dirty.value = true
     addInput.value = ''
+    ElMessage.success(t('nasub.typeModels.addOk', { n: added }))
+  }
+  if (dups.length > 0) {
+    ElMessage.warning(t('nasub.typeModels.addDup', { names: dups.join(', ') }))
   }
 }
 
 function remove(name: string) {
   draft.value = draft.value.filter(n => n !== name)
   dirty.value = true
+  ElMessage.success(t('nasub.typeModels.removeOk', { name }))
 }
 
 const draftRows = computed(() => draft.value.map(name => ({ name })))

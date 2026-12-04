@@ -40,8 +40,10 @@ var auditRoutes = map[string]auditRoute{
 	"POST /api/v1/nasub/channels/:id/test":                       {action: "channel.test", target: "channel", idParam: "id", covered: true},
 	"POST /api/v1/nasub/channels/:id/status":                     {action: "channel.status", target: "channel", idParam: "id", covered: true},
 	"PUT /api/v1/nasub/channels/:id/key":                         {action: "channel.edit", target: "channel", idParam: "id", covered: true},
-	"PUT /api/v1/nasub/channels/:id/settle-rate":                 {action: "channel.rate", target: "channel", idParam: "id", covered: true},
 	"POST /api/v1/nasub/channels/:id/placements/:pool_id/retry":  {action: "channel.placement_retry", target: "channel", idParam: "id", covered: true},
+	// 特殊折扣申请（发起=工作台侧写，审批服务层已记 covered）
+	"POST /api/v1/nasub/portal/rate-applies":                     {action: "rate.apply", target: "rate_apply", covered: true},
+	"POST /api/v1/nasub/rate-applies/:id/review":                 {action: "rate.review", target: "rate_apply", idParam: "id", covered: true},
 	// pools（后台）
 	"POST /api/v1/nasub/pools":      {action: "pool.create", target: "pool", covered: true},
 	"PUT /api/v1/nasub/pools/:id":   {action: "pool.update", target: "pool", idParam: "id", covered: true},

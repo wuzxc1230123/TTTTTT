@@ -13,6 +13,7 @@ import (
 
 	"go-admin/app/nasub/middleware"
 	"go-admin/app/nasub/runtime"
+	"go-admin/app/nasub/service"
 	"go-admin/app/nasub/service/audit"
 	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/connection"
@@ -28,6 +29,7 @@ type Channels struct {
 // user, their reach (datascope 1) and the supplier judgement (profile
 // existence — design doc A2). The profile count is cached on the request:
 // SupplierGuard has usually answered it already on the guarded routes.
+// 供应商调用者再补两笔小查询取层级与家族——总代的渠道视野覆盖名下子供应商。
 func nasubCaller(c *gin.Context) channels.Caller {
 	id := int64(user.GetUserId(c))
 	ds, _ := c.Get("datascope")
@@ -36,7 +38,13 @@ func nasubCaller(c *gin.Context) channels.Caller {
 	if runtime.Orm() != nil {
 		supplier, _ = middleware.IsSupplier(c, int(id))
 	}
-	return channels.Caller{UserID: id, Username: user.GetUserName(c), AllData: dsStr == "1", Supplier: supplier}
+	cl := channels.Caller{UserID: id, Username: user.GetUserName(c), AllData: dsStr == "1", Supplier: supplier}
+	if supplier && runtime.Orm() != nil {
+		ctx := c.Request.Context()
+		cl.Level = service.ProfileLevel(ctx, runtime.Orm(), id)
+		cl.FamilyUserIDs = service.FamilyOf(ctx, runtime.Orm(), id)
+	}
+	return cl
 }
 
 // clientErr answers a connection.Error with its own status and text, and
@@ -72,7 +80,7 @@ func fanOutOK(e *api.Api, pending []int64) {
 //	@Param        status       query  int     false  "1 启用 / 2 停用"
 //	@Param        owner        query  string  false  "self：仅管理员自上的号"
 //	@Param        owner_name   query  string  false  "归属用户名模糊匹配（管理员）"
-//	@Param        user_id      query  int     false  "按供应商过滤（管理员）"
+//	@Param        user_id      query  int     false  "按供应商过滤（管理员任意；供应商限本人或总代名下家族）"
 //	@Param        pageIndex    query  int     false  "页码，从 1 起"
 //	@Param        pageSize     query  int     false  "每页条数"
 //	@Security    Bearer
@@ -219,43 +227,6 @@ func (e Channels) GetChannelRequestLogs(c *gin.Context) {
 		return
 	}
 	e.OK(res, "ok")
-}
-
-// SetChannelRate
-//
-//	@Summary      设置渠道结算折扣（覆盖模板；null 清除回随模板）
-//	@Description  定价查找 渠道覆盖 > 模板 > 1；仅管理员；对账单与签字冻结当时折扣
-//	@Tags         nasub-channels
-//	@Accept       json
-//	@Param        id    path  int     true  "渠道本地 id"
-//	@Param        body  body  object  true  "{\"rate\": 0.5} 或 {\"rate\": null} 清除"
-//	@Security    Bearer
-//	@Success     200  {object} response.Response
-//	@Router       /api/v1/nasub/channels/{id}/settle-rate [put]
-func (e Channels) SetChannelRate(c *gin.Context) {
-	s := channels.Service{}
-	id, err := pathID(c)
-	if err != nil {
-		e.Error(404, err, "渠道不存在")
-		return
-	}
-	var req struct {
-		Rate *float64 `json:"rate"`
-	}
-	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
-		e.Errors = err
-		return
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		e.Error(400, err, "参数不合法")
-		return
-	}
-	cl := nasubCaller(c)
-	if err := s.SetRate(c.Request.Context(), cl, id, req.Rate, int(cl.UserID), cl.Username); err != nil {
-		clientErr(&e.Api, err, "设置渠道折扣失败")
-		return
-	}
-	e.OK(nil, "ok")
 }
 
 // SetChannelStatus

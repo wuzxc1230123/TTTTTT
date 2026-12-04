@@ -29,18 +29,27 @@ type Service struct {
 
 // Caller is who is asking: a sys_user with their reach. Supplier is the
 // profile existence judgement (design doc A2); AllData is data_scope 1.
+// Level/FamilyUserIDs carry the supplier's tier (供应商/总代/子供应商) and
+// the family owner set — a master agent's scope covers its sub-suppliers'
+// channels (家族经营), everyone else's is just their own.
 type Caller struct {
-	UserID   int64
-	Username string
-	AllData  bool
-	Supplier bool
+	UserID         int64
+	Username       string
+	AllData        bool
+	Supplier       bool
+	Level          int
+	FamilyUserIDs  []int64
 }
 
 // scope is everything the caller may see, soft-deleted channels included: a
-// supplier's channels, a scoped admin's own keys and their suppliers'
-// channels, or all of them.
-func (c Caller) scope() Filter {
+// supplier's channels (a master agent's = the whole family's), a scoped
+// admin's own keys and their suppliers' channels, or all of them.
+// Scope is the exported form of the caller's read scope (the store filter
+// builders take it directly; tests outside the package assert on it).
+func (c Caller) Scope() Filter {
 	switch {
+	case c.Supplier && len(c.FamilyUserIDs) > 0:
+		return Filter{UserIDs: c.FamilyUserIDs}
 	case c.Supplier:
 		return Filter{UserID: c.UserID}
 	case c.AllData:
@@ -74,8 +83,8 @@ type ListItem struct {
 	PoolName      string          `json:"pool_name"`
 	TemplateID    *int64          `json:"template_id"`
 	TemplateName  string          `json:"template_name"`
-	SettleRate    *float64        `json:"settle_rate,omitempty"` // 本渠道折扣覆盖；nil = 随模板
-	TemplateRate  float64         `json:"template_rate"`         // 模板折扣（未挂/已删模板为 1）
+	SettleRate    float64         `json:"settle_rate"`   // 生效折扣：通过的模板特殊折扣 > 模板价 > 1（EffectiveRates）
+	TemplateRate  float64         `json:"template_rate"` // 模板折扣（未挂/已删模板为 1）
 	Exists        bool            `json:"exists"`
 	DeletedAt     *int64          `json:"deleted_at"`
 	Owner         *OwnerView      `json:"owner,omitempty"`
@@ -118,17 +127,22 @@ func placementsView(c Caller, pools *connection.Pools, ps []Placement) []Placeme
 	return out
 }
 
-func item(c Caller, pools *connection.Pools, m Mapping, found map[PoolChannel]newapi.Channel, down map[PoolChannel]bool, tplNames map[int64]string, tplRates map[int64]float64) ListItem {
+func item(c Caller, pools *connection.Pools, m Mapping, found map[PoolChannel]newapi.Channel, down map[PoolChannel]bool, tplNames map[int64]string, tplRates map[int64]float64, rates map[int]float64) ListItem {
 	t := resolve(m, found, down, pools)
 	ch, exists := merged(pools, t)
 	it := ListItem{Channel: ch, Label: m.Label, Exists: exists, DeletedAt: m.DeletedAt, TemplateID: m.TemplateID,
-		PushState: pushState(m.Placements), Placements: placementsView(c, pools, m.Placements), SettleRate: m.SettleRate}
+		PushState: pushState(m.Placements), Placements: placementsView(c, pools, m.Placements)}
 	it.TemplateRate = 1
 	if m.TemplateID != nil {
 		it.TemplateName = tplNames[*m.TemplateID]
 		if r, ok := tplRates[*m.TemplateID]; ok && r > 0 {
 			it.TemplateRate = r
 		}
+	}
+	// 生效折扣（通过的模板特殊折扣 > 模板价 > 1）；解析缺席时随模板价显示。
+	it.SettleRate = rates[m.ChannelID]
+	if it.SettleRate <= 0 {
+		it.SettleRate = it.TemplateRate
 	}
 	if len(m.Placements) > 0 { // the pool it was saved with and pushed to
 		it.PoolID = m.Placements[0].PoolID
@@ -152,9 +166,10 @@ func item(c Caller, pools *connection.Pools, m Mapping, found map[PoolChannel]ne
 			it.UsedDollar = float64(it.UsedQuota) / home.QuotaPerUnit
 		}
 	}
-	if !c.Supplier {
-		it.Owner = &OwnerView{UserID: m.OwnerUserID, Username: m.OwnerUsername, AdminID: m.AdminID, AdminUsername: m.AdminUsername}
-	} else {
+	// 归属人对所有角色下发（工作台渠道列表的归属人列）；上游地址仍只对
+	// 供应商隐藏（渠道 owner 自带的基础设施，供应商端永远留服务器侧）。
+	it.Owner = &OwnerView{UserID: m.OwnerUserID, Username: m.OwnerUsername, AdminID: m.AdminID, AdminUsername: m.AdminUsername}
+	if c.Supplier {
 		it.BaseURL = nil // the channel's upstream address stays server-side
 	}
 	// spec 冻结的上号口径整行可读：密钥模式/聚合策略/分组是表格配置详情
@@ -258,8 +273,8 @@ func mergeEditExtra(spec, form newapi.Extra, keys map[string]struct{}) newapi.Ex
 // is every pushed name's prefix, so it searches labels too); PoolID the pool
 // its placement sits in; TemplateID the shape it was submitted with; Type the
 // channel type via its template (the workspace filters by type, not template);
-// Status 1/2 the wanted state; UserID one supplier's channels (an admin
-// filter, 归属). The list is one active page (PageIndex/PageSize) — the page
+// Status 1/2 the wanted state; UserID one supplier's channels — admins narrow
+// freely, suppliers may only pick themselves or (master) a family member. The list is one active page (PageIndex/PageSize) — the page
 // shows no deleted view.
 type ListQuery struct {
 	OwnerSelf  bool
@@ -272,6 +287,20 @@ type ListQuery struct {
 	Status     int
 	PageIndex  int
 	PageSize   int
+}
+
+// coversUser reports whether userID sits inside what the caller may already
+// see: admins narrow anyone; suppliers only themselves or — for a master —
+// a family member. The family set is the scope's own boundary, so a hit can
+// never widen what List returns, only shrink it to one owner.
+func (c Caller) coversUser(userID int64) bool {
+	if !c.Supplier {
+		return true
+	}
+	if userID == c.UserID {
+		return true
+	}
+	return slices.Contains(c.FamilyUserIDs, userID)
 }
 
 // UsageSummary is the filter-wide 消耗合计 the page shows for settlement:
@@ -287,7 +316,7 @@ type UsageSummary struct {
 // view of each, how many there are altogether, and the 消耗汇总 of the whole
 // filter — the settlement figure, not just the page's share.
 func (s Service) List(ctx context.Context, c Caller, q ListQuery) ([]ListItem, int64, *UsageSummary, error) {
-	f := c.scope()
+	f := c.Scope()
 	f.Name, f.ActiveOnly = strings.TrimSpace(q.Name), true
 	f.PoolID = q.PoolID
 	f.TemplateID = q.TemplateID
@@ -301,6 +330,14 @@ func (s Service) List(ctx context.Context, c Caller, q ListQuery) ([]ListItem, i
 			f.UserID = q.UserID
 		}
 		f.OwnerLike = strings.TrimSpace(q.OwnerName)
+	} else if q.UserID > 0 {
+		// 供应商也能按人收窄（子供应商管理页「名下渠道」弹窗），但只能在
+		// 自己的可见集里挑：总代指名下家族成员，普通供应商指自己；越界
+		// 直接拒绝而非静默放宽——可见范围始终由 Caller 划定。
+		if !c.coversUser(q.UserID) {
+			return nil, 0, nil, errf(400, "user_id %d 不在可见范围", q.UserID)
+		}
+		f.UserID = q.UserID
 	}
 	orm := runtime.Orm()
 	var count int64
@@ -320,9 +357,10 @@ func (s Service) List(ctx context.Context, c Caller, q ListQuery) ([]ListItem, i
 	pools := runtime.Pools()
 	found, down := rows(ms, pools)
 	tplNames, tplRates := templateInfo(ctx, orm)
+	rates := EffectiveRates(ctx, orm, ms)
 	out := make([]ListItem, len(ms))
 	for i, m := range ms {
-		out[i] = item(c, pools, m, found, down, tplNames, tplRates)
+		out[i] = item(c, pools, m, found, down, tplNames, tplRates, rates)
 	}
 	// 消耗列按快照口径（同步日志聚合已下线）：渠道字段的 used_quota 由
 	// new-api 批量刷盘滞后数分钟，item() 已换算美元（÷主站点
@@ -384,7 +422,7 @@ func templateNames(ctx context.Context, orm *gorm.DB) map[int64]string {
 }
 
 // templateInfo answers every template's name and settle rate (disabled ones
-// too): the list shows the inherited rate next to a channel's override.
+// too): the list shows a channel's effective rate next to its template's.
 func templateInfo(ctx context.Context, orm *gorm.DB) (map[int64]string, map[int64]float64) {
 	ts, err := ListTemplates(ctx, orm, false)
 	if err != nil {
@@ -403,7 +441,7 @@ func templateInfo(ctx context.Context, orm *gorm.DB) (map[int64]string, map[int6
 // lookup resolves one channel in the caller's scope (ErrNotFound otherwise,
 // confirming nothing about scope) as the pools have it now.
 func (s Service) lookup(ctx context.Context, orm *gorm.DB, c Caller, channelID int) (target, error) {
-	m, err := MappingOne(ctx, orm, channelID, c.scope())
+	m, err := MappingOne(ctx, orm, channelID, c.Scope())
 	if errors.Is(err, ErrNotFound) {
 		return target{}, errf(http.StatusNotFound, "渠道不存在")
 	}
@@ -435,7 +473,8 @@ func (s Service) Get(ctx context.Context, c Caller, channelID int) (ListItem, er
 	pools := runtime.Pools()
 	found, down := rows([]Mapping{t.m}, pools)
 	tplNames, tplRates := templateInfo(ctx, orm)
-	return item(c, pools, t.m, found, down, tplNames, tplRates), nil
+	rates := EffectiveRates(ctx, orm, []Mapping{t.m})
+	return item(c, pools, t.m, found, down, tplNames, tplRates, rates), nil
 }
 
 // Test runs new-api's channel test on the lead pool. When the channel's spec
@@ -467,32 +506,6 @@ func (s Service) Test(ctx context.Context, c Caller, channelID, poolID int, opts
 	s.audit(ctx, by, byName, "channel.test", t.m.ChannelID, audit.Detail{
 		"pool_id": l.pool.ID, "model": opts.Model, "result": ok, "message": msg, "time": secs, "failed": !ok})
 	return ok, msg, secs, nil
-}
-
-// SetRate sets one channel's 结算折扣 override, or clears it back to the
-// template's (rate nil). Pricing answers 渠道覆盖 > 模板 > 1 at bill time;
-// the bills freeze whatever rate they were priced with. Admin-side config:
-// a supplier caller is refused — pricing is the operator's call, and the
-// proof on the route already checked the admin's password.
-func (s Service) SetRate(ctx context.Context, c Caller, channelID int, rate *float64, by int, byName string) error {
-	if c.Supplier {
-		return errf(http.StatusForbidden, "仅管理员可设置渠道结算折扣")
-	}
-	if rate != nil && (*rate <= 0 || *rate > 1000) {
-		return errf(http.StatusBadRequest, "结算折扣须在 0 至 1000 之间（1 = 按面额结算）")
-	}
-	orm := runtime.Orm()
-	t, err := s.operable(ctx, orm, c, channelID)
-	if err != nil {
-		return err
-	}
-	if err := orm.WithContext(ctx).Model(&models.Channel{}).Where("id = ?", t.m.ChannelID).
-		Updates(map[string]any{"settle_rate": rate, "update_by": by}).Error; err != nil {
-		return err
-	}
-	s.audit(ctx, by, byName, "channel.rate", t.m.ChannelID, audit.Detail{
-		"rate": rate, "template_id": t.m.TemplateID})
-	return nil
 }
 
 // SetStatus sets the status in the pools that have the channel, then records
@@ -727,9 +740,20 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 // (its fork refuses channel disable/delete for 登录凭据 accounts, the custom
 // role=5 supplier role) to a clear Chinese 403 — instead of leaking the
 // remote English original. Everything else passes through untouched.
+// 匹配两步走：fanOut 里的 applyStatus/SetKey 已先用 UpstreamErr 把
+// *Rejected 转成了普通 502（errors.As 在这一步永远落空，英文原文直接漏给
+// 操作员），所以拿到 *Rejected 用它的 Message，其余按错误文本兜底——
+// UpstreamErr 的 errf 文本正是远端原话，关键字足以命中且足够特异。
 func translateRemotePolicy(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
 	var rej *newapi.Rejected
-	if errors.As(err, &rej) && (strings.Contains(rej.Message, "Suppliers cannot") || strings.Contains(rej.Message, "manually disable")) {
+	if errors.As(err, &rej) {
+		msg = rej.Message
+	}
+	if strings.Contains(msg, "Suppliers cannot") || strings.Contains(msg, "manually disable") {
 		return errf(http.StatusForbidden, "远端平台不允许自助禁用/删除该渠道（供应商账号权限限制），请联系平台管理员处理")
 	}
 	return err
@@ -747,6 +771,12 @@ func applyStatus(ctx context.Context, orm *gorm.DB, l live, status int, snapshot
 		return errf(http.StatusConflict, "渠道刚创建，new-api 尚未同步，请稍后再试")
 	}
 	recache(ctx, orm, l.pool, l.p.NewAPIID, l.c, func(c *newapi.Channel) { c.Status = status }, snapshotFor)
+	// 同步禁用 / 软删除成功后立即登记 20 分钟账单核对：同步路径不会置位
+	// status_dirty，reconcile 不会触发；若不在此登记，最后几分钟延迟入账的
+	// 消耗可能在下次全量扫描前就被 StaleDisabledIDs 压制而永久丢失。
+	if status != 1 && snapshotFor > 0 {
+		RegisterBillCheck(ctx, orm, l.pool.ID, l.p.NewAPIID, snapshotFor, "disabled", l.c.Name)
+	}
 	return nil
 }
 

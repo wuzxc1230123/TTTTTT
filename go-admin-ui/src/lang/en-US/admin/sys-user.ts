@@ -12,6 +12,7 @@ export default {
   userId: 'ID',
   loginName: 'Login Name',
   nickNameColumn: 'Nickname',
+  roleColumn: 'Role',
   phoneColumn: 'Phone',
 
   resetPasswordFor: 'Reset password: {name}',

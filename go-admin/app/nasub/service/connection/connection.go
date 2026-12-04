@@ -145,6 +145,20 @@ type Pools struct {
 	slots []*slot
 }
 
+// Fixed answers a Pools of exactly the given pools, in order, the first the
+// home. Load builds its set from the stored rows; this one builds it from a
+// list the caller already has (the worker's tests around a fake API; any
+// future embedding use).
+func Fixed(ps ...*Pool) *Pools {
+	out := &Pools{slots: make([]*slot, len(ps))}
+	for i, p := range ps {
+		s := &slot{id: p.ID}
+		s.p.Store(p)
+		out.slots[i] = s
+	}
+	return out
+}
+
 func (p *Pools) List() []*Pool {
 	out := make([]*Pool, len(p.slots))
 	for i, s := range p.slots {

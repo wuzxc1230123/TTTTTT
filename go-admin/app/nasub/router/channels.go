@@ -33,8 +33,6 @@ func registerChannelsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddl
 		r.POST("/channels/:id/status", nasubmw.RequireProofUnlessSupplier("channel.save"), api.SetChannelStatus)
 		// 修改渠道密钥：敏感操作，与上号/启停同一道 proof（供应商随上号一并豁免）
 		r.PUT("/channels/:id/key", nasubmw.RequireProofUnlessSupplier("channel.save"), api.SetChannelKey)
-		// 渠道结算折扣（每人每渠道各自定价）：动钱的配置，与上号同一道 proof
-		r.PUT("/channels/:id/settle-rate", nasubmw.RequireProof("channel.save"), api.SetChannelRate)
 		r.POST("/channels/:id/placements/:pool_id/retry", api.RetryPlacement)
 		r.GET("/channel-types", api.ChannelTypes)
 		r.GET("/pool-names", api.PoolNames)

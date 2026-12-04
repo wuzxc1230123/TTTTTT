@@ -86,30 +86,58 @@ export interface SupplierView {
   nickName: string
   status: string
   createBy: number
+  /** 供应商类型：1 供应商 / 2 总代 / 3 子供应商（0/缺省按供应商读）。 */
+  level: number
   madeAt: number
+  /** 名下渠道数（含软删）；总代行 = 家族合计（自己+子供应商）。 */
   channels: number
-  /** 已结合计（增量口径：全部流水金额之和）。 */
+  /** 已结合计（增量口径：全部流水金额之和）；总代行 = 家族合计。 */
   settlement: number
-  /** 已用（美元，对账口径，含软删渠道）。 */
+  /** 已用（美元，对账口径，含软删渠道）；总代行 = 家族合计。 */
   used: number
-  /** 待结 = 已用 − 已结；负数为预付结余。 */
+  /** 待结 = 已用 − 已结；负数为预付结余；子供应商行按其总代结账水位。 */
   pending: number
 }
 
-/** Supplier list, server-paged; username and nickname match fuzzily. */
+/** Supplier list, server-paged; username and nickname match fuzzily, level 1/2/3 filters the tier. */
 export function listSuppliers(params?: Record<string, unknown>) {
   return request<ApiResponse<PageResult<SupplierView>>>({ url: '/api/v1/nasub/users', method: 'get', params })
 }
 
-/** Creates the account and marks it a supplier in one step (workspace role). */
-export function createSupplier(data: { username: string; password: string; nickName: string }) {
+/** Creates the account and marks it a supplier in one step (workspace role);
+ *  level 1 供应商 / 2 总代，子供应商由总代在工作台创建。 */
+export function createSupplier(data: { username: string; password: string; nickName: string; level?: number }) {
   return request<ApiResponse<{ id: number }>>({ url: '/api/v1/nasub/users', method: 'post', data })
 }
 
-/** 登记一笔结账（金额为本次结算金额；channelIds 为本次结清的渠道——服务端
- *  按各自水位冻结明细；paidAt 可补记期间；reversesId>0 为冲销）；需 proof。 */
+/** 修改供应商账号：昵称必填；密码空 = 不改；level 0 = 不变、1↔2 可互转
+ *  （联动工作台角色），3 子供应商的类型不可改。 */
+export function updateSupplier(id: number, data: { nickName: string; password?: string; level?: number }) {
+  return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/users/${id}`, method: 'put', data })
+}
+
+/** 子供应商列表（总代工作台）：名下（create_by 链）level=3 的子供应商，
+ *  渠道数/已用/已结/待结按总代的结账水位（与总代结算弹窗同口径）。 */
+export function listSubSuppliers(params?: Record<string, unknown>) {
+  return request<ApiResponse<PageResult<SupplierView>>>({ url: '/api/v1/nasub/portal/subs', method: 'get', params })
+}
+
+/** 总代创建子供应商：建号（工作台角色，归属本总代）+ level=3 档案，一步完成。 */
+export function createSubSupplier(data: { username: string; password: string; nickName: string }) {
+  return request<ApiResponse<{ id: number }>>({ url: '/api/v1/nasub/portal/subs', method: 'post', data })
+}
+
+/** 总代修改自己的子供应商：昵称必填，密码空 = 不改；类型不可改。 */
+export function updateSubSupplier(id: number, data: { nickName: string; password?: string }) {
+  return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/portal/subs/${id}`, method: 'put', data })
+}
+
+/** 登记一笔结账（billIds 为本次结清的每日账单——服务端置为已结算并指向
+ *  本笔流水；paidAt 可补记期间；usedUsd(消耗)/settleUsd(面额=面额×折扣之和)/
+ *  exchangeRate 冻结本笔换算口径：支付金额 = 面额 ÷ 汇率，两位小数）；需 proof。 */
 export function recordSettlement(id: number, data: {
-  amountUsd: number; note: string; paidAt?: number; reversesId?: number; channelIds?: number[]
+  amountUsd: number; note: string; paidAt?: number; reversesId?: number; billIds?: number[]
+  usedUsd?: number; settleUsd?: number; exchangeRate?: number
 }, proof: string) {
   return request<ApiResponse<unknown>>({
     url: `/api/v1/nasub/users/${id}/settlements`, method: 'post', data,
@@ -117,7 +145,7 @@ export function recordSettlement(id: number, data: {
   })
 }
 
-/** 一条结账覆盖的一个渠道的冻结明细（弹窗行还带全周期消耗与过滤键）。 */
+/** 一条结账覆盖的一个渠道的冻结明细（旧数据=冻结明细行，新数据=每日账单）。 */
 export interface SettlementItemRow {
   channelId: number
   name: string
@@ -126,6 +154,8 @@ export interface SettlementItemRow {
   /** 弹窗过滤用：站点 id / 模板 id（冻结明细行为空）。 */
   poolId?: number
   templateId?: number
+  /** 账单日期（2006-01-02；仅账单口径明细下发，旧冻结明细为空）。 */
+  billDate?: string
   faceUsd: number
   /** 全周期当前消耗（快照计数器，仅弹窗预览）。 */
   faceAllUsd?: number
@@ -137,19 +167,63 @@ export interface SettlementItemRow {
   watermark?: number
 }
 
-/** 登记结账弹窗的按渠道可选行：过滤 + 分页；窗口 = 渠道自己的水位（剩余结款）。 */
-export interface SettleItemsResp {
+/** 登记结账弹窗的一行：一条未结算的每日账单（记账时点冻结的渠道增量
+ *  与其生效折扣）。billId 是结算勾选的键。 */
+export interface SettleBillRow {
+  billId: number
+  /** UTC 日期（2006-01-02）。 */
+  billDate: string
+  channelId: number
+  name: string
+  template: string
+  pool: string
+  faceUsd: number
+  rate: number
+  payableUsd: number
+}
+
+/** 登记结账弹窗的账单列表：合计覆盖全部筛选行（非仅本页）。 */
+export interface SettleBillsResp {
   count: number
   pageIndex: number
   pageSize: number
   faceTotal: number
   payableTotal: number
-  channels: SettlementItemRow[]
+  bills: SettleBillRow[]
+}
+
+/** 折扣申请的一行（admin 全量列表与 portal「我的申请」共用）。 */
+export interface RateApplyView {
+  id: number
+  templateId: number
+  templateName: string
+  ownerUserId: number
+  username: string
+  nickName: string
+  /** 申请折扣。 */
+  rate: number
+  /** 该 (申请人, 模板) 当前的生效折扣（最新通过的申请 > 模板价 > 1）。 */
+  effectiveRate: number
+  /** 申请人名下挂该模板的渠道数（含软删）。 */
+  affectedChannels: number
+  reason: string
+  /** 1 待审批 / 2 已通过 / 3 已驳回 / 4 已作废。 */
+  status: number
+  reviewedByName: string
+  createdAt: number
+  reviewedAt?: number
 }
 
 export interface SettlementRow {
   id: number
+  /** 支付金额（面额 ÷ 汇率，两位小数）。 */
   amountUsd: number
+  /** 消耗：原始面额之和（美元；冻结，旧数据/冲销行为 0）。 */
+  usedUsd: number
+  /** 面额：面额×折扣 之和（结算金额合计；冻结）。 */
+  settleUsd: number
+  /** 登记时采用的美元兑人民币汇率（冻结；0 = 旧数据未记）。 */
+  exchangeRate: number
   note: string
   /** 期间时间（Unix 秒；补记时与录入时间不同）。 */
   paidAt?: number
@@ -172,12 +246,62 @@ export function listSettlements(id: number, params?: Record<string, unknown>) {
   )
 }
 
-/** 按渠道结算行：勾选哪些渠道结哪些，应付合计随勾选联动（跨页保留）。
+/** 未结算的每日账单列表（登记结账弹窗勾选）：过滤 + 分页，合计随勾选联动。
  *  pool_id/template_id 与后端 form 标签同名（camelCase 会静默不生效）。 */
 export function listSettleItems(id: number, params?: {
   name?: string; pool_id?: number; template_id?: number; pageIndex?: number; pageSize?: number
 }) {
-  return request<ApiResponse<SettleItemsResp>>({ url: `/api/v1/nasub/users/${id}/settle-items`, method: 'get', params })
+  return request<ApiResponse<SettleBillsResp>>({ url: `/api/v1/nasub/users/${id}/settle-items`, method: 'get', params })
+}
+
+// ---- 折扣申请（特殊折扣：按模板申请，管理员审批） ----
+
+/** 折扣申请列表（后台全量）：状态/账号/模板筛选。 */
+export function listRateApplies(params?: {
+  status?: number; username?: string; template_id?: number; pageIndex?: number; pageSize?: number
+}) {
+  return request<ApiResponse<PageResult<RateApplyView>>>({ url: '/api/v1/nasub/rate-applies', method: 'get', params })
+}
+
+/** 审批：action = approve | reject（需 proof，purpose rate.review）。 */
+export function reviewRateApply(id: number, action: 'approve' | 'reject', proof: string) {
+  return request<ApiResponse<unknown>>({
+    url: `/api/v1/nasub/rate-applies/${id}/review`, method: 'post',
+    data: { action }, headers: { 'X-NaSub-Proof': proof }
+  })
+}
+
+/** 折扣信息的一行（工作台）：名下启用中渠道所挂的一个模板。rate 是当前
+ *  实际计价的生效折扣（自己的最新通过申请 > 总代家族折扣 > 参考折扣 > 1，
+ *  与账单同规则）；无特殊折扣时 rate = refRate。pending：该模板还有待审批
+ *  的申请——通过前账单仍按 rate 走。 */
+export interface RateTemplateRow {
+  templateId: number
+  templateName: string
+  poolId: number
+  poolName: string
+  /** 参考折扣（模板价）。 */
+  refRate: number
+  /** 当前生效折扣。 */
+  rate: number
+  /** 启用中、挂该模板的名下渠道数。 */
+  channels: number
+  pending: boolean
+}
+
+/** 启用渠道模板的折扣信息（工作台）：模板名模糊 + 站点筛选，服务端分页。 */
+export function listOwnRateTemplates(params?: { template_name?: string; pool_id?: number; pageIndex?: number; pageSize?: number }) {
+  return request<ApiResponse<PageResult<RateTemplateRow>>>({ url: '/api/v1/nasub/portal/rate-applies/templates', method: 'get', params })
+}
+
+/** 我的折扣申请（工作台）：每行带该模板当前的生效折扣；模板名/站点筛选。 */
+export function listOwnRateApplies(params?: { status?: number; template_name?: string; pool_id?: number; pageIndex?: number; pageSize?: number }) {
+  return request<ApiResponse<PageResult<RateApplyView>>>({ url: '/api/v1/nasub/portal/rate-applies', method: 'get', params })
+}
+
+/** 发起折扣申请：模板须是申请人渠道在用的；同模板再次提交时自动作废旧的待审批申请。 */
+export function createRateApply(data: { templateId: number; rate: number; reason?: string }) {
+  return request<ApiResponse<{ id: number; voided?: number }>>({ url: '/api/v1/nasub/portal/rate-applies', method: 'post', data })
 }
 
 // ---- 渠道 ----
@@ -200,8 +324,8 @@ export interface ChannelItem {
   pool_name: string
   template_id?: number
   template_name: string
-  /** 本渠道结算折扣覆盖；缺省 = 随模板。 */
-  settle_rate?: number
+  /** 生效折扣（通过的模板特殊折扣 > 模板价 > 1，只读展示）。 */
+  settle_rate: number
   /** 模板折扣（继承的基准价）。 */
   template_rate: number
   name: string
@@ -413,14 +537,6 @@ export function setChannelKey(
   })
 }
 
-/** 渠道结算折扣（每人每渠道各自定价）：rate=null 清除回随模板；需 proof。 */
-export function setChannelRate(id: number, rate: number | null, proof: string) {
-  return request<ApiResponse<unknown>>({
-    url: `/api/v1/nasub/channels/${id}/settle-rate`, method: 'put', data: { rate },
-    headers: { 'X-NaSub-Proof': proof }
-  })
-}
-
 export function retryPlacement(id: number, poolId: number) {
   return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/channels/${id}/placements/${poolId}/retry`, method: 'post' })
 }
@@ -479,7 +595,14 @@ export interface SettlementLogRow {
   userId: number
   username: string
   nickName: string
+  /** 支付金额（面额 ÷ 汇率，两位小数）。 */
   amountUsd: number
+  /** 消耗：原始面额之和（美元；冻结，旧数据/冲销行为 0）。 */
+  usedUsd: number
+  /** 面额：面额×折扣 之和（结算金额合计；冻结）。 */
+  settleUsd: number
+  /** 登记时采用的美元兑人民币汇率（冻结；0 = 旧数据未记）。 */
+  exchangeRate: number
   note: string
   /** >0：本行冲销那一行（金额为负）。 */
   reversesId: number
@@ -746,7 +869,7 @@ export interface BoardTotals {
   online_accounts: number
 }
 
-/** worker 每轮整包重写的缓存数据包；generated_at 是版本号（前端轮询带上）。 */
+/** worker 维护的缓存数据包；generated_at 是内容版本——只在数据变化时移动。 */
 export interface BoardPackage {
   generated_at: number
   window_hours: number
@@ -757,6 +880,8 @@ export interface BoardPackage {
 export interface BoardEnvelope {
   generated_at: number
   unchanged: boolean
+  /** 服务端按缓存行心跳判断的写入侧存活状态（时钟以服务端为准，不受客户端时差影响）。 */
+  worker_stale: boolean
   package: BoardPackage | null
 }
 

@@ -2,11 +2,13 @@ package apis
 
 import (
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
 	"github.com/go-admin-team/go-admin-core/v2/sdk/api"
 
+	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service"
 	"go-admin/app/nasub/service/board"
 	"go-admin/app/nasub/service/dto"
@@ -107,10 +109,12 @@ func (e ReadSide) DataAlerts(c *gin.Context) {
 //	@Summary      平台数据看板（缓存数据包）
 //	@Description  worker 定时从各站点汇总的看板数据包：平台与各站点的 24h
 //	@Description  指标与按小时×模型的消耗分布。只读缓存，永不触碰站点——
-//	@Description  version 与缓存 generated_at 相同时只回 unchanged，不带载荷
+//	@Description  version 与缓存 generated_at（内容版本，只在数据变化时移动）
+//	@Description  相同时只回 unchanged，不带载荷；worker_stale 按缓存行的
+//	@Description  心跳判断写入侧是否存活（服务端时钟，不受客户端时差影响）
 //	@Tags         nasub-board
 //	@Param        version  query int  false "调用方持有的 generated_at；相同则回 {unchanged:true}"
-//	@Security    Bearer
+//	@Security     Bearer
 //	@Success      200  {object} response.Response
 //	@Router       /api/v1/nasub/board [get]
 func (e ReadSide) Board(c *gin.Context) {
@@ -118,15 +122,20 @@ func (e ReadSide) Board(c *gin.Context) {
 		e.Error(500, err, "看板缓存不可用")
 		return
 	}
-	pkg, ok := board.Load(c.Request.Context(), e.Orm)
+	pkg, beat, ok := board.Load(c.Request.Context(), e.Orm)
 	if !ok {
 		// 尚无任何同步轮次（新库/新功能）：空包让页面走空态，而不是报错。
-		e.OK(gin.H{"generated_at": 0, "unchanged": false, "package": nil}, "ok")
+		e.OK(gin.H{"generated_at": 0, "unchanged": false, "worker_stale": false, "package": nil}, "ok")
 		return
 	}
+	// The version moves only with the content now, so the heartbeat the
+	// writer touches every round — loaded above as the row's updated_at — is
+	// what separates a quiet-but-alive writer from a dead one. Five intervals
+	// of slack covers a slow round and a restart.
+	stale := time.Since(beat) > 5*runtime.Tune().BoardEvery
 	if v, err := strconv.ParseInt(c.Query("version"), 10, 64); err == nil && v == pkg.GeneratedAt {
-		e.OK(gin.H{"generated_at": pkg.GeneratedAt, "unchanged": true, "package": nil}, "ok")
+		e.OK(gin.H{"generated_at": pkg.GeneratedAt, "unchanged": true, "worker_stale": stale, "package": nil}, "ok")
 		return
 	}
-	e.OK(gin.H{"generated_at": pkg.GeneratedAt, "unchanged": false, "package": pkg}, "ok")
+	e.OK(gin.H{"generated_at": pkg.GeneratedAt, "unchanged": false, "worker_stale": stale, "package": pkg}, "ok")
 }

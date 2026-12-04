@@ -79,10 +79,46 @@ func (e Suppliers) CreateSupplier(c *gin.Context) {
 	}
 	id, err := s.CreateSupplier(c.Request.Context(), req, user.GetUserId(c), user.GetUserName(c))
 	if err != nil {
-		e.Error(400, err, "创建供应商失败：参数不合法或名称已存在")
+		nasubBizErr(&e.Api, err) // ValidationError 带具体文案（用户名/密码/类型…）
 		return
 	}
 	e.OK(gin.H{"id": id}, "供应商已创建")
+}
+
+// UpdateSupplier
+//
+//	@Summary      修改供应商账号
+//	@Description  昵称必填；密码空 = 不改；类型 0 = 不变、1↔2 可互转（联动工作台角色），
+//	@Description  3 子供应商的类型不可改（昵称/密码仍可改）
+//	@Tags         nasub-users
+//	@Accept       json
+//	@Param        id    path  int                    true  "sys_user id"
+//	@Param        body  body  dto.SupplierUpdateReq  true  "昵称/密码(可选)/类型(可选)"
+//	@Security    Bearer
+//	@Success     200  {object} response.Response
+//	@Router       /api/v1/nasub/users/{id} [put]
+func (e Suppliers) UpdateSupplier(c *gin.Context) {
+	s := service.Suppliers{}
+	req := dto.SupplierUpdateReq{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	req.Id = id
+	if err := s.UpdateSupplier(c.Request.Context(), req, user.GetUserId(c), user.GetUserName(c)); err != nil {
+		nasubBizErr(&e.Api, err) // ValidationError 带具体文案（昵称/密码/类型…）
+		return
+	}
+	e.OK(nil, "供应商已修改")
 }
 
 // MakeSupplier
@@ -264,8 +300,8 @@ func (e Suppliers) ExportStatement(c *gin.Context) {
 
 // GetSettleItems
 //
-//	@Summary      按渠道结算行（登记结账弹窗勾选用）
-//	@Description  快照水位口径：每渠道 当前消耗/自上次结款水位的增量（剩余结款）/折扣；过滤 + 分页
+//	@Summary      未结算账单列表（登记结账弹窗勾选用）
+//	@Description  家族口径的未结算每日账单：日期/渠道/模板/站点/面额/折扣/应付；过滤 + 分页
 //	@Param        id          path  int     true  "sys_user id"
 //	@Param        name        query string  false "渠道名模糊"
 //	@Param        pool_id     query int     false "站点 id"
@@ -279,7 +315,7 @@ func (e Suppliers) GetSettleItems(c *gin.Context) {
 	s := service.Suppliers{}
 	uri := dto.MakeSupplierReq{}
 	q := dto.SettleItemsReq{}
-	var out dto.SettleItemsResp
+	var out dto.SettleBillsResp
 	if err := e.MakeContext(c).MakeOrm().Bind(&q, binding.Query).MakeService(&s.Service).Errors; err != nil {
 		e.Errors = err
 		return
@@ -328,4 +364,101 @@ func (e Suppliers) ListSettlements(c *gin.Context) {
 	// sumUsd 为窗口净额合计（全部筛选行，含冲销）：弹窗合计条
 	e.OK(gin.H{"list": list, "count": count, "pageIndex": req.GetPageIndex(),
 		"pageSize": req.GetPageSize(), "sumUsd": sumUsd}, "ok")
+}
+
+// ListSubSuppliers
+//
+//	@Summary      子供应商列表（总代工作台，分页）
+//	@Description  仅供应商总代可访问：名下（create_by 链）level=3 的子供应商，
+//	@Description  带渠道数/已用/已结/待结（水位按总代的结账行，与结算弹窗同口径）
+//	@Tags         nasub-subs
+//	@Param        username   query  string  false  "账号模糊匹配"
+//	@Param        nick_name  query  string  false  "昵称模糊匹配"
+//	@Param        pageIndex  query  int     false  "页码，从 1 起"
+//	@Param        pageSize   query  int     false  "每页条数"
+//	@Security    Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/portal/subs [get]
+func (e Suppliers) ListSubSuppliers(c *gin.Context) {
+	s := service.Suppliers{}
+	req := dto.SubSuppliersGetPageReq{}
+	list := make([]dto.SupplierView, 0)
+	var count int64
+	if err := e.MakeContext(c).MakeOrm().Bind(&req, binding.Query).MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := s.ListSubSuppliers(c.Request.Context(), supplierCaller(c).UserID, req, &list, &count); err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.PageOK(list, int(count), req.GetPageIndex(), req.GetPageSize(), "ok")
+}
+
+// CreateSubSupplier
+//
+//	@Summary      总代创建子供应商
+//	@Description  建 sys_user（工作台角色，create_by=总代）+ level=3 档案，一步完成；
+//	@Description  仅供应商总代可调用（服务内校验，防角色配置漂移直调）
+//	@Tags         nasub-subs
+//	@Accept       json
+//	@Param        body  body  dto.SubCreateReq  true  "用户名/密码/昵称"
+//	@Security    Bearer
+//	@Success     200  {object} response.Response
+//	@Router       /api/v1/nasub/portal/subs [post]
+func (e Suppliers) CreateSubSupplier(c *gin.Context) {
+	s := service.Suppliers{}
+	req := dto.SubCreateReq{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	caller := supplierCaller(c)
+	id, err := s.CreateSubSupplier(c.Request.Context(), caller.UserID, req, caller.Username)
+	if err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(gin.H{"id": id}, "子供应商已创建")
+}
+
+// UpdateSubSupplier
+//
+//	@Summary      总代修改子供应商
+//	@Description  仅总代可调用：名下（create_by 链）level=3 的子供应商，
+//	@Description  改昵称（必填）与重置密码（空 = 不改）；类型不可改
+//	@Tags         nasub-subs
+//	@Accept       json
+//	@Param        id    path  int                 true  "sys_user id"
+//	@Param        body  body  dto.SubUpdateReq    true  "昵称/密码(可选)"
+//	@Security    Bearer
+//	@Success     200  {object} response.Response
+//	@Router       /api/v1/nasub/portal/subs/{id} [put]
+func (e Suppliers) UpdateSubSupplier(c *gin.Context) {
+	s := service.Suppliers{}
+	req := dto.SubUpdateReq{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	req.Id = id
+	caller := supplierCaller(c)
+	if err := s.UpdateSubSupplier(c.Request.Context(), caller.UserID, req, caller.Username); err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(nil, "子供应商已修改")
 }

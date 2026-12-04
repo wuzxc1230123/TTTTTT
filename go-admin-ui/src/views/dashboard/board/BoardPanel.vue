@@ -107,7 +107,7 @@
  * （24 小时/7 天/29 天）；小时档可选 24/36/48 小时（裁到后端序列窗口），
  * 天/周档预设 7/14/29 天。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   Ticket, Coin, Histogram, Odometer, Lightning, Avatar, Refresh
@@ -124,14 +124,14 @@ defineOptions({ name: 'BoardPanel' })
 
 const { t } = useI18n()
 
-// 后端 boardevery 默认 60s；前端取同一节奏轮询。连续 5 个周期没有新包，
-// 同步链路多半停了——明示给用户（用本地收包时刻判断，免时钟偏差）。
+// 后端 boardevery 默认 60s；前端取同一节奏轮询。写入侧是否存活由服务端
+// worker_stale 判断（按缓存行心跳，时钟以服务端为准）；内容版本只在数据
+// 变化时移动，轮询多为 {unchanged:true} 的空响应。
 const POLL_MS = 60_000
-const STALE_AFTER_MS = 5 * 60_000
 
 const pkg = ref<BoardPackage | null>(null)
 const version = ref(0)
-const lastSyncAt = ref(0)
+const workerStale = ref(false)
 const loading = ref(false)
 const failed = ref(false)
 const selected = ref(0)
@@ -212,10 +212,9 @@ const cards = computed(() => {
   ]
 })
 
-/** 连续多个轮询周期没有新包：同步链路可能停了。以本地收包时刻为准，
- *  不拿客户端时钟和服务端 generated_at 比（时钟偏差会误报）。 */
-const isStale = computed(() => !!lastSyncAt.value &&
-  Date.now() - lastSyncAt.value > STALE_AFTER_MS)
+/** 写入侧心跳超龄（服务端判断并随响应下发）：内容版本不随轮次移动后，
+ *  “没有新包”不再等于“链路停了”——静默是健康态，心跳停了才是。 */
+const isStale = computed(() => workerStale.value && !failed.value)
 
 const syncTone = computed(() =>
   (failed.value ? 'failed' : isStale.value ? 'stale' : ''))
@@ -242,7 +241,8 @@ function siteLabel(s: BoardSite): string {
 }
 
 /** force=true 不带 version——手动刷新一定拿整包；轮询带 version，未变即短
- *  路（服务端只回 generated_at），高并发轮询的响应体接近于零。 */
+ *  路（服务端只回 generated_at 与 worker_stale），高并发轮询的响应体接近
+ *  于零。 */
 async function load(force = false) {
   loading.value = true
   try {
@@ -250,8 +250,8 @@ async function load(force = false) {
     const env = res.data
     if (env.package) {
       pkg.value = env.package
-      lastSyncAt.value = Date.now()
     }
+    workerStale.value = !!env.worker_stale
     version.value = env.generated_at
     failed.value = false
   } catch {
@@ -268,10 +268,32 @@ function tick() {
   load(false)
 }
 
-onMounted(() => {
+// 首页在 keep-alive 缓存里：离开页面组件只是 deactivated 不 unmount，
+// 定时器必须跟着 activated/deactivated 走，否则每次回到首页都叠一个新的
+// setInterval（真机实测轮询请求随切换次数成倍增长，供应商角色还会因此
+// 收到一串无意义的错误提示）。
+//
+// 首次挂载必须走 onMounted：keep-alive 的 activated 钩子在首挂只惠及直接
+// 子层，而这里隔了懒加载的路由组件（Dashboard 是 async wrapper），本组件
+// 作为孙子层首挂收不到 activated（Vue 3.5 实测；只有离开再回来才触发）——
+// 只挂 onActivated 会让首次进入首页不发请求、不启轮询，点了刷新按钮才出
+// 数据。mounted 与 activated 天然互补：首挂走前者，缓存后的再进入走后者；
+// timer 幂等保护兜住两者都触发的场景。
+function activate() {
+  if (!timer) {
+    timer = setInterval(tick, POLL_MS)
+    document.addEventListener('visibilitychange', tick)
+  }
   load(true)
-  timer = setInterval(tick, POLL_MS)
-  document.addEventListener('visibilitychange', tick)
+}
+
+onMounted(activate)
+onActivated(activate)
+
+onDeactivated(() => {
+  if (timer) clearInterval(timer)
+  timer = null
+  document.removeEventListener('visibilitychange', tick)
 })
 
 onBeforeUnmount(() => {

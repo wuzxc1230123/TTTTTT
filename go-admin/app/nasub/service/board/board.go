@@ -1,11 +1,18 @@
 // Package board builds the platform board's data package (首页数据看板).
 //
 // The division of labor is the module's high-concurrency story: the worker's
-// single writer fetches every live pool's site-level stats once per round and
-// stores the whole aggregated package as one cached row; the read API serves
-// that row and never talks to a pool. Readers can stampede as much as they
-// like — the pools see at most two calls per pool per round (SiteStat and
-// QuotaData), whatever the page count.
+// single writer fetches every live pool once per round and stores the whole
+// aggregated package as one cached row; the read API serves that row and
+// never talks to a pool. Readers can stampede as much as they like — the
+// pools see at most two calls per pool per round (SiteStat and QuotaData),
+// whatever the page count, and a quiet pool one: the usage series is read
+// again only when the site's stat fingerprint moved or an hour boundary
+// rolled. The row is rewritten (and its version bumped) only when the
+// package's content actually changed — a quiet board costs a heartbeat
+// UPDATE, not a fat payload rewrite, and readers polling with the version
+// get {unchanged: true} instead of the re-download an always-restamped
+// version forced. The heartbeat (the row's updated_at, touched every round)
+// is what tells a quiet-but-alive writer from a dead one.
 package board
 
 import (
@@ -13,6 +20,7 @@ import (
 	"encoding/json"
 	"log"
 	"math"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -104,19 +112,78 @@ const (
 	perSiteTimeout   = 10 * time.Second
 )
 
+// FetchState carries what one round needs from the previous ones to decide
+// whether a pool's usage series must be read again: that pool's last SiteStat
+// answer — the site's change fingerprint, which any spend, request or token
+// in the card window moves (old traffic aging out of the window moves it
+// too) — and the hour floor of its last usage read, the series' slice
+// boundaries moving on the hour (midnight included). The zero state reads
+// everything, which is also what a restart wants. Guarded by a mutex: a
+// round fetches its pools concurrently.
+type FetchState struct {
+	mu   sync.Mutex
+	stat map[int64]statTriple
+	hour map[int64]int64
+}
+
+// statTriple is a pool's SiteStat answer as a fingerprint: the card window's
+// quota sum plus the live rates as ints. A consume log cannot move less than
+// one of the three — a request with neither quota nor tokens is a failure,
+// and failures are not consume logs (type 2).
+type statTriple struct {
+	Quota, Rpm, Tpm int64
+}
+
+// reuse notes this round's stat answer for poolID and answers whether the
+// usage series may be carried from the previous read: the fingerprint has
+// not moved and the hour floor (every slice boundary) is the same one the
+// series was read under.
+func (f *FetchState) reuse(poolID int64, t statTriple, hour int64) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stat == nil {
+		f.stat, f.hour = map[int64]statTriple{}, map[int64]int64{}
+	}
+	same := f.stat[poolID] == t && f.hour[poolID] == hour
+	f.stat[poolID] = t
+	return same
+}
+
+// fetched records that poolID's usage series was read under hour.
+func (f *FetchState) fetched(poolID, hour int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.hour == nil {
+		f.hour = map[int64]int64{}
+	}
+	f.hour[poolID] = hour
+}
+
 // Round fetches every live pool and returns the new package. Down pools keep
 // their previous row (stale, up=false) from prev, so a dead site ages on the
 // page rather than vanishing; pools that were deleted disappear. The caller
 // hands over the pool list it already loaded (Pools.List); nil means none.
 func Round(ctx context.Context, orm *gorm.DB, live []*connection.Pool, prev *Package) *Package {
+	return RoundWith(ctx, orm, live, prev, nil)
+}
+
+// RoundWith is Round carrying the writer's FetchState across rounds: with it
+// a pool whose stat fingerprint did not move since its last usage read, in
+// the same hour, keeps that read's series and card sums — exactly what a
+// fresh /api/data/ call would compute, at none of its cost. The returned
+// package carries no stamp: the writer versions and stores it only when its
+// content moved (SameContent), so GeneratedAt stays what it names — the
+// moment the data last changed.
+func RoundWith(ctx context.Context, orm *gorm.DB, live []*connection.Pool, prev *Package, fs *FetchState) *Package {
 	// Sites 非空切片起步：空轮次也要下发 [] 而不是 null（前端契约）。
-	pkg := &Package{GeneratedAt: time.Now().Unix(), WindowHours: ChartHours, Sites: []SiteBoard{}}
+	pkg := &Package{WindowHours: ChartHours, Sites: []SiteBoard{}}
 	online := onlineAccounts(ctx, orm)
 
 	// 卡片看近 24 小时，小时序列铺到近 48 小时（页面的 24/36/48 小时档）；
 	// 一次调用抓满 29 天（new-api 看板的周粒度跨度），小时/天序列从同一份
 	// 数据里本地聚出——站点侧每轮仍只有一个 /api/data/ 请求。
 	now := time.Now()
+	hourFloor := now.Truncate(time.Hour).Unix()
 	chartHourStart := now.Add(-ChartHours * time.Hour).Truncate(time.Hour)
 	cardHourStart := now.Add(-WindowHours * time.Hour).Truncate(time.Hour)
 	dayStart := midnight(now.AddDate(0, 0, -(WindowDays - 1)))
@@ -144,7 +211,7 @@ func Round(ctx context.Context, orm *gorm.DB, live []*connection.Pool, prev *Pac
 		go func(i int, p *connection.Pool) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			results[i] = fetchSite(ctx, p, prevByID[p.ID], online[p.ID], cardHourStart, chartHourStart, dayStart, end)
+			results[i] = fetchSite(ctx, p, prevByID[p.ID], online[p.ID], cardHourStart, chartHourStart, dayStart, end, hourFloor, fs)
 		}(i, p)
 	}
 	wg.Wait()
@@ -172,7 +239,14 @@ func Round(ctx context.Context, orm *gorm.DB, live []*connection.Pool, prev *Pac
 // (cardStart); dayStart bounds the calendar-day series. A failed call
 // degrades its own slice — the rates alone still fill the cards, the series
 // alone still fills the chart — and only a pool refusing both ends up stale.
-func fetchSite(ctx context.Context, p *connection.Pool, prev SiteBoard, online int, cardStart, chartStart, dayStart time.Time, end int64) SiteBoard {
+//
+// The usage read is the event-driven half: when this round's stat answer
+// matches the one the series was last read under, in the same hour (so every
+// slice boundary is unchanged), the previous row's series and card sums are
+// exactly what a fresh read would compute — a quiet pool costs the one stat
+// call, not the 29-day aggregation. The live gauges stay live: rpm/tpm come
+// from this round's stat either way.
+func fetchSite(ctx context.Context, p *connection.Pool, prev SiteBoard, online int, cardStart, chartStart, dayStart time.Time, end int64, hourFloor int64, fs *FetchState) SiteBoard {
 	unit := p.QuotaPerUnit
 	s := SiteBoard{
 		PoolID: p.ID, Name: p.Name, Up: true,
@@ -182,15 +256,30 @@ func fetchSite(ctx context.Context, p *connection.Pool, prev SiteBoard, online i
 	defer cancel()
 
 	statOK := false
+	var triple statTriple
 	if stat, err := p.API.SiteStat(fctx, newapi.LogQuery{Start: cardStart.Unix(), End: end}); err == nil {
 		statOK = true
-		s.Rpm, s.Tpm = int64(stat.Rpm), int64(stat.Tpm)
+		triple = statTriple{stat.Quota, int64(stat.Rpm), int64(stat.Tpm)}
+		s.Rpm, s.Tpm = triple.Rpm, triple.Tpm
 		if unit > 0 {
 			s.QuotaUsd = roundUsd(float64(stat.Quota) / unit)
 		}
 	} else if ctx.Err() == nil {
 		log.Printf("board round: site stat of pool %d: %v", p.ID, err)
 	}
+
+	// The carry needs a previous row of this pool and a fingerprint+hour
+	// match; "the previous row has data" is deliberately NOT required — an
+	// idle site's empty series is exactly what a fresh read would return, and
+	// a previously failed read leaves the hour stale, which reuse already
+	// refuses. (hasBoardData here re-fetched a quiet no-history site every
+	// round — found on the real rig.)
+		if statOK && fs != nil && fs.reuse(p.ID, triple, hourFloor) && prev.PoolID == p.ID {
+			kept := prev
+			kept.Name, kept.Up, kept.Stale, kept.OnlineAccounts = p.Name, true, false, online
+			kept.Rpm, kept.Tpm = triple.Rpm, triple.Tpm
+			return kept
+		}
 
 	rows, err := p.API.QuotaData(fctx, dayStart.Unix(), end)
 	if err != nil {
@@ -208,6 +297,9 @@ func fetchSite(ctx context.Context, p *connection.Pool, prev SiteBoard, online i
 			s.Up, s.Stale = false, true
 		}
 		return s
+	}
+	if fs != nil {
+		fs.fetched(p.ID, hourFloor)
 	}
 
 	// The quota_data slice owns the cards when it answers: it has the true
@@ -303,7 +395,16 @@ func capSeries(rows []ModelHour) []ModelHour {
 	for name, usd := range totalsMap {
 		totals = append(totals, total{name, usd})
 	}
-	sort.Slice(totals, func(i, j int) bool { return totals[i].usd > totals[j].usd })
+	// The Top-N cut needs a total order: models tie on quota all the time
+	// (every $0-round ties at zero), and an unstable sort would fold a
+	// different set of names round over round — flapping content that the
+	// version guard then reports as change. Ties break by name.
+	sort.Slice(totals, func(i, j int) bool {
+		if totals[i].usd != totals[j].usd {
+			return totals[i].usd > totals[j].usd
+		}
+		return totals[i].name < totals[j].name
+	})
 	keep := make(map[string]bool, topModels)
 	for i, t := range totals {
 		if i < topModels {
@@ -370,13 +471,13 @@ func onlineAccounts(ctx context.Context, orm *gorm.DB) map[int64]int {
 		PoolId int64
 		N      int64
 	}
-	err := orm.WithContext(ctx).
-		Table("nasub_channel_placement p").
-		Select("p.pool_id AS pool_id, COUNT(*) AS n").
-		Joins("JOIN nasub_channel c ON c.id = p.channel_id").
-		Where("p.state = ? AND c.cached_status = ?", models.PlacementCreated, 1).
-		Group("p.pool_id").
-		Scan(&rows).Error
+		err := orm.WithContext(ctx).
+			Table("nasub_channel_placement p").
+			Select("p.pool_id AS pool_id, COUNT(*) AS n").
+			Joins("JOIN nasub_channel c ON c.id = p.channel_id").
+			Where("p.state = ? AND c.cached_status = ? AND p.deleted_at = 0 AND c.deleted_at = 0", models.PlacementCreated, 1).
+			Group("p.pool_id").
+			Scan(&rows).Error
 	if err != nil {
 		log.Printf("board round: online accounts: %v", err)
 		return out
@@ -385,6 +486,21 @@ func onlineAccounts(ctx context.Context, orm *gorm.DB) map[int64]int {
 		out[r.PoolId] = int(r.N)
 	}
 	return out
+}
+
+// SameContent answers whether two packages carry the same board, stamps
+// aside: sites and totals field for field. Round over round most of a
+// package is idle (a quiet site's numbers move only as its windows age), and
+// rewriting — and re-versioning, forcing every reader to re-download — what
+// did not change is the write amplifier this guard removes. The stored
+// floats round to 6 decimals on every path, so equal data compares equal
+// regardless of accumulation order.
+func SameContent(a, b *Package) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.WindowHours == b.WindowHours &&
+		reflect.DeepEqual(a.Sites, b.Sites) && reflect.DeepEqual(a.Totals, b.Totals)
 }
 
 // Save rewrites the single cached package row (id fixed at 1): the read API's
@@ -410,22 +526,33 @@ func Save(ctx context.Context, orm *gorm.DB, pkg *Package) error {
 	return orm.WithContext(ctx).Create(&row).Error
 }
 
-// Load reads the cached package; ok is false before the first round ever
-// stored one (fresh install, or the board disabled).
-func Load(ctx context.Context, orm *gorm.DB) (*Package, bool) {
+// Touch is the writer's heartbeat: a self-assignment that moves the row's
+// updated_at (gorm's auto-touch) and nothing else. The version moves only
+// with the content now, so the read side tells a quiet-but-alive writer from
+// a dead one by this stamp's age, never by the version's.
+func Touch(ctx context.Context, orm *gorm.DB) error {
+	return orm.WithContext(ctx).Model(&models.BoardCache{}).
+		Where("id = ?", 1).
+		Update("generated_at", gorm.Expr("generated_at")).Error
+}
+
+// Load reads the cached package and the row's heartbeat (its updated_at,
+// touched every round the writer lives, content or not). ok is false before
+// the first round ever stored one (fresh install, or the board disabled).
+func Load(ctx context.Context, orm *gorm.DB) (pkg *Package, beat time.Time, ok bool) {
 	if orm == nil {
-		return nil, false
+		return nil, time.Time{}, false
 	}
 	var row models.BoardCache
 	if err := orm.WithContext(ctx).Where("id = ?", 1).First(&row).Error; err != nil {
-		return nil, false
+		return nil, time.Time{}, false
 	}
-	var pkg Package
-	if err := json.Unmarshal(row.Payload, &pkg); err != nil {
+	var p Package
+	if err := json.Unmarshal(row.Payload, &p); err != nil {
 		log.Printf("board cache: unreadable package: %v", err)
-		return nil, false
+		return nil, time.Time{}, false
 	}
-	return &pkg, true
+	return &p, row.UpdatedAt, true
 }
 
 // roundUsd trims float noise beyond 6 decimals. Two was a display decision

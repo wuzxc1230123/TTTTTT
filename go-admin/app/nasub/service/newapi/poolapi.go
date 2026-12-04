@@ -15,7 +15,19 @@ type PoolAPI interface {
 	Status(ctx context.Context) (float64, error)
 	Groups(ctx context.Context) ([]string, error)
 
-	RecentChannels(ctx context.Context, page int) ([]ListedChannel, int, error)
+		RecentChannels(ctx context.Context, page int) ([]ListedChannel, int, error)
+		// RecentEnabled is the rotation set of the refresh loop: the enabled
+		// channels only (the list endpoint's own status filter). See client.go.
+		RecentEnabled(ctx context.Context, page int) ([]ListedChannel, int, error)
+		// RecentDisabled pages the disabled channels (status=0) for adaptive
+		// bulk absence detection when mass disables occur. See client.go.
+		RecentDisabled(ctx context.Context, page int) ([]ListedChannel, int, error)
+	// ChannelProbe / LogTailPage feed the worker's event-driven refresh: the
+	// cheapest change fingerprint the list answers, and the consume-log tail
+	// that names the channels that spent since a cursor. See client.go and
+	// logs.go.
+	ChannelProbe(ctx context.Context, status int) (total int, typeCounts map[string]int, err error)
+	LogTailPage(ctx context.Context, start, end int64, page int) (LogTailPage, error)
 	Channel(ctx context.Context, id int) (Channel, error)
 	CreateChannel(ctx context.Context, req CreateRequest) ([]int, error)
 	UpdateChannel(ctx context.Context, id int, name, models string) error
@@ -40,5 +52,39 @@ type PoolAPI interface {
 	Data(ctx context.Context, method, path string, body any) (json.RawMessage, error)
 }
 
-// compile-time proof the new-api client is the reference implementation.
-var _ PoolAPI = (*Client)(nil)
+// Optional high-throughput capability interfaces implemented by *Client.
+// Keeping them separate from PoolAPI preserves mock compatibility and lets the
+// worker auto-detect and gracefully fall back on forked/legacy deployments.
+
+// FastBulkAPI pulls large channel slices via /api/channel/search (unbounded
+// page_size on standard new-api) grouped by status & type.
+type FastBulkAPI interface {
+	BulkChannelsByStatus(ctx context.Context, status, typeFilter, page, pageSize int) ([]ListedChannel, int, error)
+}
+
+// LogExportAPI streams consume logs in one HTTP request via /api/log/export
+// (NDJSON), enabling 10-second near-realtime spend sync.
+type LogExportAPI interface {
+	ExportConsumeLogs(ctx context.Context, start, end int64) ([]LogDelta, error)
+}
+
+// BatchStatusAPI updates multiple channels' status in a single call via
+// POST /api/channel/status/batch.
+type BatchStatusAPI interface {
+	BatchSetStatus(ctx context.Context, ids []int, status int) (int, error)
+}
+
+// AuditEventsAPI queries GET /api/audit for manual channel changes (status,
+// config edits, deletes, batch ops) to detect off-band panel edits in seconds.
+type AuditEventsAPI interface {
+	ChannelAuditEvents(ctx context.Context, start, end int64) (ChannelAuditSummary, error)
+}
+
+// compile-time proof the new-api client implements the core and fast interfaces.
+var (
+	_ PoolAPI        = (*Client)(nil)
+	_ FastBulkAPI    = (*Client)(nil)
+	_ LogExportAPI   = (*Client)(nil)
+	_ BatchStatusAPI = (*Client)(nil)
+	_ AuditEventsAPI = (*Client)(nil)
+)

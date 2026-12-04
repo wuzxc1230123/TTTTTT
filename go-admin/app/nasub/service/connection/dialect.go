@@ -67,7 +67,7 @@ func TemplateTypesOf(dialect string) ([]int, bool) {
 // grew up with).
 //
 // 新增站点类型的完整步骤（扩展插口，四处各自独立、无隐藏耦合）：
-//  1. 实现 newapi.PoolAPI（业务层只面向这个接口，15 个方法）；
+//  1. 实现 newapi.PoolAPI（业务层只面向这个接口，18 个方法）；
 //  2. 在 dialectRegistry 加一条（站点表单下拉 + 模板可选渠道类型）；
 //  3. 视需要在 service 侧扩展模板策略（TemplateTypesOf 已随注册表生效）；
 //  4. 前端在 CHANNEL_TYPE_CATALOG 补该类型的渠道 schema（go-admin-ui）。

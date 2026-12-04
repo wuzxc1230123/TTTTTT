@@ -23,6 +23,8 @@ func registerUsersRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddlewa
 	{
 		r.GET("", api.ListSuppliers)
 		r.POST("", api.CreateSupplier)
+		// 修改：昵称/密码（空 = 不改）/类型 1↔2（联动工作台角色）。
+		r.PUT("/:id", api.UpdateSupplier)
 		r.POST("/:id/supplier", api.MakeSupplier)
 		r.DELETE("/:id/supplier", api.UnmakeSupplier)
 		// 登记结账动的是钱：与站点/模板/上号同一道 proof（结算分析 P1④）。

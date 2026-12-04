@@ -61,13 +61,6 @@
             type="primary"
             @click="openEdit(row)"
           >{{ $t('common.edit') }}</el-button>
-          <!-- 复制 = 预填全部可复制字段强制走新建（创建权限），代理密文不复制 -->
-          <el-button
-            v-permisaction="['nasub:templates:add']"
-            link
-            type="primary"
-            @click="openCopy(row)"
-          >{{ $t('nasub.templates.copy') }}</el-button>
           <el-popconfirm :title="$t('nasub.templates.deleteConfirm')" :width="360" @confirm="remove(row.id)">
             <template #reference>
               <el-button v-permisaction="['nasub:templates:delete']" link type="danger">
@@ -115,7 +108,7 @@
       </el-form-item>
       <el-form-item :label="$t('nasub.templates.supplier')" required>
         <!-- 编辑态锁定渠道类型：类型决定地址/密钥/模型的整套口径，改类型
-             等于换一种渠道，须走新建（或复制） -->
+             等于换一种渠道，须走新建 -->
         <el-select v-model="form.model.channelType" filterable style="width: 100%" :disabled="dialectBlocked || form.id > 0" @change="onTypeChange">
           <el-option-group v-for="g in typeGroups" :key="g.label" :label="g.label">
             <el-option v-for="t in g.items" :key="t.id" :value="t.id" :label="t.name" />
@@ -547,27 +540,6 @@ const openEdit = (row: TemplateItem) => {
     autoBan: x?.autoBan ?? false, other: x?.other || '',
     modelMapping: x?.modelMapping || '', statusCodeMapping: x?.statusCodeMapping || '',
     paramOverride: x?.paramOverride || '', headerOverride: x?.headerOverride || '',
-    rpmLimit: x?.rpmLimit ?? 0, rpmRamp: x?.rpmRampMinutes ?? 0 }
-  if (row.poolId > 0) loadGroups(row.poolId, row.groupName)
-  form.visible = true
-}
-
-// ── 复制（代理是密文：不复制） ────────────────────────────────────
-
-/** 复制：预填该模板全部可复制字段并强制走新建（名称加复制后缀，撞名由
- *  保存时的服务端唯一校验拦下，用户可先改名）。 */
-const openCopy = (row: TemplateItem) => {
-  const x = row.extra
-  form.id = 0
-  form.hasProxy = false
-  activeTab.value = 'basic'
-  form.model = { ...blank(), name: row.name + t('nasub.templates.copySuffix'), channelType: row.channelType,
-    baseUrl: row.baseUrl, models: row.models, groupName: row.groupName, poolId: row.poolId,
-    priority: row.priority, weight: row.weight, settleRate: row.settleRate || 1,
-    autoBan: x?.autoBan ?? false, other: x?.other || '',
-    modelMapping: x?.modelMapping || '',
-    statusCodeMapping: x?.statusCodeMapping || '', paramOverride: x?.paramOverride || '',
-    headerOverride: x?.headerOverride || '',
     rpmLimit: x?.rpmLimit ?? 0, rpmRamp: x?.rpmRampMinutes ?? 0 }
   if (row.poolId > 0) loadGroups(row.poolId, row.groupName)
   form.visible = true

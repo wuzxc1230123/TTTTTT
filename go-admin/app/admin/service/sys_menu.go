@@ -239,39 +239,6 @@ func (e *SysMenu) SetLabel() (m []dto.MenuLabel, err error) {
 	return
 }
 
-// GetSysMenuByRoleName 左侧菜单
-func (e *SysMenu) GetSysMenuByRoleName(roleName ...string) ([]models.SysMenu, error) {
-	var MenuList []models.SysMenu
-	var role models.SysRole
-	var err error
-	admin := false
-	for _, s := range roleName {
-		if s == "admin" {
-			admin = true
-		}
-	}
-
-	if len(roleName) > 0 && admin {
-		var data []models.SysMenu
-		err = e.Orm.Where(" menu_type in ('M','C')").
-			Order("sort").
-			Find(&data).
-			Error
-		MenuList = data
-	} else {
-		err = e.Orm.Model(&role).Preload("SysMenu", func(db *gorm.DB) *gorm.DB {
-			return db.Where(" menu_type in ('M','C')").Order("sort")
-		}).Where("role_name in ?", roleName).Find(&role).
-			Error
-		MenuList = *role.SysMenu
-	}
-
-	if err != nil {
-		e.Log.Errorf("db error:%s", err)
-	}
-	return MenuList, err
-}
-
 // menuLabelCall 递归构造组织数据
 func menuLabelCall(eList *[]models.SysMenu, dept dto.MenuLabel) dto.MenuLabel {
 	list := *eList
@@ -394,31 +361,29 @@ func (e *SysMenu) getByRoleName(roleName string) ([]models.SysMenu, error) {
 	var err error
 	data := make([]models.SysMenu, 0)
 
-	if roleName == "admin" {
-		// The soft-delete condition is GORM's to add: it appends one for the
-		// model's DeletedAt field on every query. Writing it by hand duplicates
-		// that and hard-codes what "deleted" looks like — a column that stops
-		// being nullable turns this clause into one that matches nothing.
-		err = e.Orm.Where("menu_type in ('M','C')").
-			Order("sort").
-			Find(&data).
-			Error
-		err = errors.WithStack(err)
-	} else {
-		role.RoleKey = roleName
-		err = e.Orm.Model(&role).Where("role_key = ? ", roleName).Preload("SysMenu").First(&role).Error
+	// admin 不再有「全量菜单」旁路：左侧菜单一律由 sys_role_menu 配置决定
+	// （初始授权见 1800700000000 迁移——系统管理 + 供货管理，不含供应商
+	// 工作台）。增减 admin 的菜单在「角色管理」里配，与普通角色同源。
+	role.RoleKey = roleName
+	err = e.Orm.Model(&role).Where("role_key = ? ", roleName).Preload("SysMenu").First(&role).Error
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
 
-		if role.SysMenu != nil {
-			mIds := make([]int, 0)
-			for _, menu := range *role.SysMenu {
-				mIds = append(mIds, menu.MenuId)
-			}
-			if err := recursiveSetMenu(e.Orm, mIds, &data); err != nil {
-				return nil, err
-			}
-
-			data = menuDistinct(data)
+	// The soft-delete condition is GORM's to add: it appends one for the
+	// model's DeletedAt field on every query. Writing it by hand duplicates
+	// that and hard-codes what "deleted" looks like — a column that stops
+	// being nullable turns this clause into one that matches nothing.
+	if role.SysMenu != nil {
+		mIds := make([]int, 0)
+		for _, menu := range *role.SysMenu {
+			mIds = append(mIds, menu.MenuId)
 		}
+		if err := recursiveSetMenu(e.Orm, mIds, &data); err != nil {
+			return nil, err
+		}
+
+		data = menuDistinct(data)
 	}
 
 	sort.Sort(models.SysMenuSlice(data))

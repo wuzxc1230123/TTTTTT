@@ -33,8 +33,9 @@
         :placeholder="$t('nasub.portal.keywordPh')"
         class="filter-keyword"
         @keyup.enter="table.search()"
+        @clear="table.search()"
       />
-      <el-select v-model="table.query.type" clearable :placeholder="$t('nasub.portal.filterType')" class="filter-select">
+      <el-select v-model="table.query.type" clearable :placeholder="$t('nasub.portal.filterType')" class="filter-select" @change="table.search()">
         <el-option v-for="tp in typeOptions" :key="tp.value" :label="tp.label" :value="tp.value" />
       </el-select>
       <el-select
@@ -58,6 +59,7 @@
         filterable
         :placeholder="$t('nasub.channels.template')"
         class="filter-select"
+        @change="table.search()"
       >
         <el-option
           v-for="tp in templateOptions"
@@ -66,7 +68,7 @@
           :label="tp.name ? `${tp.name} (#${tp.id})` : `#${tp.id}`"
         />
       </el-select>
-      <el-select v-model="table.query.status" class="filter-select">
+      <el-select v-model="table.query.status" class="filter-select" @change="table.search()">
         <el-option :label="$t('nasub.channels.enabled')" :value="1" />
         <el-option :label="$t('nasub.channels.disabled')" :value="2" />
         <el-option :label="$t('nasub.channels.allStatus')" :value="0" />
@@ -79,6 +81,7 @@
         filterable
         :placeholder="$t('nasub.channels.owner')"
         class="filter-select"
+        @change="table.search()"
       >
         <el-option v-for="s in suppliers" :key="s.userId" :label="s.username" :value="s.userId" />
       </el-select>
@@ -174,25 +177,15 @@
           <span v-if="row.owner">{{ row.owner.username || row.owner.admin_username }}</span>
         </template>
       </el-table-column>
-      <!-- 折扣（后台）：本渠道覆盖价加粗标「渠道」，否则显示随模板的基准价 -->
-      <el-table-column v-if="admin" :label="$t('nasub.channels.rateCol')" min-width="110">
-        <template #default="{ row }">
-          <template v-if="row.settle_rate != null">
-            <span class="rate-own">{{ row.settle_rate }}</span>
-            <el-tag size="small" type="warning" disable-transitions class="rate-tag">
-              {{ $t('nasub.channels.rateOwn') }}
-            </el-tag>
-          </template>
-          <span v-else class="rate-inherit">{{ row.template_rate ?? 1 }}</span>
-        </template>
+      <!-- 生效折扣（只读）：通过的模板特殊折扣 > 模板价 > 1，每日账单按
+           记账时点的生效价冻结；改折扣走「折扣申请」审批流 -->
+      <el-table-column v-if="admin" :label="$t('nasub.channels.rateCol')" min-width="90">
+        <template #default="{ row }">{{ row.settle_rate ?? row.template_rate ?? 1 }}</template>
       </el-table-column>
 
       <template #actions="{ row }">
         <el-button v-if="row.push_state === 'failed'" link type="warning" @click="retryRow(row)">
           {{ $t('nasub.channels.retry') }}
-        </el-button>
-        <el-button v-if="admin" link type="primary" @click="openRate(row)">
-          {{ $t('nasub.channels.rateAction') }}
         </el-button>
         <el-button link type="primary" @click="openEdit(row)">{{ $t('nasub.channels.keyAction') }}</el-button>
         <el-button link type="primary" @click="openTest(row)">{{ $t('nasub.channels.test') }}</el-button>
@@ -219,31 +212,6 @@
     <!-- 添加供货弹窗：公共组件（/portal/channels 与后台渠道管理共用），
          逻辑与 /portal/upload 同一套，Tab 分区对齐渠道模板表单 -->
     <AddSupplyDialog v-model:visible="form.visible" :admin="props.admin" @saved="refresh" />
-
-    <!-- 结算折扣（每人每渠道各自定价）：覆盖模板价或清除回随模板 -->
-    <el-dialog v-model="rate.visible" :title="$t('nasub.channels.rateTitle')" width="440px" :close-on-click-modal="false">
-      <div class="form-hint rate-context">
-        {{ rate.channelName }} · {{ $t('nasub.channels.rateTemplateBase') }} {{ rate.templateRate }}
-      </div>
-      <el-form label-width="auto" @submit.prevent>
-        <el-form-item :label="$t('nasub.channels.rateCol')">
-          <el-input-number
-            v-model="rate.model"
-            :min="0"
-            :max="1000"
-            :precision="4"
-            :step="0.1"
-            :placeholder="String(rate.templateRate)"
-          />
-          <el-button link type="warning" @click="rate.model = undefined">{{ $t('nasub.channels.rateClear') }}</el-button>
-          <div class="form-hint">{{ $t('nasub.channels.rateHint') }}</div>
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="rate.visible = false">{{ $t('common.dialogCancel') }}</el-button>
-        <el-button type="primary" :loading="rate.loading" @click="rateRun">{{ $t('common.dialogConfirm') }}</el-button>
-      </template>
-    </el-dialog>
 
     <!-- 修改渠道：共享弹窗（ChannelEditDialog，工作台与后台同源）——
          密钥/类型附加配置/模型范围可改，管理员另带高级基线覆盖 -->
@@ -297,7 +265,7 @@ import { useTable } from '@/composables'
 import { useProof, PROOF_REJECTED } from '@/composables/useProof'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
 import {
-  listChannels, setChannelStatus, setChannelRate, retryPlacement, testChannel,
+  listChannels, setChannelStatus, retryPlacement, testChannel,
   listChannelTypes, listPoolNames, listSuppliers,
   type ChannelItem, type ChannelTypeView, type ChannelsUsageSummary, type SupplierView
 } from '@/api/nasub'
@@ -370,6 +338,7 @@ const onPoolFilterChange = () => {
   if (!templateKeptAfterPoolChange(types.value, table.query.templateId, table.query.poolId)) {
     table.query.templateId = undefined
   }
+  void table.search()
 }
 
 // 定时自动刷新（30s，后台独有）：保持开关/推送/消耗新鲜；任一弹窗打开
@@ -377,7 +346,7 @@ const onPoolFilterChange = () => {
 const AUTO_REFRESH_MS = 30000
 let autoTimer: number | undefined
 const anyDialogOpen = () =>
-  editVisible.value || [form, proof, rate, test, bill, detail].some(d => d.visible)
+  editVisible.value || [form, proof, test, bill, detail].some(d => d.visible)
 onMounted(() => {
   autoTimer = window.setInterval(() => {
     if (anyDialogOpen() || toggling.value || batchRunning.value || batchStatusRunning.value) return
@@ -480,32 +449,6 @@ async function retryRow(row: ChannelItem) {
 const form = reactive({ visible: false })
 
 const openCreate = () => { form.visible = true }
-
-// ---- 结算折扣（每人每渠道各自定价；清空 = 随模板） ─────────────────
-const rate = reactive({
-  visible: false, loading: false, channelId: 0, channelName: '', templateRate: 1,
-  model: undefined as number | undefined
-})
-
-const openRate = (row: ChannelItem) => {
-  rate.channelId = row.id
-  rate.channelName = row.name || row.label
-  rate.templateRate = row.template_rate ?? 1
-  rate.model = row.settle_rate ?? undefined
-  rate.visible = true
-}
-
-const rateRun = () => withProof(async token => {
-  rate.loading = true
-  try {
-    await setChannelRate(rate.channelId, rate.model ?? null, token)
-    ElMessage.success(t('nasub.channels.rateOk'))
-    rate.visible = false
-    await table.getList()
-  } finally {
-    rate.loading = false
-  }
-})
 
 // ---- 修改渠道：共享弹窗 ChannelEditDialog（工作台与后台同源） ──────
 const editVisible = ref(false)
@@ -635,6 +578,7 @@ function clearFilters() {
   table.query.templateId = undefined
   table.query.ownerId = undefined
   table.query.status = 1
+  void table.search()
 }
 </script>
 
@@ -645,15 +589,6 @@ function clearFilters() {
 
 // 渠道ID列的远端 id 次行：弱化小字
 .remote-id { color: var(--el-text-color-secondary); font-size: 12px; }
-
-// 折扣列：覆盖价醒目、继承价弱化
-.rate-own { font-weight: 600; color: var(--el-color-warning); }
-
-.rate-tag { margin-left: 4px; }
-
-.rate-inherit { color: var(--el-text-color-secondary); }
-
-.rate-context { margin-bottom: 12px; }
 
 .list-head {
   display: flex;

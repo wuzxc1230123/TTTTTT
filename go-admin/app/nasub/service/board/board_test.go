@@ -189,17 +189,23 @@ func TestRoundSlicesHourlyAndDaily(t *testing.T) {
 	if len(main.Series) != 3 {
 		t.Fatalf("series rows = %d, want 3", len(main.Series))
 	}
-	// 天序列：今天一桶（两个模型）+ 三天前一桶（两个模型），全部对齐本地零点
-	if len(main.Daily) != 4 {
-		t.Fatalf("daily rows = %d, want 4", len(main.Daily))
-	}
-	wantToday := midnight(now).Unix()
-	wantOld := oldDay.Unix()
-	for _, d := range main.Daily {
-		if d.Hour != wantToday && d.Hour != wantOld {
-			t.Fatalf("daily bucket %d not aligned to local midnight (%d/%d)", d.Hour, wantToday, wantOld)
+		// 天序列：全部对齐本地零点（凌晨 00:00–01:59 时 -2h 落在昨天，多出一个昨日桶）
+		prev2h := thisHour.Add(-2 * time.Hour)
+		wantToday := midnight(now).Unix()
+		wantPrev2hDay := midnight(prev2h).Unix()
+		wantOld := oldDay.Unix()
+		wantDaily := 4
+		if wantPrev2hDay != wantToday {
+			wantDaily = 5
 		}
-	}
+		if len(main.Daily) != wantDaily {
+			t.Fatalf("daily rows = %d, want %d", len(main.Daily), wantDaily)
+		}
+		for _, d := range main.Daily {
+			if d.Hour != wantToday && d.Hour != wantPrev2hDay && d.Hour != wantOld {
+				t.Fatalf("daily bucket %d not aligned to local midnight (%d/%d/%d)", d.Hour, wantToday, wantPrev2hDay, wantOld)
+			}
+		}
 	var todayClaude, oldTotal float64
 	for _, d := range main.Daily {
 		if d.Hour == wantToday && d.Model == "claude-sonnet-4-5" {

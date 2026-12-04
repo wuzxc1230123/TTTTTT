@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -371,6 +372,12 @@ func (c *Client) refreshSession(ctx context.Context) error {
 	if c.sessionSID != "" {
 		req.Header.Set("X-Auth-Session", c.sessionSID)
 	}
+	// HTTPS 部署的站点对 cookie 类端点(refresh/logout)开启来源校验
+	// (SessionCookieOriginGuard):请求必须携带与站点一致的 Origin。这里
+	// 的调用是代表站点前端的连接器发起的服务器间请求,自述来源为站点自身
+	// 地址——与浏览器同源请求等价;不带则整条登录会话链在 15 分钟后断掉
+	// (真机 18.139 部署即此形)。
+	req.Header.Set("Origin", strings.TrimRight(c.base, "/"))
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("new-api refresh: %w", err)
@@ -448,29 +455,54 @@ func (c *Client) callOnce(ctx context.Context, timeout time.Duration, method, pa
 		return envelope{}, fmt.Errorf("new-api %s %s: %w", method, path, err)
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return envelope{}, fmt.Errorf("new-api %s %s: read body: %w", method, path, err)
-	}
-	var env envelope
-	jsonErr := json.Unmarshal(raw, &env)
-	// What new-api says can quote an upstream, and it goes on to callers and the audit log.
-	env.Message = MaskKeys(env.Message)
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		// A 4xx in new-api's own words is a refusal like success=false, a PAT without the scope for one. 429 is its rate limit, which UpstreamErr words itself.
-		if resp.StatusCode/100 == 4 && resp.StatusCode != http.StatusTooManyRequests && jsonErr == nil && env.Message != "" {
-			return envelope{}, &Rejected{method, path, env.Message, resp.StatusCode}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		if err != nil {
+			return envelope{}, fmt.Errorf("new-api %s %s: read body: %w", method, path, err)
 		}
-		msg := env.Message
-		if jsonErr != nil || msg == "" {
-			msg = MaskKeys(strings.TrimSpace(string(raw[:min(len(raw), 200)])))
+		var env envelope
+		jsonErr := json.Unmarshal(raw, &env)
+		// What new-api says can quote an upstream, and it goes on to callers and the audit log.
+		env.Message = MaskKeys(env.Message)
+		if resp.StatusCode < 200 || resp.StatusCode > 299 {
+			if resp.StatusCode == http.StatusTooManyRequests {
+				var retryAfter time.Duration
+				if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+					if secs, perr := strconv.Atoi(ra); perr == nil && secs > 0 {
+						retryAfter = time.Duration(secs) * time.Second
+					}
+				}
+				msg := env.Message
+				if jsonErr != nil || msg == "" {
+					msg = MaskKeys(strings.TrimSpace(string(raw[:min(len(raw), 200)])))
+				}
+				return envelope{}, &RateLimitedError{Method: method, Path: path, Msg: msg, RetryAfter: retryAfter}
+			}
+			// A 4xx in new-api's own words is a refusal like success=false, a PAT without the scope for one.
+			if resp.StatusCode/100 == 4 && jsonErr == nil && env.Message != "" {
+				return envelope{}, &Rejected{method, path, env.Message, resp.StatusCode}
+			}
+			msg := env.Message
+			if jsonErr != nil || msg == "" {
+				msg = MaskKeys(strings.TrimSpace(string(raw[:min(len(raw), 200)])))
+			}
+			return envelope{}, fmt.Errorf("new-api %s %s: HTTP %d: %s", method, path, resp.StatusCode, msg)
 		}
-		return envelope{}, fmt.Errorf("new-api %s %s: HTTP %d: %s", method, path, resp.StatusCode, msg)
-	}
 	if jsonErr != nil {
 		return envelope{}, fmt.Errorf("new-api %s %s: invalid JSON response: %w", method, path, jsonErr)
 	}
 	return env, nil
+}
+
+// RateLimitedError carries upstream new-api's HTTP 429 along with its exact
+// Retry-After header duration (when present) so callers back off precisely
+// instead of guessing a fixed sleep.
+type RateLimitedError struct {
+	Method, Path, Msg string
+	RetryAfter        time.Duration
+}
+
+func (e *RateLimitedError) Error() string {
+	return fmt.Sprintf("new-api %s %s: HTTP 429: %s", e.Method, e.Path, e.Msg)
 }
 
 // Rejected is new-api's explicit business failure (success=false or a 4xx with
@@ -574,13 +606,68 @@ func (c *Client) CreateChannel(ctx context.Context, req CreateRequest) ([]int, e
 		IDs []int `json:"ids"`
 		ID  int   `json:"id"`
 	}
-	if json.Unmarshal(env.Data, &data) != nil {
-		return nil, nil
-	}
+	// 老版本部署的创建响应 data 字段缺失(空字节):Unmarshal 会报错,但
+	// 渠道可能已建成功——不能在此提前放弃,交给下面的按名找回兜底。
+	_ = json.Unmarshal(env.Data, &data)
 	if len(data.IDs) == 0 && data.ID > 0 {
 		return []int{data.ID}, nil
 	}
+	if len(data.IDs) == 0 && req.Channel.Name != "" {
+		// 老版本 new-api 的创建响应不回包渠道 id（真机：18.139 部署的版本
+		// 响应 data 为空），但渠道本身已建成功——不找回就同步报错，重试还
+		// 会重复建。推送名（pushName）含时间戳与随机数，全局唯一；站点的
+		// 渠道搜索接口按 name 精确命中（LIKE %name%，唯一名即唯一行），一
+		// 次点查完成找回，与翻页和站点渠道总量无关。仍找不到 = 渠道真没建
+		// 成，返回空交由调用方报错。
+		rows, serr := c.searchChannelsByKeyword(ctx, req.Channel.Name)
+		if serr != nil {
+			log.Printf("nasub create: id-less response, search by name %q failed: %v", req.Channel.Name, serr)
+		} else {
+			var found []int
+			for i := range rows {
+				// 站点可能给渠道名加自己的前缀(真机 18.139: xiaoqi-16-),包含匹配——
+				// pushName 的时间戳+随机数段仍保证唯一性。
+				if strings.Contains(rows[i].Name, req.Channel.Name) {
+					found = append(found, rows[i].ID)
+				}
+			}
+			log.Printf("nasub create: id-less response, search by name %q: %d rows, matched %v", req.Channel.Name, len(rows), found)
+			if len(found) > 0 {
+				return found, nil
+			}
+		}
+	}
 	return data.IDs, nil
+}
+
+// searchChannelsByKeyword asks the pool's channel search endpoint for every
+// channel matching keyword (id, name, key or base_url LIKE). It is the
+// back-compat path of CreateChannel: old deployments answer a create with no
+// id, and the unique push name turns this endpoint into a point lookup.
+func (c *Client) searchChannelsByKeyword(ctx context.Context, keyword string) ([]Channel, error) {
+	path := "/api/channel/search?keyword=" + url.QueryEscape(keyword) + "&id_sort=true"
+	env, err := c.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+		// 两种版本形状:新版 data 是 {items:[...], total,...}(真机 18.139 部署
+		// 即此形),旧版 data 直接是数组。先按对象判形(空结果 {"items":[],"total":0}
+		// 也是合法的零命中,不应落入数组解码误报 JSON 错误)。
+		trimmed := bytes.TrimSpace(env.Data)
+		if bytes.HasPrefix(trimmed, []byte("{")) {
+			var paged struct {
+				Items []Channel `json:"items"`
+			}
+			if err := json.Unmarshal(trimmed, &paged); err != nil {
+				return nil, fmt.Errorf("new-api GET /api/channel/search: unexpected data: %w", err)
+			}
+			return paged.Items, nil
+		}
+		var rows []Channel
+		if err := json.Unmarshal(trimmed, &rows); err != nil {
+			return nil, fmt.Errorf("new-api GET /api/channel/search: unexpected data: %w", err)
+		}
+		return rows, nil
 }
 
 // Data returns the data of a new-api response as it came. A response without
@@ -644,6 +731,34 @@ func (c *Client) SetStatus(ctx context.Context, id, status int) (changed bool, e
 		return false, fmt.Errorf("new-api POST %s: unexpected data: %w", path, err)
 	}
 	return changed, nil
+}
+
+// BatchSetStatus updates up to ~100 channels' status in one upstream call via
+// POST /api/channel/status/batch, triggering only a single InitChannelCache()
+// on new-api instead of one per channel. Returns the number of channels whose
+// status actually changed.
+func (c *Client) BatchSetStatus(ctx context.Context, ids []int, status int) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	env, err := c.do(ctx, http.MethodPost, "/api/channel/status/batch", struct {
+		IDs    []int `json:"ids"`
+		Status int   `json:"status"`
+	}{IDs: ids, Status: status})
+	if err != nil {
+		return 0, err
+	}
+	var data struct {
+		Changed int `json:"changed"`
+		Count   int `json:"count"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err == nil {
+		if data.Changed > 0 {
+			return data.Changed, nil
+		}
+		return data.Count, nil
+	}
+	return len(ids), nil
 }
 
 // TestOptions are the optional parameters of a channel test.
@@ -777,6 +892,114 @@ func (c *Client) RecentChannels(ctx context.Context, page int) ([]ListedChannel,
 		ch.OtherInfo = maskJSON(ch.OtherInfo, MaskKeys) // as Channels reads it
 	}
 	return data.Items, data.Total, nil
+}
+
+// RecentEnabled pages page (from 1) of the pool's ENABLED channels, newest
+// id first, and how many there are. It is RecentChannels with the list
+// endpoint's own status filter — a parameter new-api has always taken — and
+// it is what the refresh loop rotates: the rotation set is the enabled
+// collection, so channels disabled in earlier rounds (whose bills are
+// watched separately) and channels other people add do not dilute the five
+// minute budget.
+func (c *Client) RecentEnabled(ctx context.Context, page int) ([]ListedChannel, int, error) {
+	return c.recentByStatus(ctx, page, 1)
+}
+
+// RecentDisabled pages page (from 1) of the pool's DISABLED channels (status=0:
+// manual + auto disabled together), newest id first. Used by the adaptive
+// absence detector when a mass disable occurs — reading 100 disabled channels
+// per call beats 100 individual by-id point reads by two orders of magnitude.
+func (c *Client) RecentDisabled(ctx context.Context, page int) ([]ListedChannel, int, error) {
+	return c.recentByStatus(ctx, page, 0)
+}
+
+func (c *Client) recentByStatus(ctx context.Context, page, status int) ([]ListedChannel, int, error) {
+	path := fmt.Sprintf("/api/channel/?p=%d&page_size=%d&id_sort=true&status=%d", page, ChannelPageSize, status)
+	env, err := c.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	var data struct {
+		Items []ListedChannel `json:"items"`
+		Total int             `json:"total"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		return nil, 0, fmt.Errorf("new-api GET /api/channel/: unexpected data: %w", err)
+	}
+	for i := range data.Items {
+		ch := &data.Items[i].Channel
+		ch.ChannelInfo = listChannelInfo(string(ch.ChannelInfo))
+		ch.OtherInfo = maskJSON(ch.OtherInfo, MaskKeys)
+	}
+	return data.Items, data.Total, nil
+}
+
+// BulkChannelsByStatus queries GET /api/channel/search with a large page_size
+// (upstream SearchChannels does not cap page_size at 100 like GetAllChannels
+// does). Filtering by typeFilter (>=0) keeps each response bounded and fast;
+// callers should detect if a forked deployment caps len(items) <= 100 and fall
+// back to RecentEnabled automatically.
+func (c *Client) BulkChannelsByStatus(ctx context.Context, status, typeFilter, page, pageSize int) ([]ListedChannel, int, error) {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 2000
+	}
+	path := fmt.Sprintf("/api/channel/search?status=%d&p=%d&page_size=%d&id_sort=true", status, page, pageSize)
+	if typeFilter >= 0 {
+		path += fmt.Sprintf("&type=%d", typeFilter)
+	}
+	env, err := c.doWithin(ctx, dataTimeout, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	trimmed := bytes.TrimSpace(env.Data)
+	var items []ListedChannel
+	var total int
+	if bytes.HasPrefix(trimmed, []byte("{")) {
+		var paged struct {
+			Items []ListedChannel `json:"items"`
+			Total int             `json:"total"`
+		}
+		if err := json.Unmarshal(trimmed, &paged); err != nil {
+			return nil, 0, fmt.Errorf("new-api GET /api/channel/search: unexpected data: %w", err)
+		}
+		items, total = paged.Items, paged.Total
+	} else {
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return nil, 0, fmt.Errorf("new-api GET /api/channel/search: unexpected data: %w", err)
+		}
+		total = len(items)
+	}
+	for i := range items {
+		ch := &items[i].Channel
+		ch.ChannelInfo = listChannelInfo(string(ch.ChannelInfo))
+		ch.OtherInfo = maskJSON(ch.OtherInfo, MaskKeys)
+	}
+	return items, total, nil
+}
+
+// ChannelProbe reads a pool's channel-table fingerprint for one status class
+// with the cheapest call the list endpoint answers: page_size=1 still returns
+// the counts every list call carries — the total under the status filter and
+// the per-type split of the same set — and those move whenever a channel is
+// created, deleted, enabled, disabled or auto-disabled on the pool. status: 1
+// the enabled, 0 the disabled (manual and auto together), anything else all.
+func (c *Client) ChannelProbe(ctx context.Context, status int) (total int, typeCounts map[string]int, err error) {
+	path := fmt.Sprintf("/api/channel/?p=1&page_size=1&status=%d", status)
+	env, err := c.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	var data struct {
+		Total      int            `json:"total"`
+		TypeCounts map[string]int `json:"type_counts"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		return 0, nil, fmt.Errorf("new-api GET /api/channel/: unexpected data: %w", err)
+	}
+	return data.Total, data.TypeCounts, nil
 }
 
 // ErrNoChannel is new-api's answer for a channel id it does not have.

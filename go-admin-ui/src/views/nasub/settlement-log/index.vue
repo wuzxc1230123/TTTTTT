@@ -32,13 +32,24 @@
           <el-table-column :label="$t('nasub.users.nickName')" min-width="120" show-overflow-tooltip>
             <template #default="{ row }">{{ row.nickName || '—' }}</template>
           </el-table-column>
+          <!-- 消耗/面额/汇率随行冻结（面额 = 面额×折扣之和；支付金额 = 面额 ÷ 汇率，
+               两位小数）；列宽全部 min-width 弹性分配，避免失衡；旧数据未记则显示 — -->
+          <el-table-column :label="$t('nasub.channels.usedQuota')" min-width="105">
+            <template #default="{ row }">{{ row.usedUsd > 0 ? Number(row.usedUsd).toFixed(4) : '—' }}</template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.users.face')" min-width="105">
+            <template #default="{ row }">{{ row.settleUsd > 0 ? Number(row.settleUsd).toFixed(4) : '—' }}</template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.users.exchangeRate')" min-width="80">
+            <template #default="{ row }">{{ row.exchangeRate > 0 ? row.exchangeRate : '—' }}</template>
+          </el-table-column>
           <!-- 金额列 = 净额（冲销自动抵扣）；原行标"已冲销"，冲销行标"#id"；
                补记的款标"补记"并悬浮录入时间 -->
-          <el-table-column :label="$t('nasub.users.amount')" min-width="150">
+          <el-table-column :label="$t('nasub.users.payAmount')" min-width="120">
             <template #default="{ row }">
               <div class="amt-stack">
                 <span :class="{ 'amt-reversal': row.reversesId > 0 }">
-                  {{ netOf(row).toFixed(4) }}
+                  {{ netOf(row).toFixed(2) }}
                 </span>
                 <el-tag v-if="row.reversesId > 0" size="small" type="danger" disable-transitions class="rev-tag">
                   {{ $t('nasub.users.reversedTag') }}#{{ row.reversesId }}
@@ -71,42 +82,50 @@
       </el-col>
     </el-row>
 
-    <!-- 结算明细弹窗：点击流水时间打开（替代原下拉展开）。1020px：八列合计约
-         890px，880px 弹窗扣掉内边距后表格会挤压/横向滚动 -->
+    <!-- 结账明细弹窗：这笔结账覆盖了哪些渠道——哪个渠道、哪一天、按什么
+         折扣结算了多少（账单口径行带账单日期；旧冻结明细无日期，退回窗口）。
+         由流水行的时间点击打开（替代原下拉展开）。 -->
     <el-dialog v-model="detail.visible" :title="detailTitle" width="1020px" top="8vh">
       <div v-if="detail.row">
         <el-descriptions :column="2" border size="small" class="detail-desc">
-          <el-descriptions-item :label="$t('nasub.settlementLog.time')">
+          <el-descriptions-item :label="$t('nasub.users.time')">
             {{ fmtMinute(detail.row.madeAt * 1000) }}
           </el-descriptions-item>
-          <el-descriptions-item :label="$t('nasub.users.amount')">
-            {{ netOf(detail.row).toFixed(4) }}
+          <el-descriptions-item :label="$t('nasub.users.payAmount')" :span="2">
+            {{ netOf(detail.row).toFixed(2) }}
           </el-descriptions-item>
-          <el-descriptions-item :label="$t('nasub.users.username')">
-            {{ detail.row.username }}
+          <el-descriptions-item v-if="detail.row.usedUsd > 0" :label="$t('nasub.channels.usedQuota')">
+            {{ Number(detail.row.usedUsd || 0).toFixed(5) }}
           </el-descriptions-item>
-          <el-descriptions-item :label="$t('nasub.users.note')">
+          <el-descriptions-item v-if="detail.row.settleUsd > 0" :label="$t('nasub.users.face')">
+            {{ Number(detail.row.settleUsd || 0).toFixed(5) }}
+          </el-descriptions-item>
+          <el-descriptions-item v-if="detail.row.exchangeRate > 0" :label="$t('nasub.users.exchangeRate')">
+            {{ detail.row.exchangeRate }}
+          </el-descriptions-item>
+          <el-descriptions-item :label="$t('nasub.users.note')" :span="2">
             {{ detail.row.note || '—' }}
           </el-descriptions-item>
         </el-descriptions>
         <div v-if="detail.row.items?.length" class="items-detail">
           <el-table :data="detailPaged" size="small" border>
+            <el-table-column v-if="detailHasBillDate" :label="$t('nasub.bills.date')" prop="billDate" width="110" />
             <el-table-column label="#" prop="channelId" width="70" />
-            <el-table-column prop="name" min-width="150" show-overflow-tooltip />
+            <el-table-column :label="$t('nasub.users.channelName')" prop="name" min-width="150" show-overflow-tooltip />
             <el-table-column :label="$t('nasub.channels.template')" prop="template" min-width="120" show-overflow-tooltip />
             <el-table-column :label="$t('nasub.channels.pool')" prop="pool" min-width="100" show-overflow-tooltip />
             <el-table-column :label="$t('nasub.users.face')" width="95">
-              <template #default="{ row: r }">{{ r.faceUsd.toFixed(4) }}</template>
+              <template #default="{ row: r }">{{ Number(r.faceUsd ?? 0).toFixed(5) }}</template>
             </el-table-column>
             <el-table-column :label="$t('nasub.channels.rateCol')" width="75">
               <template #default="{ row: r }">{{ r.rate }}</template>
             </el-table-column>
-            <el-table-column :label="$t('nasub.users.payable')" width="100">
-              <template #default="{ row: r }">{{ r.payableUsd.toFixed(4) }}</template>
+            <el-table-column :label="$t('nasub.users.remaining')" width="110">
+              <template #default="{ row: r }">{{ Number(r.payableUsd ?? 0).toFixed(5) }}</template>
             </el-table-column>
-            <el-table-column :label="$t('nasub.settlementLog.window')" min-width="180">
+            <el-table-column v-if="!detailHasBillDate" :label="$t('nasub.settlementLog.window')" min-width="180">
               <template #default="{ row: r }">
-                {{ fmtMinute(r.windowStart * 1000) }} ~ {{ fmtMinute(r.windowEnd * 1000) }}
+                {{ r.windowStart ? fmtMinute(r.windowStart * 1000) : '—' }} ~ {{ fmtMinute(r.windowEnd * 1000) }}
               </template>
             </el-table-column>
           </el-table>
@@ -141,9 +160,9 @@ import {
 } from '@/api/nasub'
 
 // 结账日志：所有人的结账流水（跨供应商），账号/昵称模糊 + 时间范围过滤，
-// 服务端分页；数据范围（全部/仅名下）由后端 data_scope 决定。每行可展开
-// 结算明细（该笔结账覆盖的渠道，面额/折扣/应付冻结）。金额列一律净额口径
-// （原行扣掉已冲销部分），补记行带标记。
+// 服务端分页；数据范围（全部/仅名下）由后端 data_scope 决定。点流水时间
+// 弹结账明细（该笔结账覆盖的渠道，面额/折扣/结算金额冻结）。金额列一律
+// 净额口径（原行扣掉已冲销部分），补记行带标记。
 defineOptions({ name: 'NaSubSettlementLog' })
 
 const { t } = useI18n()
@@ -185,7 +204,7 @@ const netOf = (row: SettlementLogRow) => Number(row.amountUsd || 0) - Number(row
 const isBackfilled = (row: SettlementLogRow) =>
   Number(row.paidAt || 0) > 0 && Math.abs(Number(row.madeAt) - Number(row.createdAt)) >= 60
 
-// ── 结算明细弹窗（点击流水时间打开）：这笔结账覆盖了哪些渠道 ──────────
+// ── 结账明细弹窗（点击流水时间打开）：这笔结账覆盖了哪些渠道 ──────────
 const detail = reactive<{ visible: boolean; row: SettlementLogRow | null }>({ visible: false, row: null })
 
 // 明细渠道表前端分页：items 随流水冻结，量大时控制弹窗高度
@@ -207,6 +226,11 @@ const openDetail = (row: SettlementLogRow) => {
   detailPage.value = 1
   detail.visible = true
 }
+
+// 明细行的口径标记：任一行带账单日期 = 账单口径（列头展示账单日期+结算
+// 金额）；否则是旧冻结明细（无日期，退回结算窗口）。
+const detailHasBillDate = computed(() =>
+  (detail.row?.items ?? []).some(it => !!it.billDate))
 
 // ── 账号下拉（与渠道页一致；值仍传 username，后端 LIKE 全匹配） ──
 const suppliers = ref<SupplierView[]>([])

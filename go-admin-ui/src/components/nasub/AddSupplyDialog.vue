@@ -36,6 +36,7 @@
         </div>
       </el-form-item>
 
+
       <!-- 添加供货主体：Tab 分区对齐渠道模板表单；字段逻辑与 /portal/upload
            同一套（标识必填批次文案 / 密钥自动识别多行 / 模型范围 / 映射
            基线+示例 / RPM / 代理） -->
@@ -211,6 +212,7 @@ function blank(): SupplyFormModel {
   return { poolId: 0, templateId: 0, label: '', key: '', mode: 'single' }
 }
 
+
 const addTab = ref('basic')
 const labelTouched = ref(false)
 const labelOk = computed(() => form.label.trim() !== '')
@@ -377,7 +379,7 @@ const { proof, withProof, proofRun } = useProof('channel.save')
 function buildPayload(): Record<string, unknown> {
   const extra = buildExtra(channelFields.value, form) ?? {}
   if (addMapping.value.trim()) extra.model_mapping = addMapping.value.trim()
-  return buildUploadPayload({
+  const payload = buildUploadPayload({
     templateId: form.templateId,
     label: form.label,
     key: form.key,
@@ -390,6 +392,7 @@ function buildPayload(): Record<string, unknown> {
     rpm_ramp_minutes: addRpm.enabled ? addRpm.ramp : 0,
     extra
   })
+  return payload
 }
 
 const runSave = async(token: string) => {

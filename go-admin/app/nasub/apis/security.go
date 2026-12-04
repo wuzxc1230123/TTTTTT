@@ -37,7 +37,7 @@ func (e Security) Proof(c *gin.Context) {
 		return
 	}
 	switch req.Purpose {
-	case "pool.save", "template.save", "channel.save", "factor.bind", "factor.unbind", "backup.regen", "settlement.save", "typemodels.save":
+	case "pool.save", "template.save", "channel.save", "factor.bind", "factor.unbind", "backup.regen", "settlement.save", "typemodels.save", "rate.review":
 	default:
 		e.Error(400, nil, "未知的 purpose")
 		return

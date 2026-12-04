@@ -1,11 +1,18 @@
 package newapi
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
+	"time"
 )
 
 // 按需的渠道请求日志查询（「实时账单」页）：站点管理 API 的 /api/log/。
@@ -147,4 +154,245 @@ func (c *Client) LogStat(ctx context.Context, channelID int, q LogQuery) (LogSta
 // per-site fetch.
 func (c *Client) SiteStat(ctx context.Context, q LogQuery) (LogStat, error) {
 	return c.LogStat(ctx, 0, q)
+}
+
+// LogTailPage is one page of the consume-log tail: the channel ids seen on it
+// (duplicates possible — a busy channel logs many requests), RawCount (number
+// of log rows returned BEFORE dropping channel==0 rows — the true short-page
+// test), the oldest log's second of the page, and how many logs the whole
+// window holds. Newest first.
+type LogTailPage struct {
+	ChannelIDs []int
+	RawCount   int
+	Oldest     int64
+	Total      int64
+}
+
+// LogTailPage reads one page of the consume logs of [start, end] — the admin
+// list with no channel filter, type 2 only (spend moves a channel's
+// used_quota, failures cost nothing). The channel ids on those logs are the
+// change feed of the worker's targeted refresh: a channel that spent since
+// the last cursor is a channel whose cached row is stale. page from 1.
+func (c *Client) LogTailPage(ctx context.Context, start, end int64, page int) (LogTailPage, error) {
+	if page < 1 {
+		page = 1
+	}
+	path := fmt.Sprintf("/api/log/?p=%d&page_size=100&type=2&start_timestamp=%d&end_timestamp=%d", page, start, end)
+	env, err := c.doWithin(ctx, dataTimeout, http.MethodGet, path, nil)
+	if err != nil {
+		return LogTailPage{}, err
+	}
+	var data struct {
+		Items []struct {
+			Channel   int   `json:"channel"`
+			CreatedAt int64 `json:"created_at"`
+		} `json:"items"`
+		Total int64 `json:"total"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		return LogTailPage{}, fmt.Errorf("new-api GET /api/log/: unexpected data: %w", err)
+	}
+	out := LogTailPage{ChannelIDs: make([]int, 0, len(data.Items)), RawCount: len(data.Items), Total: data.Total}
+	for _, it := range data.Items {
+		if it.Channel != 0 {
+			out.ChannelIDs = append(out.ChannelIDs, it.Channel)
+		}
+		// Newest first: the last item is the oldest, but take the minimum in
+		// case the order ever ties on created_at.
+		if it.CreatedAt > 0 && (out.Oldest == 0 || it.CreatedAt < out.Oldest) {
+			out.Oldest = it.CreatedAt
+		}
+	}
+	return out, nil
+}
+
+// ErrExportUnsupported indicates the upstream deployment does not expose
+// /api/log/export or denies the current role access to it (403/404/405),
+// signaling the worker to fall back cleanly to LogTailPage without error spam.
+var ErrExportUnsupported = errors.New("new-api log export unsupported")
+
+// LogDelta summarizes consume logs streamed for one channel within a window.
+type LogDelta struct {
+	ChannelID int
+	QuotaSum  int64
+	Count     int
+	Newest    int64
+}
+
+// ExportConsumeLogs streams consume logs (type=2) in [start, end] via
+// GET /api/log/export (one NDJSON line per log, single GA rate-limit call, no
+// 100-row pagination or 3000-row cap) and aggregates them per channel_id.
+func (c *Client) ExportConsumeLogs(ctx context.Context, start, end int64) ([]LogDelta, error) {
+	deltas, err := c.exportConsumeLogsOnce(ctx, start, end)
+	if err != nil && c.loginMode && strings.Contains(err.Error(), "HTTP 401") {
+		c.loginMu.Lock()
+		c.jwt = ""
+		c.loginMu.Unlock()
+		deltas, err = c.exportConsumeLogsOnce(ctx, start, end)
+	}
+	return deltas, err
+}
+
+func (c *Client) exportConsumeLogsOnce(ctx context.Context, start, end int64) ([]LogDelta, error) {
+	ctx, cancel := context.WithTimeout(ctx, dataTimeout)
+	defer cancel()
+	auth, err := c.authHeader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	path := fmt.Sprintf("/api/log/export?type=2&start_timestamp=%d&end_timestamp=%d", start, end)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", auth)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("new-api GET %s: %w", path, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusMethodNotAllowed {
+		return nil, ErrExportUnsupported
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		var retryAfter time.Duration
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, perr := strconv.Atoi(ra); perr == nil && secs > 0 {
+				retryAfter = time.Duration(secs) * time.Second
+			}
+		}
+		return nil, &RateLimitedError{Method: http.MethodGet, Path: path, Msg: "rate limited", RetryAfter: retryAfter}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("new-api GET %s: HTTP %d: %s", path, resp.StatusCode, MaskKeys(strings.TrimSpace(string(raw))))
+	}
+
+	// Stream NDJSON line by line (1MB max line buffer). The final line is an
+	// envelope {"success":true,"data":{"count":N}} or {"success":false,"message":...}.
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	agg := map[int]*LogDelta{}
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var item struct {
+			Success   *bool  `json:"success"`
+			Message   string `json:"message"`
+			Channel   int    `json:"channel"`
+			Quota     int64  `json:"quota"`
+			CreatedAt int64  `json:"created_at"`
+		}
+		if json.Unmarshal(line, &item) != nil {
+			continue
+		}
+		if item.Success != nil {
+			if !*item.Success {
+				msg := strings.ToLower(item.Message)
+				if strings.Contains(msg, "disabled") || strings.Contains(msg, "permission") || strings.Contains(msg, "not found") {
+					return nil, ErrExportUnsupported
+				}
+				return nil, &Rejected{Method: http.MethodGet, Path: path, Message: MaskKeys(item.Message)}
+			}
+			continue
+		}
+		if item.Channel <= 0 {
+			continue
+		}
+		d, ok := agg[item.Channel]
+		if !ok {
+			d = &LogDelta{ChannelID: item.Channel}
+			agg[item.Channel] = d
+		}
+		d.QuotaSum += item.Quota
+		d.Count++
+		if item.CreatedAt > d.Newest {
+			d.Newest = item.CreatedAt
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("new-api GET %s: stream: %w", path, err)
+	}
+	out := make([]LogDelta, 0, len(agg))
+	for _, d := range agg {
+		out = append(out, *d)
+	}
+	return out, nil
+}
+
+// ErrAuditUnsupported indicates the upstream deployment does not expose
+// /api/audit or denies the current role access to it.
+var ErrAuditUnsupported = errors.New("new-api audit unsupported")
+
+// ChannelAuditSummary summarizes channel management audit events returned by
+// GET /api/audit?category=operation&success=true in [start, end].
+type ChannelAuditSummary struct {
+	ChannelIDs []int // specific channel ids touched by single-channel events
+	BulkChange bool  // true if a batch/tag channel mutation occurred
+	Newest     int64
+}
+
+// ChannelAuditEvents reads successful operation audit entries in [start, end]
+// to detect manual channel edits, enables/disables, or deletes within seconds
+// (closing probe's equal-count swap and metadata-edit blind spots).
+func (c *Client) ChannelAuditEvents(ctx context.Context, start, end int64) (ChannelAuditSummary, error) {
+	path := fmt.Sprintf("/api/audit?category=operation&success=true&start_timestamp=%d&end_timestamp=%d&p=1&page_size=100", start, end)
+	env, err := c.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		var rej *Rejected
+		if (errors.As(err, &rej) && (rej.Status == http.StatusForbidden || rej.Status == http.StatusNotFound || rej.Status == http.StatusMethodNotAllowed)) ||
+			strings.Contains(err.Error(), "HTTP 403") || strings.Contains(err.Error(), "HTTP 404") || strings.Contains(err.Error(), "HTTP 405") {
+			return ChannelAuditSummary{}, ErrAuditUnsupported
+		}
+		return ChannelAuditSummary{}, err
+	}
+	var data struct {
+		Items []struct {
+			Action    string         `json:"action"`
+			CreatedAt int64          `json:"created_at"`
+			Other     map[string]any `json:"other"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		return ChannelAuditSummary{}, fmt.Errorf("new-api GET /api/audit: unexpected data: %w", err)
+	}
+	seen := map[int]bool{}
+	var out ChannelAuditSummary
+	for _, it := range data.Items {
+		if it.CreatedAt > out.Newest {
+			out.Newest = it.CreatedAt
+		}
+		switch it.Action {
+		case "channel.status_update", "channel.update", "channel.delete", "channel.multi_key_manage", "channel.create":
+			if rawID, ok := it.Other["id"]; ok {
+				if id := anyToInt(rawID); id > 0 && !seen[id] {
+					seen[id] = true
+					out.ChannelIDs = append(out.ChannelIDs, id)
+				}
+			}
+		case "channel.status_update_batch", "channel.delete_batch", "channel.delete_disabled",
+			"channel.tag_disable", "channel.tag_enable", "channel.tag_edit", "channel.tag_batch_set":
+			out.BulkChange = true
+		}
+	}
+	return out, nil
+}
+
+func anyToInt(v any) int {
+	switch x := v.(type) {
+	case float64:
+		return int(x)
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case string:
+		n, _ := strconv.Atoi(x)
+		return n
+	default:
+		return 0
+	}
 }
