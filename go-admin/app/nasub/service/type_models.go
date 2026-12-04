@@ -102,24 +102,37 @@ func validModelName(name string) error {
 	return nil
 }
 
-// checkTypeModels answers whether the models a template claims are within its
-// type's whitelist. 无行/空行 = 不限制（放行）；有配置则要求逐个命中，
-// 越界者点名报错。Insert 与 Update 共用（模板保存时刻约束，存量行不回溯）。
-func checkTypeModels(orm *gorm.DB, channelType int, claimed string) error {
-	var row models.TypeModels
-	err := orm.Where("channel_type = ?", channelType).First(&row).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil
+// checkTypeModels answers whether the models a template claims are within
+// its bound group's scope. 模板绑定渠道分组：启用的绑定分组 → 按分组的
+// Models 校验（分组范围替代类型白名单，范围必选非空）；停用分组视同未
+// 分组 → 落回类型白名单（无行/空行 = 不限制，放行）。越界者点名报错。
+// Insert 与 Update 共用（模板保存时刻约束，存量行不回溯）。bound 由模板
+// 保存时 resolveGroup 解析——一个类型可挂多个分组，口径跟着绑定走。
+func checkTypeModels(orm *gorm.DB, bound models.ChannelGroup, claimed string) error {
+	var allowed []string
+	source := ""
+	if bound.Enabled {
+		allowed, source = channels.ModelList(bound.Models), "group"
 	}
-	if err != nil {
-		return err
+	if len(allowed) == 0 {
+		var row models.TypeModels
+		err := orm.Where("channel_type = ?", bound.ChannelType).First(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		allowed = channels.ModelList(row.Models)
 	}
-	allowed := channels.ModelList(row.Models)
 	if len(allowed) == 0 {
 		return nil
 	}
 	for _, m := range channels.ModelList(claimed) {
 		if !slices.Contains(allowed, m) {
+			if source == "group" {
+				return ValidationError{fmt.Errorf("模型 %s 不在渠道分组的可用模型范围内（可在「渠道分组」页调整）", m)}
+			}
 			return ValidationError{fmt.Errorf("模型 %s 不在该供应商类型的可选模型清单中（可在「可选模型」页调整）", m)}
 		}
 	}

@@ -63,7 +63,7 @@ describe('formatUsd / formatCount / formatAxisUsd', () => {
     expect(formatUsd(0)).toBe('$0.00')
   })
 
-  it('不足一分的非零金额展开到 6 位小数（与实时账单口径一致）', () => {
+  it('不足一分的非零金额展开到 6 位小数', () => {
     expect(formatUsd(0.0003)).toBe('$0.000300')
     expect(formatUsd(0.0009)).toBe('$0.000900')
     expect(formatUsd(0.009999)).toBe('$0.009999')

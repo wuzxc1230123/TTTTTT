@@ -7,6 +7,12 @@
             <el-form-item :label="$t('nasub.users.username')">
               <el-input v-model="table.query.username" clearable />
             </el-form-item>
+            <el-form-item :label="$t('nasub.rates.group')">
+              <el-select v-model="table.query.groupId" clearable class="status-select">
+                <!-- 只显示启用中的分组（停用组视同未分组，无折扣可谈） -->
+                <el-option v-for="g in enabledGroups" :key="g.id" :value="g.id" :label="g.name" />
+              </el-select>
+            </el-form-item>
             <el-form-item :label="$t('nasub.rates.status')">
               <el-select v-model="table.query.status" clearable class="status-select">
                 <el-option :value="1" :label="$t('nasub.rates.pending')" />
@@ -21,7 +27,14 @@
           <el-table-column :label="$t('nasub.users.username')" min-width="130" show-overflow-tooltip>
             <template #default="{ row }">{{ row.username }}（{{ row.nickName }}）</template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.channels.template')" prop="templateName" min-width="120" show-overflow-tooltip />
+          <el-table-column :label="$t('nasub.rates.group')" min-width="150">
+            <template #default="{ row }">
+              <div class="group-cell">
+                <span>{{ row.groupName || `#${row.channelGroupId}` }}</span>
+                <el-tag size="small" type="info" disable-transitions>{{ typeName(row.channelType) }}</el-tag>
+              </div>
+            </template>
+          </el-table-column>
           <el-table-column :label="$t('nasub.rates.affected')" prop="affectedChannels" min-width="90" />
           <el-table-column :label="$t('nasub.rates.applyRate')" width="90">
             <template #default="{ row }">{{ row.rate }}</template>
@@ -68,7 +81,7 @@
 </template>
 
 <script setup lang="ts">
-import { reactive } from 'vue'
+import { computed, onActivated, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 
@@ -76,21 +89,29 @@ import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
 import ProofDialog from '@/components/nasub/ProofDialog.vue'
 import { useTable, useProof } from '@/composables'
-import { listRateApplies, reviewRateApply, type RateApplyView } from '@/api/nasub'
+import { channelTypeOf } from '@/constants/nasubChannelTypes'
+import { listRateApplies, reviewRateApply, listChannelGroups, type RateApplyView, type ChannelGroupItem } from '@/api/nasub'
 // Must match the menu_name the backend serves, or keep-alive silently misses
 defineOptions({ name: 'NaSubRateApplies' })
 
 const { t } = useI18n()
 
-// ── The list（服务端分页；状态/账号筛选） ──────────────────────────
-const table = useTable<RateApplyView, { username?: string; status?: number }>({
+const typeName = (id: number) => channelTypeOf(id)?.name ?? `#${id}`
+
+// ── 分组清单（筛选下拉只列启用中的分组，名称映射以后端下发的 groupName 为准） ──
+const groups = ref<ChannelGroupItem[]>([])
+const enabledGroups = computed(() => groups.value.filter(g => g.enabled))
+
+// ── The list（服务端分页；状态/分组/账号筛选） ─────────────────────
+const table = useTable<RateApplyView, { username?: string; status?: number; groupId?: number }>({
   api: q => listRateApplies({
     username: q.username || undefined,
     status: q.status || undefined,
+    group_id: q.groupId || undefined,
     pageIndex: q.pageIndex, pageSize: q.pageSize
   }),
   idKey: 'id',
-  defaultQuery: () => ({ username: undefined, status: undefined })
+  defaultQuery: () => ({ username: undefined, status: undefined, groupId: undefined })
 })
 
 const statusText = (status: number) => t(
@@ -132,12 +153,34 @@ const fmtMinute = (v: number | string) => {
   const p = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
+
+// 分组清单只做筛选选项（行内分组名以后端下发为准，避免删组后的历史行错位）。
+// 双钩子并投：onMounted 管首次直载（keep-alive include 名单就绪前组件不
+// 被缓存，activated 不触发）；onActivated 管 keep-alive 缓存后从「渠道分组」
+// 页启停分组再切回的重进——组件不重挂，只有 activated 能刷新启用分组。
+// 首挂被缓存时两个钩子各来一次，GET 幂等可接受。
+const loadGroups = async() => {
+  try {
+    const res = await listChannelGroups()
+    groups.value = res.data ?? []
+  } catch {
+    groups.value = []
+  }
+}
+onMounted(loadGroups)
+onActivated(loadGroups)
 </script>
 
 <style lang="scss" scoped>
 .hint { margin-bottom: 12px; }
 
 .status-select { width: 140px; }
+
+.group-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 
 .reviewed-hint { color: var(--el-text-color-secondary); font-size: 12px; }
 </style>

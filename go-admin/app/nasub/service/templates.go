@@ -46,16 +46,13 @@ type Templates struct {
 	service.Service
 }
 
-func templateViews(rows []models.Template, pools map[int64]string) []dto.TemplateView {
+func templateViews(rows []models.Template, pools map[int64]string, groups map[int]string) []dto.TemplateView {
 	out := make([]dto.TemplateView, len(rows))
 	for i, t := range rows {
-		rate := t.SettleRate
-		if rate <= 0 {
-			rate = 1 // 旧行/缺省：面额口径
-		}
-		out[i] = dto.TemplateView{ID: int64(t.Id), Name: t.Name, ChannelType: t.ChannelType,
+		out[i] = dto.TemplateView{ID: int64(t.Id), Name: t.Name, GroupId: t.GroupId,
+			ChannelGroupName: groups[t.GroupId], ChannelType: t.ChannelType,
 			BaseURL: t.BaseUrl, Models: t.Models, GroupName: t.GroupName, PoolId: t.PoolId,
-			PoolName: pools[t.PoolId], Priority: t.Priority, Weight: t.Weight, SettleRate: rate, Enabled: t.Enabled,
+			PoolName: pools[t.PoolId], Priority: t.Priority, Weight: t.Weight, Enabled: t.Enabled,
 			Extra: extraView(t.Extra), HasProxy: len(t.ProxySealed) > 0}
 	}
 	return out
@@ -169,6 +166,33 @@ func (e *Templates) poolNames(ids []int64) map[int64]string {
 	return m
 }
 
+// groupNames maps the bound channel-group ids to their current names, so the
+// list shows the group even though binding is locked at creation. Dangling
+// ids (the group was deleted; Remove unbinds, older rows may linger) map to
+// "" and the page renders a placeholder.
+func (e *Templates) groupNames(ids []int) map[int]string {
+	m := map[int]string{}
+	keys := make([]int, 0, len(ids))
+	seen := map[int]bool{}
+	for _, id := range ids {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			keys = append(keys, id)
+		}
+	}
+	if len(keys) == 0 {
+		return m
+	}
+	var rows []models.ChannelGroup
+	if err := e.Orm.Where("id IN ?", keys).Find(&rows).Error; err != nil {
+		return m
+	}
+	for _, g := range rows {
+		m[g.Id] = g.Name
+	}
+	return m
+}
+
 // GetPage 模板列表（服务端分页 + 名称/站点/供应商/状态过滤，默认仅启用）。
 func (e *Templates) GetPage(c *dto.TemplateGetPageReq, list *[]dto.TemplateView, count *int64) error {
 	var rows []models.Template
@@ -198,10 +222,12 @@ func (e *Templates) GetPage(c *dto.TemplateGetPageReq, list *[]dto.TemplateView,
 		return err
 	}
 	ids := make([]int64, len(rows))
+	gids := make([]int, len(rows))
 	for i, t := range rows {
 		ids[i] = t.PoolId
+		gids[i] = t.GroupId
 	}
-	*list = templateViews(rows, e.poolNames(ids))
+	*list = templateViews(rows, e.poolNames(ids), e.groupNames(gids))
 	return nil
 }
 
@@ -214,15 +240,37 @@ func (e *Templates) Get(id int, out *dto.TemplateView) error {
 		}
 		return err
 	}
-	views := templateViews([]models.Template{row}, e.poolNames([]int64{row.PoolId}))
+	views := templateViews([]models.Template{row}, e.poolNames([]int64{row.PoolId}), e.groupNames([]int{row.GroupId}))
 	*out = views[0]
 	return nil
 }
 
+// resolveGroup 把表单的渠道分组绑定落实：模板不再直接选渠道类型，类型 =
+// 所绑分组的类型（分组唯一持有一个类型，绑分组即定类型）。GroupId ≤ 0 拒
+// （新建必选；存量未绑定行编辑时补选一次）。停用的分组不拒——「停用视同
+// 未分组」的语义（折扣面价 1、模型可选按类型白名单）由下游
+// （TypeRates/checkTypeModels）按需生效。
+func (e *Templates) resolveGroup(c *dto.TemplateControl) (models.ChannelGroup, error) {
+	if c.GroupId <= 0 {
+		return models.ChannelGroup{}, errors.New("请选择渠道分组")
+	}
+	var g models.ChannelGroup
+	if err := e.Orm.First(&g, "id = ?", c.GroupId).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return models.ChannelGroup{}, errors.New("所选渠道分组不存在")
+		}
+		return models.ChannelGroup{}, err
+	}
+	return g, nil
+}
+
 // validate 模板表单：名称、类型、地址（可用 http 内网，super 填）、模型、
-// 站点存在且在接收新渠道（站点只允许选择启用的）。分组须在该站点远端
+// 站点存在且在接收新渠道（站点只允许选择启用的）。远端分组须在该站点
 // new-api 的分组列表里——渠道的 group 只有命中其中之一才会被路由。
-func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
+// group 是已按 c.GroupId 解析的绑定（resolveGroup），类型的校验与落库
+// 全用它的 ChannelType。注意函数内的局部变量 group 是另一个概念——站点
+// 远端 new-api 的路由分组字符串。
+func (e *Templates) validate(ctx context.Context, c dto.TemplateControl, bound models.ChannelGroup) error {
 	c.Name = strings.TrimSpace(c.Name)
 	n := utf8.RuneCountInString(c.Name)
 	if n < 1 || n > 128 || strings.ContainsFunc(c.Name, unicode.IsControl) {
@@ -234,8 +282,9 @@ func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
 	if strings.TrimSpace(c.Models) == "" {
 		return errors.New("至少配置一个模型")
 	}
-	// 类型可选模型清单（「可选模型」页配置）：有配置的越界拒；无配置不限制
-	if err := checkTypeModels(e.Orm, c.ChannelType, c.Models); err != nil {
+	// 模型范围：绑定分组以其 Models 接管（范围必选非空），停用组/存量未
+	// 绑定行按「可选模型」页的类型白名单（有配置的越界拒，无配置不限制）
+	if err := checkTypeModels(e.Orm, bound, c.Models); err != nil {
 		return err
 	}
 	if c.PoolId <= 0 {
@@ -262,7 +311,7 @@ func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
 	if !ok {
 		return errors.New("该站点类型不支持模板")
 	}
-	if !slices.Contains(types, c.ChannelType) {
+	if !slices.Contains(types, bound.ChannelType) {
 		return errors.New("不支持的供应商类型（该站点类型仅支持 OpenAI/Azure/Anthropic/OpenRouter/Gemini/AWS/VertexAI）")
 	}
 	group := strings.TrimSpace(c.GroupName)
@@ -278,10 +327,6 @@ func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
 		if err := validProxyURL(raw); err != nil {
 			return err
 		}
-	}
-	// 结算折扣：0 视为缺省（面额 1.0）；负数或离谱倍数直接拒
-	if c.SettleRate < 0 || c.SettleRate > 1000 {
-		return errors.New("结算折扣须在 0 至 1000 之间（1 = 按面额结算）")
 	}
 	live := runtime.Pools().Get(c.PoolId)
 	if live == nil || live.API == nil {
@@ -299,28 +344,27 @@ func (e *Templates) validate(ctx context.Context, c dto.TemplateControl) error {
 	return nil
 }
 
-// fields are the shared columns of insert and update; group_name is the
-// remote group picked from the bound pool's list. enabled is not here —
-// the list's status switch owns it. settle_rate 0 写 1（面额口径缺省）。
-// extra 随表单全量替换（nil 清空）；代理是密文列，不在此处
-// ——Insert/Update 按 ProxyUrl/ProxyClear 单独处理（留空保持、勾选清除）。
-func fields(c dto.TemplateControl, by int) map[string]any {
-	rate := c.SettleRate
-	if rate <= 0 {
-		rate = 1
-	}
+// fields are the shared columns of insert and update; group_id is the bound
+// channel group（创建后锁定，编辑仅存量未绑定行可补选）, channel_type is its
+// derived snapshot, and group_name is the remote group picked from the bound
+// pool's list. enabled is not here —
+// the list's status switch owns it. 结算折扣不落在模板上（按渠道分组配置，
+// 见 service/channels 的 TypeRates）。extra 随表单全量替换（nil 清空）；代理是密文
+// 列，不在此处——Insert/Update 按 ProxyUrl/ProxyClear 单独处理
+//（留空保持、勾选清除）。
+func fields(c dto.TemplateControl, by int, group models.ChannelGroup) map[string]any {
 	var extra any
-	if m := extraModel(c.ChannelType, c.Extra); m != nil {
+	if m := extraModel(group.ChannelType, c.Extra); m != nil {
 		b, err := json.Marshal(m)
 		if err != nil {
 			return nil // unreachable: the struct is plain strings and *int
 		}
 		extra = string(b)
 	}
-	return map[string]any{"name": c.Name, "channel_type": c.ChannelType, "base_url": strings.TrimSpace(c.BaseURL),
+	return map[string]any{"name": c.Name, "group_id": group.Id, "channel_type": group.ChannelType,
+		"base_url": strings.TrimSpace(c.BaseURL),
 		"models": c.Models, "group_name": strings.TrimSpace(c.GroupName),
 		"pool_id": c.PoolId, "priority": c.Priority, "weight": c.Weight,
-		"settle_rate": rate,
 		"extra": extra, "update_by": by}
 }
 
@@ -333,10 +377,14 @@ func sealProxy(raw string) []byte {
 	return runtime.Box().ChannelKey.Seal(channels.ProxyField, []byte(raw))
 }
 
-// Insert 建模板（唯一名称）。
+// Insert 建模板（唯一名称）：渠道分组必绑，类型取分组的（派生快照）。
 func (e *Templates) Insert(ctx context.Context, c dto.TemplateControl, by int, byName string) (int, error) {
 	c.Name = strings.TrimSpace(c.Name)
-	if err := e.validate(ctx, c); err != nil {
+	g, err := e.resolveGroup(&c)
+	if err != nil {
+		return 0, ValidationError{err}
+	}
+	if err := e.validate(ctx, c, g); err != nil {
 		return 0, ValidationError{err}
 	}
 	var dup int64
@@ -350,10 +398,11 @@ func (e *Templates) Insert(ctx context.Context, c dto.TemplateControl, by int, b
 	if raw := strings.TrimSpace(c.ProxyUrl); raw != "" {
 		proxySealed = sealProxy(raw)
 	}
-	row := models.Template{Name: c.Name, ChannelType: c.ChannelType, BaseUrl: strings.TrimSpace(c.BaseURL),
+	row := models.Template{Name: c.Name, GroupId: g.Id, ChannelType: g.ChannelType,
+		BaseUrl: strings.TrimSpace(c.BaseURL),
 		Models: c.Models, GroupName: strings.TrimSpace(c.GroupName), PoolId: c.PoolId,
-		Priority: c.Priority, Weight: c.Weight, SettleRate: settleRateOf(c), Enabled: true,
-		Extra: extraModel(c.ChannelType, c.Extra),
+		Priority: c.Priority, Weight: c.Weight, Enabled: true,
+		Extra: extraModel(g.ChannelType, c.Extra),
 		ProxySealed: proxySealed}
 	row.CreateBy = by
 	if err := e.Orm.WithContext(ctx).Create(&row).Error; err != nil {
@@ -364,7 +413,7 @@ func (e *Templates) Insert(ctx context.Context, c dto.TemplateControl, by int, b
 		}
 		return 0, err
 	}
-	e.audit(ctx, by, byName, "template.create", row.Id, c)
+	e.audit(ctx, by, byName, "template.create", row.Id, c, g)
 	return row.Id, nil
 }
 
@@ -374,14 +423,6 @@ func nameTaken(err error) bool {
 	return strings.Contains(s, "Duplicate entry") && strings.Contains(s, "idx_nasub_template_name")
 }
 
-// settleRateOf answers the control's settle rate with the 1.0 default.
-func settleRateOf(c dto.TemplateControl) float64 {
-	if c.SettleRate <= 0 {
-		return 1
-	}
-	return c.SettleRate
-}
-
 // Update 改模板；站点钉死（设计 B3 修订）：模板建后不改站点——已上号渠道
 // 按原站点投放与结算，同一模板的渠道换站点会分家（旧渠道留原站点的
 // placement，新投放进新站点，对账口径随之错位）。要换站点就新建模板。
@@ -389,7 +430,7 @@ func (e *Templates) Update(ctx context.Context, req dto.TemplateUpdateReq, by in
 	c := req.TemplateControl
 	c.Name = strings.TrimSpace(c.Name)
 	var row models.Template
-	if err := e.Orm.Select("id", "pool_id").First(&row, "id = ?", req.Id).Error; err != nil {
+	if err := e.Orm.Select("id", "pool_id", "group_id").First(&row, "id = ?", req.Id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ValidationError{errors.New("模板不存在")}
 		}
@@ -398,7 +439,17 @@ func (e *Templates) Update(ctx context.Context, req dto.TemplateUpdateReq, by in
 	if c.PoolId != row.PoolId {
 		return ValidationError{errors.New("模板站点不可修改，请保持原站点或新建模板")}
 	}
-	if err := e.validate(ctx, c); err != nil {
+	// 渠道分组绑定创建后锁定（口径同站点钉死）：换绑等于换类型与模型口径，
+	// 已上号渠道按原绑定投放与结算，换绑会让同一模板的渠道分家。存量未绑定
+	// 行（group_id = 0，迁移只回填到类型已有分组的）允许补选一次，保存即锁定。
+	if row.GroupId > 0 && c.GroupId != row.GroupId {
+		return ValidationError{errors.New("模板渠道分组不可修改，请保持原绑定或新建模板")}
+	}
+	g, err := e.resolveGroup(&c)
+	if err != nil {
+		return ValidationError{err}
+	}
+	if err := e.validate(ctx, c, g); err != nil {
 		return ValidationError{err}
 	}
 	var dup int64
@@ -420,7 +471,7 @@ func (e *Templates) Update(ctx context.Context, req dto.TemplateUpdateReq, by in
 			return err
 		}
 	}
-	db := e.Orm.WithContext(ctx).Model(&models.Template{}).Where("id = ?", req.Id).Updates(fields(c, by))
+	db := e.Orm.WithContext(ctx).Model(&models.Template{}).Where("id = ?", req.Id).Updates(fields(c, by, g))
 	if db.Error != nil {
 		if nameTaken(db.Error) {
 			return ValidationError{errors.New("模板名称已被一个已删除的模板占用，请换一个名称")}
@@ -430,7 +481,7 @@ func (e *Templates) Update(ctx context.Context, req dto.TemplateUpdateReq, by in
 	if db.RowsAffected == 0 {
 		return ValidationError{errors.New("模板不存在")}
 	}
-	e.audit(ctx, by, byName, "template.update", req.Id, c)
+	e.audit(ctx, by, byName, "template.update", req.Id, c, g)
 	return nil
 }
 
@@ -495,10 +546,11 @@ func releaseName(name string, id int) string {
 	return fmt.Sprintf("%s(del@%d@%d)", name, id, time.Now().UnixMilli())
 }
 
-func (e *Templates) audit(ctx context.Context, by int, byName, action string, id int, c dto.TemplateControl) {
+func (e *Templates) audit(ctx context.Context, by int, byName, action string, id int, c dto.TemplateControl, group models.ChannelGroup) {
 	// 审计只记"有没有"，不记值：extra 里可能是请求头覆盖这类敏感内容，
-	// 代理地址则干脆全程密文（这里连密文都不落）。
-	d := audit.Detail{"name": c.Name, "channel_type": c.ChannelType,
+	// 代理地址则干脆全程密文（这里连密文都不落）。channel_type 是所绑
+	// 分组的派生值。
+	d := audit.Detail{"name": c.Name, "group_id": c.GroupId, "channel_type": group.ChannelType,
 		"pool_id": c.PoolId, "group_name": c.GroupName}
 	if c.Extra != nil {
 		keys := make([]string, 0, 8)

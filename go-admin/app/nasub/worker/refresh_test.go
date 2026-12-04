@@ -32,7 +32,7 @@ func refreshDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	if err := db.AutoMigrate(&models.Channel{}, &models.ChannelPlacement{}, &models.DataAlert{}, &models.BillCheck{}); err != nil {
+	if err := db.AutoMigrate(&models.Channel{}, &models.ChannelPlacement{}, &models.BillCheck{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	// fillNames looks the owners up best effort; a bare table keeps the test

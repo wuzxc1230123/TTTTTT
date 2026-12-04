@@ -36,7 +36,6 @@
         </div>
       </el-form-item>
 
-
       <!-- 添加供货主体：Tab 分区对齐渠道模板表单；字段逻辑与 /portal/upload
            同一套（标识必填批次文案 / 密钥自动识别多行 / 模型范围 / 映射
            基线+示例 / RPM / 代理） -->
@@ -211,7 +210,6 @@ interface SupplyFormModel {
 function blank(): SupplyFormModel {
   return { poolId: 0, templateId: 0, label: '', key: '', mode: 'single' }
 }
-
 
 const addTab = ref('basic')
 const labelTouched = ref(false)

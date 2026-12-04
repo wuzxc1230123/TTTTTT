@@ -37,12 +37,10 @@ type PoolAPI interface {
 
 	TestChannel(ctx context.Context, id int, opts TestOptions) (ok bool, msg string, secs float64, err error)
 
-	// Logs / LogStat 按需读取一个渠道的请求日志与消耗汇总（「实时账单」
-	// 页；不落库，见 service/newapi/logs.go）。
-	Logs(ctx context.Context, channelID int, q LogQuery) (LogsPage, error)
-	LogStat(ctx context.Context, channelID int, q LogQuery) (LogStat, error)
+	// LogStat 按需读取一个渠道的消耗汇总（不落库，见 service/newapi/logs.go）；
 	// SiteStat / QuotaData 是站点级的只读统计（平台数据看板）：全站的
 	// quota/rpm/tpm 与按小时×模型的用量序列，见 logs.go 与 usedata.go。
+	LogStat(ctx context.Context, channelID int, q LogQuery) (LogStat, error)
 	SiteStat(ctx context.Context, q LogQuery) (LogStat, error)
 	QuotaData(ctx context.Context, start, end int64) ([]QuotaDataRow, error)
 
@@ -55,6 +53,14 @@ type PoolAPI interface {
 // Optional high-throughput capability interfaces implemented by *Client.
 // Keeping them separate from PoolAPI preserves mock compatibility and lets the
 // worker auto-detect and gracefully fall back on forked/legacy deployments.
+
+// ChannelKeyAPI reads one channel's key material off the pool's management
+// API (现读现用，不落任何存储——方案 B)。The direct-official channel test
+// dials the upstream with it; a multi-key channel's key field is its keys
+// newline-joined. Optional: fakes without it answer 暂时无法检测.
+type ChannelKeyAPI interface {
+	ChannelKey(ctx context.Context, id int) (string, error)
+}
 
 // FastBulkAPI pulls large channel slices via /api/channel/search (unbounded
 // page_size on standard new-api) grouped by status & type.

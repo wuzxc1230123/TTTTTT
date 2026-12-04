@@ -268,7 +268,7 @@ func TestRoundHourlySeriesReaches48h(t *testing.T) {
 
 func TestRoundKeepsSubCentAmounts(t *testing.T) {
 	// 150 quota 在 500000 单位下只有 $0.0003——两位小数曾把它抹成 $0.00，
-	// 卡片读零、图表零高，而实时账单按 6 位小数显示得到。金额精度钉在 6 位。
+	// 卡片读零、图表零高。金额精度钉在 6 位。
 	hour := time.Now().Truncate(time.Hour).Unix()
 	site := pool(9, "站", &fakeAPI{rows: []newapi.QuotaDataRow{
 		{CreatedAt: hour, ModelName: "gpt-test", Count: 3, TokenUsed: 9, Quota: 150},

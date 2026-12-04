@@ -30,8 +30,8 @@ func registerRatesRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddlewa
 		Use(nasubmw.Audit())
 	{
 		portal.GET("", api.ListOwnRateApplies)
-		// 折扣信息：启用渠道所挂模板一行一条（参考折扣/生效折扣/待审批）
-		portal.GET("/templates", api.ListOwnRateTemplates)
+		// 折扣信息：名下渠道绑定的启用分组一行一条（分组折扣/生效折扣/待审批）
+		portal.GET("/groups", api.ListOwnRateGroups)
 		// 发起申请只是提交待审批记录，不动任何现价，无需 proof
 		portal.POST("", api.CreateRateApply)
 	}

@@ -177,10 +177,10 @@
           <span v-if="row.owner">{{ row.owner.username || row.owner.admin_username }}</span>
         </template>
       </el-table-column>
-      <!-- 生效折扣（只读）：通过的模板特殊折扣 > 模板价 > 1，每日账单按
-           记账时点的生效价冻结；改折扣走「折扣申请」审批流 -->
+      <!-- 生效折扣（只读）：通过的类型折扣申请 > 类型默认折扣 > 1，每日账单
+           按记账时点的生效价冻结；改折扣走「折扣申请」审批流 -->
       <el-table-column v-if="admin" :label="$t('nasub.channels.rateCol')" min-width="90">
-        <template #default="{ row }">{{ row.settle_rate ?? row.template_rate ?? 1 }}</template>
+        <template #default="{ row }">{{ row.settle_rate ?? row.type_rate ?? 1 }}</template>
       </el-table-column>
 
       <template #actions="{ row }">
@@ -189,13 +189,6 @@
         </el-button>
         <el-button link type="primary" @click="openEdit(row)">{{ $t('nasub.channels.keyAction') }}</el-button>
         <el-button link type="primary" @click="openTest(row)">{{ $t('nasub.channels.test') }}</el-button>
-        <!-- 未推送上站点的渠道远端还没有日志，账单无从读起 -->
-        <el-button
-          v-if="row.newapi_channel_id > 0"
-          link
-          type="primary"
-          @click="openBill(row)"
-        >{{ $t('nasub.portal.bill') }}</el-button>
       </template>
       <template #empty>
         <el-empty
@@ -225,9 +218,6 @@
     <!-- 渠道测试：选模型，跑 new-api 的测试并展示结果（弹窗内完成） -->
     <ChannelTestDialog v-model:visible="test.visible" :channel="test.channel" />
 
-    <!-- 实时账单（单渠道弹窗）：后台行操作直达，渠道/站点随行带入 -->
-    <ChannelBillDialog v-model:visible="bill.visible" :channel="bill.channel" />
-
     <!-- proof 弹窗（上号/启停/折扣前）：会话窗口内复用，见 composables/useProof -->
     <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
 
@@ -246,6 +236,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 
@@ -255,7 +246,6 @@ import ChannelStatusCell from '@/components/nasub/ChannelStatusCell.vue'
 import ChannelEditDialog from '@/components/nasub/ChannelEditDialog.vue'
 import AddSupplyDialog from '@/components/nasub/AddSupplyDialog.vue'
 import ChannelTestDialog from '@/components/nasub/ChannelTestDialog.vue'
-import ChannelBillDialog from '@/components/nasub/ChannelBillDialog.vue'
 import ChannelDetailDialog from '@/components/nasub/ChannelDetailDialog.vue'
 import ProofDialog from '@/components/nasub/ProofDialog.vue'
 import {
@@ -275,11 +265,13 @@ import {
  * /portal/channels 同一套结构（统计卡 + 横排筛选 + 批量条 + 精简列表 +
  * 详情弹窗），后台独有的部分保留——配置详情展开行、模板/归属筛选、
  * 结算折扣、30s 自动刷新；工作台有而这里补齐的：类型筛选、批量测试
- * 与批量启停、手动刷新、详情弹窗、单渠道实时账单。启停与折扣是敏感
+ * 与批量启停、手动刷新、详情弹窗。启停与折扣是敏感
  * 操作，先过 proof（channel.save）；启停先改 new-api、成功后再落库。
  */
 const props = withDefaults(defineProps<{ admin?: boolean }>(), { admin: false })
 
+const route = useRoute()
+const router = useRouter()
 const { t } = useI18n()
 
 const typeName = (id: number) => channelTypeOf(id).name
@@ -311,8 +303,9 @@ const table = useTable<ChannelItem, {
   },
   idKey: 'id',
   defaultQuery: () => ({
-    name: undefined, type: undefined, poolId: undefined, templateId: undefined,
-    status: 1, ownerId: undefined
+    // keyword 是上号结果卡「去渠道管理」带回来的批次标识（portal 同款口径）
+    name: (route.query.keyword as string) || undefined, type: undefined, poolId: undefined,
+    templateId: undefined, status: 1, ownerId: undefined
   })
 })
 
@@ -346,7 +339,7 @@ const onPoolFilterChange = () => {
 const AUTO_REFRESH_MS = 30000
 let autoTimer: number | undefined
 const anyDialogOpen = () =>
-  editVisible.value || [form, proof, test, bill, detail].some(d => d.visible)
+  editVisible.value || [form, proof, test, detail].some(d => d.visible)
 onMounted(() => {
   autoTimer = window.setInterval(() => {
     if (anyDialogOpen() || toggling.value || batchRunning.value || batchStatusRunning.value) return
@@ -466,14 +459,6 @@ function openTest(row: ChannelItem) {
   test.visible = true
 }
 
-// 实时账单：单渠道弹窗（与工作台同款，后台直达）
-const bill = reactive<{ visible: boolean; channel: ChannelItem | null }>({ visible: false, channel: null })
-
-function openBill(row: ChannelItem) {
-  bill.channel = row
-  bill.visible = true
-}
-
 // 详情弹窗：名称点击进入，行内放不下的信息（远端 id/优先级权重/全量模型）
 const detail = reactive<{ visible: boolean; channel: ChannelItem | null }>({ visible: false, channel: null })
 
@@ -578,6 +563,11 @@ function clearFilters() {
   table.query.templateId = undefined
   table.query.ownerId = undefined
   table.query.status = 1
+  // keyword 来自路由查询串（上号结果卡带回）：清筛选时一并清掉，免得
+  // 刷新/返回又把它带回来
+  if (route.query.keyword) {
+    void router.replace({ path: route.path })
+  }
   void table.search()
 }
 </script>

@@ -195,16 +195,20 @@ export interface SettleBillsResp {
 /** 折扣申请的一行（admin 全量列表与 portal「我的申请」共用）。 */
 export interface RateApplyView {
   id: number
-  templateId: number
-  templateName: string
+  /** 申请的渠道分组 id（折扣与「渠道分组」挂钩）。 */
+  channelGroupId: number
+  /** 分组名（分组已删时为空，展示兜底 #id）。 */
+  groupName: string
+  /** 分组的渠道类型（new-api 渠道号，展示标签用）。 */
+  channelType: number
   ownerUserId: number
   username: string
   nickName: string
   /** 申请折扣。 */
   rate: number
-  /** 该 (申请人, 模板) 当前的生效折扣（最新通过的申请 > 模板价 > 1）。 */
+  /** 该 (申请人, 分组) 当前的生效折扣（最新通过的申请 > 分组折扣 > 1）。 */
   effectiveRate: number
-  /** 申请人名下挂该模板的渠道数（含软删）。 */
+  /** 申请人名下模板绑定该分组的渠道数（含软删）。 */
   affectedChannels: number
   reason: string
   /** 1 待审批 / 2 已通过 / 3 已驳回 / 4 已作废。 */
@@ -254,11 +258,11 @@ export function listSettleItems(id: number, params?: {
   return request<ApiResponse<SettleBillsResp>>({ url: `/api/v1/nasub/users/${id}/settle-items`, method: 'get', params })
 }
 
-// ---- 折扣申请（特殊折扣：按模板申请，管理员审批） ----
+// ---- 折扣申请（特殊折扣：按渠道分组申请，管理员审批） ----
 
-/** 折扣申请列表（后台全量）：状态/账号/模板筛选。 */
+/** 折扣申请列表（后台全量）：状态/分组/账号筛选。 */
 export function listRateApplies(params?: {
-  status?: number; username?: string; template_id?: number; pageIndex?: number; pageSize?: number
+  status?: number; username?: string; group_id?: number; pageIndex?: number; pageSize?: number
 }) {
   return request<ApiResponse<PageResult<RateApplyView>>>({ url: '/api/v1/nasub/rate-applies', method: 'get', params })
 }
@@ -271,36 +275,36 @@ export function reviewRateApply(id: number, action: 'approve' | 'reject', proof:
   })
 }
 
-/** 折扣信息的一行（工作台）：名下启用中渠道所挂的一个模板。rate 是当前
- *  实际计价的生效折扣（自己的最新通过申请 > 总代家族折扣 > 参考折扣 > 1，
- *  与账单同规则）；无特殊折扣时 rate = refRate。pending：该模板还有待审批
- *  的申请——通过前账单仍按 rate 走。 */
-export interface RateTemplateRow {
-  templateId: number
-  templateName: string
-  poolId: number
-  poolName: string
-  /** 参考折扣（模板价）。 */
+/** 折扣信息的一行（工作台）：名下启用中渠道（经模板绑定）挂着的启用分组。
+ *  rate 是当前实际计价的生效折扣（自己的最新通过申请 > 总代家族折扣 >
+ *  分组折扣，与账单同规则）；无特殊折扣时 rate = refRate。pending：该分组
+ *  还有待审批的申请——通过前账单仍按 rate 走。 */
+export interface RateGroupRow {
+  groupId: number
+  groupName: string
+  /** 分组的渠道类型（new-api 渠道号，展示标签用）。 */
+  channelType: number
+  /** 分组折扣（渠道分组页配置）。 */
   refRate: number
   /** 当前生效折扣。 */
   rate: number
-  /** 启用中、挂该模板的名下渠道数。 */
+  /** 启用中、模板绑定该分组的名下渠道数。 */
   channels: number
   pending: boolean
 }
 
-/** 启用渠道模板的折扣信息（工作台）：模板名模糊 + 站点筛选，服务端分页。 */
-export function listOwnRateTemplates(params?: { template_name?: string; pool_id?: number; pageIndex?: number; pageSize?: number }) {
-  return request<ApiResponse<PageResult<RateTemplateRow>>>({ url: '/api/v1/nasub/portal/rate-applies/templates', method: 'get', params })
+/** 启用分组的折扣信息（工作台）：名下渠道绑定的启用分组一行一条，全量返回。 */
+export function listOwnRateGroups(params?: { pageIndex?: number; pageSize?: number }) {
+  return request<ApiResponse<PageResult<RateGroupRow>>>({ url: '/api/v1/nasub/portal/rate-applies/groups', method: 'get', params })
 }
 
-/** 我的折扣申请（工作台）：每行带该模板当前的生效折扣；模板名/站点筛选。 */
-export function listOwnRateApplies(params?: { status?: number; template_name?: string; pool_id?: number; pageIndex?: number; pageSize?: number }) {
+/** 我的折扣申请（工作台）：每行带该分组当前的生效折扣；状态/分组筛选。 */
+export function listOwnRateApplies(params?: { status?: number; group_id?: number; pageIndex?: number; pageSize?: number }) {
   return request<ApiResponse<PageResult<RateApplyView>>>({ url: '/api/v1/nasub/portal/rate-applies', method: 'get', params })
 }
 
-/** 发起折扣申请：模板须是申请人渠道在用的；同模板再次提交时自动作废旧的待审批申请。 */
-export function createRateApply(data: { templateId: number; rate: number; reason?: string }) {
+/** 发起折扣申请：分组须启用中且名下有渠道（经模板）绑定；同分组再次提交时自动作废旧的待审批申请。 */
+export function createRateApply(data: { channelGroupId: number; rate: number; reason?: string }) {
   return request<ApiResponse<{ id: number; voided?: number }>>({ url: '/api/v1/nasub/portal/rate-applies', method: 'post', data })
 }
 
@@ -324,10 +328,10 @@ export interface ChannelItem {
   pool_name: string
   template_id?: number
   template_name: string
-  /** 生效折扣（通过的模板特殊折扣 > 模板价 > 1，只读展示）。 */
+  /** 生效折扣（通过的类型折扣申请 > 类型默认折扣 > 1，只读展示）。 */
   settle_rate: number
-  /** 模板折扣（继承的基准价）。 */
-  template_rate: number
+  /** 类型默认折扣（折扣模板页配置的兜底价）。 */
+  type_rate: number
   name: string
   type: number
   status: number
@@ -427,61 +431,27 @@ export function listChannels(params?: Record<string, unknown>) {
   return request<ApiResponse<ChannelsPage>>({ url: '/api/v1/nasub/channels', method: 'get', params })
 }
 
-// ---- 实时账单（渠道请求日志） ----
-
-/** 一次请求的明细行：后端从渠道所在站点实时代理读取（不落库）。 */
-export interface RequestLogRow {
-  id: number
-  created_at: number
-  model_name: string
-  is_stream: boolean
-  /** 流式吐字速度 tokens/s（仅流式行下发）。 */
-  stream_speed?: number
-  prompt_tokens: number
-  completion_tokens: number
-  /** 站点写入 other 的缓存计数；0 = 未写，页面省略。 */
-  cache_tokens?: number
-  cache_creation_tokens?: number
-  /** 首字时延 ms（站点写入才有）。 */
-  frt_ms?: number
-  /** 站点记录的耗时（整数秒）：不足 1 秒记 0，页面按「<1秒」呈现。 */
-  use_time: number
-  /** 消耗（估算）＝quota ÷ 站点额度单位折算的美元。 */
-  usd: number
-  /** new-api 日志类型：2 消费（成功），5 错误，其余系统类。 */
-  type: number
-  /** 失败原因或系统内容；成功行为空。 */
-  content: string
-  token_name?: string
-}
-
-/** 请求日志页响应：分页 + 全窗口汇总（消耗=消费口径）与实际应答站点。 */
-export interface RequestLogsPage {
-  list: RequestLogRow[]
-  count: number
-  pageIndex?: number
-  pageSize?: number
-  sum_usd: number
+/** 匹配上号的逐命中回执：每个「请求模型 ∩ 模板模型 ≠ ∅」的模板一条——
+ *  命中即已同步推送落库（channel_id/newapi_channel_id），失败带原因
+ *  （定型失败/站点不可用/推送失败），兄弟命中互不影响。 */
+export interface ChannelMatchOutcome {
+  template_id: number
+  template_name: string
   pool_id: number
-  pool_name: string
-  queried_at: number
+  /** 本次推送的模型 = 请求模型 ∩ 模板清单（模板顺序） */
+  models: string
+  ok: boolean
+  channel_id?: number
+  newapi_channel_id?: number
+  msg?: string
 }
 
-/**
- * 渠道请求日志（实时代理查询）。窗口由服务层钳制（单次 ≤24 小时、
- * 回溯 ≤7 天）；站点日志查询可能较慢，放宽全局 10s 超时。
- */
-export function listChannelRequestLogs(id: number, params?: Record<string, unknown>) {
-  return request<ApiResponse<RequestLogsPage>>({
-    url: `/api/v1/nasub/channels/${id}/logs`, method: 'get', params,
-    timeout: 30000
-  })
-}
-
-/** 上号：校验后落库进推送队列，返回本地 id；worker 异步推送并回填远程 id。
- *  标识留空时后端自动生成（label 回显），批量重复行去重（deduped）。 */
+/** 上号：校验后在请求内同步推送并落库，返回本地 id。
+ *  标识留空时后端自动生成（label 回显），批量重复行去重（deduped）；
+ *  匹配上号（template_id=0）另回 supply_id（主表行）与逐命中 matches。 */
 export function addChannel(data: Record<string, unknown>, proof: string) {
-  return request<ApiResponse<{ ids: number[]; label?: string; deduped?: number }>>({
+  return request<ApiResponse<{ ids: number[]; label?: string; deduped?: number;
+    supply_id?: number; matches?: ChannelMatchOutcome[] }>>({
     url: '/api/v1/nasub/channels', method: 'post', data,
     headers: { 'X-NaSub-Proof': proof }
   })
@@ -539,6 +509,25 @@ export function setChannelKey(
 
 export function retryPlacement(id: number, poolId: number) {
   return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/channels/${id}/placements/${poolId}/retry`, method: 'post' })
+}
+
+/** 直接测官方的逐密钥结果：多密钥（聚合）渠道一行一把，单个渠道一行。 */
+export interface DirectKeyResult {
+  key_index: number
+  model: string
+  ok: boolean
+  secs: number
+  msg?: string
+}
+
+/** 直接测官方（不经 New API）：本服务按渠道类型构造对官方的原始请求，
+ *  经渠道出口代理、用站点上的原始密钥逐一验证。model 留空取清单第一个，
+ *  content 留空随机友好语。没有可用代理时不发送（暂时无法检测）。 */
+export function testChannelDirect(id: number, opts?: { model?: string; content?: string }) {
+  return request<ApiResponse<{ results: DirectKeyResult[] }>>({
+    url: `/api/v1/nasub/channels/${id}/test-direct`, method: 'post',
+    data: { model: opts?.model ?? '', content: opts?.content ?? '' }
+  })
 }
 
 export function listChannelTypes() {
@@ -651,38 +640,6 @@ export function listAuditLogs(params: Record<string, unknown>) {
   )
 }
 
-// ---- 数据预警 ----
-
-/** One money-value regression the periodic sync caught (nasub_data_alert). */
-export interface AlertRow {
-  id: number
-  kind: 'used_quota_drop' | 'quota_per_unit_drop' | string
-  target: 'channel' | 'pool' | string
-  target_id: number
-  pool_id: number
-  new_api_id: number
-  /** 渠道预警：渠道推送名（软删后可能为空，前端兜底显示 target_id）。 */
-  channel_name?: string
-  /** 站点预警：站点名。 */
-  pool_name?: string
-  /** 金额均为主站配额单位；old_value 是首次发现时的基线。 */
-  old_value: number
-  new_value: number
-  drop_value: number
-  count: number
-  first_seen: number
-  last_seen: number
-  recovered: boolean
-  recovered_at: number
-}
-
-/** 数据预警: money-value regressions, server-paged, status/kind/time filters. */
-export function listAlerts(params: Record<string, unknown>) {
-  return request<ApiResponse<PageResult<AlertRow> & { openCount?: number }>>(
-    { url: '/api/v1/nasub/alerts', method: 'get', params }
-  )
-}
-
 // ---- 数据看板 ----
 
 export interface OwnSettlements {
@@ -732,6 +689,11 @@ export interface TemplateExtra {
 export interface TemplateItem {
   id: number
   name: string
+  /** 绑定的渠道分组 id（0 = 未绑定的存量行，编辑时补选一次）。 */
+  groupId: number
+  /** 所绑渠道分组名（分组已删为空串）。 */
+  channelGroupName: string
+  /** 渠道类型 = 所绑分组的类型（落库的派生快照，仅展示）。 */
   channelType: number
   baseUrl: string
   models: string
@@ -740,8 +702,6 @@ export interface TemplateItem {
   poolName: string
   priority: number
   weight: number
-  /** 结算折扣：应付 = 面额消耗 × 折扣（1 = 按面额）。 */
-  settleRate: number
   enabled: boolean
   extra?: TemplateExtra
   /** 出口代理已配置（地址不回显）。 */
@@ -750,14 +710,14 @@ export interface TemplateItem {
 
 export interface TemplateControl {
   name: string
-  channelType: number
+  /** 绑定的渠道分组：模型范围与渠道类型都随分组；绑定创建后锁定不可换。 */
+  groupId: number
   baseUrl: string
   models: string
   groupName: string
   poolId: number
   priority: number
   weight: number
-  settleRate?: number
   extra?: TemplateExtra
   /** 出口代理 socks5:// 地址：编辑时留空保持原值，proxyClear 才清除。 */
   proxyUrl?: string
@@ -826,6 +786,58 @@ export function listTypeModels() {
 export function saveTypeModels(channelType: number, data: { models: string }, proof: string) {
   return request<ApiResponse<unknown>>({
     url: `/api/v1/nasub/type-models/${channelType}`, method: 'put', data,
+    headers: { 'X-NaSub-Proof': proof }
+  })
+}
+
+// ---- 渠道分组（渠道类型归组共用折扣 + 可用模型范围 + 启停） ----
+
+/** One channel group（channelType 为本分组的渠道类型；models 逗号分隔，空 = 不限制）。 */
+export interface ChannelGroupItem {
+  id: number
+  name: string
+  /** 本分组的渠道类型（new-api 渠道号），一个类型只属一个分组。 */
+  channelType: number
+  /** 分组结算折扣：应付 = 面额消耗 × 折扣（1 = 按面额）。 */
+  settleRate: number
+  models: string
+  /** 停用的分组视同未分组：折扣面价 1、模型可选按类型白名单。 */
+  enabled: boolean
+}
+
+/** 渠道分组清单（无分页，分组数 ≤ 类型数）。 */
+export function listChannelGroups() {
+  return request<ApiResponse<ChannelGroupItem[]>>({ url: '/api/v1/nasub/channel-groups', method: 'get' })
+}
+
+/** 新建分组；需 proof。改折扣/范围只影响下一张账。 */
+export function createChannelGroup(data: { name: string; channelType: number; settleRate: number; models: string }, proof: string) {
+  return request<ApiResponse<unknown>>({
+    url: '/api/v1/nasub/channel-groups', method: 'post', data,
+    headers: { 'X-NaSub-Proof': proof }
+  })
+}
+
+/** 保存分组；需 proof。 */
+export function updateChannelGroup(id: number, data: { name: string; channelType: number; settleRate: number; models: string }, proof: string) {
+  return request<ApiResponse<unknown>>({
+    url: `/api/v1/nasub/channel-groups/${id}`, method: 'put', data,
+    headers: { 'X-NaSub-Proof': proof }
+  })
+}
+
+/** 快捷启停分组；需 proof。 */
+export function setChannelGroupStatus(id: number, enabled: boolean, proof: string) {
+  return request<ApiResponse<unknown>>({
+    url: `/api/v1/nasub/channel-groups/${id}/status`, method: 'put', data: { enabled },
+    headers: { 'X-NaSub-Proof': proof }
+  })
+}
+
+/** 删除分组：组内类型回到未分组态（折扣面价 1、模型可选按类型白名单）；需 proof。 */
+export function deleteChannelGroup(id: number, proof: string) {
+  return request<ApiResponse<unknown>>({
+    url: `/api/v1/nasub/channel-groups/${id}`, method: 'delete',
     headers: { 'X-NaSub-Proof': proof }
   })
 }

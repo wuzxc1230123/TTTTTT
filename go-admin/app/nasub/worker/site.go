@@ -9,15 +9,14 @@ import (
 
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
-	"go-admin/app/nasub/service/dataalert"
 )
 
 // siteLoop keeps the site side fresh between saves: openPool reads the unit
 // once at open and retryLoop only touches pools that are down, so without
 // this a healthy pool's quota_per_unit drifts until the next reload. Errors
 // only log — bringing pools back is retryLoop's job. The in-memory Pool keeps
-// its old unit until the pool reopens or reloads; the alert and the row do
-// not wait for that. The rhythm is Tunables.SiteEvery
+// its old unit until the pool reopens or reloads; this pass does not wait
+// for that. The rhythm is Tunables.SiteEvery
 // (extend.nasub.siteevery, default 5 min).
 func siteLoop(ctx context.Context, orm *gorm.DB) {
 	t := time.NewTicker(runtime.Tune().SiteEvery)
@@ -33,9 +32,8 @@ func siteLoop(ctx context.Context, orm *gorm.DB) {
 }
 
 // siteRound probes every live pool's status for its quota-per-unit and
-// compares it with the stored row: a drop (past dataalert.Dropped's
-// tolerance) files an alert, a value back at or above the open row's baseline
-// closes it, and any change is persisted the way openPool persists it.
+// persists any change the way openPool persists it (the in-memory Pool is
+// refreshed too).
 func siteRound(ctx context.Context, orm *gorm.DB) {
 	pools := runtime.Pools()
 	if pools == nil {
@@ -60,18 +58,17 @@ func siteRound(ctx context.Context, orm *gorm.DB) {
 	for _, r := range rows {
 		byID[int64(r.Id)] = r
 	}
-		open := dataalert.OpenMap(ctx, orm, dataalert.KindQuotaPerUnitDrop, ids)
-		budget := runtime.Budget()
-		for _, p := range live {
-			if ctx.Err() != nil {
-				break
-			}
-			if p.Reason != "" || p.API == nil {
-				continue
-			}
-			if budget != nil && (budget.IsCooling(p.ID, 0) || !budget.Allow(ctx, p.ID, 0, 1)) {
-				continue
-			}
+	budget := runtime.Budget()
+	for _, p := range live {
+		if ctx.Err() != nil {
+			break
+		}
+		if p.Reason != "" || p.API == nil {
+			continue
+		}
+		if budget != nil && (budget.IsCooling(p.ID, 0) || !budget.Allow(ctx, p.ID, 0, 1)) {
+			continue
+		}
 		row, ok := byID[p.ID]
 		if !ok {
 			continue
@@ -92,12 +89,6 @@ func siteRound(ctx context.Context, orm *gorm.DB) {
 		}
 		if qpu <= 0 || qpu == row.QuotaPerUnit {
 			continue
-		}
-		if dataalert.Dropped(row.QuotaPerUnit, qpu) {
-			dataalert.Record(ctx, orm, dataalert.KindQuotaPerUnitDrop, dataalert.TargetPool,
-				p.ID, row.QuotaPerUnit, qpu, map[string]any{"name": row.Name})
-		} else if a, isOpen := open[p.ID]; isOpen && qpu >= a.OldValue {
-			dataalert.Recover(ctx, orm, dataalert.KindQuotaPerUnitDrop, dataalert.TargetPool, p.ID, qpu)
 		}
 		if err := orm.WithContext(ctx).Model(&models.Pool{}).Where("id = ?", row.Id).
 			Update("quota_per_unit", qpu).Error; err != nil {

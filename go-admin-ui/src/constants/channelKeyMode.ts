@@ -113,3 +113,51 @@ export function buildUploadPayload(input: UploadPayloadInput): Record<string, un
   }
   return payload
 }
+
+export interface MatchPayloadInput {
+  /** 渠道分类（new-api 渠道类型号）；匹配在启用模板里按模型交集进行 */
+  type: number
+  /** 标识：留空后端自动生成 auto- 批次标识 */
+  label: string
+  key: string
+  /** 匹配路径只允许 single / multi_to_single（后端 checkMatchMode） */
+  mode: UploadMode
+  /** 多密钥聚合策略：random | polling（仅该模式携带） */
+  multiKeyMode?: string
+  /** 勾选的模型清单：后端与每个启用模板求交集，交集非空即命中 */
+  models: string[]
+  /** 出口代理：匹配口径只有共用一行（命中数由系统算出，无行序可对应） */
+  proxy?: string
+  rpm_limit?: number
+  rpm_ramp_minutes?: number
+  extra?: Record<string, unknown>
+}
+
+/** 组装匹配上号提交体（template_id=0 的匹配路径）：分类 + 模型是主键，
+ *  模板由后端按模型交集挑选——每命中一个模板落一条渠道，配置存主表。 */
+export function buildMatchPayload(input: MatchPayloadInput): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    type: input.type,
+    template_id: 0,
+    label: input.label.trim(),
+    key: input.key,
+    mode: input.mode,
+    models: input.models.join(',')
+  }
+  if (input.mode === 'multi_to_single' && input.multiKeyMode) {
+    payload.multi_key_mode = input.multiKeyMode
+  }
+  if (input.proxy && input.proxy.trim()) {
+    payload.proxy = input.proxy.trim()
+  }
+  if (input.rpm_limit && input.rpm_limit > 0) {
+    payload.rpm_limit = input.rpm_limit
+  }
+  if (input.rpm_ramp_minutes && input.rpm_ramp_minutes > 0) {
+    payload.rpm_ramp_minutes = input.rpm_ramp_minutes
+  }
+  if (input.extra && Object.keys(input.extra).length > 0) {
+    payload.extra = input.extra
+  }
+  return payload
+}

@@ -259,7 +259,7 @@ const editRun = async() => {
 //    分页）；按该子供应商 user_id 收窄（后端把供应商的过滤限制在家族内）──
 const typeName = (id: number) => channelTypeOf(id).name
 
-const chans = reactive({ visible: false, who: { userId: 0, username: '' } })
+const chans = reactive({ visible: false, who: { userId: 0, username: '' }})
 const chansTitle = computed(() => t('nasub.subs.channelsOf', { name: chans.who.username }))
 
 // 统计卡（总数/消耗随当前过滤，快照口径；stale = 汇总读失败显示「暂不可用」）

@@ -810,8 +810,8 @@ func (e *Suppliers) CreateSubSupplier(ctx context.Context, caller int64, req dto
 	if taken > 0 {
 		return 0, ValidationError{errors.New("用户名已存在")}
 	}
-	// 子供应商穿专用角色（nasub_portal_sub）：工作台只留 添加供货/我的渠道/
-	// 实时账单——看不到结账记录、操作记录、折扣申请与子供应商管理。
+	// 子供应商穿专用角色（nasub_portal_sub）：工作台只留 添加供货/我的渠道
+	// ——看不到结账记录、操作记录、折扣申请与子供应商管理。
 	roleID, extra, err := e.workspaceRoleID(ctx, "nasub_portal_sub")
 	if err != nil {
 		return 0, err

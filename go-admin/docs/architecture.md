@@ -109,8 +109,12 @@ sub2api 方言与描述符框架(声明式 JSON + 通用驱动 + bridge 适配)�
 ### 渠道推送状态机
 
 上号(供应商门户或管理员代上)只落库:`nasub_channel` + 每目标站点一条
-`nasub_channel_placement`。推送异步进行,状态机
-`pending → pushing → created / failed`:
+`nasub_channel_placement`。**匹配上号**(上传页,template_id=0)先写一行
+主表 `nasub_supply`(提交的配置:分类/模型/模式/代理/RPM/extra,密钥不
+存——方案 B 不变),命中的渠道挂 `nasub_channel.supply_id` 作子表:按模型
+交集(请求模型 ∩ 该分类启用模板清单)每命中一个模板落一条渠道,命中级
+all-or-nothing(失败补偿只回滚该命中),逐命中回执随响应返回。推送异步
+进行,状态机`pending → pushing → created / failed`:
 
 - pushing 兼作 5 分钟租约,worker 崩溃后可被重新认领
 - 退避与限速:每渠道最多 10 次尝试、冷却 1 分钟;站点级推送限速 60 次/180s
@@ -198,8 +202,8 @@ boardLoop(60s 一轮)按同一模式收口:
 
 快照口径是站点渠道行的 used_quota，个别站点部署的中继从不回写该列（恒 0，
 消耗日志却照记）。worker 对**活跃集合**（本轮日志尾随/逐 id 读到的渠道）中
-的 0 值行追加一次 `/api/log/stat`（type=2，不限时间窗——与「实时账单」合计
-同源同数），取大者修正 placement 缓存行，列表、汇总与结算随之一致；该读取
+的 0 值行追加一次 `/api/log/stat`（type=2，不限时间窗），取大者修正
+placement 缓存行，列表、汇总与结算随之一致；该读取
 与渠道行读取共享站点级读限速，且只对活跃的 0 值渠道发起——正常站点不多花
 一次调用（全量对账轮不再对所有 0 值渠道逐个 stat：十万渠道的库上那是几天
 的调用量）。状态、名称、模型等其余字段仍以渠道行为准，照常整行同步。
@@ -234,10 +238,9 @@ new-api 文本先过 `MaskKeys`。
 - **菜单二分区**:供应商角色所持菜单必须全部位于「供应商工作台」目录子树内,
   `MakeSupplier` 前置检查,否则拒绝并审计
 
-供应商可见面还有两条字段级红线(不在路由层,在 service 的 DTO 收口):
-模板出口代理与模板 base_url 一样不下发(`Types`),实时账单的 token_name
-(站点客户的令牌名)对供应商恒空(`RequestLogs`)——前者是运营方基础设施,
-后者是站点客户标识。
+供应商可见面还有一条字段级红线(不在路由层,在 service 的 DTO 收口):
+模板出口代理与模板 base_url 一样不下发(`Types`)——那是运营方基础设施,
+供应商无权得知。
 
 ### 供应商家族(供应商/总代/子供应商)
 
@@ -249,19 +252,19 @@ new-api 文本先过 `MaskKeys`。
   总代经工作台 `POST /nasub/portal/subs` 建子供应商(3)。该路由组**不挂
   SupplierGuard**(调用者是供应商),「仅总代」由 casbin 与服务内层级校验
   双重把守。三个工作台角色按矩阵下发菜单:
-  `nasub_portal`(供应商)=全部基础页(我的渠道/添加供货/实时账单/结账
+  `nasub_portal`(供应商)=全部基础页(我的渠道/添加供货/结账
   记录/操作记录/折扣申请);`nasub_portal_master`(总代)=再含「子供应商
-  管理」;`nasub_portal_sub`(子供应商)=仅 添加供货/我的渠道/实时账单
+  管理」;`nasub_portal_sub`(子供应商)=仅 添加供货/我的渠道
   (建子供应商即赋此角色,存量 level=3 由迁移批量降级)
 - **家族查询**:`familyUserIDs`(总代=自己+名下子供应商)、
   `settleOwnerOf`(子供应商→其总代,其余=自己)、`profileLevelOf`
   (service/suppliers.go)
 - **总代的渠道视野=家族**:`Caller{Level, FamilyUserIDs}` → `Scope()`
-  对总代返回家族 owner 集合——「我的渠道」/实时账单/渠道操作覆盖名下
+  对总代返回家族 owner 集合——「我的渠道」/渠道操作覆盖名下
   子供应商的渠道(归属列下发 owner);普通供应商与子供应商只看自己
 - **家族操作面**:上号归属不放开——供应商(含总代)一律只能为自己上号
   (resolveOwner);**折扣申请覆盖家族**(EffectiveRates 候选:渠道 owner 的
-  最新通过申请 > 其总代的同模板申请 > 模板价 > 1——子代理无需重复申请,
+  最新通过申请 > 其总代的同类型申请 > 类型默认折扣 > 1——子代理无需重复申请,
   子代理自己的申请仍优先);**对账单(Statement)的期间渠道消耗按家族账单
   聚合**,与三数口径一致
 
@@ -274,10 +277,11 @@ new-api 文本先过 `MaskKeys`。
   `quota_start` = 上一条的 `quota_end`,节点按记录推进;上线日的存量
   渠道以旧口径结算水位为切换起点(`legacyWatermarkBases`);(channel,
   bill_date) 唯一,同日重跑幂等;站点重置读数跌破节点不记账(涨回后再计)
-- **折扣**:渠道表不再存折扣。生效价 = 最新通过的 (owner, template)
-  **特殊折扣申请**(`nasub_rate_apply`,供应商按模板发起、管理员审批
-  `rate.review` proof)> 模板价 > 1(`channels.EffectiveRates`);
-  改价只影响下一张账单
+- **折扣**:渠道表与模板表都不存折扣——按渠道类型在「折扣模板」页配置
+  默认价(`nasub_type_rates`,service/type_rates.go)。生效价 = 最新通过的
+  (owner, 渠道类型)**特殊折扣申请**(`nasub_rate_apply`,供应商按类型发起、
+  管理员审批 `rate.review` proof)> 类型默认折扣 > 1
+  (`channels.EffectiveRates`);改价只影响下一张账单
 - **append-only 流水**:`nasub_settlement` 只有插入;冲正写负数行
   (`ReversesId` 指向被冲销原行,只能冲普通行、不得把原行冲成负)。
   冲销是钱的更正,不回退账单的已结算状态

@@ -166,3 +166,78 @@ func TestTemplateUpdatePoolImmutable(t *testing.T) {
 		t.Fatalf("同站点不应触发钉死检查: %v", err)
 	}
 }
+
+// 模板绑定渠道分组：类型 = 所绑分组的类型（派生快照），模型范围按分组
+// 校验；绑定缺失/悬空拒绝；已绑定行换绑被拒（存量未绑定行补选放行）。
+// 完整落库要过站点运行时的远端分组校验，这里打到它之前的各道闸——闸的
+// 顺序本身就是行为（绑分组 → 范围校验 → 站点）。
+func TestTemplateBindGroup(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(sqliteTestDSN(t)), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if err := db.AutoMigrate(&models.Template{}, &models.ChannelGroup{}, &models.Pool{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	s := Templates{Service: sdkservice.Service{Orm: db}}
+	ctx := context.Background()
+
+	// A：类型 1 + 模型范围；B：类型 3 + 空范围（= 不限制）
+	a := models.ChannelGroup{Name: "A", ChannelType: 1, Models: "gpt-4o", Enabled: true}
+	b := models.ChannelGroup{Name: "B", ChannelType: 3, Enabled: true}
+	if err := db.Create(&a).Error; err != nil {
+		t.Fatalf("seed group A: %v", err)
+	}
+	if err := db.Create(&b).Error; err != nil {
+		t.Fatalf("seed group B: %v", err)
+	}
+
+	// 未选分组 / 分组不存在：resolveGroup 的两道闸先于其余校验
+	if _, err := s.Insert(ctx, dto.TemplateControl{Name: "t", PoolId: 7, Models: "m", GroupName: "g"}, 1, "tester"); err == nil || !isValidation(err) || !strings.Contains(err.Error(), "请选择渠道分组") {
+		t.Fatalf("缺分组必须被拒: %v", err)
+	}
+	if _, err := s.Insert(ctx, dto.TemplateControl{Name: "t", GroupId: 999, PoolId: 7, Models: "m", GroupName: "g"}, 1, "tester"); err == nil || !isValidation(err) || !strings.Contains(err.Error(), "分组不存在") {
+		t.Fatalf("悬空分组必须被拒: %v", err)
+	}
+
+	// 类型随分组派生：绑 A 后模型按 A 的范围校验（表单体已无类型字段），
+	// 范围外的模型点名分组页；范围内则继续走到站点校验（无站点行 →「不
+	// 存在」，证明绑分组闸已过）
+	_, err = s.Insert(ctx, dto.TemplateControl{Name: "t", GroupId: a.Id, PoolId: 7, Models: "claude-3", GroupName: "g"}, 1, "tester")
+	if err == nil || !isValidation(err) || !strings.Contains(err.Error(), "渠道分组") {
+		t.Fatalf("分组范围外模型必须被拒: %v", err)
+	}
+	_, err = s.Insert(ctx, dto.TemplateControl{Name: "t", GroupId: a.Id, PoolId: 7, Models: "gpt-4o", GroupName: "g"}, 1, "tester")
+	if err == nil || !strings.Contains(err.Error(), "站点") {
+		t.Fatalf("范围内模型应过绑分组闸、走到站点校验: %v", err)
+	}
+
+	// 已绑定行换绑直接被拒（先于 resolveGroup——分组在不在都不放行）
+	bound := models.Template{Name: "bound", GroupId: a.Id, ChannelType: 1, PoolId: 7, GroupName: "g", Models: "gpt-4o"}
+	if err := db.Create(&bound).Error; err != nil {
+		t.Fatalf("seed bound template: %v", err)
+	}
+	rebind := dto.TemplateUpdateReq{Id: bound.Id, TemplateControl: dto.TemplateControl{
+		Name: "bound", GroupId: b.Id, PoolId: 7, Models: "gpt-4o", GroupName: "g"}}
+	if err := s.Update(ctx, rebind, 1, "tester"); err == nil || !isValidation(err) || !strings.Contains(err.Error(), "渠道分组不可修改") {
+		t.Fatalf("已绑定行换绑必须被拒: %v", err)
+	}
+
+	// 同绑定分组：过锁定闸（B 空范围放行一切模型，最后卡在站点不存在）
+	sameBind := dto.TemplateUpdateReq{Id: bound.Id, TemplateControl: dto.TemplateControl{
+		Name: "bound", GroupId: a.Id, PoolId: 7, Models: "gpt-4o", GroupName: "g"}}
+	if err := s.Update(ctx, sameBind, 1, "tester"); err == nil || strings.Contains(err.Error(), "不可修改") {
+		t.Fatalf("保持原绑定不应触发锁定闸: %v", err)
+	}
+
+	// 存量未绑定行（group_id = 0）编辑时补选一次：锁定闸放行
+	legacy := models.Template{Name: "legacy", GroupId: 0, ChannelType: 1, PoolId: 7, GroupName: "g", Models: "gpt-4o"}
+	if err := db.Create(&legacy).Error; err != nil {
+		t.Fatalf("seed legacy template: %v", err)
+	}
+	pick := dto.TemplateUpdateReq{Id: legacy.Id, TemplateControl: dto.TemplateControl{
+		Name: "legacy", GroupId: a.Id, PoolId: 7, Models: "gpt-4o", GroupName: "g"}}
+	if err := s.Update(ctx, pick, 1, "tester"); err == nil || strings.Contains(err.Error(), "不可修改") || strings.Contains(err.Error(), "分组") {
+		t.Fatalf("未绑定行补选分组应放行到站点校验: %v", err)
+	}
+}

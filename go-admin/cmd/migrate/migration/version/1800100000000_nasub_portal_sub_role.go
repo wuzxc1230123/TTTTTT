@@ -12,7 +12,7 @@ import (
 )
 
 // 子供应商专用角色 nasub_portal_sub：工作台只留 添加供货(9610/9611)、
-// 我的渠道(9601)、实时账单(9612) 三页——看不到结账记录(9605)、操作记录
+// 我的渠道(9601) 两页——看不到结账记录(9605)、操作记录
 // (9607)、折扣申请(9613/9614) 与子供应商管理(9620)。四件事：
 //  1. 建角色（存在即沿用）；
 //  2. 菜单从 nasub_portal 复制后裁掉工作台高阶四页（动态复制对历史菜单
@@ -39,7 +39,7 @@ func _1800100000000NasubPortalSubRole(db *gorm.DB, version string) error {
 			}
 			role = adminmodels.SysRole{RoleName: "子供应商", RoleKey: roleNasubPortalSub,
 				DataScope: "5", Status: "2", RoleSort: 5,
-				Remark: "nasub 初始模板：子供应商（仅添加供货/我的渠道/实时账单）"}
+				Remark: "nasub 初始模板：子供应商（仅添加供货/我的渠道）"}
 			if err := tx.Create(&role).Error; err != nil {
 				return err
 			}

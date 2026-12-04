@@ -35,6 +35,10 @@
             <el-tag type="info" disable-transitions>{{ typeName(row.channelType) }}</el-tag>
           </template>
         </el-table-column>
+        <!-- 整页模式才显示绑定分组列：弹窗场景已按站点钉住，宽度留给模型 -->
+        <el-table-column v-if="!poolId" :label="$t('nasub.templates.channelGroup')" min-width="120" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.channelGroupName || '—' }}</template>
+        </el-table-column>
         <el-table-column v-if="!poolId" :label="$t('nasub.templates.pool')" min-width="100">
           <template #default="{ row }">{{ row.poolName || `#${row.poolId}` }}</template>
         </el-table-column>
@@ -73,10 +77,10 @@
     </el-col>
   </el-row>
 
-  <!-- 表单：先选站点和渠道类型，其余配置收进四个 Tab（参考 new-api 渠道
-       编辑页的分页格式）：基础配置 / 路由与映射 / 请求与响应 / 测试与运维。
-       JSON 透传字段直接编辑 JSON（等宽字体 + 一键格式化），保存前就地
-       校验、非法即拦下并跳到对应 Tab。
+  <!-- 表单：先选站点并绑定渠道分组（类型随分组），其余配置收进四个 Tab
+       （参考 new-api 渠道编辑页的分页格式）：基础配置 / 路由与映射 / 请求
+       与响应 / 测试与运维。JSON 透传字段直接编辑 JSON（等宽字体 + 一键
+       格式化），保存前就地校验、非法即拦下并跳到对应 Tab。
        append-to-body：本面板会被嵌进站点管理的弹窗里，内层弹窗必须挂到
        body 才能盖住外层。 -->
   <el-dialog
@@ -106,20 +110,32 @@
         </el-select>
         <div class="form-hint">{{ $t('nasub.templates.poolLockedHint') }}</div>
       </el-form-item>
-      <el-form-item :label="$t('nasub.templates.supplier')" required>
-        <!-- 编辑态锁定渠道类型：类型决定地址/密钥/模型的整套口径，改类型
-             等于换一种渠道，须走新建 -->
-        <el-select v-model="form.model.channelType" filterable style="width: 100%" :disabled="dialectBlocked || form.id > 0" @change="onTypeChange">
-          <el-option-group v-for="g in typeGroups" :key="g.label" :label="g.label">
-            <el-option v-for="t in g.items" :key="t.id" :value="t.id" :label="t.name" />
-          </el-option-group>
+      <el-form-item :label="$t('nasub.templates.channelGroup')" required>
+        <!-- 模板绑定渠道分组：类型随分组（下拉项带类型名），模型按分组的
+             可用范围带出。绑定创建后锁定不可换（口径同站点钉死——换绑等于
+             换类型与模型口径，须走新建）；存量未绑定行编辑时补选一次。 -->
+        <el-select
+          v-model="form.model.groupId"
+          filterable
+          style="width: 100%"
+          :disabled="dialectBlocked || groupLocked"
+          :placeholder="$t('nasub.templates.channelGroupPh')"
+          @change="onGroupChange"
+        >
+          <el-option v-for="g in groupOptions" :key="g.id" :value="g.id" :label="g.label" :disabled="g.disabled" />
         </el-select>
         <div v-if="dialectBlocked" class="form-hint">{{ $t('nasub.templates.dialectNoTemplate') }}</div>
+        <div v-else-if="groupLocked" class="form-hint">{{ $t('nasub.templates.channelGroupLockedHint') }}</div>
+        <div v-else class="form-hint">{{ $t('nasub.templates.channelGroupHint') }}</div>
+      </el-form-item>
+      <!-- 渠道类型随分组带出（只读展示）：Azure/Vertex 的 other 语义仍随它 -->
+      <el-form-item v-if="form.model.channelType > 0" :label="$t('nasub.templates.supplier')">
+        <el-tag type="info" disable-transitions>{{ typeName(form.model.channelType) }}</el-tag>
       </el-form-item>
 
       <!-- 配置主体：选了站点和渠道类型才出现；四个 Tab 分区（new-api 格式）。
            JSON 字段非法时保存被拦，并自动跳到对应 Tab。 -->
-      <el-tabs v-if="form.model.poolId > 0 && form.model.channelType > 0" v-model="activeTab" class="tpl-tabs">
+      <el-tabs v-if="form.model.poolId > 0 && form.model.groupId > 0" v-model="activeTab" class="tpl-tabs">
         <!-- 基础配置：分组 / 地址 / 模型 / 调度 / 结算折扣 -->
         <el-tab-pane :label="$t('nasub.templates.tabBasic')" name="basic">
           <el-form-item :label="$t('nasub.templates.group')" required>
@@ -137,19 +153,21 @@
             <div class="form-hint">{{ $t('nasub.templates.baseUrlInChannelHint') }}</div>
           </el-form-item>
           <el-form-item :label="$t('nasub.templates.models')" required>
-            <!-- 配置了「可选模型」的类型：多选且只能选白名单内的；未配置仍自由填写 -->
+            <!-- 所绑分组的可用范围非空：多选且默认整单带出（可删减，保存时
+                 后端按分组范围校验）；范围空 = 不限，仍自由填写 -->
             <el-select
-              v-if="typeOptions"
+              v-if="groupModels.length"
               v-model="modelsValue"
               multiple
               filterable
               :reserve-keyword="false"
               style="width: 100%"
             >
-              <el-option v-for="m in typeOptions" :key="m" :label="m" :value="m" />
+              <el-option v-for="m in groupModels" :key="m" :label="m" :value="m" />
             </el-select>
             <el-input v-else v-model="form.model.models" type="textarea" :rows="2" placeholder="gpt-4o,gpt-4o-mini" />
-            <div v-if="typeOptions" class="form-hint">{{ $t('nasub.templates.modelsFromWhitelist') }}</div>
+            <div v-if="groupModels.length" class="form-hint">{{ $t('nasub.templates.modelsFromGroup') }}</div>
+            <div v-else class="form-hint">{{ $t('nasub.templates.modelsRequired') }}</div>
           </el-form-item>
           <el-form-item :label="$t('nasub.templates.priority')">
             <el-input-number v-model="form.model.priority" :min="0" />
@@ -158,17 +176,6 @@
           <el-form-item :label="$t('nasub.templates.weight')">
             <el-input-number v-model="form.model.weight" :min="0" />
             <div class="form-hint">{{ $t('nasub.templates.weightHint') }}</div>
-          </el-form-item>
-          <el-form-item :label="$t('nasub.templates.settleRate')">
-            <!-- 快捷值 + 实时预览：把"0–1000、0 视为 1"的折扣语义变成看得见的金额 -->
-            <div class="rate-row">
-              <el-input-number v-model="form.model.settleRate" :min="0" :max="1000" :precision="4" :step="0.1" />
-              <el-button v-for="v in rateQuickValues" :key="v" link size="small" class="rate-quick" @click="form.model.settleRate = v">
-                {{ v }}
-              </el-button>
-            </div>
-            <div class="form-hint">{{ $t('nasub.templates.settleRateHint') }}</div>
-            <div class="form-hint rate-preview">{{ $t('nasub.templates.ratePreview', { payable: ratePreview }) }}</div>
           </el-form-item>
         </el-tab-pane>
 
@@ -277,10 +284,10 @@ import ProTable from '@/components/ProTable/index.vue'
 import CodeJsonEditor from '@/components/nasub/CodeJsonEditor.vue'
 import ProofDialog from '@/components/nasub/ProofDialog.vue'
 import { useTable, useProof } from '@/composables'
-import { CHANNEL_TYPE_CATALOG, PROVIDER_CATEGORY_ORDER, channelTypeOf } from '@/constants/nasubChannelTypes'
+import { channelTypeOf } from '@/constants/nasubChannelTypes'
 import {
-  listTemplates, listPools, listPoolGroups, listPoolDialects, listTypeModels, addTemplate, updateTemplate, setTemplateStatus, delTemplate,
-  type TemplateItem, type TemplateControl, type PoolDialect, type PoolView
+  listTemplates, listPools, listPoolGroups, listPoolDialects, listChannelGroups, addTemplate, updateTemplate, setTemplateStatus, delTemplate,
+  type TemplateItem, type TemplateControl, type PoolDialect, type PoolView, type ChannelGroupItem
 } from '@/api/nasub'
 
 /**
@@ -343,34 +350,32 @@ function ensureDialects() {
 }
 onMounted(ensureDialects)
 
-// ── 渠道类型目录（按站点类型过滤，国外/国内大厂分组） ────────────
+// ── 渠道分组（模板的绑定对象）：类型与模型口径都随分组 ─────────────
 const typeName = (id: number) => channelTypeOf(id).name
 
-/** 当前所选渠道类型的 schema：地址必填性与占位随类型（如 Azure 必填）。 */
+/** 当前所选渠道类型的 schema：地址必填性与占位随类型（如 Azure 必填）。
+ *  类型本身由所绑分组派生（channelType），这里只读它的展示属性。 */
 const currentType = computed(() => channelTypeOf(form.model.channelType))
 
-// ── 类型可选模型（「可选模型」页配置；未配置的类型不受限） ──────────
-const typeModelsMap = ref(new Map<number, string[]>())
-let typeModelsOnce: Promise<void> | null = null
+// ── 渠道分组清单（「渠道分组」页维护；绑定后模型按分组范围带出） ────
+const channelGroups = ref<ChannelGroupItem[]>([])
+let groupsMetaOnce: Promise<void> | null = null
 
-/** 类型可选模型清单只取一次（后端只回已配置的类型，无行 = 自由填写）。 */
-function ensureTypeModels() {
+/** 分组清单只取一次（无分页，分组数 ≤ 类型数）。 */
+function ensureChannelGroups() {
   // 失败可重试
-  typeModelsOnce ??= listTypeModels()
-    .then(res => {
-      const map = new Map<number, string[]>()
-      for (const item of res.data ?? []) {
-        map.set(item.channelType, item.models.split(',').map(s => s.trim()).filter(Boolean))
-      }
-      typeModelsMap.value = map
-    })
-    .catch(() => { typeModelsOnce = null })
-  return typeModelsOnce
+  groupsMetaOnce ??= listChannelGroups()
+    .then(res => { channelGroups.value = res.data ?? [] })
+    .catch(() => { groupsMetaOnce = null })
+  return groupsMetaOnce
 }
-onMounted(ensureTypeModels)
+onMounted(ensureChannelGroups)
 
-/** 当前渠道类型的可选模型；null = 未配置（模型字段保持自由填写）。 */
-const typeOptions = computed<string[] | null>(() => typeModelsMap.value.get(form.model.channelType) ?? null)
+/** 当前站点类型允许且启用中的分组：表单里真正可选的集合。 */
+const groupPickable = computed(() => {
+  const allowed = allowedTypes.value
+  return channelGroups.value.filter(g => g.enabled && (allowed === undefined || allowed.includes(g.channelType)))
+})
 
 /** 模型字段的多选值：表单口径是逗号串，多选框要数组（存量行里不在白名单
  *  的模型仍显示为选中项，移除后才能过保存校验）。 */
@@ -390,6 +395,9 @@ const activeTab = ref<TabName>('basic')
 function blank() {
   return {
     name: '',
+    groupId: 0,
+    // 渠道类型由所绑分组派生（只读口径：Azure/Vertex 的 other 语义、地址
+    // 必填性随它），不随表单提交
     channelType: 0,
     baseUrl: '',
     models: '',
@@ -397,7 +405,6 @@ function blank() {
     poolId: 0,
     priority: 0,
     weight: 0,
-    settleRate: 1,
     // ── 路由与映射 / 请求与响应 / 测试与运维（Tab 分区字段） ──
     // 标签已下线
     autoBan: false,
@@ -443,26 +450,50 @@ const dialectBlocked = computed(() => dialects.value.length > 0 && !dialectPolic
 /** 该站点类型允许的渠道类型；未加载完成前不过滤。 */
 const allowedTypes = computed(() => dialectPolicy.value?.channel_types)
 
-const typeGroups = computed(() => PROVIDER_CATEGORY_ORDER.map(key => ({
-  label: t(`nasub.templates.category.${key}`),
-  items: CHANNEL_TYPE_CATALOG.filter(ty =>
-    ty.category === key && (allowedTypes.value === undefined || allowedTypes.value.includes(ty.id)))
-})).filter(g => g.items.length > 0))
+/** 下拉选项：可选的带类型名；编辑中已绑定的分组即使停用/出了方言范围也
+ *  保留展示（禁选 + 「已停用」标记），锁定绑定回显不落空。 */
+const groupOptions = computed(() => {
+  const pickable = new Set(groupPickable.value.map(g => g.id))
+  return channelGroups.value
+    .filter(g => pickable.has(g.id) || (form.id > 0 && g.id === form.model.groupId))
+    .map(g => pickable.has(g.id)
+      ? { id: g.id, label: `${g.name}（${typeName(g.channelType)}）`, disabled: false }
+      : { id: g.id, label: `${g.name}（${typeName(g.channelType)}）· ${t('nasub.templates.channelGroupStopped')}`, disabled: true })
+})
 
-// 站点或方言清单变化后，已选渠道类型不在允许列表里就重置，避免提交被后端拒
+/** 已选中的绑定分组。 */
+const selectedGroup = computed(() => channelGroups.value.find(g => g.id === form.model.groupId))
+
+/** 所绑分组的可用模型范围；空 = 不限制（模型字段保持自由填写）。 */
+const groupModels = computed<string[]>(() => {
+  const g = selectedGroup.value
+  if (!g || !g.models) return []
+  return g.models.split(',').map(s => s.trim()).filter(Boolean)
+})
+
+// 站点或方言清单变化后，已选分组的类型不在允许列表里就重置为第一个可选
+// 分组（重置即按新分组带出模型）；已锁定绑定的编辑行不动它——换绑本来
+// 就被禁用，后端同样会拒。
 watch([poolDialect, allowedTypes], () => {
   const allowed = allowedTypes.value
-  if (allowed && form.model.channelType > 0 && !allowed.includes(form.model.channelType)) {
-    form.model.channelType = allowed[0] ?? 0
+  if (groupLocked.value || !selectedGroup.value) return
+  if (allowed && !allowed.includes(selectedGroup.value.channelType)) {
+    const first = groupPickable.value[0]
+    if (first) applyGroup(first)
+    else {
+      form.model.groupId = 0
+      form.model.channelType = 0
+    }
   }
 })
 
 const ready = computed(() =>
-  form.model.poolId > 0 && form.model.channelType > 0 && !dialectBlocked.value &&
+  form.model.poolId > 0 && form.model.groupId > 0 && !dialectBlocked.value &&
   form.model.name.trim() !== '' &&
   form.model.groupName !== '' &&
-  // 白名单类型必须选模型（自由填写的类型仍由后端「至少一个模型」兜底）
-  (typeOptions.value === null || modelsValue.value.length > 0))
+  // 模型必选，不允许为空：分组范围非空时从中勾选，范围空 = 不限时自由
+  // 填写，两种形态都必须至少留一个模型（后端同样校验「至少配置一个模型」）
+  modelsValue.value.length > 0)
 
 // ── 远端分组：换站点即重取该站点 new-api 的分组列表 ────────────────
 const groups = ref<string[]>([])
@@ -487,28 +518,46 @@ async function loadGroups(poolId: number, keep: string) {
 
 watch(() => form.model.poolId, id => { loadGroups(id, form.id ? form.model.groupName : '') })
 
-// 换渠道类型即重置渠道配置：地址留空由用户输入（不随类型联动）、模型、
-// 优先级与权重清空重来；分组随站点，不受影响。other 语义随类型换装
+// 渠道分组绑定创建后锁定（口径同站点钉死）：换绑等于换类型与模型口径，
+// 已上号渠道按原绑定投放与结算，须走新建。存量未绑定行（groupId = 0）
+// 编辑时补选一次，保存即锁定。
+const groupLocked = computed(() => form.id > 0 && form.model.groupId > 0)
+
+// 选定渠道分组即定口径：类型随分组（与后端落库的派生快照同款），地址、
+// 优先级与权重清空重来；模型从分组的可用范围整单带出（范围空 = 不限，
+// 留空由用户填写）。远端分组随站点，不受影响。other 语义随派生类型换装
 // （API 版本↔部署地区）。
-function onTypeChange() {
+function applyGroup(g: ChannelGroupItem) {
+  form.model.groupId = g.id
+  form.model.channelType = g.channelType
   form.model.baseUrl = ''
-  form.model.models = ''
+  form.model.models = g.models ?? ''
   form.model.priority = 0
   form.model.weight = 0
   form.model.other = ''
 }
 
+// 下拉 change（el-select 以值为参）：换绑即按新分组重置并带出模型；
+// openEdit 的直接回填不走这里，不会清掉存量行自己的模型
+function onGroupChange(id: number) {
+  const g = channelGroups.value.find(x => x.id === id)
+  if (g) applyGroup(g)
+}
+
 const openCreate = async() => {
   // 站点默认选第一个启用的；列表未就绪先等它，没有可选的直接报错，不留 0 值。
   // 弹窗场景钉死为所属站点，不走"第一个启用站点"。
-  await Promise.all([ensurePools(), ensureDialects(), ensureTypeModels()])
+  await Promise.all([ensurePools(), ensureDialects(), ensureChannelGroups()])
   activeTab.value = 'basic'
+  // 渠道分组默认选第一个可选的（启用 ∩ 该站点类型允许）并按它带出模型；
+  // 没有可选分组就留 0，由用户先去「渠道分组」页创建（ready 拦住保存）。
+  const firstGroup = groupPickable.value[0]
   if (props.poolId > 0) {
     form.id = 0
     form.hasProxy = false
     form.model = blank()
     form.model.poolId = props.poolId // watch 会取该站点的远端分组并默认第一个
-    form.model.channelType = allowedTypes.value?.[0] ?? CHANNEL_TYPE_CATALOG[0]?.id ?? 0
+    if (firstGroup) applyGroup(firstGroup)
     form.visible = true
     return
   }
@@ -521,8 +570,7 @@ const openCreate = async() => {
   form.hasProxy = false
   form.model = blank()
   form.model.poolId = first.id // watch 会取该站点的远端分组并默认第一个
-  // 渠道类型默认该站点类型允许的第一个（同下拉顺序），不留 0 值；地址留空待用户输入
-  form.model.channelType = allowedTypes.value?.[0] ?? CHANNEL_TYPE_CATALOG[0]?.id ?? 0
+  if (firstGroup) applyGroup(firstGroup)
   form.visible = true
 }
 
@@ -534,9 +582,9 @@ const openEdit = (row: TemplateItem) => {
   // 高级字段从 extra 拆平；代理不回显（留空保持、勾选清除），自动禁用
   // 默认关（未设的存量模板按关展示，保存即显式写 0）。标签已下线：
   // 保存即清掉存量值。
-  form.model = { ...blank(), name: row.name, channelType: row.channelType, baseUrl: row.baseUrl,
+  form.model = { ...blank(), name: row.name, groupId: row.groupId, channelType: row.channelType, baseUrl: row.baseUrl,
     models: row.models, groupName: row.groupName, poolId: row.poolId,
-    priority: row.priority, weight: row.weight, settleRate: row.settleRate || 1,
+    priority: row.priority, weight: row.weight,
     autoBan: x?.autoBan ?? false, other: x?.other || '',
     modelMapping: x?.modelMapping || '', statusCodeMapping: x?.statusCodeMapping || '',
     paramOverride: x?.paramOverride || '', headerOverride: x?.headerOverride || '',
@@ -548,24 +596,14 @@ const openEdit = (row: TemplateItem) => {
 // ── proof（template.save）：会话窗口内复用，连续调模板只输一次密码 ──
 const { proof, withProof, proofRun } = useProof('template.save')
 
-// ── 折扣快捷值 + 实时预览 ──────────────────────────────────────────
-const rateQuickValues = [0.5, 0.8, 0.9, 1]
-
-/** 预览的应付：面额 $1 × 折扣。后端 0 视为 1（templates.go validate），
- *  预览同口径，免得填 0 的用户看到 $0 以为打了免费折。 */
-const ratePreview = computed(() => {
-  const r = form.model.settleRate
-  return (r && r > 0 ? r : 1).toFixed(4)
-})
-
 // ── 保存 / 状态开关 / 删除 ────────────────────────────────────────
 // 标签不随表单提交（字段已下线）：后端 extra 全量替换，保存即清空存量值。
 function toControl(): TemplateControl {
   const m = form.model
   return {
-    name: m.name, channelType: m.channelType, baseUrl: m.baseUrl,
+    name: m.name, groupId: m.groupId, baseUrl: m.baseUrl,
     models: m.models, groupName: m.groupName, poolId: m.poolId,
-    priority: m.priority, weight: m.weight, settleRate: m.settleRate,
+    priority: m.priority, weight: m.weight,
     extra: {
       other: m.other.trim(), modelMapping: m.modelMapping.trim(),
       statusCodeMapping: m.statusCodeMapping.trim(), headerOverride: m.headerOverride.trim(),
@@ -622,19 +660,6 @@ defineExpose({ refresh: () => table.getList() })
 
 <style lang="scss" scoped>
 .form-hint { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.4; }
-
-.rate-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  width: 100%;
-}
-
-.rate-preview {
-  color: var(--el-text-color-primary);
-  font-weight: 500;
-}
 
 // Tab 分区：表单网格里占满一行；内容区上边距收紧（表单项自带边距）
 .tpl-tabs {

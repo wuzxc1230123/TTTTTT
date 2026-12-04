@@ -22,7 +22,6 @@ import (
 	"go-admin/app/nasub/service/audit"
 	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/connection"
-	"go-admin/app/nasub/service/dataalert"
 	"go-admin/app/nasub/service/newapi"
 	"go-admin/app/nasub/service/secret"
 	"go-admin/app/nasub/service/syncinfra"
@@ -1835,26 +1834,11 @@ func (p *Pusher) snapshots(ctx context.Context, ms []channels.Mapping, poolID in
 			found[channels.PoolChannel{PoolID: poolID, NewAPIID: id}] = *c
 		}
 	}
-	ids := make([]int64, len(ms))
-	for i, m := range ms {
-		ids[i] = int64(m.ChannelID)
-	}
-	open := dataalert.OpenMap(ctx, p.DB, dataalert.KindUsedQuotaDrop, ids)
 	batch := make([]channels.SnapshotRow, 0, len(ms))
 	p.mu.Lock()
 	for _, m := range ms {
 		t := channels.ResolveOf(m, found, down, pools)
 		c, _ := channels.MergedOf(pools, t)
-		if old := m.CachedUsedQuota; old != nil {
-			nowV := float64(c.UsedQuota)
-			if dataalert.Dropped(*old, nowV) {
-				dataalert.Record(ctx, p.DB, dataalert.KindUsedQuotaDrop, dataalert.TargetChannel,
-					int64(m.ChannelID), *old, nowV, map[string]any{"name": m.Name})
-			} else if row, isOpen := open[int64(m.ChannelID)]; isOpen && nowV >= row.OldValue {
-				dataalert.Recover(ctx, p.DB, dataalert.KindUsedQuotaDrop, dataalert.TargetChannel,
-					int64(m.ChannelID), nowV)
-			}
-		}
 		if last, ok := p.lastSnap[m.ChannelID]; ok && last.Status == c.Status && last.UsedQuota == c.UsedQuota {
 			continue
 		}

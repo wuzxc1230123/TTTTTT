@@ -42,18 +42,17 @@ nasub = **供应商上号 + 结算系统**:管理员在「站点(new-api 实例)
 | 9522 | 渠道模板 | /nasub/templates | → TemplatesPanel | super(**菜单已隐藏** 1797500000000,入口=站点行「渠道模板」弹窗;直连路由兜底) |
 | 9526 | 数据预警 | /nasub/alerts | views/nasub/alerts/index.vue | super/admin |
 | 9528 | 模型配置 | /nasub/type-models | views/nasub/type-models/index.vue | super |
-| 9530 | 实时账单 | /nasub/admin/request-logs | → RequestLogsPanel(**admin**) | super/admin |
+| 9538 | 折扣模板 | /nasub/type-rates | views/nasub/type-rates/index.vue | super |
 | 9600 | 供应商工作台 | /portal | 目录 | portal |
 | 9601 | 我的渠道 | /portal/channels | → ChannelsPanel(非 admin) | portal |
 | 9605 | 结账记录 | /portal/settlements | views/nasub/settlements/index.vue | portal |
-| 9612 | 实时账单 | /portal/request-logs | → RequestLogsPanel(非 admin) | portal |
 
 **按钮权限点(F 级,= v-permisaction 值)**:
 `nasub:pools:add/edit/delete/test`(9502-9505)、
 `nasub:channels:add`(9511,portal 侧 9608 同串)、
 `nasub:users:supplier/settle`(9517/9518)、
 `nasub:templates:add/edit/delete`(9523-9525)、
-`nasub:type-models:edit`(9529)。
+`nasub:type-models:edit`(9529)、`nasub:type-rates:edit`(9539)。
 渠道 CRUD 六条按钮位已删(1796700000000)——「渠道不可改不可删,上错就停用」。
 
 渠道页后台/工作台是**同一组件** `ChannelsPanel.vue`(`props.admin` 分叉),
@@ -71,14 +70,15 @@ nasub = **供应商上号 + 结算系统**:管理员在「站点(new-api 实例)
 
 1. **按钮显隐**:`v-permisaction`——只是 UI 收敛。
 2. **Casbin**:API 按 role_key+path+method 授权。
-3. **SupplierGuard**:pools/templates/type-models/users 四族后台 API 对有
-   `nasub_portal_profile` 的调用者一律 403 + 审计 `user.backend_forbidden`。
+3. **SupplierGuard**:pools/templates/type-models/type-rates/users 五族后台
+   API 对有 `nasub_portal_profile` 的调用者一律 403 + 审计
+   `user.backend_forbidden`。
 4. **proof 密码二验**(`middleware/proof.go`):敏感操作前弹 ProofDialog
    输登录密码 → `POST /nasub/security/proof` 签发 `X-NaSub-Proof` 令牌
    (**会话窗口复用**,TTL 默认 300s 上限 1800s;错 5 次锁 15 分钟)。
    purpose 分布:pools/index=`pool.save`、TemplatesPanel=`template.save`、
    ChannelsPanel=`channel.save`、users=`settlement.save`、
-   type-models=`typemodels.save`。
+   type-models=`typemodels.save`、type-rates=`typerates.save`。
    **供应商在渠道族豁免**(`RequireProofUnlessSupplier`):上号/启停/改
    Key 后端直放(定价已下线渠道覆盖列,折扣走特殊折扣申请审批流,
    审批 `rate.review` 用 `RequireProof`)。
@@ -119,11 +119,10 @@ nasub = **供应商上号 + 结算系统**:管理员在「站点(new-api 实例)
 
 | 按钮/控件 | i18n key | 动作 | 权限 | API |
 |---|---|---|---|---|
-| 新建 | common.add | `openCreate`(等 pools/dialects/typeModels 就绪;自动选第一个接收新渠道的站点并拉远端分组) | nasub:templates:add | — |
+| 新建 | common.add | `openCreate`(等 pools/dialects/channelGroups 就绪;自动选第一个接收新渠道的站点并拉远端分组;默认绑第一个可选分组并按它带出模型) | nasub:templates:add | — |
 | 行内启停开关 | nasub.templates.enabled | `toggleEnabled`→withProof | — | setTemplateStatus(+proof) |
-| 修改 | common.edit | `openEdit`(回填+loadGroups) | nasub:templates:edit | — |
+| 修改 | common.edit | `openEdit`(回填+loadGroups;已绑定分组锁定) | nasub:templates:edit | — |
 | 删除(popconfirm) | nasub.templates.deleteConfirm | `remove`;被存活渠道引用后端拒(报引用数) | nasub:templates:delete | delTemplate(**无 proof**) |
-| 折扣快捷值 ×4 | (0.5/0.8/0.9/1) | 直填 settleRate | — | — |
 | autoBan 开关 | nasub.templates.autoBan | v-model | — | — |
 | 「格式化」×4 | nasub.templates.formatJson | `formatJson`(非法就地报错) | — | — |
 | 清除代理 checkbox | nasub.templates.proxyClear | 仅 hasProxy 时显示 | — | — |
@@ -131,11 +130,13 @@ nasub = **供应商上号 + 结算系统**:管理员在「站点(new-api 实例)
 
 **表单结构**(720px):基础字段(名称≤128 唯一含软删/**站点:自动选定后
 锁定不可改(添加自动选第一个接收新渠道的站点,服务端同样拒绝改站点——
-换站点=新建模板,设计 B3 修订)**/类型 8 种
-分组下拉按方言过滤/分组=**远端真实分组下拉**换站点重取/地址:Azure 显示
-「上号时随密钥填」/模型:配置白名单→多选否则 textarea/优先级/权重/折扣+
-实时预览)+ **高级选项折叠区**(el-collapse 默认收起):
-区域 other **按类型换装**(Azure→API 版本、Vertex→部署地区,纯区域名包
+换站点=新建模板,设计 B3 修订)**/**渠道分组绑定(1801800000000 起):
+不再选渠道类型——类型随分组派生快照落库,绑定创建后锁定不可换(换绑须
+新建;存量未绑定行编辑时补选一次,服务端同样拒绝换绑)/远端分组下拉**
+换站点重取/地址:Azure 显示「上号时随密钥填」/模型:**整单从所绑分组的
+可用范围带出可删减**,范围空=textarea 自由填写/优先级/权重)+
+**高级选项折叠区**(el-collapse 默认收起):
+区域 other **按派生类型换装**(Azure→API 版本、Vertex→部署地区,纯区域名包
 `{"default":…}`)、测试模型(留空=上号取所选第一个)、自动禁用开关、
 标签、四个 JSON 字段(等宽+格式化+保存前校验先于 proof)、**出口代理**
 (password 输入,密封不回显;留空=保持,勾选=清除)。
@@ -155,13 +156,13 @@ toggling 时跳过)。搜索:名称、站点、模板、状态、**归属(仅 ad
 | 上号 | nasub.channels.addTitle | `openCreate` | nasub:channels:add | — |
 | 行内启停开关 | nasub.channels.enabled | `toggleStatus`→withProof;平台管控站点被远端拒→警示 tag 并 localStorage 记忆 | **仅 admin**(portal 只读 tag;status=3 附「!」tooltip 状态原因) | setChannelStatus(+proof 供应商豁免) |
 | 重试投放 | nasub.channels.retry(v-if push_state=failed) | `retryPush` | 全部 | retryPlacement |
-| 生效折扣列(只读) | — | 模板特殊折扣>模板价>1,改价走「折扣申请」审批 | 全部可见(admin 列) | — |
+| 生效折扣列(只读) | — | 类型折扣申请>类型默认折扣>1,改价走「折扣申请」审批 | 全部可见(admin 列) | — |
 | 修改 | nasub.channels.keyAction | `openKey`(§4.5) | 全部 | — |
 | 测试 | nasub.channels.test | `openTest`(§4.4) | 全部 | — |
 
 列:本地 ID+远端 ID 次行、名称、站点、模板、模型摘要、推送状态 tag
 (done/failed/partial/pushing/pending)+平台管控/禁用失败警示、消耗美元、
-归属、折扣(渠道覆盖 vs 模板继承)。
+归属、折扣(类型折扣申请 vs 类型默认折扣)。
 
 **上号表单**(680px):站点(仅接收新渠道,选定过滤模板并默认第一个)→
 模板分组下拉(数据 `listChannelTypes`:供应商不见 base_url;带 `other` —
@@ -262,26 +263,19 @@ worker 检测 used_quota_drop / quota_per_unit_drop,含旧→新值、跌幅、
 行内「移除」、「保存」(:disabled=!dirty‖空)→ withProof
 (typemodels.save)→ `saveTypeModels`。
 
-### 4.11 结账记录(portal/settlements,只读)
+### 4.11 折扣模板(type-rates,super)
+
+按渠道类型配置**默认结算折扣**（折扣不再落在模板上；无行 = 面额 1，
+种子 1801200000000 全部置 1）。单表 7 行（类型+分类 tag）：行内
+el-input-number（4 位小数，0.0001–1000）+ 行内「保存」（:disabled=该行
+无改动）→ withProof(typerates.save)→ `saveTypeRate`；改折扣只影响下一
+张账（历史账冻结）。
+
+### 4.12 结账记录(portal/settlements,只读)
 
 时间范围筛选;顶部 descriptions 汇总(已用/已结/待结/最近结账/快照时间
 = `getOwnSettlements`);行展开明细+最近 200 笔支付含冲销标记
 (`listAllSettlements` 服务端过滤本人)。
-
-### 4.12 实时账单(RequestLogsPanel,后台/工作台共用,只读)
-
-渠道请求日志页(对齐上游门户的「实时账单」):**不落库**,每次查询由
-`RequestLogs` 实时代理渠道所在 new-api 的 `/api/log/` 与 `/api/log/stat`
-(窗口服务层钳制:单次 ≤24 小时,回溯 ≤7 天)。筛选:渠道下拉(活动渠道
-一页;admin 附归属人)/时间(最近 1 小时·6 小时·自定义)/模型(选中渠道
-的 models 拆分)/站点(多投放渠道才出现,默认主投放)。顶部汇总条:消耗
-(估算)= 消费口径(type=2,失败不计)按站点额度单位折算 + 请求次数 +
-厂商/状态行。表格列:时间/模型(副行 流式·N t/s 或 非流式)/Tokens
-(提示/补全,副行缓存读/写)/耗时/消耗(估算)/结果(成功=绿 tag,失败=
-红字 content 带 tooltip)。底部「查询于」。多投放渠道换站点下拉即换
-远端口径;行内容含站点原文,Key 已按 `MaskKeys` 脱敏。
-API:`GET /nasub/channels/:id/logs`(9566,三角色共授,范围由 Caller 定);
-菜单:后台 9530 / 工作台 9612,同一组件 `props.admin` 分叉(1798200000000)。
 
 ---
 
@@ -293,6 +287,11 @@ API:`GET /nasub/channels/:id/logs`(9566,三角色共授,范围由 Caller 定);
       → worker 5s Drain:ClaimJob(租约 5min)→ 解密密钥(+解密代理走
       WithProxy)→ CreateChannel(按 remark 幂等查重)→ record 回填远端 id
       → 失败:拒收/10 次放弃(审计 channel.push),否则指数退避 30s→1h
+匹配上号(template_id=0,上传页):分类+模型必填 → EnabledTemplates(type)
+      ∩ 请求模型,交集非空即命中 → shapeMatched 逐命中定型(模板基线垫底,
+      失败只判该命中)→ 逐命中同步推送(命中级 all-or-nothing 补偿)→
+      nasub_supply 主表一行(提交配置,密钥不存)+ 渠道挂 supply_id 落库
+      → 响应 {supply_id, ids, matches}:逐命中回执(模板/站点/交集/状态)
 修改:PUT /:id/key → overlay/merge 合并 → 同步全部投放(离线标 dirty)
       → UpdateChannelEdit 重写 spec(代理快照保留)
 结算:勾选渠道 → 冻结 SettlementItem(水位窗口)→ append-only,
@@ -310,6 +309,7 @@ API:`GET /nasub/channels/:id/logs`(9566,三角色共授,范围由 Caller 定);
 | listTemplates / addTemplate / updateTemplate / setTemplateStatus / delTemplate | /nasub/templates…(+proof,删除无) | TemplatesPanel、users 过滤 |
 | listPoolGroups | GET /nasub/pools/:id/groups | TemplatesPanel |
 | listTypeModels / saveTypeModels | /nasub/type-models…(+proof) | type-models、TemplatesPanel |
+| listTypeRates / saveTypeRate | /nasub/type-rates…(+proof) | type-rates |
 | listChannels / addChannel | GET、POST /nasub/channels(+proof) | ChannelsPanel |
 | testChannel | POST /:id/test?pool_id | ChannelTestDialog |
 | setChannelStatus / setChannelKey / setChannelRate / retryPlacement | /nasub/channels/:id…(+proof) | ChannelsPanel |
@@ -324,9 +324,11 @@ API:`GET /nasub/channels/:id/logs`(9566,三角色共授,范围由 Caller 定);
 
 `channel`(spec json+key_sealed+快照列;折扣列已删)、
 `channel_placement`(state 机+dirty 标志+租约)、`template`(extra json+
-test_model+proxy_sealed+settle_rate)、`pool`(pat 密封+dialect)、
+test_model+proxy_sealed;settle_rate 列已删——折扣按类型配置)、
+`pool`(pat 密封+dialect)、
 `portal_profile`(供应商唯一判据,level 三级)、`settlement`/`settlement_item`、
-`settle_bill`(每日结算记录,UTC 00:05 冻结)、`rate_apply`(特殊折扣申请)
+`settle_bill`(每日结算记录,UTC 00:05 冻结)、`rate_apply`(特殊折扣申请,
+按渠道类型;template_id 列已删)、`type_rates`(类型默认折扣)
 (append-only+水位窗口)、`api_token`(ptl_ SHA-256,programapi 用)、
 `audit_log`(只写)、`auth_flow`(proof 令牌)、`data_alert`、
 `type_models`。渠道本地 id 从 10000 起(与远端 id 不混淆)。

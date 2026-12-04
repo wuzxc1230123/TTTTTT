@@ -125,13 +125,6 @@
             @click="retryRow(row)"
           >{{ $t('nasub.channels.retry') }}</el-button>
           <el-button link type="primary" @click="openTest(row)">{{ $t('nasub.channels.test') }}</el-button>
-          <!-- 未推送上站点的渠道远端还没有日志，账单无从读起 -->
-          <el-button
-            v-if="row.newapi_channel_id > 0"
-            link
-            type="primary"
-            @click="openBill(row)"
-          >{{ $t('nasub.portal.bill') }}</el-button>
           <el-button link type="primary" @click="openEdit(row)">{{ $t('nasub.channels.keyAction') }}</el-button>
         </template>
         <template #empty>
@@ -156,9 +149,6 @@
 
     <!-- 渠道测试（模型级批量测试弹窗，复用旧组件） -->
     <ChannelTestDialog v-model:visible="test.visible" :channel="test.channel" />
-
-    <!-- 实时账单（单渠道弹窗，参考实时账单面板；渠道/站点随行带入） -->
-    <ChannelBillDialog v-model:visible="bill.visible" :channel="bill.channel" />
 
     <!-- 供应商启停回退补验的 proof 弹窗 -->
     <ProofDialog :proof="proof" @close="proof.visible = false" @confirm="proofRun" />
@@ -189,7 +179,6 @@ import ChannelStatusCell from '@/components/nasub/ChannelStatusCell.vue'
 import ChannelEditDialog from '@/components/nasub/ChannelEditDialog.vue'
 import AddSupplyDialog from '@/components/nasub/AddSupplyDialog.vue'
 import ChannelTestDialog from '@/components/nasub/ChannelTestDialog.vue'
-import ChannelBillDialog from '@/components/nasub/ChannelBillDialog.vue'
 import ChannelDetailDialog from '@/components/nasub/ChannelDetailDialog.vue'
 import ProofDialog from '@/components/nasub/ProofDialog.vue'
 import { useTable } from '@/composables'
@@ -393,13 +382,6 @@ const test = reactive<{ visible: boolean; channel: ChannelItem | null }>({ visib
 function openTest(row: ChannelItem) {
   test.channel = row
   test.visible = true
-}
-
-const bill = reactive<{ visible: boolean; channel: ChannelItem | null }>({ visible: false, channel: null })
-
-function openBill(row: ChannelItem) {
-  bill.channel = row
-  bill.visible = true
 }
 
 const detail = reactive<{ visible: boolean; channel: ChannelItem | null }>({ visible: false, channel: null })

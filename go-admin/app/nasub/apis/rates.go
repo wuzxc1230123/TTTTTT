@@ -17,13 +17,13 @@ type RateApplies struct {
 // ListRateApplies
 //
 //	@Summary      折扣申请列表（后台，分页）
-//	@Description  data_scope=1 见全部；否则仅自己创建链上的供应商的申请。状态/账号筛选
+//	@Description  data_scope=1 见全部；否则仅自己创建链上的供应商的申请。状态/分组/账号筛选
 //	@Tags         nasub-rates
-//	@Param        status       query  int     false  "状态：1 待审批 / 2 已通过 / 3 已驳回 / 4 已作废；0 全部"
-//	@Param        username     query  string  false  "申请人账号模糊"
-//	@Param        template_id  query  int     false  "模板 id"
-//	@Param        pageIndex    query  int     false  "页码，从 1 起"
-//	@Param        pageSize     query  int     false  "每页条数"
+//	@Param        status        query  int     false  "状态：1 待审批 / 2 已通过 / 3 已驳回 / 4 已作废；0 全部"
+//	@Param        group_id      query  int     false  "渠道分组 id"
+//	@Param        username      query  string  false  "申请人账号模糊"
+//	@Param        pageIndex     query  int     false  "页码，从 1 起"
+//	@Param        pageSize      query  int     false  "每页条数"
 //	@Security    Bearer
 //	@Success      200  {object} response.Response
 //	@Router       /api/v1/nasub/rate-applies [get]
@@ -87,11 +87,12 @@ func (e RateApplies) ReviewRateApply(c *gin.Context) {
 // ListOwnRateApplies
 //
 //	@Summary      我的折扣申请（供应商工作台，分页）
-//	@Description  每行带该模板当前的生效折扣（最新通过的申请 > 模板价 > 1）
+//	@Description  每行带该分组当前的生效折扣（最新通过的申请 > 分组折扣 > 1）
 //	@Tags         nasub-rates
-//	@Param        status     query  int  false  "状态筛选；0 全部"
-//	@Param        pageIndex  query  int  false  "页码，从 1 起"
-//	@Param        pageSize   query  int  false  "每页条数"
+//	@Param        status        query  int  false  "状态筛选；0 全部"
+//	@Param        group_id      query  int  false  "渠道分组筛选；0 全部"
+//	@Param        pageIndex     query  int  false  "页码，从 1 起"
+//	@Param        pageSize      query  int  false  "每页条数"
 //	@Security    Bearer
 //	@Success      200  {object} response.Response
 //	@Router       /api/v1/nasub/portal/rate-applies [get]
@@ -112,42 +113,39 @@ func (e RateApplies) ListOwnRateApplies(c *gin.Context) {
 	e.PageOK(list, int(count), req.GetPageIndex(), req.GetPageSize(), "ok")
 }
 
-// ListOwnRateTemplates
+// ListOwnRateGroups
 //
-//	@Summary      启用渠道模板的折扣信息（供应商工作台，分页）
-//	@Description  名下启用中渠道所挂的模板一行一条：参考折扣（模板价）与当前生效折扣（最新通过的申请 > 总代家族折扣 > 参考折扣 > 1，与账单解析同规则），带启用渠道数与待审批标记；模板名模糊 + 站点筛选
+//	@Summary      启用分组的折扣信息（供应商工作台）
+//	@Description  名下启用中渠道（经模板绑定）挂着的启用分组一行一条（全量返回）：分组折扣（渠道分组页配置）与当前生效折扣（最新通过的申请 > 总代家族折扣 > 分组折扣，与账单解析同规则），带启用渠道数与待审批标记；停用分组不列（视同未分组，面价 1）
 //	@Tags         nasub-rates
-//	@Param        template_name  query  string  false  "模板名模糊"
-//	@Param        pool_id        query  int     false  "模板所在站点"
-//	@Param        pageIndex      query  int     false  "页码，从 1 起"
-//	@Param        pageSize       query  int     false  "每页条数"
+//	@Param        pageIndex  query  int  false  "页码，从 1 起（无实义，行数少全量返回）"
+//	@Param        pageSize   query  int  false  "每页条数（无实义）"
 //	@Security    Bearer
 //	@Success      200  {object} response.Response
-//	@Router       /api/v1/nasub/portal/rate-applies/templates [get]
-func (e RateApplies) ListOwnRateTemplates(c *gin.Context) {
+//	@Router       /api/v1/nasub/portal/rate-applies/groups [get]
+func (e RateApplies) ListOwnRateGroups(c *gin.Context) {
 	s := service.RateApplies{}
-	req := dto.RateTemplatesGetReq{}
-	list := make([]dto.RateApplyTemplateRow, 0)
-	var count int64
+	req := dto.RateTypesGetReq{}
+	list := make([]dto.RateApplyGroupRow, 0)
 	if err := e.MakeContext(c).MakeOrm().Bind(&req, binding.Query).MakeService(&s.Service).Errors; err != nil {
 		e.Errors = err
 		return
 	}
 	caller := nasubCaller(c)
-	if err := s.OwnTemplates(c.Request.Context(), caller.UserID, req, &list, &count); err != nil {
+	if err := s.OwnGroups(c.Request.Context(), caller.UserID, &list); err != nil {
 		nasubBizErr(&e.Api, err)
 		return
 	}
-	e.PageOK(list, int(count), req.GetPageIndex(), req.GetPageSize(), "ok")
+	e.PageOK(list, len(list), req.GetPageIndex(), req.GetPageSize(), "ok")
 }
 
 // CreateRateApply
 //
-//	@Summary      发起折扣申请（按模板）
-//	@Description  仅供应商；模板须是申请人渠道在用的；同模板再次提交时自动作废旧的待审批申请，仅保留最新一条待审核
+//	@Summary      发起折扣申请（按渠道分组）
+//	@Description  仅供应商；分组须启用中且申请人名下有渠道（经模板）绑定该分组；同分组再次提交时自动作废旧的待审批申请，仅保留最新一条待审核
 //	@Tags         nasub-rates
 //	@Accept       json
-//	@Param        body  body  dto.RateApplyCreateReq  true  "模板/折扣/说明"
+//	@Param        body  body  dto.RateApplyCreateReq  true  "分组/折扣/说明"
 //	@Security    Bearer
 //	@Success     200  {object} response.Response
 //	@Router       /api/v1/nasub/portal/rate-applies [post]

@@ -23,7 +23,11 @@ const mocks = vi.hoisted(() => ({
   listPoolDialects: vi.fn(async() => ({ code: 200, data: [{
     id: 'newapi', label: 'NewAPI', note: '', channel_types: [1, 3, 41]
   }] })),
-  listTypeModels: vi.fn(async() => ({ code: 200, data: [] })),
+  // 模板绑定渠道分组：一个启用分组（OpenAI，带模型范围）——新建默认绑定
+  // 它，模型整单带出
+  listChannelGroups: vi.fn(async() => ({ code: 200, data: [
+    { id: 7, name: '官方直连', channelType: 1, settleRate: 1, models: 'gpt-4o,gpt-4o-mini', enabled: true }
+  ] })),
   addTemplate: vi.fn(), updateTemplate: vi.fn(),
   setTemplateStatus: vi.fn(), delTemplate: vi.fn()
 }))
@@ -64,15 +68,22 @@ async function openDialog() {
         ProTable: { template: '<div class="protable-stub"><slot name="search" /><slot name="toolbar" /></div>' },
         ProofDialog: true,
         // 真 el-select 在 jsdom 里递归更新到爆栈（导航/尺寸观察链），这里
-        // 只需要「有下拉、占位符对得上」——行为替身即可，其余组件全用真的
+        // 只需要「有下拉、占位符对得上、change 能触发」——行为替身即可，
+        // 其余组件全用真的
         'el-select': {
           props: ['modelValue', 'placeholder', 'clearable', 'filterable', 'multiple', 'disabled', 'loading'],
-          emits: ['update:modelValue'],
+          emits: ['update:modelValue', 'change'],
           template: `<div class="select-stub">
             <input class="select-stub-input" :value="modelValue" :placeholder="placeholder"
-              @input="$emit('update:modelValue', $event.target.value)" />
+              @input="onInput" />
             <slot />
-          </div>`
+          </div>`,
+          methods: {
+            onInput(e: Event) {
+              this.$emit('update:modelValue', (e.target as HTMLInputElement).value)
+              this.$emit('change', (e.target as HTMLInputElement).value)
+            }
+          }
         },
         'el-option': { props: ['label', 'value'], template: '<div class="option-stub">{{ label }}</div>' },
         'el-option-group': { props: ['label'], template: '<div class="option-group-stub"><slot /></div>' }
@@ -134,12 +145,48 @@ describe('TemplatesPanel 表单的 Tab 分区（直接 JSON 配置）', () => {
   it('测试与运维只剩自动禁用与出口代理：测试模型下拉与标签输入已下线', async() => {
     const wrapper = await openDialog()
     await clickTab(wrapper, 3)
-    // 弹窗里的下拉只剩：站点 / 类型 / 分组（测试模型不再渲染；列表搜索
-    // 区另有两个过滤下拉，不在弹窗内）
-    expect(wrapper.findAll('.el-dialog .select-stub')).toHaveLength(3)
+    // 弹窗里的下拉只剩：站点 / 渠道分组 / 远端分组 / 模型（分组范围非空
+    // 时多选；列表搜索区另有两个过滤下拉，不在弹窗内）
+    expect(wrapper.findAll('.el-dialog .select-stub')).toHaveLength(4)
     // 标签输入（maxlength=64）不存在；代理是密码框
     expect(wrapper.find('.el-dialog input[maxlength="64"]').exists()).toBe(false)
     expect(wrapper.find('.el-dialog input[type="password"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('新建默认绑定第一个可选分组：类型随分组只读展示，模型整单从分组范围带出', async() => {
+    const wrapper = await openDialog()
+    const inputs = wrapper.findAll('.el-dialog .select-stub-input')
+    // [0]=站点（钉死） [1]=渠道分组（默认第一个可选，值为分组 id）
+    expect((inputs[0].element as HTMLInputElement).value).toBe('1')
+    expect((inputs[1].element as HTMLInputElement).value).toBe('7')
+    // [3]=模型多选：已按分组范围整单带出
+    expect((inputs[3].element as HTMLInputElement).value).toBe('gpt-4o,gpt-4o-mini')
+    // 渠道类型随分组只读展示（信息 tag）
+    expect(wrapper.get('.el-dialog').text()).toContain('OpenAI')
+    wrapper.unmount()
+  })
+
+  it('模型必选：分组范围空时自由填写，留空拦住保存，填上即放行', async() => {
+    // 只有「范围空 = 不限」的分组：模型走自由填写分支，但同样不允许为空
+    mocks.listChannelGroups.mockResolvedValueOnce({ code: 200, data: [
+      { id: 8, name: '无范围', channelType: 1, settleRate: 1, models: '', enabled: true }
+    ] })
+    const wrapper = await openDialog()
+    const save = () => wrapper.findAll('button').find(b => b.text() === t('nasub.templates.saveTpl'))!
+    const saveDisabled = () => (save().element as HTMLButtonElement).disabled
+    // 自由填写分支：多选不在，textarea 在；提示模型不允许为空
+    const area = () => wrapper.find('.el-dialog textarea[placeholder="gpt-4o,gpt-4o-mini"]')
+    expect(area().exists()).toBe(true)
+    expect(wrapper.get('.el-dialog').text()).toContain(t('nasub.templates.modelsRequired'))
+    // 名称先补齐（其余必填项已就绪），模型留空：保存仍被拦
+    await wrapper.find('.el-dialog input[maxlength="128"]').setValue('t1')
+    await nextTick()
+    expect(saveDisabled()).toBe(true)
+    // 填上模型即放行
+    await area().setValue('gpt-4o')
+    await nextTick()
+    expect(saveDisabled()).toBe(false)
     wrapper.unmount()
   })
 

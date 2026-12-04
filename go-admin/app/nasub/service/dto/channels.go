@@ -17,13 +17,3 @@ type ChannelsGetPageReq struct {
 	UserID         int64  `form:"user_id"`     // 归属供应商（管理员）
 	Self           bool   `form:"self"`        // 工作台口径：只看自己名下的渠道（任何角色）
 }
-
-// ChannelLogsGetReq 渠道请求日志（实时账单页）查询：窗口为 Unix 秒
-// （end 0 = 现在；服务层钳制 ≤24h 跨度、≤7 天回溯），pool_id 0 = 主投放。
-type ChannelLogsGetReq struct {
-	dto.Pagination `search:"-"`
-	PoolID         int64  `form:"pool_id"`
-	Start          int64  `form:"start"`
-	End            int64  `form:"end"`
-	ModelName      string `form:"model_name"`
-}

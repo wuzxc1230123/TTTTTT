@@ -30,7 +30,7 @@ func familyDB(t *testing.T) *gorm.DB {
 		&adminmodels.SysUser{}, &adminmodels.SysRole{}, // SysRole 的 many2many 顺带建 sys_role_menu
 		&models.PortalProfile{}, &models.Channel{}, &models.ChannelPlacement{},
 		&models.Template{}, &models.Settlement{}, &models.SettlementItem{},
-		&models.SettleBill{}, &models.RateApply{},
+		&models.SettleBill{}, &models.RateApply{}, &models.ChannelGroup{},
 		&models.AuditLog{}, // audit.Write 的落点，避免每条建号/结账刷错误日志
 	); err != nil {
 		t.Fatalf("migrate: %v", err)

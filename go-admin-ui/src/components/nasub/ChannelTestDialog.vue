@@ -14,6 +14,31 @@
       </span>
     </template>
 
+    <!-- 测试方式：经 New API（真实链路）= 站点测试端点；直接测官方 = 本地
+         实现，经渠道出口代理用原始密钥请求官方，验证密钥本身。
+         控件包单一根容器（rolldown 吞平铺节点，同 ProviderFields 规避） -->
+    <div class="test-controls">
+      <el-radio-group v-model="mode" class="test-mode" @change="reset">
+        <el-radio-button value="newapi">{{ $t('nasub.channels.testModeNewapi') }}</el-radio-button>
+        <el-radio-button value="direct">{{ $t('nasub.channels.testModeDirect') }}</el-radio-button>
+      </el-radio-group>
+      <el-alert
+        v-if="mode === 'direct'"
+        type="info"
+        :closable="false"
+        class="test-mode-note"
+      >
+        <div class="alert-body">{{ $t('nasub.channels.testDirectNote') }}</div>
+      </el-alert>
+      <el-input
+        v-if="mode === 'direct'"
+        v-model="content"
+        clearable
+        :placeholder="$t('nasub.channels.testDirectContentPh')"
+        class="test-content"
+      />
+    </div>
+
     <!-- The channel's models: batch test them, or test one on its row.
          Endpoint/stream options stay at new-api's defaults (auto detect,
          non-streaming) -- the controls were hidden as noise here. -->
@@ -75,6 +100,10 @@
       <el-table-column :label="$t('nasub.channels.testResult')" min-width="280">
         <template #default="{ row }">
           <span v-if="result(row.model).status === 'success'" class="test-time">
+            <template v-if="mode === 'direct'">
+              {{ $t('nasub.channels.testKeysOk', { ok: result(row.model).okKeys, total: result(row.model).totalKeys }) }}
+              ·
+            </template>
             {{ fmtTime(result(row.model).time) }}
           </span>
           <span v-else-if="result(row.model).status === 'testing'" class="test-muted">
@@ -142,7 +171,7 @@ import { computed, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Odometer } from '@element-plus/icons-vue'
 
-import { testChannel, type ChannelItem } from '@/api/nasub'
+import { testChannel, testChannelDirect, type ChannelItem, type DirectKeyResult } from '@/api/nasub'
 
 /**
  * The channel test dialog, after new-api's own: test the channel's models one
@@ -153,7 +182,9 @@ import { testChannel, type ChannelItem } from '@/api/nasub'
  */
 
 type Status = 'idle' | 'testing' | 'success' | 'error'
-type Res = { status: Status; time?: number; error?: string }
+type Res = { status: Status; time?: number; error?: string;
+  /** 直测官方：逐密钥明细（明细抽屉用），行摘要 x/y 可用 */
+  okKeys?: number; totalKeys?: number }
 type Failure = { summary: string; details?: string }
 
 const props = defineProps<{ visible: boolean; channel: ChannelItem | null }>()
@@ -165,6 +196,8 @@ const SUMMARY_MAX = 96
 const searchTerm = ref('')
 const page = ref(1)
 const pageSize = ref(30)
+const mode = ref<'newapi' | 'direct'>('newapi')
+const content = ref('')
 // reactive record: each finished model writes its own key — the old ref
 // reassignment copied the whole table per model (O(n^2) over a batch).
 const results = reactive<Record<string, Res>>({}) as Record<string, Res>
@@ -237,6 +270,19 @@ const runOne = async(model: string) => {
   if (!props.channel) return
   results[model] = { status: 'testing' }
   try {
+    if (mode.value === 'direct') {
+      const res = await testChannelDirect(props.channel.id, { model, content: content.value })
+      const list = ((res.data ?? {}) as { results?: DirectKeyResult[] }).results ?? []
+      const okKeys = list.filter(r => r.ok)
+      const fastest = okKeys.length > 0 ? Math.min(...okKeys.map(r => r.secs)) : undefined
+      if (okKeys.length === 0) {
+        const first = list.find(r => r.msg) ?? list[0]
+        results[model] = { status: 'error', error: first?.msg ?? '-', okKeys: 0, totalKeys: list.length }
+      } else {
+        results[model] = { status: 'success', time: fastest, okKeys: okKeys.length, totalKeys: list.length }
+      }
+      return
+    }
     const res = await testChannel(props.channel.id, undefined, { model })
     const r = res.data as unknown as { success: boolean; message: string; time: number }
     results[model] = r.success
@@ -295,6 +341,18 @@ const copyDetails = async() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.test-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.test-mode { margin-bottom: 10px; }
+
+.test-mode-note { margin-bottom: 10px; }
+
+.test-content { margin-bottom: 12px; }
 
 .test-channel { font-weight: 600; }
 

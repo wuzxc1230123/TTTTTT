@@ -43,6 +43,7 @@ type Channel struct {
 	OwnerUserId     int `gorm:"index"` // the supplier list's scope filter
 	AdminId         int `gorm:"index"` // the admin "own chain" scope filter
 	TemplateId      *int
+	SupplyId        *int            `gorm:"index"` // 上传主表 (nasub_supply)：按模型交集匹配产生的子记录；旧路径 (AddSupplyDialog) 为 NULL
 	Label           string          `gorm:"size:64"`
 	Name            string          `gorm:"size:128"`
 	Spec            json.RawMessage `gorm:"type:json"`
@@ -52,9 +53,10 @@ type Channel struct {
 	CachedStatus    *int            ``
 	CachedUsedQuota *float64        `gorm:"type:decimal(18,6)"`
 	CachedUpdatedAt *int64          // Unix seconds of the snapshot
-	// 结算折扣不落在渠道上：每渠道随其模板价计价，供应商可按模板申请特殊
-	// 折扣（nasub_rate_apply，管理员通过后生效）——生效价解析见
-	// service/channels 的 EffectiveRates。旧 settle_rate 列由迁移删除。
+	// 结算折扣不落在渠道/模板上：渠道按其模板绑定的「渠道分组」折扣计
+	//（nasub_channel_group），供应商可按分组申请特殊折扣（nasub_rate_apply，管理
+	// 员通过后生效）——生效价解析见 service/channels 的 EffectiveRates。
+	// 旧 settle_rate 列由迁移删除。
 	models.ControlBy
 	models.ModelTime
 }
@@ -82,7 +84,7 @@ const (
 type ChannelPlacement struct {
 	ChannelId        int    `gorm:"primaryKey"`
 	PoolId           int64  `gorm:"primaryKey;index:idx_nasub_placement_pool_newapi,priority:1"`
-	Seq              int    `` // template's pool order; lead pool = lowest live seq
+	Seq              int    ``                                                        // template's pool order; lead pool = lowest live seq
 	NewapiChannelId  *int   `gorm:"index:idx_nasub_placement_pool_newapi,priority:2"` // the pool's own id; set iff State is created
 	State            string `gorm:"size:16;index"`
 	Remark           string `gorm:"size:64"`

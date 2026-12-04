@@ -23,8 +23,7 @@ export function formatCompact(n: number): string {
 }
 
 /** 美元金额：$1,317,434.85（两位小数千分位）。不足一分的非零金额展开到
- *  6 位小数（与「实时账单」的口径一致）——测试站的消耗只有 $0.0003 一档，
- *  两位小数会把它抹成 $0.00。 */
+ *  6 位小数——测试站的消耗只有 $0.0003 一档，两位小数会把它抹成 $0.00。 */
 export function formatUsd(n: number): string {
   if (!Number.isFinite(n)) return '$0.00'
   if (n !== 0 && Math.abs(n) < 0.01) return '$' + thousandsRound(n, 6)

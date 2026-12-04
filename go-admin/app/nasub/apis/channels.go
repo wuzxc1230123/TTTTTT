@@ -115,7 +115,7 @@ func (e Channels) GetChannelsList(c *gin.Context) {
 // InsertChannel
 //
 //	@Summary      提交渠道（上号）
-//	@Description  按模板校验后在请求内同步推送到站点并落库（密钥不落库，随请求飞行）；batch 一行一个渠道（本批重复行去重）；标识留空自动生成 auto- 前缀批次标识
+//	@Description  按模板校验后在请求内同步推送到站点并落库（密钥不落库，随请求飞行）；batch 一行一个渠道（本批重复行去重）；标识留空自动生成 auto- 前缀批次标识；template_id=0 为匹配上号：按模型交集匹配启用模板，每命中一条渠道（配置存主表 nasub_supply，渠道挂 supply_id），matches 逐命中回执
 //	@Tags         nasub-channels
 //	@Accept       json
 //	@Param        body  body  channels.CreateRequest  true  "上号表单"
@@ -146,10 +146,24 @@ func (e Channels) InsertChannel(c *gin.Context) {
 		idStrs[i] = strconv.Itoa(m.ID)
 	}
 	// The supplier reads their own audit log: it names no owner or template.
+	detail := audit.Detail{"count": len(made.Channels), "deduped": made.Deduped, "type": req.Type, "mode": req.Mode}
+	if made.SupplyID != 0 { // 匹配上号：主表行与逐命中结果进审计
+		matched, failed := 0, 0
+		for _, m := range made.Matches {
+			if m.OK {
+				matched++
+			} else {
+				failed++
+			}
+		}
+		detail["supply_id"] = made.SupplyID
+		detail["matched"], detail["failed"] = matched, failed
+	}
 	_ = audit.Write(c.Request.Context(), runtime.Orm(), audit.Record{ActorID: int(cl.UserID), ActorName: cl.Username,
 		Action: "channel.create", Target: "channel", TargetID: strings.Join(idStrs, ","), Success: true,
-		Detail: audit.Detail{"count": len(made.Channels), "deduped": made.Deduped, "type": req.Type, "mode": req.Mode}})
-	e.OK(gin.H{"ids": ids, "label": made.Label, "deduped": made.Deduped}, "提交成功，后台推送中")
+		Detail: detail})
+	e.OK(gin.H{"ids": ids, "label": made.Label, "deduped": made.Deduped,
+		"supply_id": made.SupplyID, "matches": made.Matches}, "提交成功，后台推送中")
 }
 
 // TestChannel
@@ -183,50 +197,40 @@ func (e Channels) TestChannel(c *gin.Context) {
 	e.OK(gin.H{"success": ok, "message": msg, "time": secs}, "ok")
 }
 
-// GetChannelRequestLogs
+// TestChannelDirect
 //
-//	@Summary      渠道请求日志（实时账单，按需读站点）
-//	@Description  实时代理查询渠道所在 new-api 的 /api/log/（不落库）；窗口由
-//	@Description  服务层钳制（单次 ≤7 天，回溯 ≤7 天）。sum_usd 是消耗口径
-//	@Description  （type=2，失败请求不计金额）按站点额度单位折算的估算值。
-//	@Description  供应商限自己的渠道，管理员按 data_scope；token_name 是站点
-//	@Description  侧令牌名（站点客户命名），对供应商不下发（恒空）。
+//	@Summary      直接测官方（经代理，验证密钥本身）
+//	@Description  不经 New API 的测试端点：本服务按渠道类型构造对上游官方的原始请求，经渠道出口代理、用站点上的原始密钥逐一验证（密钥现读现用，不落存储）；没有可用代理时不发送，结果显示「暂时无法检测」
 //	@Tags         nasub-channels
-//	@Param        id          path  int     true  "渠道本地 id"
-//	@Param        pool_id     query int     false "投放所在站点（0 = 主投放）"
-//	@Param        start       query int     false "起始 Unix 秒（含；0 = 终点前 1 小时）"
-//	@Param        end         query int     false "截止 Unix 秒（0 = 现在）"
-//	@Param        model_name  query string  false "模型过滤"
-//	@Param        pageIndex   query int     false "页码，从 1 起"
-//	@Param        pageSize    query int     false "每页条数"
+//	@Param        id    path  int     true  "渠道本地 id"
+//	@Param        body  body  object  true  "{\"model\":\"\",\"content\":\"\"}（model 留空取清单第一个；content 留空随机友好语）"
 //	@Security    Bearer
-//	@Success     200  {object} response.Response
-//	@Router       /api/v1/nasub/channels/{id}/logs [get]
-func (e Channels) GetChannelRequestLogs(c *gin.Context) {
-	s := channels.Service{}
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/channels/{id}/test-direct [post]
+func (e Channels) TestChannelDirect(c *gin.Context) {
 	id, err := pathID(c)
 	if err != nil {
-		e.Error(404, err, "渠道不存在")
+		e.Error(400, err, "参数不合法")
 		return
 	}
-	req := dto.ChannelLogsGetReq{}
-	if err := e.MakeContext(c).MakeOrm().Bind(&req, binding.Query).Errors; err != nil {
+	var req struct {
+		Model   string `json:"model"`
+		Content string `json:"content"`
+	}
+	_ = c.ShouldBindJSON(&req) // 参数可选
+	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
 		e.Errors = err
 		return
 	}
-	res, err := s.RequestLogs(c.Request.Context(), nasubCaller(c), id, channels.RequestLogQuery{
-		PoolID:    req.PoolID,
-		Start:     req.Start,
-		End:       req.End,
-		ModelName: req.ModelName,
-		PageIndex: req.GetPageIndex(),
-		PageSize:  req.GetPageSize(),
-	})
+	cl := nasubCaller(c)
+	s := channels.Service{}
+	results, err := s.TestDirect(c.Request.Context(), cl, id, req.Model, req.Content, int(cl.UserID), cl.Username)
 	if err != nil {
-		clientErr(&e.Api, err, "查询请求日志失败")
+		e.Logger.Error("nasub channel test-direct: ", err)
+		clientErr(&e.Api, err, "直接测官方失败")
 		return
 	}
-	e.OK(res, "ok")
+	e.OK(gin.H{"results": results}, "ok")
 }
 
 // SetChannelStatus

@@ -154,32 +154,32 @@ func ClaimJob(ctx context.Context, orm *gorm.DB, skip []int64) (Job, error) {
 	if !found {
 		return Job{}, ErrNotFound
 	}
-		return j, nil
-	}
+	return j, nil
+}
 
-	// ClaimStatusBatch atomically claims up to limit pure status-dirty jobs
-	// belonging to the SAME (pool_id, want_status) so the worker can deliver them
-	// in a single POST /api/channel/status/batch call. Returns nil when fewer than
-	// 2 eligible jobs exist (callers fall back to ClaimJob).
-	func ClaimStatusBatch(ctx context.Context, orm *gorm.DB, skip []int64, limit int) ([]Job, error) {
-		if limit < 2 {
-			limit = 2
+// ClaimStatusBatch atomically claims up to limit pure status-dirty jobs
+// belonging to the SAME (pool_id, want_status) so the worker can deliver them
+// in a single POST /api/channel/status/batch call. Returns nil when fewer than
+// 2 eligible jobs exist (callers fall back to ClaimJob).
+func ClaimStatusBatch(ctx context.Context, orm *gorm.DB, skip []int64, limit int) ([]Job, error) {
+	if limit < 2 {
+		limit = 2
+	}
+	now := time.Now().Unix()
+	leaseUntil := now + int64(jobLease.Seconds())
+	var jobs []Job
+	err := orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		skipCond, args := "", []any{now}
+		if len(skip) > 0 {
+			skipCond = " AND q.pool_id NOT IN (?)"
+			args = append(args, skip)
 		}
-		now := time.Now().Unix()
-		leaseUntil := now + int64(jobLease.Seconds())
-		var jobs []Job
-		err := orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			skipCond, args := "", []any{now}
-			if len(skip) > 0 {
-				skipCond = " AND q.pool_id NOT IN (?)"
-				args = append(args, skip)
-			}
-			// Pick the hottest (pool_id, want_status) bucket with >=2 pure status jobs.
-			var bucket struct {
-				PoolId     int64
-				WantStatus int
-			}
-			if err := tx.Raw(`
+		// Pick the hottest (pool_id, want_status) bucket with >=2 pure status jobs.
+		var bucket struct {
+			PoolId     int64
+			WantStatus int
+		}
+		if err := tx.Raw(`
 				SELECT q.pool_id, c.want_status FROM nasub_channel_placement q
 				JOIN nasub_channel c ON c.id = q.channel_id
 				WHERE q.next_attempt_at <= ? AND q.deleted_at = 0`+skipCond+`
@@ -189,21 +189,21 @@ func ClaimJob(ctx context.Context, orm *gorm.DB, skip []int64) (Job, error) {
 				HAVING COUNT(*) >= 2
 				ORDER BY MIN(q.next_attempt_at)
 				LIMIT 1`, args...).Scan(&bucket).Error; err != nil || bucket.PoolId == 0 {
-				return err
-			}
-			var picked []struct {
-				ChannelId       int
-				PoolId          int64
-				Seq             int
-				NewapiChannelId int
-				Remark          string
-				Attempts        int
-				AttemptStarted  int64
-				Name            string
-				Spec            json.RawMessage
-				WantStatus      int
-			}
-			if err := tx.Raw(`
+			return err
+		}
+		var picked []struct {
+			ChannelId       int
+			PoolId          int64
+			Seq             int
+			NewapiChannelId int
+			Remark          string
+			Attempts        int
+			AttemptStarted  int64
+			Name            string
+			Spec            json.RawMessage
+			WantStatus      int
+		}
+		if err := tx.Raw(`
 				SELECT q.channel_id, q.pool_id, q.seq, q.newapi_channel_id, q.remark,
 				       q.attempts, q.attempt_started_at AS attempt_started,
 				       c.name, c.spec, c.want_status
@@ -214,28 +214,28 @@ func ClaimJob(ctx context.Context, orm *gorm.DB, skip []int64) (Job, error) {
 				  AND q.status_dirty = 1 AND q.config_dirty = 0 AND q.keys_dirty = 0
 				ORDER BY q.next_attempt_at, q.channel_id
 				LIMIT ? FOR UPDATE SKIP LOCKED`, bucket.PoolId, bucket.WantStatus, now, limit).Scan(&picked).Error; err != nil {
-				return err
+			return err
+		}
+		if len(picked) < 2 {
+			return nil
+		}
+		chIDs := make([]int, len(picked))
+		jobs = make([]Job, len(picked))
+		for i, r := range picked {
+			chIDs[i] = r.ChannelId
+			jobs[i] = Job{
+				ChannelID: r.ChannelId, PoolID: r.PoolId, Seq: r.Seq, State: "created",
+				NewAPIID: r.NewapiChannelId, Remark: r.Remark, Attempts: r.Attempts,
+				StartedAt: r.AttemptStarted, StatusDirty: true,
+				Name: r.Name, Spec: r.Spec, WantStatus: r.WantStatus, Lease: leaseUntil,
 			}
-			if len(picked) < 2 {
-				return nil
-			}
-			chIDs := make([]int, len(picked))
-			jobs = make([]Job, len(picked))
-			for i, r := range picked {
-				chIDs[i] = r.ChannelId
-				jobs[i] = Job{
-					ChannelID: r.ChannelId, PoolID: r.PoolId, Seq: r.Seq, State: "created",
-					NewAPIID: r.NewapiChannelId, Remark: r.Remark, Attempts: r.Attempts,
-					StartedAt: r.AttemptStarted, StatusDirty: true,
-					Name: r.Name, Spec: r.Spec, WantStatus: r.WantStatus, Lease: leaseUntil,
-				}
-			}
-			return tx.Exec(`
+		}
+		return tx.Exec(`
 				UPDATE nasub_channel_placement SET next_attempt_at = ?, updated_at = NOW(3)
 				WHERE pool_id = ? AND channel_id IN ?`, leaseUntil, bucket.PoolId, chIDs).Error
-		})
-		return jobs, err
-	}
+	})
+	return jobs, err
+}
 
 // MarkCreated records the new-api channel a create made, with the status it was
 // sent with: a want_status that moved on since leaves status_dirty. A
@@ -548,8 +548,8 @@ type Filter struct {
 	// (a master agent's settlement view covering its sub-suppliers) select
 	// several owners in one filter. Both set → UserID wins is undefined;
 	// callers set exactly one.
-	UserIDs    []int64
-	OwnerLike  string // 归属用户名模糊匹配（owner 或 self-onboarded admin）
+	UserIDs     []int64
+	OwnerLike   string // 归属用户名模糊匹配（owner 或 self-onboarded admin）
 	OwnKeys     bool   // only channels no supplier owns
 	ActiveOnly  bool
 	DeletedOnly bool
@@ -562,14 +562,14 @@ type Filter struct {
 	// IDs selects exactly these channels; the worker's refresh pass loads
 	// only the channels its round touched through it (the full-table read it
 	// replaced was the read amplifier of a large pool). Empty means "any".
-	IDs   []int
-	Name  string // 推送名（标识是其前缀）模糊匹配
-	PoolID         int64  // 投放所在站点
-	TemplateID     int64  // 上号所用模板
-	Type           int    // 渠道类型：经模板过滤（一个模板一个类型；工作台按类型筛）
-	Status         int    // 1 启用 / 2 禁用，按实际展示状态（快照优先，意向兜底）
-	Limit          int    // paging of the channel rows; 0 = all
-	Offset         int
+	IDs        []int
+	Name       string // 推送名（标识是其前缀）模糊匹配
+	PoolID     int64  // 投放所在站点
+	TemplateID int64  // 上号所用模板
+	Type       int    // 渠道类型：经模板过滤（一个模板一个类型；工作台按类型筛）
+	Status     int    // 1 启用 / 2 禁用，按实际展示状态（快照优先，意向兜底）
+	Limit      int    // paging of the channel rows; 0 = all
+	Offset     int
 	// Lean skips the two fat columns — channel Spec (0.5–2KB) and placement
 	// StateJson (1–8KB) — for read paths that only need identity and routing
 	// (the log pages' scope resolution). A ten-thousand-channel deploy loads
@@ -752,6 +752,15 @@ func tplPtr(id int64) *int {
 	return &i
 }
 
+// intPtr nils zero ids: supply_id 0 means the old no-master path, and the
+// column must stay NULL there, not 0.
+func intPtr(id int) *int {
+	if id == 0 {
+		return nil
+	}
+	return &id
+}
+
 // fillNames looks up the user names of the owners and admins in one query,
 // best effort: a deleted account shows an empty name, not an error.
 func fillNames(ctx context.Context, orm *gorm.DB, ms []Mapping) {
@@ -808,6 +817,7 @@ type NewChannel struct {
 	OwnerUserID int64 // the supplier, or the admin who self-onboarded (then == AdminID)
 	AdminID     int64
 	TemplateID  int64
+	SupplyID    int // 上传主表行（按模型交集匹配时由 createChannels 写入；0 = 老路径无主表）
 	Label       string
 	Name        string
 	Spec        json.RawMessage
@@ -866,8 +876,24 @@ func newRemark(ownerUserID, adminID int64) string {
 // the push worker; a synchronously pushed one is recorded created with the
 // new-api id it already has there.
 func CreateChannels(ctx context.Context, orm *gorm.DB, chs []NewChannel) ([]int, error) {
+	return createChannels(ctx, orm, chs, nil)
+}
+
+// createChannels records the optional 上传主表 row (按模型交集匹配的提交) and
+// the channels hanging under it (子表, SupplyId) in one transaction — a
+// half-recorded submission would read as a batch with missing channels.
+func createChannels(ctx context.Context, orm *gorm.DB, chs []NewChannel, supply *models.Supply) ([]int, error) {
 	ids := make([]int, len(chs))
 	err := orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if supply != nil {
+			supply.CreateBy = int(supply.OwnerUserId)
+			if err := tx.Create(supply).Error; err != nil {
+				return err
+			}
+			for i := range chs {
+				chs[i].SupplyID = int(supply.Id)
+			}
+		}
 		// The pool's accept_new is checked once per submission, not once per
 		// key: a 50-key batch used to run the same indexed COUNT 50 times
 		// inside this transaction. The row lock the COUNT shares with the
@@ -887,7 +913,8 @@ func CreateChannels(ctx context.Context, orm *gorm.DB, chs []NewChannel) ([]int,
 		}
 		for i, c := range chs {
 			row := models.Channel{OwnerUserId: int(c.OwnerUserID), AdminId: int(c.AdminID),
-				TemplateId: tplPtr(c.TemplateID), Label: c.Label, Name: c.Name, Spec: c.Spec, WantStatus: 1}
+				TemplateId: tplPtr(c.TemplateID), SupplyId: intPtr(c.SupplyID),
+				Label: c.Label, Name: c.Name, Spec: c.Spec, WantStatus: 1}
 			row.CreateBy, row.UpdateBy = int(c.OwnerUserID), int(c.OwnerUserID)
 			if err := tx.Create(&row).Error; err != nil {
 				return err

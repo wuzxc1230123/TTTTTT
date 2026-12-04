@@ -35,44 +35,46 @@ type TemplateExtra struct {
 }
 
 // TemplateView 模板对外的全部：pool_id 是它唯一的站点，group_name 是从该
-// 站点远端 new-api 分组列表里选定的分组；settleRate 为结算折扣（应付 =
-// 面额消耗 × 折扣，1 = 按面额）。extra 是 new-api 透传基线；hasProxy 只报
-// 有没有配出口代理，地址不回显。
+// 站点远端 new-api 分组列表里选定的分组（结算折扣按渠道分组配置，见
+// dto/channel_groups.go）。group_id/channel_group_name 是绑定的渠道分组
+// （类型随分组，channel_type 为落库的派生快照）；extra 是 new-api 透传
+// 基线；hasProxy 只报有没有配出口代理，地址不回显。
 type TemplateView struct {
-	ID          int64          `json:"id"`
-	Name        string         `json:"name"`
-	ChannelType int            `json:"channelType"`
-	BaseURL     string         `json:"baseUrl"`
-	Models      string         `json:"models"`
-	GroupName   string         `json:"groupName"`
-	PoolId      int64          `json:"poolId"`
-	PoolName    string         `json:"poolName"`
-	Priority    int            `json:"priority"`
-	Weight      int            `json:"weight"`
-	SettleRate  float64        `json:"settleRate"`
-	Enabled     bool           `json:"enabled"`
-	Extra       *TemplateExtra `json:"extra"`
-	HasProxy    bool           `json:"hasProxy"`
+	ID              int64          `json:"id"`
+	Name            string         `json:"name"`
+	GroupId         int            `json:"groupId"`
+	ChannelGroupName string        `json:"channelGroupName"`
+	ChannelType     int            `json:"channelType"`
+	BaseURL         string         `json:"baseUrl"`
+	Models          string         `json:"models"`
+	GroupName       string         `json:"groupName"`
+	PoolId          int64          `json:"poolId"`
+	PoolName        string         `json:"poolName"`
+	Priority        int            `json:"priority"`
+	Weight          int            `json:"weight"`
+	Enabled         bool           `json:"enabled"`
+	Extra           *TemplateExtra `json:"extra"`
+	HasProxy        bool           `json:"hasProxy"`
 }
 
-// TemplateControl 增改共用的表单体；站点只能选启用的，分组从该站点远端
-// new-api 的分组列表中选择（设计 §4.3）。渠道恒用模板地址（SSRF 口径
-// 不变）。SettleRate 缺省（0）按 1 处理：旧调用方不带该字段即面额口径。
-// ProxyUrl 不回显：编辑时留空保持原值，ProxyClear 才清除（对齐上 Key
-// 工具「地址加密保存，之后不回显」的语义）。
+// TemplateControl 增改共用的表单体；站点只能选启用的，渠道分组是模板的
+// 类型来源（保存时取分组的类型写进快照；绑定创建后锁定不可换，编辑仅
+// 存量未绑定行允许补选一次）。remote 分组从该站点远端 new-api 的分组列表
+// 中选择（设计 §4.3）。渠道恒用模板地址（SSRF 口径不变）。结算折扣不落在
+// 模板上（按渠道分组配置）。ProxyUrl 不回显：编辑时留空保持原值，
+// ProxyClear 才清除（对齐上 Key 工具「地址加密保存，之后不回显」的语义）。
 type TemplateControl struct {
-	Name        string         `json:"name"`
-	ChannelType int            `json:"channelType"`
-	BaseURL     string         `json:"baseUrl"`
-	Models      string         `json:"models"`
-	GroupName   string         `json:"groupName"`
-	PoolId      int64          `json:"poolId"`
-	Priority    int            `json:"priority"`
-	Weight      int            `json:"weight"`
-	SettleRate  float64        `json:"settleRate"`
-	Extra       *TemplateExtra `json:"extra"`
-	ProxyUrl    string         `json:"proxyUrl"`
-	ProxyClear  bool           `json:"proxyClear"`
+	Name     string `json:"name"`
+	GroupId  int    `json:"groupId"`
+	BaseURL  string `json:"baseUrl"`
+	Models   string `json:"models"`
+	GroupName string `json:"groupName"`
+	PoolId   int64  `json:"poolId"`
+	Priority int    `json:"priority"`
+	Weight   int    `json:"weight"`
+	Extra    *TemplateExtra `json:"extra"`
+	ProxyUrl string `json:"proxyUrl"`
+	ProxyClear bool `json:"proxyClear"`
 }
 
 type TemplateGetReq struct {

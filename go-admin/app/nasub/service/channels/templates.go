@@ -9,7 +9,8 @@ import (
 )
 
 // Template is what a submitted channel is shaped by: the one pool it goes to.
-// SettleRate is its 结算折扣 (应付 = 面额消耗 × 折扣; 1 = face value).
+// 折扣不落在模板上（模板绑定渠道分组，折扣随绑定走，见 rates.go 的
+// GroupRateByTemplate）。GroupID 是绑定的渠道分组 id（0 = 未绑定，存量行）。
 // Extra is the new-api passthrough baseline (merged under the caller's own
 // extra), ProxySealed the encrypted egress address snapshotted into the
 // channel's spec.
@@ -17,13 +18,13 @@ type Template struct {
 	ID          int64
 	Name        string
 	ChannelType int
+	GroupID     int
 	BaseURL     string
 	Models      string
 	Group       string
 	PoolID      int64 // 一个模板对应一个站点
 	Priority    int64
 	Weight      int
-	SettleRate  float64
 	Extra       *models.TemplateExtra
 	ProxySealed []byte
 }
@@ -40,13 +41,9 @@ func ListTemplates(ctx context.Context, orm *gorm.DB, enabledOnly bool) ([]Templ
 	}
 	out := make([]Template, len(rows))
 	for i, t := range rows {
-		rate := t.SettleRate
-		if rate <= 0 {
-			rate = 1 // 旧行/缺省：面额口径
-		}
-		out[i] = Template{ID: int64(t.Id), Name: t.Name, ChannelType: t.ChannelType, BaseURL: t.BaseUrl,
+		out[i] = Template{ID: int64(t.Id), Name: t.Name, ChannelType: t.ChannelType, GroupID: t.GroupId, BaseURL: t.BaseUrl,
 			Models: t.Models, Group: t.GroupName, PoolID: t.PoolId,
-			Priority: int64(t.Priority), Weight: t.Weight, SettleRate: rate,
+			Priority: int64(t.Priority), Weight: t.Weight,
 			Extra: t.Extra, ProxySealed: t.ProxySealed}
 	}
 	return out, nil

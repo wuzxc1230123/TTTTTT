@@ -26,13 +26,21 @@ type TemplateExtra struct {
 	RpmRampMinutes int `json:"rpm_ramp_minutes,omitempty"`
 }
 
-// Template is what a supplier picks to submit a channel: the channel type,
+// Template is what a supplier picks to submit a channel: the bound channel
+// group（渠道分组，nasub_channel_group——分组唯一持有类型，绑分组即定类型）、
 // the model set they may narrow, and the one pool the channel is pushed to.
 // GroupName is the remote group picked from the pool's new-api list
 // (设计 B3：一个模板对应一个站点，分组随站点选择）。
 type Template struct {
 	models.Model
-	Name        string `gorm:"size:128;uniqueIndex"`
+	Name string `gorm:"size:128;uniqueIndex"`
+	// GroupId 是绑定的渠道分组（nasub_channel_group.id），0 = 未绑定（存量
+	// 行，迁移只回填类型已有分组的）。绑定创建后锁定不可换（换绑须新建，
+	// 同站点的 B3 口径）；类型与模型口径随分组。
+	GroupId int `gorm:"index"`
+	// ChannelType 是派生快照：保存时取所绑分组的类型写死在此（分组改类型
+	// 时由 service/channel_groups 的 Update 级联刷新，删组解绑不动快照）。
+	// 推送、结算、/nasub/channel-types 都读这列，不必反查分组。
 	ChannelType int
 	BaseUrl     string `gorm:"size:255"`
 	Models      string `gorm:"type:text"` // new-api's comma-separated model list
@@ -46,10 +54,10 @@ type Template struct {
 	// HTTP 出口——快照进渠道 Spec，模板后续修改不影响已建渠道。
 	Extra       *TemplateExtra `gorm:"serializer:json;type:json"`
 	ProxySealed []byte         `gorm:"type:blob"`
-	// SettleRate 结算折扣（应付 = 面额消耗 × 折扣）：面额是唯一事实源
-	// （日志口径永不改写），折扣只在其上做出账口径——对账单与签字都会
-	// 冻结当时的折扣，所以改折扣只影响下一张账，不会重写历史账。
-	SettleRate     float64 `gorm:"type:decimal(18,6);default:1"`
+	// 结算折扣不落在模板上：模板的类型入组后按「渠道分组」页的分组折扣计
+	//（nasub_channel_group，service/channel_groups.go），特殊折扣申请按类型覆盖
+	// ——生效价解析见 service/channels 的 EffectiveRates。旧 settle_rate
+	// 列由迁移删除（对账单与签字冻结当时折扣，历史账不受影响）。
 	models.ControlBy
 	models.ModelTime
 }

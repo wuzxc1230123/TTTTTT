@@ -109,11 +109,13 @@ const ACTION_KEYS: Record<string, string> = {
   'user.create_supplier': 'userCreate', 'user.supplier': 'userSupplier',
   'user.unsupplier': 'userUnsupplier', 'user.backend_forbidden': 'userForbidden',
   'settlement.create': 'settlementCreate', 'settlement.statement': 'settlementStatement',
-  'type_models.save': 'typeModelsSave', 'auth.proof': 'authProof'
+  'type_models.save': 'typeModelsSave', 'auth.proof': 'authProof',
+  'channel_groups.save': 'channelGroupsSave', 'channel_groups.status': 'channelGroupsStatus',
+  'channel_groups.delete': 'channelGroupsDelete'
 }
 const TARGET_KEYS: Record<string, string> = {
   channel: 'channel', pool: 'pool', template: 'template', user: 'user',
-  settlement: 'settlement', type_model: 'typeModel', route: 'route', proof: 'proof'
+  settlement: 'settlement', type_model: 'typeModel', channel_group: 'channelGroup', route: 'route', proof: 'proof'
 }
 // 详情弹窗的 http 兜底字段名
 const DETAIL_KEYS: Record<string, string> = {

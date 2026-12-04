@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -13,8 +15,9 @@ import (
 )
 
 // 每日账单链与特殊折扣申请：账单链就是水位（期初=上一条期末），折扣在
-// 记账时点冻结（通过的模板特殊折扣 > 模板价 > 1），结算 = 勾选账单置为
-// 已结算并指向结账流水。
+// 记账时点冻结（通过的分组折扣申请 > 分组折扣 > 1），结算 = 勾选账单
+// 置为已结算并指向结账流水。折扣按渠道分组配置（种子在 ChannelGroup），
+// 模板只用来给渠道定类型。
 
 func seedBillChannel(t *testing.T, db *gorm.DB, id, owner int, tplID *int, quota float64) {
 	t.Helper()
@@ -24,13 +27,43 @@ func seedBillChannel(t *testing.T, db *gorm.DB, id, owner int, tplID *int, quota
 	}
 }
 
-func seedBillTemplate(t *testing.T, db *gorm.DB, name string, rate float64) int {
+// seedBillTemplate 建模板并绑定其渠道类型的分组（折扣随模板的绑定走，
+// 一个类型可挂多个分组，这里取该类型最早的一个）；类型未入组则现建一个
+// 分组。同一测试内同类型的多次播种折扣须一致——都落在同一个分组上。
+func seedBillTemplate(t *testing.T, db *gorm.DB, name string, channelType int, rate float64) int {
 	t.Helper()
-	tpl := models.Template{Name: name, SettleRate: rate}
+	var g models.ChannelGroup
+	err := db.Where("channel_type = ?", channelType).Order("id").First(&g).Error
+	switch {
+	case err == nil:
+		if err := db.Model(&g).Update("settle_rate", rate).Error; err != nil {
+			t.Fatalf("seed group rate %d: %v", channelType, err)
+		}
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		g = models.ChannelGroup{Name: fmt.Sprintf("seed-g-%d", channelType), ChannelType: channelType,
+			SettleRate: rate, Enabled: true}
+		if err := db.Create(&g).Error; err != nil {
+			t.Fatalf("seed group %d: %v", channelType, err)
+		}
+	default:
+		t.Fatalf("seed group %d: %v", channelType, err)
+	}
+	tpl := models.Template{Name: name, ChannelType: channelType, GroupId: g.Id}
 	if err := db.Create(&tpl).Error; err != nil {
 		t.Fatalf("seed template %s: %v", name, err)
 	}
 	return int(tpl.Id)
+}
+
+// templateGroupID answers the group a seeded template is bound to（特殊折扣
+// 申请按分组提交，测试据模板反查分组 id）。
+func templateGroupID(t *testing.T, db *gorm.DB, tplID int) int {
+	t.Helper()
+	var gid int
+	if err := db.Raw("SELECT group_id FROM nasub_template WHERE id = ?", tplID).Scan(&gid).Error; err != nil || gid == 0 {
+		t.Fatalf("template %d group: %v (group=%d)", tplID, err, gid)
+	}
+	return gid
 }
 
 func TestFreezeDailyBillsChain(t *testing.T) {
@@ -44,12 +77,12 @@ func TestFreezeDailyBillsChain(t *testing.T) {
 	seedFamilyProfile(t, db, 601, models.LevelMaster)
 	seedFamilyUser(t, db, 602, "s", 601)
 	seedFamilyProfile(t, db, 602, models.LevelSub)
-	tplID := seedBillTemplate(t, db, "tpl-a", 0.5)
+	tplID := seedBillTemplate(t, db, "tpl-a", 1, 0.5)
 	seedBillChannel(t, db, 11, 601, &tplID, 100)
 	seedBillChannel(t, db, 12, 602, &tplID, 60)
 	seedBillChannel(t, db, 13, 603, &tplID, 999) // owner 无档案：不记账
 
-	// 第一轮：两条账单（面额 = 增量 × 0.5 单位），折扣随模板价 0.5。
+	// 第一轮：两条账单（面额 = 增量 × 0.5 单位），折扣随类型默认价 0.5。
 	n, err := FreezeDailyBills(ctx, db)
 	if err != nil {
 		t.Fatalf("freeze: %v", err)
@@ -85,8 +118,8 @@ func TestFreezeDailyBillsChain(t *testing.T) {
 		t.Fatalf("chain bill = %+v, want 100→160 payable 15", b11b)
 	}
 
-	// 生效折扣（再次日）：通过的特殊折扣申请（0.2）覆盖模板价——只影响新账单。
-	db.Create(&models.RateApply{TemplateId: int64(tplID), OwnerUserId: 601, Rate: 0.2, Status: models.RateApplyApproved})
+	// 生效折扣（再次日）：通过的特殊折扣申请（0.2，按分组）覆盖分组折扣——只影响新账单。
+	db.Create(&models.RateApply{ChannelGroupId: templateGroupID(t, db, tplID), OwnerUserId: 601, Rate: 0.2, Status: models.RateApplyApproved})
 	day = day.AddDate(0, 0, 1)
 	q = 200.0
 	db.Model(&models.Channel{}).Where("id = 11").Update("cached_used_quota", q)
@@ -99,7 +132,7 @@ func TestFreezeDailyBillsChain(t *testing.T) {
 		t.Fatalf("special bill = %+v, want 160→200 rate .2 payable 4", b11c)
 	}
 
-	// 家族折扣（第五天）：子供应商同模板渠道的新账单也按总代的折扣计价
+	// 家族折扣（第五天）：子供应商同类型渠道的新账单也按总代的折扣计价
 	// （总代的申请覆盖家族，子代理无需重复申请）。
 	day = day.AddDate(0, 0, 1)
 	q = 80.0
@@ -129,7 +162,7 @@ func TestBillSettlementFlow(t *testing.T) {
 	seedFamilyProfile(t, db, 701, models.LevelMaster)
 	seedFamilyUser(t, db, 702, "s", 701)
 	seedFamilyProfile(t, db, 702, models.LevelSub)
-	tplID := seedBillTemplate(t, db, "tpl-b", 1)
+	tplID := seedBillTemplate(t, db, "tpl-b", 1, 1)
 	seedBillChannel(t, db, 21, 701, &tplID, 100)
 	seedBillChannel(t, db, 22, 702, &tplID, 40)
 	if _, err := FreezeDailyBills(ctx, db); err != nil {
@@ -213,57 +246,74 @@ func TestRateApplyFlow(t *testing.T) {
 	seedFamilyRole(t, db, "nasub_portal")
 	seedFamilyUser(t, db, 801, "s", 1)
 	seedFamilyProfile(t, db, 801, models.LevelSupplier)
-	tplID := seedBillTemplate(t, db, "tpl-c", 1)
-	tplID2 := seedBillTemplate(t, db, "tpl-c2", 1)
-	other := seedBillTemplate(t, db, "tpl-d", 1)
+	tplID := seedBillTemplate(t, db, "tpl-c", 1, 1)
+	tplID2 := seedBillTemplate(t, db, "tpl-c2", 3, 1)
 	seedBillChannel(t, db, 31, 801, &tplID, 0)
 	seedBillChannel(t, db, 32, 801, &tplID2, 0)
+	g1 := templateGroupID(t, db, tplID)
+	g3 := templateGroupID(t, db, tplID2)
 
 	s := &RateApplies{}
 	s.Orm = db
 	// 非供应商拒绝。
-	if _, _, err := s.Create(ctx, 999, "x", dto.RateApplyCreateReq{TemplateId: int64(tplID), Rate: 0.5}); err == nil {
+	if _, _, err := s.Create(ctx, 999, "x", dto.RateApplyCreateReq{ChannelGroupId: g1, Rate: 0.5}); err == nil {
 		t.Fatal("non-supplier applying must be rejected")
 	}
 	// 折扣越界拒绝。
-	if _, _, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{TemplateId: int64(tplID), Rate: 0}); err == nil {
+	if _, _, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{ChannelGroupId: g1, Rate: 0}); err == nil {
 		t.Fatal("rate 0 must be rejected")
 	}
-	// 渠道没在用的模板拒绝。
-	if _, _, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{TemplateId: int64(other), Rate: 0.5}); err == nil {
-		t.Fatal("template not in use must be rejected")
+	// 分组不存在拒绝。
+	if _, _, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{ChannelGroupId: 99999, Rate: 0.5}); err == nil {
+		t.Fatal("unknown group must be rejected")
 	}
-	// 不同模板各自独立待审批。
-	otherTplApplyID, voided, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{TemplateId: int64(tplID2), Rate: 0.7})
+	// 停用的分组拒绝（停用组视同未分组，无处计价）。
+	disabled := models.ChannelGroup{Name: "seed-g-disabled", ChannelType: 3, SettleRate: 1, Models: "m", Enabled: false}
+	if err := db.Create(&disabled).Error; err != nil {
+		t.Fatalf("seed disabled group: %v", err)
+	}
+	if _, _, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{ChannelGroupId: disabled.Id, Rate: 0.5}); err == nil {
+		t.Fatal("disabled group must be rejected")
+	}
+	// 渠道没绑定该分组拒绝（启用分组但没有模板/渠道挂着它）。
+	unbound := models.ChannelGroup{Name: "seed-g-unbound", ChannelType: 1, SettleRate: 1, Models: "m", Enabled: true}
+	if err := db.Create(&unbound).Error; err != nil {
+		t.Fatalf("seed unbound group: %v", err)
+	}
+	if _, _, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{ChannelGroupId: unbound.Id, Rate: 0.5}); err == nil {
+		t.Fatal("group without bound channels must be rejected")
+	}
+	// 不同分组各自独立待审批。
+	otherGroupApplyID, voided, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{ChannelGroupId: g3, Rate: 0.7})
 	if err != nil || voided != 0 {
-		t.Fatalf("create tpl2: id=%d voided=%d err=%v", otherTplApplyID, voided, err)
+		t.Fatalf("create group3: id=%d voided=%d err=%v", otherGroupApplyID, voided, err)
 	}
-	// 同模板多次提交：旧的待审批自动作废，只保留最新一条待审核。
-	idOld1, voided, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{TemplateId: int64(tplID), Rate: 0.3, Reason: "第一次申请"})
+	// 同分组多次提交：旧的待审批自动作废，只保留最新一条待审核。
+	idOld1, voided, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{ChannelGroupId: g1, Rate: 0.3, Reason: "第一次申请"})
 	if err != nil || voided != 0 {
 		t.Fatalf("create 1st: id=%d voided=%d err=%v", idOld1, voided, err)
 	}
-	idOld2, voided, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{TemplateId: int64(tplID), Rate: 0.35, Reason: "改一下"})
+	idOld2, voided, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{ChannelGroupId: g1, Rate: 0.35, Reason: "改一下"})
 	if err != nil || voided != 1 {
 		t.Fatalf("create 2nd (supersede 1st): id=%d voided=%d err=%v", idOld2, voided, err)
 	}
-	id, voided, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{TemplateId: int64(tplID), Rate: 0.4, Reason: "最终版"})
+	id, voided, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{ChannelGroupId: g1, Rate: 0.4, Reason: "最终版"})
 	if err != nil || voided != 1 {
 		t.Fatalf("create 3rd (supersede 2nd): id=%d voided=%d err=%v", id, voided, err)
 	}
-	var old1, old2, latest, tpl2Row models.RateApply
+	var old1, old2, latest, group3Row models.RateApply
 	db.First(&old1, idOld1)
 	db.First(&old2, idOld2)
 	db.First(&latest, id)
-	db.First(&tpl2Row, otherTplApplyID)
+	db.First(&group3Row, otherGroupApplyID)
 	if old1.Status != models.RateApplyVoided || old2.Status != models.RateApplyVoided {
 		t.Fatalf("previous pending applies must be voided: old1=%d old2=%d", old1.Status, old2.Status)
 	}
 	if latest.Status != models.RateApplyPending {
 		t.Fatalf("latest apply must stay pending: %d", latest.Status)
 	}
-	if tpl2Row.Status != models.RateApplyPending {
-		t.Fatalf("other template pending apply must not be voided: %d", tpl2Row.Status)
+	if group3Row.Status != models.RateApplyPending {
+		t.Fatalf("other group pending apply must not be voided: %d", group3Row.Status)
 	}
 	// 已作废的申请不可审批。
 	if err := s.Review(ctx, idOld1, true, 1, "admin"); err == nil {
@@ -281,8 +331,8 @@ func TestRateApplyFlow(t *testing.T) {
 	if err := s.Review(ctx, id, false, 1, "admin"); err == nil {
 		t.Fatal("re-reviewing must be rejected")
 	}
-	// 生效折扣解析：最新通过的申请覆盖旧申请与模板价；新申请不作废已通过的历史记录。
-	id2, voided, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{TemplateId: int64(tplID), Rate: 0.6})
+	// 生效折扣解析：最新通过的申请覆盖旧申请与分组折扣；新申请不作废已通过的历史记录。
+	id2, voided, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{ChannelGroupId: g1, Rate: 0.6})
 	if err != nil || voided != 0 {
 		t.Fatalf("create after approved: id=%d voided=%d err=%v", id2, voided, err)
 	}
@@ -323,8 +373,8 @@ func TestRateApplyFlow(t *testing.T) {
 		t.Fatalf("own rows = %d/%d, want 5/5", count, len(own))
 	}
 	for _, r := range own {
-		if r.TemplateId == int64(tplID) && (r.EffectiveRate != 0.6 || r.TemplateName != "tpl-c") {
-			t.Fatalf("own row = %+v, want effective 0.6 tpl-c", r)
+		if r.ChannelGroupId == g1 && r.EffectiveRate != 0.6 {
+			t.Fatalf("own row = %+v, want effective 0.6 on group %d", r, g1)
 		}
 	}
 }
@@ -376,7 +426,7 @@ func TestFreezeDailyBillsIncludesSoftDeletedChannels(t *testing.T) {
 
 	seedFamilyUser(t, db, 701, "sup-del", 1)
 	seedFamilyProfile(t, db, 701, models.LevelSupplier)
-	tplID := seedBillTemplate(t, db, "tpl-del", 0.8)
+	tplID := seedBillTemplate(t, db, "tpl-del", 1, 0.8)
 	seedBillChannel(t, db, 77, 701, &tplID, 200)
 	if err := channels.SoftDeleteChannel(ctx, db, 77, 1); err != nil {
 		t.Fatalf("soft delete: %v", err)
@@ -398,10 +448,10 @@ func TestFreezeDailyBillsIncludesSoftDeletedChannels(t *testing.T) {
 	}
 }
 
-// 工作台折扣信息（启用渠道模板一行一条）：只含启用中的渠道所挂的模板，
-// 生效折扣按「自己最新通过 > 总代家族 > 模板参考价」解析，待审批不打折，
-// 名字/站点就地过滤。
-func TestOwnTemplatesDiscountView(t *testing.T) {
+// 工作台折扣信息（名下渠道绑定的启用分组一行一条）：只含启用中的渠道
+//（经模板）绑定的启用分组，生效折扣按「自己最新通过 > 总代家族 > 分组
+// 折扣」解析，待审批不打折；停用分组不列（视同未分组）。
+func TestOwnGroupsDiscountView(t *testing.T) {
 	db := familyDB(t)
 	ctx := context.Background()
 	if err := db.AutoMigrate(&models.Pool{}); err != nil {
@@ -417,13 +467,17 @@ func TestOwnTemplatesDiscountView(t *testing.T) {
 			t.Fatalf("seed pool %s: %v", p.Name, err)
 		}
 	}
-	tplA := seedBillTemplate(t, db, "tpl-alpha", 0.8)
-	tplB := seedBillTemplate(t, db, "tpl-beta", 1)
-	tplC := seedBillTemplate(t, db, "tpl-gamma", 0.9)
+	// 三个类型各自的分组折扣：1→0.8、3→1、14→0.9（类型 A/B/C 各一个模板）。
+	tplA := seedBillTemplate(t, db, "tpl-alpha", 1, 0.8)
+	tplB := seedBillTemplate(t, db, "tpl-beta", 3, 1)
+	tplC := seedBillTemplate(t, db, "tpl-gamma", 14, 0.9)
+	gA := templateGroupID(t, db, tplA)
+	gB := templateGroupID(t, db, tplB)
+	gC := templateGroupID(t, db, tplC)
 	db.Model(&models.Template{}).Where("id IN ?", []int{tplA, tplC}).Update("pool_id", 1) // pool-a
 	db.Model(&models.Template{}).Where("id = ?", tplB).Update("pool_id", 2)               // pool-b
 
-	// 渠道：41/42 启用挂 A，43 停用挂 A，44 启用挂 B，45 软删挂 A，46 启用无模板。
+	// 渠道：41/42 启用挂 A(类型1)，43 停用挂 A，44 启用挂 B(类型3)，45 软删挂 A，46 启用无模板，47 启用挂 C(类型14)。
 	seed := func(id, owner, want int, tpl *int) {
 		t.Helper()
 		ch := models.Channel{Id: id, OwnerUserId: owner, AdminId: createByOf(t, db, owner), WantStatus: want, TemplateId: tpl}
@@ -441,76 +495,44 @@ func TestOwnTemplatesDiscountView(t *testing.T) {
 	seed(46, 902, 1, nil)            // 无模板：无处打折
 	seed(47, 902, 1, &tplCInt)
 
+	// 停用分组不进视图：再建一个停用组（模板不绑它，仅验证过滤口径由
+	// JOIN enabled = 1 保证——停用组的折扣无处申请）。
+	if err := db.Create(&models.ChannelGroup{Name: "seed-g-off", ChannelType: 3, SettleRate: 0.4, Models: "m", Enabled: false}).Error; err != nil {
+		t.Fatalf("seed disabled group: %v", err)
+	}
+
 	s := &RateApplies{}
 	s.Orm = db
-	// 总代在 A 与 C 的家族折扣（0.5）；自己在 A 的通过申请（0.6）应盖过它；
-	// 自己在 B 只有待审批（0.7）——通过前账单仍按参考价。
-	if err := db.Create(&models.RateApply{TemplateId: int64(tplA), OwnerUserId: 901, Rate: 0.5, Status: models.RateApplyApproved}).Error; err != nil {
-		t.Fatalf("seed family apply A: %v", err)
+	// 总代在分组 A 与 C 的家族折扣（0.5）；自己在分组 A 的通过申请（0.6）应盖过它；
+	// 自己在分组 B 只有待审批（0.7）——通过前账单仍按分组折扣。
+	if err := db.Create(&models.RateApply{ChannelGroupId: gA, OwnerUserId: 901, Rate: 0.5, Status: models.RateApplyApproved}).Error; err != nil {
+		t.Fatalf("seed family apply groupA: %v", err)
 	}
-	if err := db.Create(&models.RateApply{TemplateId: int64(tplC), OwnerUserId: 901, Rate: 0.5, Status: models.RateApplyApproved}).Error; err != nil {
-		t.Fatalf("seed family apply C: %v", err)
+	if err := db.Create(&models.RateApply{ChannelGroupId: gC, OwnerUserId: 901, Rate: 0.5, Status: models.RateApplyApproved}).Error; err != nil {
+		t.Fatalf("seed family apply groupC: %v", err)
 	}
-	if err := db.Create(&models.RateApply{TemplateId: int64(tplA), OwnerUserId: 902, Rate: 0.6, Status: models.RateApplyApproved}).Error; err != nil {
-		t.Fatalf("seed own apply A: %v", err)
+	if err := db.Create(&models.RateApply{ChannelGroupId: gA, OwnerUserId: 902, Rate: 0.6, Status: models.RateApplyApproved}).Error; err != nil {
+		t.Fatalf("seed own apply groupA: %v", err)
 	}
-	if err := db.Create(&models.RateApply{TemplateId: int64(tplB), OwnerUserId: 902, Rate: 0.7, Status: models.RateApplyPending}).Error; err != nil {
-		t.Fatalf("seed own apply B: %v", err)
-	}
-
-	list := make([]dto.RateApplyTemplateRow, 0)
-	var total int64
-	if err := s.OwnTemplates(ctx, 902, dto.RateTemplatesGetReq{}, &list, &total); err != nil {
-		t.Fatalf("own templates: %v", err)
-	}
-	if total != 3 || len(list) != 3 {
-		t.Fatalf("rows = %d/%d, want 3/3 (enabled templates only): %+v", total, len(list), list)
-	}
-	if list[0].TemplateId != int64(tplA) || list[0].RefRate != 0.8 || list[0].Rate != 0.6 || list[0].Channels != 2 || list[0].Pending {
-		t.Fatalf("tplA row = %+v, want ref .8 rate .6 channels 2 no pending (own beats family)", list[0])
-	}
-	if list[0].PoolName != "pool-a" || list[0].TemplateName != "tpl-alpha" {
-		t.Fatalf("tplA labels = %+v, want tpl-alpha/pool-a", list[0])
-	}
-	if list[1].TemplateId != int64(tplB) || list[1].Rate != 1 || list[1].Channels != 1 || !list[1].Pending {
-		t.Fatalf("tplB row = %+v, want rate 1 (pending apply does not discount) with pending flag", list[1])
-	}
-	if list[2].TemplateId != int64(tplC) || list[2].Rate != 0.5 || list[2].Channels != 1 || list[2].Pending {
-		t.Fatalf("tplC row = %+v, want rate .5 (master family discount covers the sub)", list[2])
+	if err := db.Create(&models.RateApply{ChannelGroupId: gB, OwnerUserId: 902, Rate: 0.7, Status: models.RateApplyPending}).Error; err != nil {
+		t.Fatalf("seed own apply groupB: %v", err)
 	}
 
-	// 过滤：名字模糊与站点。
-	byName := make([]dto.RateApplyTemplateRow, 0)
-	var filtered int64
-	if err := s.OwnTemplates(ctx, 902, dto.RateTemplatesGetReq{TemplateName: "alpha"}, &byName, &filtered); err != nil {
-		t.Fatalf("filter name: %v", err)
+	list := make([]dto.RateApplyGroupRow, 0)
+	if err := s.OwnGroups(ctx, 902, &list); err != nil {
+		t.Fatalf("own groups: %v", err)
 	}
-	if filtered != 1 || len(byName) != 1 || byName[0].TemplateId != int64(tplA) {
-		t.Fatalf("name filter = %+v/%d, want only tpl-alpha", byName, filtered)
+	if len(list) != 3 {
+		t.Fatalf("rows = %d, want 3 (three enabled groups in use): %+v", len(list), list)
 	}
-	byPool := make([]dto.RateApplyTemplateRow, 0)
-	if err := s.OwnTemplates(ctx, 902, dto.RateTemplatesGetReq{PoolId: 2}, &byPool, &filtered); err != nil {
-		t.Fatalf("filter pool: %v", err)
+	// 行序 = group_id 升序（A / B / C）。
+	if list[0].GroupId != gA || list[0].RefRate != 0.8 || list[0].Rate != 0.6 || list[0].Channels != 2 || list[0].Pending {
+		t.Fatalf("groupA row = %+v, want ref .8 rate .6 channels 2 no pending (own beats family)", list[0])
 	}
-	if filtered != 1 || len(byPool) != 1 || byPool[0].TemplateId != int64(tplB) {
-		t.Fatalf("pool filter = %+v/%d, want only tpl-beta", byPool, filtered)
+	if list[1].GroupId != gB || list[1].Rate != 1 || list[1].Channels != 1 || !list[1].Pending {
+		t.Fatalf("groupB row = %+v, want rate 1 (pending apply does not discount) with pending flag", list[1])
 	}
-
-	// 分页：每页 2 条，第二页只剩最后一行；翻过末页得到空页。
-	paged := make([]dto.RateApplyTemplateRow, 0)
-	pq := dto.RateTemplatesGetReq{}
-	pq.PageIndex, pq.PageSize = 2, 2
-	if err := s.OwnTemplates(ctx, 902, pq, &paged, &total); err != nil {
-		t.Fatalf("page 2: %v", err)
-	}
-	if total != 3 || len(paged) != 1 || paged[0].TemplateId != int64(tplC) {
-		t.Fatalf("page 2 = %+v/%d, want only tplC with total 3", paged, total)
-	}
-	pq.PageIndex = 3
-	if err := s.OwnTemplates(ctx, 902, pq, &paged, &total); err != nil {
-		t.Fatalf("page 3: %v", err)
-	}
-	if total != 3 || len(paged) != 0 {
-		t.Fatalf("page 3 = %+v/%d, want empty page with total 3", paged, total)
+	if list[2].GroupId != gC || list[2].RefRate != 0.9 || list[2].Rate != 0.5 || list[2].Channels != 1 || list[2].Pending {
+		t.Fatalf("groupC row = %+v, want ref .9 rate .5 (master family discount covers the sub)", list[2])
 	}
 }

@@ -1025,3 +1025,44 @@ func (c *Client) Channel(ctx context.Context, id int) (Channel, error) {
 	ch.OtherInfo = maskJSON(ch.OtherInfo, MaskKeys)
 	return ch, nil
 }
+
+// ChannelKey implements ChannelKeyAPI: the key column of one channel, read
+// fresh off the pool's management API at call time (现读现用——this system
+// never stores keys, 方案 B). A multi-key channel's key field is its keys
+// newline-joined; the direct-official test splits it back into keys.
+func (c *Client) ChannelKey(ctx context.Context, id int) (string, error) {
+	path := fmt.Sprintf("/api/channel/%d", id)
+	env, err := c.do(ctx, http.MethodGet, path, nil)
+	var rej *Rejected
+	if errors.As(err, &rej) && rej.Status == 0 && rej.Message == "record not found" {
+		return "", ErrNoChannel
+	}
+	if err != nil {
+		return "", err
+	}
+	var ch struct {
+		Key string `json:"key"`
+	}
+	if err := json.Unmarshal(env.Data, &ch); err != nil {
+		return "", fmt.Errorf("new-api GET %s: unexpected data", path)
+	}
+	return ch.Key, nil
+}
+
+// DirectClient answers an http.Client for direct-to-official calls whose
+// egress follows WithProxy contexts — the same dialing rule the pool client's
+// transport uses. The direct-official channel test builds one per call.
+func DirectClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy: func(req *http.Request) (*url.URL, error) {
+				if p, ok := req.Context().Value(proxyCtxKey{}).(*url.URL); ok && p != nil {
+					return p, nil
+				}
+				return http.ProxyFromEnvironment(req)
+			},
+			ForceAttemptHTTP2: true,
+		},
+	}
+}

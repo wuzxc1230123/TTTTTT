@@ -1,6 +1,6 @@
 <template>
   <div class="key-input">
-    <div v-if="!batchOnly" class="mode-row">
+    <div v-if="!batchOnly && !hideMode" class="mode-row">
       <el-radio-group
         :model-value="mode"
         :disabled="modeLocked"
@@ -94,6 +94,8 @@ const props = withDefaults(defineProps<{
   multiKeyMode?: string
   /** 批量页口径：无模式分段，常驻多行文本框（页面自行保证 mode 正确） */
   batchOnly?: boolean
+  /** 隐藏模式分段（单个上传 Tab：模式由 Tab 决定，不给切换） */
+  hideMode?: boolean
   /** Vertex API 密钥模式：只允许单个（后端同规则） */
   singleOnly?: boolean
   /** Vertex JSON 凭据模式：上传区与按对象计数 */
@@ -106,7 +108,7 @@ const props = withDefaults(defineProps<{
   keyUploadAccept?: string
   /** 单个模式强制单行（Vertex api_key） */
   singleLineSingle?: boolean
-}>(), { multiKeyMode: 'random', batchOnly: false, singleOnly: false, vertexJson: false, keyHint: '', keyPlaceholder: '', keyUploadAccept: '', singleLineSingle: false })
+}>(), { multiKeyMode: 'random', batchOnly: false, hideMode: false, singleOnly: false, vertexJson: false, keyHint: '', keyPlaceholder: '', keyUploadAccept: '', singleLineSingle: false })
 
 const emit = defineEmits<{
   'update:content': [value: string]

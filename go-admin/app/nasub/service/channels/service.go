@@ -33,12 +33,12 @@ type Service struct {
 // the family owner set — a master agent's scope covers its sub-suppliers'
 // channels (家族经营), everyone else's is just their own.
 type Caller struct {
-	UserID         int64
-	Username       string
-	AllData        bool
-	Supplier       bool
-	Level          int
-	FamilyUserIDs  []int64
+	UserID        int64
+	Username      string
+	AllData       bool
+	Supplier      bool
+	Level         int
+	FamilyUserIDs []int64
 }
 
 // scope is everything the caller may see, soft-deleted channels included: a
@@ -83,8 +83,8 @@ type ListItem struct {
 	PoolName      string          `json:"pool_name"`
 	TemplateID    *int64          `json:"template_id"`
 	TemplateName  string          `json:"template_name"`
-	SettleRate    float64         `json:"settle_rate"`   // 生效折扣：通过的模板特殊折扣 > 模板价 > 1（EffectiveRates）
-	TemplateRate  float64         `json:"template_rate"` // 模板折扣（未挂/已删模板为 1）
+	SettleRate    float64         `json:"settle_rate"` // 生效折扣：通过的分组折扣申请 > 分组折扣 > 1（EffectiveRates）
+	TypeRate      float64         `json:"type_rate"`   // 分组折扣（渠道分组页配置；无挂模板/未入组为 1）
 	Exists        bool            `json:"exists"`
 	DeletedAt     *int64          `json:"deleted_at"`
 	Owner         *OwnerView      `json:"owner,omitempty"`
@@ -132,17 +132,17 @@ func item(c Caller, pools *connection.Pools, m Mapping, found map[PoolChannel]ne
 	ch, exists := merged(pools, t)
 	it := ListItem{Channel: ch, Label: m.Label, Exists: exists, DeletedAt: m.DeletedAt, TemplateID: m.TemplateID,
 		PushState: pushState(m.Placements), Placements: placementsView(c, pools, m.Placements)}
-	it.TemplateRate = 1
+	it.TypeRate = 1
 	if m.TemplateID != nil {
 		it.TemplateName = tplNames[*m.TemplateID]
 		if r, ok := tplRates[*m.TemplateID]; ok && r > 0 {
-			it.TemplateRate = r
+			it.TypeRate = r
 		}
 	}
-	// 生效折扣（通过的模板特殊折扣 > 模板价 > 1）；解析缺席时随模板价显示。
+	// 生效折扣（通过的分组折扣申请 > 分组折扣 > 1）；解析缺席时随分组折扣显示。
 	it.SettleRate = rates[m.ChannelID]
 	if it.SettleRate <= 0 {
-		it.SettleRate = it.TemplateRate
+		it.SettleRate = it.TypeRate
 	}
 	if len(m.Placements) > 0 { // the pool it was saved with and pushed to
 		it.PoolID = m.Placements[0].PoolID
@@ -365,8 +365,8 @@ func (s Service) List(ctx context.Context, c Caller, q ListQuery) ([]ListItem, i
 	// 消耗列按快照口径（同步日志聚合已下线）：渠道字段的 used_quota 由
 	// new-api 批量刷盘滞后数分钟，item() 已换算美元（÷主站点
 	// quota_per_unit）。个别站点部署的中继从不回写该列（恒 0，日志却照记），
-	// worker 的快照轮对 0 值渠道改用站点日志汇总（/api/log/stat type=2，
-	// 与实时账单同源）修正 placement 缓存行，列表/汇总/结算因此同源一致。
+	// worker 的快照轮对 0 值渠道改用站点日志汇总（/api/log/stat type=2）
+	// 修正 placement 缓存行，列表/汇总/结算因此同源一致。
 	// 平台管控标记：所属站点为登录凭据接入（用户名:密码）的渠道，其禁用/
 	// 删除会被远端平台拒绝——与状态/连通性一样动态下发，前端状态列提示。
 	managed := connection.LoginModePoolIDs(ctx, runtime.Orm(), runtime.Box())
@@ -421,19 +421,25 @@ func templateNames(ctx context.Context, orm *gorm.DB) map[int64]string {
 	return names
 }
 
-// templateInfo answers every template's name and settle rate (disabled ones
-// too): the list shows a channel's effective rate next to its template's.
+// templateInfo answers every template's name and its type's default settle
+// rate (disabled ones too): the list shows a channel's effective rate next
+// to its bound group's rate.
 func templateInfo(ctx context.Context, orm *gorm.DB) (map[int64]string, map[int64]float64) {
 	ts, err := ListTemplates(ctx, orm, false)
 	if err != nil {
 		logf("template names: %v", err)
 		return map[int64]string{}, map[int64]float64{}
 	}
+	tplRate, err := GroupRateByTemplate(ctx, orm)
+	if err != nil {
+		logf("template group rates: %v", err)
+		tplRate = map[int64]float64{}
+	}
 	names := make(map[int64]string, len(ts))
 	rates := make(map[int64]float64, len(ts))
 	for _, t := range ts {
 		names[t.ID] = t.Name
-		rates[t.ID] = t.SettleRate
+		rates[t.ID] = tplRate[t.ID]
 	}
 	return names, rates
 }

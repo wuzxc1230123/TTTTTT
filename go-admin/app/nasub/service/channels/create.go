@@ -195,6 +195,16 @@ func pickTemplate(enabled []Template, id int64) (Template, error) {
 	return enabled[0], nil
 }
 
+// intersectModels keeps the requested names that are also in the template's
+// own list, in the template's order — pickModels' ordering rule, but names
+// the template lacks simply don't match this template instead of failing it.
+// Empty answer = this template is not a match.
+func intersectModels(templateModels string, want []string) string {
+	allowed := ModelList(templateModels)
+	kept := slices.DeleteFunc(slices.Clone(allowed), func(m string) bool { return !slices.Contains(want, m) })
+	return strings.Join(kept, ",")
+}
+
 // applyTemplateExtra merges the template's new-api passthrough baseline under
 // the caller's own extra: the caller's value wins, the template fills what
 // the caller left out. The baseline carries no setting/settings/base_url, so
@@ -516,17 +526,297 @@ type Created struct {
 
 // CreateResult is what a submission produced: the channels recorded (one per
 // key line), the 标识 they share (the submitted one or the generated
-// auto-…), and how many duplicate lines a batch dropped.
+// auto-…), and how many duplicate lines a batch dropped. A matching
+// submission (TemplateID 0) also reports its 上传主表 row and the per-template
+// outcomes (Matches): one channel per hit, the intersection as its models.
 type CreateResult struct {
 	Channels []Created
 	Label    string
 	Deduped  int
+	SupplyID int // 上传主表 (nasub_supply) 行；0 = 老的单模板路径
+	Matches  []MatchOutcome
+}
+
+// MatchOutcome is one template a matching submission hit: the intersection
+// pushed as the channel's models and where the channel landed — or why this
+// template failed while its siblings went through.
+type MatchOutcome struct {
+	TemplateID   int64  `json:"template_id"`
+	TemplateName string `json:"template_name"`
+	PoolID       int64  `json:"pool_id"`
+	Models       string `json:"models"`
+	OK           bool   `json:"ok"`
+	ChannelID    int    `json:"channel_id,omitempty"`
+	NewAPIID     int    `json:"newapi_channel_id,omitempty"`
+	Msg          string `json:"msg,omitempty"`
 }
 
 // maxBatchKeys caps a batch submission. The push is asynchronous: the request
 // only validates and records, the worker paces the remote calls per pool, so
 // the cap guards the queue and the list, not the request duration.
 const maxBatchKeys = 50
+
+// checkMatchMode narrows the modes a matching submission may use: one key, or
+// an aggregated multi-key channel, per hit template — a plain batch (a
+// channel per key) is the old template path's shape and is refused here.
+func checkMatchMode(req CreateRequest) error {
+	switch req.Mode {
+	case "", "single", "multi_to_single":
+		return nil
+	}
+	return errf(http.StatusBadRequest, "匹配上号只支持单个上传或批量上传（聚合）")
+}
+
+// shapeMatched freezes one hit template's channel shape: the request's extra
+// and relay fields laid over that template's baseline, the intersection as
+// the channel's models — settings() mirrored for one template of a matching
+// submission. A shape error fails this template only; its siblings go on.
+func shapeMatched(req CreateRequest, tpl Template, reqExtra newapi.Extra, want []string) (newapi.ChannelInput, relayPolicy, error) {
+	if tpl.ChannelType == typeVertex && reqExtra.Public().VertexKeyType == "api_key" && req.Mode != "" && req.Mode != "single" {
+		return newapi.ChannelInput{}, relayPolicy{}, errf(http.StatusBadRequest, "Vertex AI API 密钥模式只支持单个上号")
+	}
+	policy, err := relayPolicyOf(req, tpl)
+	if err != nil {
+		return newapi.ChannelInput{}, policy, err
+	}
+	// 模板基线先垫底再过类型规则：请求覆盖、模板补缺。reqExtra 按值拷贝，
+	// 各命中互不串写。
+	extra := applyTemplateExtra(reqExtra, tpl)
+	base, err := extraRules(tpl.ChannelType, extra, tpl.BaseURL)
+	if err != nil {
+		return newapi.ChannelInput{}, policy, err
+	}
+	models := intersectModels(tpl.Models, want)
+	if models == "" { // unreachable: callers only shape intersection hits
+		return newapi.ChannelInput{}, policy, errf(http.StatusBadRequest, "该模板没有与所选模型相交的模型")
+	}
+	ch := newapi.ChannelInput{Type: tpl.ChannelType, BaseURL: base.baseURL, Models: models, Group: tpl.Group,
+		Priority: tpl.Priority, Weight: tpl.Weight, Status: 1, Extra: base.extra}
+	return ch, policy, nil
+}
+
+// createMatched is the matching path of a submission (TemplateID 0): 渠道分类
+// and the model list are the caller's choice; every enabled template of the
+// type whose model list intersects the submission's models gets one channel —
+// its models are the intersection (template order), its site the template's.
+// The submission's configuration is recorded once in the 上传主表
+// (nasub_supply, keys never stored — 方案 B), the distributed channels hang
+// under it (子表, nasub_channel.supply_id). One hit failing to shape, reach
+// its pool or push never touches its siblings; the request fails outright
+// only when nothing matched or everything pushed failed.
+func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, key string, owner Owner) (CreateResult, error) {
+	if err := checkMatchMode(req); err != nil {
+		return CreateResult{}, err
+	}
+	want := ModelList(req.Models)
+	if len(want) == 0 {
+		return CreateResult{}, errf(http.StatusBadRequest, "至少选择一个模型")
+	}
+	enabled, err := EnabledTemplates(ctx, orm, req.Type)
+	if err != nil {
+		return CreateResult{}, err
+	}
+	if len(enabled) == 0 {
+		return CreateResult{}, errf(http.StatusBadRequest, "该分类未开放")
+	}
+	reqExtra, err := newapi.ParseExtra(req.Extra)
+	if err != nil {
+		return CreateResult{}, errf(http.StatusBadRequest, "%s", err) // 客户端的 extra 问题，按 400 报
+	}
+	if reqExtra.Setting != "" {
+		return CreateResult{}, errf(http.StatusBadRequest, "出口代理与 RPM 保护请用上号表单的专用字段（proxy / rpm），不接受 extra.setting")
+	}
+	// 代理在匹配口径下只有共用一行：填一行 = 全部命中共用；留空 = 直连
+	// （不走代理）。逐行对应的用法留在老的单模板路径。
+	proxyLines := splitProxyLines(req.Proxy)
+	if len(proxyLines) > 1 {
+		return CreateResult{}, errf(http.StatusBadRequest, "匹配上号的代理只支持填一行（全部命中共用），留空则直连")
+	}
+	mode := req.Mode
+	if mode == "" {
+		mode = "single"
+	}
+	keyCount := 1
+	if mode == "multi_to_single" {
+		keyCount = len(strings.Split(key, "\n")) // 聚合：多行并成一把多密钥
+	}
+
+	// 第一遍逐命中定型（含站点可达性），全部完成后才开始推送：定型阶段
+	// 不碰站点，推出去的渠道才需要补偿。
+	pools := runtime.Pools()
+	type hit struct {
+		tpl    Template
+		ch     newapi.ChannelInput
+		policy relayPolicy
+		pool   *connection.Pool
+	}
+	hits := make([]hit, 0, len(enabled))
+	pos := make([]int, 0, len(enabled)) // hits[i] 的结果写在 matches[pos[i]]
+	matches := make([]MatchOutcome, 0, len(enabled))
+	for _, tpl := range enabled {
+		inter := intersectModels(tpl.Models, want)
+		if inter == "" { // 无交集：既非命中也非失败
+			continue
+		}
+		pos = append(pos, len(matches))
+		matches = append(matches, MatchOutcome{TemplateID: tpl.ID, TemplateName: tpl.Name,
+			PoolID: tpl.PoolID, Models: inter})
+		ch, policy, err := shapeMatched(req, tpl, reqExtra, want)
+		if err != nil {
+			matches[len(matches)-1].Msg = err.Error()
+			continue
+		}
+		pool := pools.Get(tpl.PoolID)
+		if pool == nil || pool.Reason != "" {
+			matches[len(matches)-1].Msg = "站点暂时不可用，请稍后再试"
+			continue
+		}
+		var takesNew int64
+		if err := orm.WithContext(ctx).Model(&models.Pool{}).Where("id = ? AND accept_new = ?", tpl.PoolID, true).Count(&takesNew).Error; err != nil {
+			return CreateResult{}, err
+		}
+		if takesNew == 0 {
+			matches[len(matches)-1].Msg = "该模板的站点已停止接收新渠道，请联系管理员"
+			continue
+		}
+		hits = append(hits, hit{tpl: tpl, ch: ch, policy: policy, pool: pool})
+	}
+	if len(matches) == 0 {
+		return CreateResult{}, errf(http.StatusBadRequest, "所选模型与该分类的启用模板无交集")
+	}
+	// 代理：填一行 = 全部命中共用；留空 = 直连（不走代理）。
+	proxyForHit := func(int) string {
+		if len(proxyLines) == 1 {
+			return proxyLines[0]
+		}
+		return ""
+	}
+
+	// 上号（方案 B）：密钥只随请求飞行，逐命中同步推送、逐命中补偿——一个
+	// 命中失败只回滚它自己，兄弟命中照常落库。每个命中恰好一条渠道
+	// （聚合模式整把多密钥并成一条），站点上按 remark 幂等。
+	ctx = context.WithoutCancel(ctx)
+	type pushedOne struct {
+		pool     *connection.Pool
+		newapiID int
+		pos      int
+	}
+	done := make([]pushedOne, 0, len(hits))
+	chs := make([]NewChannel, 0, len(hits))
+	for i, h := range hits {
+		m := &matches[pos[i]]
+		sp := Spec{ChannelInput: h.ch, Mode: mode, ProxySealed: h.tpl.ProxySealed}
+		if mode == "multi_to_single" {
+			sp.MultiKeyMode = req.MultiKeyMode
+		}
+		// 出口代理：共用行或池子分配，RPM 随 setting 冻进渠道。
+		sp.Extra.Setting = composeSetting(proxyForHit(i), h.policy.rpmLimit, h.policy.rpmRampMinutes)
+		raw, err := json.Marshal(sp)
+		if err != nil {
+			return CreateResult{}, err
+		}
+		name, remark := PushName(label), newRemark(owner.UserID, owner.AdminID)
+		// 模板出口代理（提交时快照进 spec）：创建请求经它发出；解密失败按
+		// 未配置处理，直连的创建请求会自己说话。
+		pctx := ctx
+		if len(sp.ProxySealed) > 0 && runtime.Box() != nil {
+			if plain, perr := runtime.Box().ChannelKey.Open(ProxyField, sp.ProxySealed); perr == nil {
+				if wctx, werr := newapi.WithProxy(ctx, string(plain)); werr == nil {
+					pctx = wctx
+				}
+			}
+		}
+		chIn := h.ch
+		chIn.Name, chIn.Key, chIn.Remark, chIn.Status = name, key, remark, 1
+		newIDs, err := h.pool.API.CreateChannel(pctx, newapi.CreateRequest{Mode: sp.Mode, MultiKeyMode: sp.MultiKeyMode, Channel: chIn})
+		if err != nil || len(newIDs) != 1 {
+			if err != nil {
+				m.Msg = UpstreamErr(err).Error()
+			} else {
+				m.Msg = "new-api 响应缺少渠道 id，请稍后重试"
+			}
+			continue
+		}
+		m.OK, m.NewAPIID = true, newIDs[0]
+		done = append(done, pushedOne{pool: h.pool, newapiID: newIDs[0], pos: pos[i]})
+		chs = append(chs, NewChannel{OwnerUserID: owner.UserID, AdminID: owner.AdminID,
+			TemplateID: h.tpl.ID, Label: label, Name: name, Spec: raw,
+			PoolID: h.tpl.PoolID, NewAPIID: newIDs[0], Remark: remark})
+	}
+	if len(done) == 0 {
+		msgs := make([]string, 0, len(matches))
+		for _, m := range matches {
+			msgs = append(msgs, m.TemplateName+"："+m.Msg)
+		}
+		return CreateResult{}, errf(http.StatusBadGateway, "全部命中推送失败：%s", strings.Join(msgs, "；"))
+	}
+
+	// 落库：主表一行（提交的配置：分类/模型/模式/RPM/代理/模型映射），命中
+	// 的渠道挂 supply_id 作子表行。
+	var proxyLine string
+	if len(proxyLines) == 1 {
+		proxyLine = proxyLines[0]
+	}
+	var mmOf struct {
+		ModelMapping string `json:"model_mapping"`
+	}
+	_ = json.Unmarshal(req.Extra, &mmOf) // 非 JSON 已被 ParseExtra 拒过；映射显式落主表列
+	supply := models.Supply{OwnerUserId: int(owner.UserID), AdminId: int(owner.AdminID),
+		Label: label, Type: req.Type, Models: strings.Join(want, ","),
+		Mode: mode, MultiKeyMode: req.MultiKeyMode, Proxy: proxyLine,
+		RpmLimit: req.RpmLimit, RpmRampMinutes: req.RpmRampMinutes,
+		ModelMapping: mmOf.ModelMapping,
+		Extra:        req.Extra, KeyCount: keyCount}
+	ids, err := createChannels(ctx, orm, chs, &supply)
+	if err != nil {
+		// 落库失败：站点上的渠道成了无主孤儿，逐一补偿删除。
+		for _, d := range done {
+			if derr := d.pool.API.DeleteChannel(ctx, d.newapiID); derr != nil {
+				log.Printf("compensate: delete new-api channel %d after failed record: %v", d.newapiID, derr)
+			}
+		}
+		return CreateResult{}, err
+	}
+	for k := range ids {
+		matches[done[k].pos].ChannelID = ids[k]
+	}
+	// 立刻回填缓存：worker 的定时快照几分钟才跑一趟，没有这份 state_json，
+	// 紧跟着的第一次修改/启停会把渠道当成「站点不可读」（t.down）而不推
+	// 送。新渠道必在站点列表的最新一页——按远端 id 认领，逐站点处理。
+	byPool := map[int64][]int{}
+	for k, d := range done {
+		byPool[d.pool.ID] = append(byPool[d.pool.ID], k)
+	}
+	for poolID, ks := range byPool {
+		pool := pools.Get(poolID)
+		if cs, _, lerr := pool.API.RecentChannels(ctx, 1); lerr == nil {
+			byID := map[int]*newapi.Channel{}
+			for i := range cs {
+				row := cs[i].Channel
+				byID[cs[i].ID] = &row
+			}
+			cache := map[int]*newapi.Channel{}
+			for _, k := range ks {
+				if row := byID[done[k].newapiID]; row != nil {
+					cache[done[k].newapiID] = row
+					WriteSnapshot(ctx, orm, ids[k], Snapshot{Status: 1})
+				}
+			}
+			if len(cache) > 0 {
+				if cerr := CacheStates(ctx, orm, poolID, cache); cerr != nil {
+					log.Printf("cache freshly pushed channels of pool %d: %v", poolID, cerr)
+				}
+			}
+		} else {
+			log.Printf("read back freshly pushed channels of pool %d: %v", poolID, lerr)
+		}
+	}
+	out := make([]Created, len(ids))
+	for i, id := range ids {
+		out[i] = Created{ID: id}
+	}
+	return CreateResult{Channels: out, Label: label, SupplyID: int(supply.Id), Matches: matches}, nil
+}
 
 // Create validates a submission and records it: a channel per key line (a
 // batch keeps the first of duplicate lines), each under its own generated
@@ -535,7 +825,8 @@ const maxBatchKeys = 50
 // is recorded created with the remote id it got. Any push failure aborts the
 // whole submission, compensating away the channels already created on the
 // pool; the user retries later. A blank 标识 becomes an auto- label shared by
-// the whole submission.
+// the whole submission. A submission without a template (TemplateID 0) is a
+// matching submission: see createMatched.
 func Create(ctx context.Context, orm *gorm.DB, caller int64, allData bool, req CreateRequest) (CreateResult, error) {
 	label, err := validLabel(req.Label)
 	if err != nil {
@@ -554,6 +845,9 @@ func Create(ctx context.Context, orm *gorm.DB, caller int64, allData bool, req C
 	owner, err := resolveOwner(ctx, orm, caller, allData, req.UserID)
 	if err != nil {
 		return CreateResult{}, err
+	}
+	if req.TemplateID == 0 { // 无模板：按模型交集匹配启用模板，逐命中一条渠道
+		return createMatched(ctx, orm, req, label, key, owner)
 	}
 	ch, tpl, policy, err := settings(ctx, orm, req)
 	if err != nil {

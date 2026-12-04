@@ -72,38 +72,6 @@ func (e ReadSide) AllSettlements(c *gin.Context) {
 		"pageSize": req.GetPageSize(), "sumUsd": sumUsd}, "ok")
 }
 
-// DataAlerts
-//
-//	@Summary      数据预警（金额回落记录）
-//	@Description  定期同步发现的金额回落：渠道消耗或站点额度单位比上次同步变少，
-//	@Description  恢复后自动标记。openCount 是当前筛选下未恢复的条数
-//	@Tags         nasub-alerts
-//	@Param        kind    query string false "used_quota_drop | quota_per_unit_drop"
-//	@Param        status  query string false "open | recovered"
-//	@Param        start   query int    false "LastSeen 起点 Unix 秒（含）"
-//	@Param        end     query int    false "终点 Unix 秒（不含）"
-//	@Param        pageIndex query int  false "页码，从 1 起"
-//	@Param        pageSize  query int  false "每页条数"
-//	@Security    Bearer
-//	@Success      200  {object} response.Response
-//	@Router       /api/v1/nasub/alerts [get]
-func (e ReadSide) DataAlerts(c *gin.Context) {
-	s := service.Alerts{}
-	req := dto.AlertsGetPageReq{}
-	list := make([]dto.AlertRow, 0)
-	var count, openCount int64
-	if err := e.MakeContext(c).MakeOrm().Bind(&req, binding.Query).MakeService(&s.Service).Errors; err != nil {
-		e.Error(500, err, "查询数据预警失败")
-		return
-	}
-	if err := s.List(c.Request.Context(), &req, &list, &count, &openCount); err != nil {
-		e.Error(500, err, "查询数据预警失败")
-		return
-	}
-	e.OK(gin.H{"list": list, "count": count, "pageIndex": req.GetPageIndex(),
-		"pageSize": req.GetPageSize(), "openCount": openCount}, "ok")
-}
-
 // Board
 //
 //	@Summary      平台数据看板（缓存数据包）
