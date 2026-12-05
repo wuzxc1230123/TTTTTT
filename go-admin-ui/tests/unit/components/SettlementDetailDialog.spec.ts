@@ -6,10 +6,10 @@ import SettlementDetailDialog from '@/components/nasub/SettlementDetailDialog.vu
 import type { SettlementItemRow } from '@/api/nasub'
 
 /**
- * 结账明细弹窗（结账日志 / 工作台结账记录 / 供应商管理的结账记录共用）：
- * 一笔流水覆盖了哪些账单。三种口径同一张表——批次账单（当前口径）带账单日、
- * 分类·分组与渠道数；存量渠道账单带模板与站点；更早的冻结明细没有账单日，
- * 这时才出现结算窗口列。金额全部取流水的冻结值。
+ * 结账明细弹窗（结账日志与供应商管理共用）：一笔流水覆盖了哪些账单。
+ * 三种口径同一张表——批次账单（当前口径）带账单日、分类·分组；存量渠道
+ * 账单带模板；更早的冻结明细没有账单日，这时才出现结算窗口列。
+ * 金额全部取流水的冻结值。
  */
 
 const t = (key: string) => i18n.global.t(key)
@@ -91,18 +91,18 @@ beforeAll(() => {
 })
 
 describe('SettlementDetailDialog 结账明细', () => {
-  it('批次账单行：批次名带 #id、分类·分组、渠道数与冻结的面额/折扣/应付', async() => {
+  it('批次账单行：渠道类型·渠道分组分列与冻结的面额/折扣/应付', async() => {
     const text = await textOf(await openDialog(payment([supplyLine()])))
     expect(text).toContain(t('nasub.users.itemsTitle'))
     expect(text).toContain('客户A')
-    expect(text).toContain('#17')
-    // 分类号 1 按类型目录显示名字，分组名跟在后面
+    // 分类号 1 按类型目录显示名字，分组名单独一列
     expect(text).toContain('OpenAI')
     expect(text).toContain('大厂A')
     expect(text).toContain('0.30000')
     expect(text).toContain('0.15000')
-    // 批次账单都有账单日：不出结算窗口列
+    // 批次账单都有账单日：不出结算窗口列，也没有模板列
     expect(text).not.toContain(t('nasub.settlementLog.window'))
+    expect(text).not.toContain(t('nasub.settlements.template'))
   })
 
   it('表头金额取冻结值，支付金额是净额（扣掉已冲销）', async() => {
@@ -114,12 +114,13 @@ describe('SettlementDetailDialog 结账明细', () => {
     expect(text).toContain('十二月结款')
   })
 
-  it('存量渠道账单：显示模板与站点、#渠道 id，没有渠道数', async() => {
+  it('存量渠道账单：显示模板，没有渠道数', async() => {
     const text = await textOf(await openDialog(payment([channelLine()])))
     expect(text).toContain('旧渠道')
-    expect(text).toContain('#910001')
     expect(text).toContain('tpl-x')
-    expect(text).toContain('mock-site')
+    // 站点列已下线：行数据即便带 pool 也不再展示
+    expect(text).not.toContain('mock-site')
+    expect(text).not.toContain(t('nasub.channels.pool'))
     expect(text).not.toContain(t('nasub.settlementLog.window'))
   })
 

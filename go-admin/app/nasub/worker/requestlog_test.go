@@ -66,7 +66,7 @@ func (f *streamAPI) StreamLogs(ctx context.Context, start, end int64, fn func(ne
 func logPusher(t *testing.T, poolID int64, api newapi.PoolAPI) *Pusher {
 	t.Helper()
 	db := refreshDB(t)
-	if err := db.AutoMigrate(&models.RequestLog{}, &models.RequestLogHour{}, &models.RequestLogCursor{}); err != nil {
+	if err := db.AutoMigrate(&models.RequestLog{}, &models.RequestLogCursor{}); err != nil {
 		t.Fatalf("migrate the request log tables: %v", err)
 	}
 	pool := &connection.Pool{ID: poolID, Name: fmt.Sprintf("p%d", poolID), QuotaPerUnit: 500000, API: api}
@@ -183,19 +183,6 @@ func TestRequestLogTickStoresTheOwnedConsumeRows(t *testing.T) {
 	}
 	if p.realtimeAt[98] != 0 {
 		t.Fatalf("the sync moved the realtime cursor to %d", p.realtimeAt[98])
-	}
-
-	// 汇总跟着行走：这一轮结束后主表读的小时行已经在（两行相隔一分钟，可能
-	// 落在两个小格里，按合计看）。
-	var hours []models.RequestLogHour
-	p.DB.Where("supply_id = ?", 3).Find(&hours)
-	var requests, quota int64
-	for _, h := range hours {
-		requests += int64(h.Requests)
-		quota += int64(h.Quota)
-	}
-	if len(hours) == 0 || len(hours) > 2 || requests != 2 || quota != 505 {
-		t.Fatalf("rollup after the pass = %+v, want the two rows summed: 2 requests, 505 quota", hours)
 	}
 
 	// 下一轮（十分钟后）：窗口从上一轮游标回退一个重叠期起，重读的那一行被键挡掉。

@@ -28,8 +28,9 @@
           <el-table-column :label="$t('nasub.users.channels')" prop="channels" min-width="90" />
 
           <template #actions="{ row }">
-            <!-- 渠道：弹窗看该子供应商名下的全部渠道（后端按 user_id 收窄，
-                 总代只能看到自己家族内的——范围由 Caller 划定） -->
+            <!-- 渠道管理：复用渠道管理页的主表面板弹窗（SupplierSuppliesDialog，
+                 后端按 user_id 收窄，总代只能看到自己家族内的——范围由 Caller
+                 划定），与供应商管理页同名按钮同一条路径 -->
             <el-button link type="primary" @click="openChannels(row)">
               {{ $t('nasub.subs.viewChannels') }}
             </el-button>
@@ -86,89 +87,25 @@
       </template>
     </el-dialog>
 
-    <!-- 名下渠道弹窗：布局参考「渠道模板」弹窗——ProTable 搜索面板（名称/
-         类型/站点/状态，重置/搜索同款交互）+ 表格 + 服务端分页（前往 X 页）；
-         顶部统计卡（总数/消耗随过滤，列表接口的 usage 汇总）。只读，无行操作 -->
-    <el-dialog v-model="chans.visible" :title="chansTitle" width="1080px" top="8vh">
-      <ChannelsStats
-        :count="chansUsage?.count ?? chansTable.rows.length"
-        :used-dollar="chansUsage?.used_dollar ?? 0"
-        :stale="chansUsage?.stale"
-        :loading="chansTable.loading"
-      />
-      <ProTable :table="chansTable" row-key="id">
-        <template #search>
-          <el-form-item :label="$t('nasub.templates.name')">
-            <el-input v-model="chansTable.query.name" clearable />
-          </el-form-item>
-          <el-form-item :label="$t('nasub.portal.colType')">
-            <el-select v-model="chansTable.query.type" clearable>
-              <el-option v-for="tp in chanTypes" :key="tp.value" :label="tp.label" :value="tp.value" />
-            </el-select>
-          </el-form-item>
-          <el-form-item :label="$t('nasub.channels.pool')">
-            <el-select v-model="chansTable.query.poolId" clearable>
-              <el-option v-for="p in chanPools" :key="p.id" :label="p.name" :value="p.id" />
-            </el-select>
-          </el-form-item>
-          <el-form-item :label="$t('nasub.portal.colStatus')">
-            <el-select v-model="chansTable.query.status">
-              <el-option :label="$t('nasub.channels.enabled')" :value="1" />
-              <el-option :label="$t('nasub.channels.disabled')" :value="2" />
-              <el-option :label="$t('nasub.channels.allStatus')" :value="0" />
-            </el-select>
-          </el-form-item>
-        </template>
-
-        <el-table-column :label="$t('nasub.channels.name')" min-width="200" show-overflow-tooltip>
-          <template #default="{ row }">
-            <div>{{ row.name }}</div>
-            <div v-if="row.label" class="chans-label">{{ row.label }}</div>
-          </template>
-        </el-table-column>
-        <el-table-column :label="$t('nasub.portal.colType')" min-width="100">
-          <template #default="{ row }">
-            <el-tag type="info" size="small" disable-transitions>{{ typeName(row.type) }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column :label="$t('nasub.channels.pool')" min-width="110">
-          <template #default="{ row }">{{ row.pool_name || (row.pool_id ? '#' + row.pool_id : '—') }}</template>
-        </el-table-column>
-        <el-table-column :label="$t('nasub.portal.colModels')" min-width="180" show-overflow-tooltip>
-          <template #default="{ row }">{{ row.models || '—' }}</template>
-        </el-table-column>
-        <el-table-column :label="$t('nasub.portal.colStatus')" min-width="90">
-          <template #default="{ row }">
-            <el-tag :type="row.status === 1 ? 'success' : 'info'" size="small" disable-transitions>
-              {{ $t(row.status === 1 ? 'nasub.channels.enabled' : 'nasub.channels.disabled') }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column :label="$t('nasub.channels.usedQuota')" min-width="100">
-          <template #default="{ row }">${{ Number(row.used_dollar ?? 0).toFixed(5) }}</template>
-        </el-table-column>
-        <el-table-column :label="$t('nasub.portal.createdAt')" min-width="150">
-          <template #default="{ row }">
-            <span v-if="row.created_time">{{ new Date(row.created_time * 1000).toLocaleString() }}</span>
-            <span v-else>—</span>
-          </template>
-        </el-table-column>
-      </ProTable>
-    </el-dialog>
+    <!-- 名下批次弹窗（渠道管理）：与渠道管理页（/nasub/admin/channels）同一
+         个主表面板（SuppliesPanel，经 SupplierSuppliesDialog 挂载），同款
+         搜索（批次名称/类型/状态）与列（名称/类型/已用/已结/待结/状态/
+         创建时间/归属人）；数据按该子供应商 user_id 收窄（后端按家族展开），
+         readonly 纯读——无测试/启停，状态退为标签 -->
+    <SupplierSuppliesDialog v-model:visible="chans.visible" :supplier="chans.supplier" />
   </PageContainer>
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
-import ChannelsStats from '@/components/nasub/ChannelsStats.vue'
+import SupplierSuppliesDialog from '@/components/nasub/SupplierSuppliesDialog.vue'
 import { useTable } from '@/composables'
-import { channelTypeOf } from '@/constants/nasubChannelTypes'
-import { listSubSuppliers, createSubSupplier, updateSubSupplier, listChannels, listChannelTypes, listPoolNames, type ChannelItem, type ChannelsPage, type ChannelsUsageSummary, type ChannelTypeView, type SupplierView } from '@/api/nasub'
+import { listSubSuppliers, createSubSupplier, updateSubSupplier, type SupplierView } from '@/api/nasub'
 // Must match the menu_name the backend serves, or keep-alive silently misses
 defineOptions({ name: 'NaSubPortalSubs' })
 
@@ -245,65 +182,14 @@ const editRun = async() => {
   }
 }
 
-// ── 名下渠道弹窗：布局参考「渠道模板」弹窗（ProTable 搜索面板 + 服务端
-//    分页）；按该子供应商 user_id 收窄（后端把供应商的过滤限制在家族内）──
-const typeName = (id: number) => channelTypeOf(id).name
-
-const chans = reactive({ visible: false, who: { userId: 0, username: '' }})
-const chansTitle = computed(() => t('nasub.subs.channelsOf', { name: chans.who.username }))
-
-// 统计卡（总数/消耗随当前过滤，快照口径；stale = 汇总读失败显示「暂不可用」）
-const chansUsage = ref<ChannelsUsageSummary | null>(null)
-let chansUsageSeq = 0
-
-const chansTable = useTable<ChannelItem, { name?: string; type?: number; poolId?: number; status?: number }>({
-  api: async q => {
-    const seq = ++chansUsageSeq
-    const res = await listChannels({
-      user_id: chans.who.userId,
-      name: q.name || undefined,
-      type: q.type, pool_id: q.poolId, status: q.status,
-      pageIndex: q.pageIndex, pageSize: q.pageSize
-    })
-    // usage 只有最后一次请求能写（筛选与翻页交叠时，过期响应不压新数字）
-    if (seq === chansUsageSeq) {
-      const page = (res.data ?? {}) as ChannelsPage
-      chansUsage.value = page.usage ?? null
-    }
-    return res
-  },
-  idKey: 'id',
-  defaultQuery: () => ({ name: undefined, type: undefined, poolId: undefined, status: 0 })
-})
-
-// 过滤选项（类型/站点）与渠道页同源；首次打开时各拉一次
-const chanTypes = ref<{ value: number; label: string }[]>([])
-const chanPools = ref<{ id: number; name: string }[]>([])
-
-const loadChansOptions = async() => {
-  const [typesRes, poolsRes] = await Promise.all([
-    chanTypes.value.length ? null : listChannelTypes().catch(() => null),
-    chanPools.value.length ? null : listPoolNames().catch(() => null)
-  ])
-  if (typesRes) {
-    const rows = (typesRes as unknown as { data: ChannelTypeView[] }).data ?? []
-    const seen = new Map<number, string>()
-    for (const tp of rows) if (!seen.has(tp.type)) seen.set(tp.type, typeName(tp.type))
-    chanTypes.value = [...seen.entries()].map(([value, label]) => ({ value, label }))
-  }
-  if (poolsRes) {
-    chanPools.value = ((poolsRes as unknown as { data: { id: number; name: string }[] }).data) ?? []
-  }
-}
+// ── 名下批次弹窗（渠道管理）：复用渠道管理页主表面板（SupplierSuppliesDialog
+//    → SuppliesPanel），按该子供应商 user_id 收窄（后端把供应商的过滤限制
+//    在家族内）；destroy-on-close 每次打开按当前供应商重挂载重查 ──
+const chans = reactive<{ visible: boolean; supplier: SupplierView | null }>({ visible: false, supplier: null })
 
 const openChannels = (row: SupplierView) => {
-  chans.who = { userId: row.userId, username: row.username }
-  chansUsage.value = null
+  chans.supplier = row
   chans.visible = true
-  void loadChansOptions()
-  // resetQuery：清掉上一次打开残留的过滤、回到第一页再查（user_id 在 api
-  // 闭包里随 who 更新，不在 query 里，重置不影响归属人）
-  void chansTable.resetQuery()
 }
 
 /** Timestamp to the minute -- the list's 成为子供应商 column. */
@@ -319,10 +205,4 @@ const fmtMinute = (v: number | string) => {
 .hint { margin-bottom: 12px; }
 
 .form-hint { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.5; }
-
-.chans-label {
-  margin-top: 2px;
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-}
 </style>

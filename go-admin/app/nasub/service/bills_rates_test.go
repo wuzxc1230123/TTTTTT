@@ -568,13 +568,14 @@ func TestRateApplyFlow(t *testing.T) {
 	if _, _, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{ChannelGroupId: disabled.Id, Rate: 0.5}); err == nil {
 		t.Fatal("disabled group must be rejected")
 	}
-	// 渠道没绑定该分组拒绝（启用分组但没有模板/渠道挂着它）。
+	// 渠道没绑定该分组也放行（申请与渠道解耦）：启用分组即可申请，通过后
+	// 名下绑定该分组的渠道才实际计价——现在没有就是暂不生效。
 	unbound := models.ChannelGroup{Name: "seed-g-unbound", ChannelType: 1, SettleRate: 1, Models: "m", Enabled: true}
 	if err := db.Create(&unbound).Error; err != nil {
 		t.Fatalf("seed unbound group: %v", err)
 	}
-	if _, _, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{ChannelGroupId: unbound.Id, Rate: 0.5}); err == nil {
-		t.Fatal("group without bound channels must be rejected")
+	if _, _, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{ChannelGroupId: unbound.Id, Rate: 0.5}); err != nil {
+		t.Fatalf("apply on a group without bound channels must pass: %v", err)
 	}
 	// 不同分组各自独立待审批。
 	otherGroupApplyID, voided, err := s.Create(ctx, 801, "s", dto.RateApplyCreateReq{ChannelGroupId: g3, Rate: 0.7})
@@ -662,8 +663,8 @@ func TestRateApplyFlow(t *testing.T) {
 	if err := s.Own(ctx, 801, oq, &own, &count); err != nil {
 		t.Fatalf("own list: %v", err)
 	}
-	if count != 5 || len(own) != 5 {
-		t.Fatalf("own rows = %d/%d, want 5/5", count, len(own))
+	if count != 6 || len(own) != 6 {
+		t.Fatalf("own rows = %d/%d, want 6/6 (incl. the unbound-group apply)", count, len(own))
 	}
 	for _, r := range own {
 		if r.ChannelGroupId == g1 && r.EffectiveRate != 0.6 {
@@ -681,8 +682,8 @@ func TestRateApplyFlow(t *testing.T) {
 	if err := s.List(ctx, channels.Caller{UserID: 1, Username: "admin", AllData: true}, aq, &adm, &admCount); err != nil {
 		t.Fatalf("admin list: %v", err)
 	}
-	if admCount != 6 || len(adm) != 6 {
-		t.Fatalf("admin rows = %d/%d, want 6/6", admCount, len(adm))
+	if admCount != 7 || len(adm) != 7 {
+		t.Fatalf("admin rows = %d/%d, want 7/7 (incl. the unbound-group apply)", admCount, len(adm))
 	}
 	for _, r := range adm {
 		if r.ChannelGroupId == g1 && r.EffectiveRate != 0.6 {
@@ -756,9 +757,9 @@ func TestFreezeDailyBillsIncludesSoftDeletedChannels(t *testing.T) {
 	}
 }
 
-// 工作台折扣信息（名下渠道绑定的启用分组一行一条）：只含启用中的渠道
-// （经模板）绑定的启用分组，生效折扣按「自己最新通过 > 总代家族 > 分组
-// 折扣」解析，待审批不打折；停用分组不列（视同未分组）。
+// 工作台折扣信息（启用分组一行一条，与名下渠道无关）：行集 = 启用分组
+// 全集，生效折扣按「自己最新通过 > 总代家族 > 分组折扣」解析，待审批不
+// 打折；停用分组不列（视同未分组）。
 func TestOwnGroupsDiscountView(t *testing.T) {
 	db := familyDB(t)
 	ctx := context.Background()
@@ -785,26 +786,24 @@ func TestOwnGroupsDiscountView(t *testing.T) {
 	db.Model(&models.Template{}).Where("id IN ?", []int{tplA, tplC}).Update("pool_id", 1) // pool-a
 	db.Model(&models.Template{}).Where("id = ?", tplB).Update("pool_id", 2)               // pool-b
 
-	// 渠道：41/42 启用挂 A(类型1)，43 停用挂 A，44 启用挂 B(类型3)，45 软删挂 A，46 启用无模板，47 启用挂 C(类型14)。
-	seed := func(id, owner, want int, tpl *int) {
+	// 渠道与折扣视图无关（行集只由分组表决定）：启用绑定渠道一个不留，只
+	// 播停用/软删/未绑模板的渠道——视图仍应列出全部启用分组，任何渠道都
+	// 不进（也不挡）折扣视图。
+	seed := func(id, want int, tpl *int) {
 		t.Helper()
-		ch := models.Channel{Id: id, OwnerUserId: owner, AdminId: createByOf(t, db, owner), WantStatus: want, TemplateId: tpl}
+		ch := models.Channel{Id: id, OwnerUserId: 902, AdminId: createByOf(t, db, 902), WantStatus: want, TemplateId: tpl}
 		if err := db.Create(&ch).Error; err != nil {
 			t.Fatalf("seed channel %d: %v", id, err)
 		}
 	}
-	tplAInt, tplBInt, tplCInt := tplA, tplB, tplC
-	seed(41, 902, 1, &tplAInt)
-	seed(42, 902, 1, &tplAInt)
-	seed(43, 902, 2, &tplAInt) // 停用：不进折扣视图
-	seed(44, 902, 1, &tplBInt)
-	seed(45, 902, 1, &tplAInt)
-	db.Delete(&models.Channel{}, 45) // 软删：不进折扣视图
-	seed(46, 902, 1, nil)            // 无模板：无处打折
-	seed(47, 902, 1, &tplCInt)
+	tplAInt := tplA
+	seed(43, 2, &tplAInt) // 停用渠道
+	seed(45, 1, &tplAInt)
+	db.Delete(&models.Channel{}, 45) // 软删渠道
+	seed(46, 1, nil)                 // 无模板渠道
 
-	// 停用分组不进视图：再建一个停用组（模板不绑它，仅验证过滤口径由
-	// JOIN enabled = 1 保证——停用组的折扣无处申请）。
+	// 停用分组不进视图：再建一个停用组（过滤口径 = WHERE enabled = 1——
+	// 停用组视同未分组，折扣无处申请）。
 	if err := db.Create(&models.ChannelGroup{Name: "seed-g-off", ChannelType: 3, SettleRate: 0.4, Models: "m", Enabled: false}).Error; err != nil {
 		t.Fatalf("seed disabled group: %v", err)
 	}
@@ -831,7 +830,7 @@ func TestOwnGroupsDiscountView(t *testing.T) {
 		t.Fatalf("own groups: %v", err)
 	}
 	if len(list) != 3 {
-		t.Fatalf("rows = %d, want 3 (three enabled groups in use): %+v", len(list), list)
+		t.Fatalf("rows = %d, want 3 (three enabled groups): %+v", len(list), list)
 	}
 	// 行序 = group_id 升序（A / B / C）。
 	if list[0].GroupId != gA || list[0].RefRate != 0.8 || list[0].Rate != 0.6 || list[0].Pending {

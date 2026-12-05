@@ -616,10 +616,10 @@ func (c *Client) CreateChannel(ctx context.Context, req CreateRequest) ([]int, e
 	if len(data.IDs) == 0 && req.Channel.Name != "" {
 		// 老版本 new-api 的创建响应不回包渠道 id（真机：18.139 部署的版本
 		// 响应 data 为空），但渠道本身已建成功——不找回就同步报错，重试还
-		// 会重复建。推送名（pushName）含时间戳与随机数，全局唯一；站点的
-		// 渠道搜索接口按 name 精确命中（LIKE %name%，唯一名即唯一行），一
-		// 次点查完成找回，与翻页和站点渠道总量无关。仍找不到 = 渠道真没建
-		// 成，返回空交由调用方报错。
+		// 会重复建。推送名（标识-日期-时间-随机码）含时间戳与随机数，全局
+		// 唯一；站点的渠道搜索接口按 name 精确命中（LIKE %name%，唯一名即
+		// 唯一行），一次点查完成找回，与翻页和站点渠道总量无关。仍找不到 =
+		// 渠道真没建成，返回空交由调用方报错。
 		rows, serr := c.searchChannelsByKeyword(ctx, req.Channel.Name)
 		if serr != nil {
 			log.Printf("nasub create: id-less response, search by name %q failed: %v", req.Channel.Name, serr)

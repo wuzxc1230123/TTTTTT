@@ -31,8 +31,8 @@ func testDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	if err := db.AutoMigrate(&models.RequestLog{}, &models.RequestLogHour{}, &models.RequestLogCursor{},
-		&models.Supply{}, &models.Channel{}, &models.ChannelPlacement{}); err != nil {
+	if err := db.AutoMigrate(&models.RequestLog{}, &models.RequestLogCursor{},
+		&models.Supply{}, &models.Channel{}, &models.ChannelPlacement{}, &models.ChannelGroup{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	if err := db.Exec(`CREATE TABLE sys_user (user_id INTEGER PRIMARY KEY, username TEXT, create_by INTEGER)`).Error; err != nil {

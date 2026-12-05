@@ -34,9 +34,6 @@ func registerChannelsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddl
 		r.GET("/supplies", api.Supplies)
 		// 批次启停：主表意图先行（同事务级联子表），敏感操作随启停同一道 proof
 		r.POST("/supplies/:id/status", api.SetSupplyStatus)
-		// 批次修改：改主表 + 按所选分组重跑交集匹配 + 子表三态同步
-		//（仍匹配=原位改、不再匹配=停用、新命中=新增推送）
-		r.PUT("/supplies/:id", api.UpdateSupply)
 		// 上号：供应商（工作台自己的账号）免 proof——会话已验过同一密码；
 		// 管理员保留二次验证
 		r.POST("/channels", api.InsertChannel)

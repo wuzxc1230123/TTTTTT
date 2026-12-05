@@ -1,11 +1,11 @@
 // Package requestlog keeps the pools' request logs in the app database for
-// the「供货管理 · 请求日志」page, which reads them 人 → 主表（上传批次）→ 明细.
+// the「供货管理 · 请求日志」page, which reads them flat (人 → 明细, narrowed
+// by time / person / batch / model / channel).
 //
-// The worker copies the logs off each pool's /api/log/export stream (Syncer),
-// keeps an hour rollup for the main table (RollupRound), and drops everything
-// past the retention (Maintain). The copy is for querying only: settlement
-// stays on the channel snapshot and the bills, and nothing here feeds a money
-// figure.
+// The worker copies the logs off each pool's /api/log/export stream (Syncer)
+// and drops everything past the retention (Maintain). The copy is for
+// querying only: settlement stays on the channel snapshot and the bills, and
+// nothing here feeds a money figure.
 //
 // sync.go states the window protocol. The short version: a pool's cursor is
 // stored in the same transaction as the rows that earned it, the start of

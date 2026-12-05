@@ -2,7 +2,6 @@ package requestlog
 
 import (
 	"context"
-	"sort"
 	"strings"
 
 	"gorm.io/gorm"
@@ -11,16 +10,13 @@ import (
 	"go-admin/app/nasub/service/connection"
 )
 
-// The read side. Two queries, in the order the page asks them: the main
-// table (a page of batches with their numbers for a time range) and the
-// detail (one batch's rows). A time range is mandatory on both — on MySQL it
-// is what prunes the detail table to a few day partitions.
+// The read side: the detail — a flat page of consume rows across the
+// caller's visible batches, narrowed by filters rather than by batch
+// (SupplyID narrows it to one batch for the old drill-in). A time range is
+// mandatory — on MySQL it is what prunes the detail table to a few day
+// partitions. The numbers a page sums itself; no rollup is kept.
 
 const (
-	// maxSupplies bounds how many batches one main-table query resolves. The
-	// filters run on the batch table first and the rollup second, both small,
-	// which only holds while the batch list stays a list.
-	maxSupplies = 5000
 	// inChunk is how many ids one IN list carries.
 	inChunk = 500
 	// pageSizeMax is the most detail rows one page answers; pageSizeDefault
@@ -29,256 +25,8 @@ const (
 	pageSizeDefault = 20
 )
 
-// SuppliesQuery narrows the main table: which batches, how, and for whom.
-type SuppliesQuery struct {
-	Start, End int64 // 时间范围（unix 秒），左闭右开
-	Scope      Scope
-	// OwnerIDs is the person filter, already resolved by the caller (a master
-	// agent's id is its family). It is intersected with Scope, never a way
-	// around it.
-	OwnerIDs []int64
-	Label    string // 批次标识模糊匹配
-	Type     int    // 渠道分类；0 = 不限
-	Status   int    // 批次状态：1 启用 / 2 停用；0 = 不限
-	// Model sums one model only. The rollup has no model grain, so this reads
-	// the detail rows — slower than the rollup, within the same range cap.
-	Model               string
-	PageIndex, PageSize int
-	// QuotaPerUnit is the site's quota-per-dollar the Used figures divide by;
-	// 0 = unknown, and Used answers 0.
-	QuotaPerUnit float64
-}
-
-// SupplyLogRow is one batch on the main table: what the batch is, and what
-// its channels did in the time range.
-type SupplyLogRow struct {
-	SupplyID    int      `json:"supply_id"`
-	Label       string   `json:"label"`
-	Names       []string `json:"names"`
-	Type        int      `json:"type"`
-	Status      int      `json:"status"`
-	OwnerUserID int64    `json:"owner_user_id"`
-	OwnerName   string   `json:"owner_name"`
-	// Channels is how many of the batch's channels had a request in range.
-	Channels         int64   `json:"channels"`
-	Requests         int64   `json:"requests"`
-	PromptTokens     int64   `json:"prompt_tokens"`
-	CompletionTokens int64   `json:"completion_tokens"`
-	Quota            int64   `json:"quota"` // 站点原始配额
-	Used             float64 `json:"used"`  // 美元
-	AvgUseTime       float64 `json:"avg_use_time"`
-	FirstAt          int64   `json:"first_at"`
-	LastAt           int64   `json:"last_at"`
-}
-
-// SupplyTotals are the numbers of a set of batches added up.
-type SupplyTotals struct {
-	Supplies         int64   `json:"supplies"`
-	Channels         int64   `json:"channels"`
-	Requests         int64   `json:"requests"`
-	PromptTokens     int64   `json:"prompt_tokens"`
-	CompletionTokens int64   `json:"completion_tokens"`
-	Quota            int64   `json:"quota"`
-	Used             float64 `json:"used"`
-}
-
-// SuppliesPage is one page of the main table: only batches with a request in
-// range are listed, the most consumed first.
-type SuppliesPage struct {
-	List    []SupplyLogRow `json:"list"`
-	Count   int            `json:"count"` // 有请求的批次数（筛选后的全部，不是本页）
-	Total   SupplyTotals   `json:"total"` // 这些批次的合计
-	Start   int64          `json:"start"`
-	End     int64          `json:"end"`
-	ByModel bool           `json:"by_model"` // true = 数字按模型收窄（改读明细）
-}
-
 func (s Scope) restricted() bool {
 	return len(s.UserIDs) > 0 || s.UserID > 0 || s.AdminID > 0
-}
-
-// Supplies answers one page of the main table.
-func Supplies(ctx context.Context, orm *gorm.DB, q SuppliesQuery) (SuppliesPage, error) {
-	model := strings.TrimSpace(q.Model)
-	if err := checkRange(q.Start, q.End, maxRange); err != nil {
-		return SuppliesPage{}, err
-	}
-	out := SuppliesPage{List: []SupplyLogRow{}, Start: q.Start, End: q.End, ByModel: model != ""}
-	owners, none, err := q.Scope.allowed(ctx, orm)
-	if err != nil {
-		return out, err
-	}
-	if none {
-		return out, nil // 可见集里没有任何人
-	}
-
-	// Step 1: the batches. The batch table carries the owner and every
-	// main-table filter, so the scope is settled before the numbers are read.
-	db := orm.WithContext(ctx).Model(&models.Supply{})
-	if len(owners) > 0 {
-		db = db.Where("owner_user_id IN ?", owners)
-	}
-	if len(q.OwnerIDs) > 0 {
-		db = db.Where("owner_user_id IN ?", q.OwnerIDs)
-	}
-	if label := strings.TrimSpace(q.Label); label != "" {
-		db = db.Where("label LIKE ?", "%"+label+"%")
-	}
-	if q.Type > 0 {
-		db = db.Where("type = ?", q.Type)
-	}
-	if q.Status > 0 {
-		db = db.Where("status = ?", q.Status)
-	}
-	var sups []models.Supply
-	if err := db.Order("id DESC").Limit(maxSupplies + 1).Find(&sups).Error; err != nil {
-		return out, err
-	}
-	if len(sups) > maxSupplies {
-		return out, badRequest("符合条件的批次超过 %d 个，请缩小时间范围或加筛选条件", maxSupplies)
-	}
-	if model != "" {
-		kept := sups[:0]
-		for _, sp := range sups {
-			if hasModel(sp.Models, model) {
-				kept = append(kept, sp)
-			}
-		}
-		sups = kept
-	}
-	if len(sups) == 0 {
-		return out, nil
-	}
-
-	// Step 2: the numbers, per batch. Without a model they come off the hour
-	// rollup; an hour row is a whole hour, so the range is widened by one hour
-	// at its start to include the hour the range starts in (the detail is exact).
-	type agg struct {
-		SupplyID         int
-		Channels         int64
-		Requests         int64
-		Quota            int64
-		PromptTokens     int64
-		CompletionTokens int64
-		UseTimeSum       int64
-		FirstAt          int64
-		LastAt           int64
-	}
-	by := map[int]agg{}
-	for _, chunk := range chunks(len(sups), inChunk) {
-		ids := make([]int, 0, chunk[1]-chunk[0])
-		for _, sp := range sups[chunk[0]:chunk[1]] {
-			ids = append(ids, sp.Id)
-		}
-		var rows []agg
-		var err error
-		if model == "" {
-			err = orm.WithContext(ctx).Model(&models.RequestLogHour{}).
-				Select(`supply_id, COUNT(DISTINCT channel_id) AS channels, SUM(requests) AS requests,
-					SUM(quota) AS quota, SUM(prompt_tokens) AS prompt_tokens,
-					SUM(completion_tokens) AS completion_tokens, SUM(use_time_sum) AS use_time_sum,
-					MIN(first_at) AS first_at, MAX(last_at) AS last_at`).
-				Where("supply_id IN ? AND hour >= ? AND hour < ?", ids, q.Start-hourSec+1, q.End).
-				Group("supply_id").Scan(&rows).Error
-		} else {
-			err = orm.WithContext(ctx).Model(&models.RequestLog{}).
-				Select(`supply_id, COUNT(DISTINCT channel_id) AS channels, COUNT(*) AS requests,
-					SUM(quota) AS quota, SUM(prompt_tokens) AS prompt_tokens,
-					SUM(completion_tokens) AS completion_tokens,
-					SUM(use_time) AS use_time_sum, MIN(created_at) AS first_at, MAX(created_at) AS last_at`).
-				Where("supply_id IN ? AND created_at >= ? AND created_at < ? AND model_name = ?",
-					ids, q.Start, q.End, model).
-				Group("supply_id").Scan(&rows).Error
-		}
-		if err != nil {
-			return out, err
-		}
-		for _, r := range rows {
-			by[r.SupplyID] = r
-		}
-	}
-
-	// Step 3: the rows — a batch with no numbers in range is not listed —
-	// most consumed first, then one page of them.
-	rows := make([]SupplyLogRow, 0, len(by))
-	for _, sp := range sups {
-		a, ok := by[sp.Id]
-		if !ok {
-			continue
-		}
-		r := SupplyLogRow{SupplyID: sp.Id, Label: sp.Label, Names: []string{}, Type: sp.Type,
-			Status: sp.Status, OwnerUserID: int64(sp.OwnerUserId),
-			Channels: a.Channels, Requests: a.Requests,
-			PromptTokens: a.PromptTokens, CompletionTokens: a.CompletionTokens, Quota: a.Quota,
-			Used: usd(a.Quota, q.QuotaPerUnit), FirstAt: a.FirstAt, LastAt: a.LastAt}
-		if a.Requests > 0 {
-			r.AvgUseTime = float64(a.UseTimeSum) / float64(a.Requests)
-		}
-		out.Total.Supplies++
-		out.Total.Channels += a.Channels
-		out.Total.Requests += a.Requests
-		out.Total.PromptTokens += a.PromptTokens
-		out.Total.CompletionTokens += a.CompletionTokens
-		out.Total.Quota += a.Quota
-		rows = append(rows, r)
-	}
-	out.Total.Used = usd(out.Total.Quota, q.QuotaPerUnit)
-	sort.SliceStable(rows, func(i, j int) bool {
-		if rows[i].Quota != rows[j].Quota {
-			return rows[i].Quota > rows[j].Quota
-		}
-		return rows[i].SupplyID > rows[j].SupplyID
-	})
-	out.Count = len(rows)
-	page := rows
-	if q.PageSize > 0 {
-		from := (max(q.PageIndex, 1) - 1) * q.PageSize
-		if from >= len(rows) {
-			page = []SupplyLogRow{}
-		} else {
-			to := min(from+q.PageSize, len(rows))
-			page = rows[from:to]
-		}
-	}
-	out.List = page
-
-	// Step 4: what the rows only name — the channels' pushed names and the
-	// owners' display names.
-	ids := make([]int, 0, len(page))
-	ownerIDs := make([]int64, 0, len(page))
-	for _, r := range page {
-		ids = append(ids, r.SupplyID)
-		ownerIDs = append(ownerIDs, r.OwnerUserID)
-	}
-	var nameRows []struct {
-		SupplyID int
-		Name     string
-	}
-	if err := orm.WithContext(ctx).Model(&models.Channel{}).
-		Select("supply_id, name").Where("supply_id IN ? AND deleted_at = 0", ids).
-		Order("supply_id, id").Scan(&nameRows).Error; err != nil {
-		return out, err
-	}
-	names := map[int][]string{}
-	for _, n := range nameRows {
-		names[n.SupplyID] = append(names[n.SupplyID], n.Name)
-	}
-	users := userNames(ctx, orm, ownerIDs)
-	for i := range out.List {
-		out.List[i].Names = append(out.List[i].Names, names[out.List[i].SupplyID]...)
-		out.List[i].OwnerName = users[out.List[i].OwnerUserID]
-	}
-	return out, nil
-}
-
-// hasModel says whether a batch's comma-separated model list names model.
-func hasModel(list, model string) bool {
-	for _, m := range strings.Split(list, ",") {
-		if strings.TrimSpace(m) == model {
-			return true
-		}
-	}
-	return false
 }
 
 // Cursor is where the next detail page starts: the last row of the page
@@ -290,12 +38,14 @@ type Cursor struct {
 	PoolID    int64 `json:"pool_id"`
 }
 
-// LogsQuery is one detail page. Every row is a consume log — the only type
-// the sync keeps — so there is no type filter.
+// LogsQuery is one detail page. SupplyID narrows it to one batch; zero (the
+// page's flat read) answers every visible batch's rows. Every row is a
+// consume log — the only type the sync keeps — so there is no type filter.
 type LogsQuery struct {
-	SupplyID     int64
+	SupplyID     int64 // 0 = 可见集内的全部批次
 	Start, End   int64
 	Scope        Scope
+	Label        string // 批次标识模糊匹配；标识在批次表上，明细行只带 supply_id
 	Model        string // 精确；空 = 不限
 	ChannelID    int64  // 0 = 不限
 	Cursor       Cursor // 零值 = 第一页
@@ -304,7 +54,8 @@ type LogsQuery struct {
 }
 
 // LogRow is one request on the detail table: what a consume log says, with
-// the channel's pushed name.
+// the references the page shows filled in — the channel's pushed name, the
+// batch's label and channel group, the owner's display name.
 type LogRow struct {
 	PoolID           int64   `json:"pool_id"`
 	LogID            int64   `json:"log_id"`
@@ -318,6 +69,13 @@ type LogRow struct {
 	UseTime          int64   `json:"use_time"`
 	ChannelID        int64   `json:"channel_id"`
 	ChannelName      string  `json:"channel_name"`
+	// 行所属批次（标识 + 渠道分组）与请求发生时的归属人——都是行上只有 id
+	// 的引用，读侧补名，读不到就留空，不拖垮明细。
+	SupplyID    int64  `json:"supply_id"`
+	SupplyLabel string `json:"supply_label"`
+	GroupName   string `json:"group_name"`
+	OwnerUserID int64  `json:"owner_user_id"`
+	OwnerName   string `json:"owner_name"`
 }
 
 // LogsPage is one page of detail rows, newest first, with the cursor of the
@@ -328,14 +86,12 @@ type LogsPage struct {
 	Next *Cursor  `json:"next"`
 }
 
-// Logs answers one detail page of a batch. The batch is checked against the
-// scope before a row is read — the page reaches the detail by batch id, and
-// an id alone must not be a way around 人.
+// Logs answers one detail page: every visible batch's rows in the range,
+// newest first, narrowed by the query's filters. SupplyID pins it to one
+// batch (the drill-in) — the batch is then checked against the scope before
+// a row is read, because an id alone must not be a way around 人.
 func Logs(ctx context.Context, orm *gorm.DB, q LogsQuery) (LogsPage, error) {
 	out := LogsPage{List: []LogRow{}}
-	if q.SupplyID <= 0 {
-		return out, badRequest("缺少批次")
-	}
 	if err := checkRange(q.Start, q.End, maxRange); err != nil {
 		return out, err
 	}
@@ -343,29 +99,42 @@ func Logs(ctx context.Context, orm *gorm.DB, q LogsQuery) (LogsPage, error) {
 	if err != nil {
 		return out, err
 	}
-	if none {
-		// 链上没有任何人：什么批次都看不到，说法与「越界」相同。
-		return out, &connection.Error{Status: 404, Msg: "批次不存在"}
-	}
-	batch := orm.WithContext(ctx).Model(&models.Supply{}).Where("id = ?", q.SupplyID)
-	if len(owners) > 0 {
-		batch = batch.Where("owner_user_id IN ?", owners)
-	}
-	var seen int64
-	if err := batch.Count(&seen).Error; err != nil {
-		return out, err
-	}
-	if seen == 0 {
-		// 越界与不存在同一句话：不确认存在性（与批次启停同尺）。
-		return out, &connection.Error{Status: 404, Msg: "批次不存在"}
+	if q.SupplyID > 0 {
+		if none {
+			// 链上没有任何人：什么批次都看不到，说法与「越界」相同。
+			return out, &connection.Error{Status: 404, Msg: "批次不存在"}
+		}
+		batch := orm.WithContext(ctx).Model(&models.Supply{}).Where("id = ?", q.SupplyID)
+		if len(owners) > 0 {
+			batch = batch.Where("owner_user_id IN ?", owners)
+		}
+		var seen int64
+		if err := batch.Count(&seen).Error; err != nil {
+			return out, err
+		}
+		if seen == 0 {
+			// 越界与不存在同一句话：不确认存在性（与批次启停同尺）。
+			return out, &connection.Error{Status: 404, Msg: "批次不存在"}
+		}
+	} else if none {
+		// 平铺读没有批次可指名：可见集为空就是一页空行，与主表同一说法。
+		return out, nil
 	}
 
 	// The scope is on the rows too, not only on the batch: the rows carry
 	// the owner they had when the request happened.
 	d := orm.WithContext(ctx).Model(&models.RequestLog{}).
-		Where("supply_id = ? AND created_at >= ? AND created_at < ?", q.SupplyID, q.Start, q.End)
+		Where("created_at >= ? AND created_at < ?", q.Start, q.End)
+	if q.SupplyID > 0 {
+		d = d.Where("supply_id = ?", q.SupplyID)
+	}
 	if len(owners) > 0 {
 		d = d.Where("owner_user_id IN ?", owners)
+	}
+	if label := strings.TrimSpace(q.Label); label != "" {
+		// 标识在批次表上：子查询圈出匹配的批次（批次表小，主表同款筛选）。
+		d = d.Where("supply_id IN (?)", orm.WithContext(ctx).Model(&models.Supply{}).
+			Select("id").Where("label LIKE ?", "%"+label+"%"))
 	}
 	if model := strings.TrimSpace(q.Model); model != "" {
 		d = d.Where("model_name = ?", model)
@@ -394,21 +163,90 @@ func Logs(ctx context.Context, orm *gorm.DB, q LogsQuery) (LogsPage, error) {
 		last := rows[len(rows)-1]
 		out.Next = &Cursor{CreatedAt: last.CreatedAt, LogID: last.LogId, PoolID: last.PoolId}
 	}
+
+	// 行上只有 id 的引用，各查各的小表补名：渠道推送名（软删的也带）、批次
+	// 标识与分组、归属人显示名——读不到就留空，不拖垮明细。
 	channelIDs := make([]int64, 0, len(rows))
+	supplyIDs := make([]int64, 0, len(rows))
+	ownerIDs := make([]int64, 0, len(rows))
 	for _, r := range rows {
 		channelIDs = append(channelIDs, r.ChannelId)
+		supplyIDs = append(supplyIDs, r.SupplyId)
+		ownerIDs = append(ownerIDs, r.OwnerUserId)
 	}
 	names := channelNames(ctx, orm, channelIDs)
+	batches := supplyBatches(ctx, orm, supplyIDs)
+	groupIDs := make([]int64, 0, len(batches))
+	for _, b := range batches {
+		if b.GroupID > 0 {
+			groupIDs = append(groupIDs, b.GroupID)
+		}
+	}
+	groups := groupNames(ctx, orm, groupIDs)
+	users := userNames(ctx, orm, ownerIDs)
 	out.List = make([]LogRow, 0, len(rows))
 	for _, r := range rows {
+		b := batches[r.SupplyId]
 		out.List = append(out.List, LogRow{
 			PoolID: r.PoolId, LogID: r.LogId, CreatedAt: r.CreatedAt, Type: r.Type,
 			ModelName: r.ModelName, PromptTokens: r.PromptTokens, CompletionTokens: r.CompletionTokens,
 			Quota: r.Quota, Used: usd(r.Quota, q.QuotaPerUnit), UseTime: r.UseTime,
 			ChannelID: r.ChannelId, ChannelName: names[r.ChannelId],
+			SupplyID: r.SupplyId, SupplyLabel: b.Label,
+			GroupName:   groups[b.GroupID],
+			OwnerUserID: r.OwnerUserId, OwnerName: users[r.OwnerUserId],
 		})
 	}
 	return out, nil
+}
+
+// supplyBatch is the part of a batch a log row shows: its label and the
+// channel group it was matched under.
+type supplyBatch struct {
+	Label   string
+	GroupID int64
+}
+
+// supplyBatches answers the batches behind log rows by id, label and group.
+// A batch hard-deleted since (its channels go first, but a stray row can
+// outlive it) shows empty — the same best effort as the other names.
+func supplyBatches(ctx context.Context, orm *gorm.DB, ids []int64) map[int64]supplyBatch {
+	out := map[int64]supplyBatch{}
+	for _, chunk := range chunks64(ids, inChunk) {
+		var rows []struct {
+			ID      int64
+			Label   string
+			GroupID int
+		}
+		if err := orm.WithContext(ctx).Table("nasub_supply").
+			Select("id, label, group_id").Where("id IN ?", chunk).Scan(&rows).Error; err != nil {
+			continue // 标识读不到就留空，不拖垮明细
+		}
+		for _, r := range rows {
+			out[r.ID] = supplyBatch{Label: r.Label, GroupID: int64(r.GroupID)}
+		}
+	}
+	return out
+}
+
+// groupNames answers the channel groups' names by id, best effort: a group
+// deleted since shows empty, as the other names do.
+func groupNames(ctx context.Context, orm *gorm.DB, ids []int64) map[int64]string {
+	out := map[int64]string{}
+	for _, chunk := range chunks64(ids, inChunk) {
+		var rows []struct {
+			ID   int64
+			Name string
+		}
+		if err := orm.WithContext(ctx).Table("nasub_channel_group").
+			Select("id, name").Where("id IN ?", chunk).Scan(&rows).Error; err != nil {
+			continue
+		}
+		for _, r := range rows {
+			out[r.ID] = r.Name
+		}
+	}
+	return out
 }
 
 // channelNames answers the pushed names of channels by id, soft-deleted
@@ -457,15 +295,6 @@ func usd(quota int64, unit float64) float64 {
 		return 0
 	}
 	return float64(quota) / unit
-}
-
-// chunks answers the [from, to) index ranges of n items, inChunk at a time.
-func chunks(n, size int) [][2]int {
-	var out [][2]int
-	for i := 0; i < n; i += size {
-		out = append(out, [2]int{i, min(i+size, n)})
-	}
-	return out
 }
 
 // chunks64 splits ids into lists of at most size, skipping an empty input.

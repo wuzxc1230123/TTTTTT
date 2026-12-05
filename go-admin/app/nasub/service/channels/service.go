@@ -314,15 +314,16 @@ func mergeEditExtra(spec, form newapi.Extra, keys map[string]struct{}) newapi.Ex
 	return form
 }
 
-// ListQuery narrows the list: Name a fuzzy push-name match (a batch's 标识
-// is every pushed name's prefix, so it searches labels too); PoolID the pool
-// its placement sits in; TemplateID the shape it was submitted with; Type the
-// channel type via its template (the workspace filters by type, not template);
-// Status 1/2 the wanted state; UserID one supplier's channels — admins narrow
-// freely (a master agent's id reads the whole family, matching the supplier
-// page's family rollups), suppliers may only pick themselves or (master) a
-// family member. The list is one active page (PageIndex/PageSize) — the page
-// shows no deleted view.
+// ListQuery narrows the list: Name a fuzzy keyword match on the channel's own
+// name or its batch's 名称 (主表 label — the batch is the query key, its
+// channels come along through supply_id); PoolID the pool its placement sits
+// in; TemplateID the shape it was submitted with; Type the channel type via
+// its template (the workspace filters by type, not template); Status 1/2 the
+// wanted state; UserID one supplier's channels — admins narrow freely (a
+// master agent's id reads the whole family, matching the supplier page's
+// family rollups), suppliers may only pick themselves or (master) a family
+// member. The list is one active page (PageIndex/PageSize) — the page shows
+// no deleted view.
 type ListQuery struct {
 	OwnerSelf  bool
 	UserID     int64

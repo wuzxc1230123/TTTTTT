@@ -40,19 +40,19 @@ type OwnRateAppliesGetPageReq struct {
 	ChannelGroupId int `form:"group_id"`
 }
 
-// RateTypesGetReq 启用分组折扣列表查询（portal）：行数 ≤ 名下绑定的分组
-// 数，无筛选，仅保留分页参数（响应形状与旧列表一致，表格可直接用）。
+// RateTypesGetReq 启用分组折扣列表查询（portal）：行数 ≤ 启用分组数，无
+// 筛选，仅保留分页参数（响应形状与旧列表一致，表格可直接用）。
 type RateTypesGetReq struct {
 	dto.Pagination `search:"-"`
 }
 
-// RateApplyGroupRow 工作台折扣信息的一行：名下启用中渠道（经模板绑定）
-// 挂着的一个启用分组。Rate 是当前实际计价的生效折扣（自己的最新通过申请 >
-// 总代家族折扣 > 分组折扣，与账单 EffectiveRates 同一条规则）；没有特殊
-// 折扣时它等于 RefRate，页面据此显示「按分组折扣计费」。Pending 标记该
-// 分组还有待审批的申请——通过前账单仍按 Rate 走，PendingRate 是那条待审
-// 申请的折扣（最新一条），页面把它亮在待审批标记旁，避免和生效折扣混淆。
-// 只列启用中的分组（停用组视同未分组，折扣面价 1，无处可申请）。
+// RateApplyGroupRow 工作台折扣信息的一行：一个启用中的渠道分组（行集 =
+// 启用分组全集，与名下渠道无关）。Rate 是当前实际计价的生效折扣（自己的
+// 最新通过申请 > 总代家族折扣 > 分组折扣，与账单 EffectiveRates 同一条规
+// 则）；没有特殊折扣时它等于 RefRate，页面据此显示「按分组折扣计费」。
+// Pending 标记该分组还有待审批的申请——通过前账单仍按 Rate 走，PendingRate
+// 是那条待审批申请的折扣（最新一条），页面把它亮在待审批标记旁，避免和
+// 生效折扣混淆。只列启用中的分组（停用组视同未分组，折扣面价 1，无处可申请）。
 type RateApplyGroupRow struct {
 	GroupId     int     `json:"groupId"`
 	GroupName   string  `json:"groupName"`

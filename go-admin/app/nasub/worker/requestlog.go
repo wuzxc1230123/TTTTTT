@@ -11,11 +11,11 @@ import (
 	"go-admin/app/nasub/service/requestlog"
 )
 
-// The request log's retention rhythm. The sync itself (and the hour rollup
-// after it) runs on the pusher's ten-minute pass; this loop only keeps the
-// tables inside the retention, once an hour — whether or not the sync is on,
-// since data written before it was switched off still has to age out. One
-// round is bounded, so a stuck database cannot hold the writer's other jobs.
+// The request log's retention rhythm. The sync itself runs on the pusher's
+// ten-minute pass; this loop only keeps the tables inside the retention, once
+// an hour — whether or not the sync is on, since data written before it was
+// switched off still has to age out. One round is bounded, so a stuck
+// database cannot hold the writer's other jobs.
 const (
 	requestLogMaintainEvery = time.Hour
 	requestLogTaskTimeout   = 2 * time.Minute

@@ -25,7 +25,7 @@
       </div>
     </div>
 
-    <!-- 筛选（工作台同款横排）：关键字（推送名/标签）/ 渠道类型 / 站点 /
+    <!-- 筛选（工作台同款横排）：关键字（批次名称/渠道名）/ 渠道类型 / 站点 /
          模板 / 状态 / 归属（后台独有）；站点与模板联动规则见
          channel-filter-options -->
     <div class="filter-row">
@@ -115,8 +115,8 @@
 
     <!-- 批次汇总（渠道主表）：本页渠道挂的每次上号提交一行——已用 = 批次
          下全部渠道（含软删）的消耗实时汇总，已结 = 已结算批次账单的面额
-         合计，待结 = 已用 − 已结；三数读时现算、不落库。点标识即按该批次
-         过滤。渠道必挂批次，没有批次外渠道 -->
+         合计，待结 = 已用 − 已结；三数读时现算、不落库。点批次名称即按该
+         批次过滤。渠道必挂批次，没有批次外渠道 -->
     <el-collapse v-if="supplies.length > 0" v-model="supplyOpen" class="supply-summary">
       <el-collapse-item name="open">
         <template #title>
@@ -341,7 +341,7 @@ const table = useTable<ChannelItem, {
   },
   idKey: 'id',
   defaultQuery: () => ({
-    // keyword 是上号结果卡「去渠道管理」带回来的批次标识（portal 同款口径）
+    // keyword 是上号结果卡「去渠道管理」带回来的批次名称（portal 同款口径）
     name: (route.query.keyword as string) || undefined, type: undefined, poolId: undefined,
     templateId: undefined, status: 1, ownerId: undefined
   })
@@ -351,9 +351,8 @@ const hasFilter = computed(() =>
   !!(table.query.name || table.query.type || table.query.poolId || table.query.templateId ||
     table.query.ownerId || table.query.status !== 1))
 
-/** 批次汇总点标识 → 按该批次过滤：标识是推送名前缀（批次内每个渠道名都以
- *  它开头），关键字搜索即命中最新的这批渠道（与结果卡「去渠道列表」同一
- *  通道）。 */
+/** 批次汇总点批次名称 → 按该批次过滤：后端关键字按主表（nasub_supply）
+ *  的批次名称命中其全部子表渠道（与结果卡「去渠道列表」同一通道）。 */
 function filterBySupply(row: SupplyRollup) {
   table.query.name = row.label
   table.search()

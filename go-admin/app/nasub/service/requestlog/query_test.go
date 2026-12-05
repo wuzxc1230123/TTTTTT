@@ -3,7 +3,6 @@ package requestlog
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 
 	"gorm.io/gorm"
@@ -12,10 +11,10 @@ import (
 	"go-admin/app/nasub/service/connection"
 )
 
-// The read side, on an in-memory database: who sees which batches, how the
-// main table filters and pages, and how the detail walks its keyset pages
-// without repeating or skipping a row. Every stored row is a consume log —
-// the only type the sync keeps.
+// The read side, on an in-memory database: who sees which rows, how the flat
+// detail filters, and how the keyset pages are walked without repeating or
+// skipping a row. Every stored row is a consume log — the only type the sync
+// keeps.
 
 func seedSupply(t *testing.T, db *gorm.DB, id, owner, admin int, label string, typ, status int, modelsList string) {
 	t.Helper()
@@ -36,16 +35,6 @@ func seedChannel(t *testing.T, db *gorm.DB, id, supply, admin, owner int, name s
 		if err := db.Exec("UPDATE nasub_channel SET deleted_at = ? WHERE id = ?", int64(1700000000000), id).Error; err != nil {
 			t.Fatalf("soft-delete channel %d: %v", id, err)
 		}
-	}
-}
-
-func seedHour(t *testing.T, db *gorm.DB, supply, hour, channel, owner, requests, quota int64) {
-	t.Helper()
-	h := models.RequestLogHour{SupplyId: supply, Hour: hour, ChannelId: channel, OwnerUserId: owner,
-		Requests: requests, Quota: quota, UseTimeSum: requests * 3,
-		FirstAt: hour, LastAt: hour + 600}
-	if err := db.Create(&h).Error; err != nil {
-		t.Fatalf("seed hour %d/%d: %v", supply, hour, err)
 	}
 }
 
@@ -71,205 +60,6 @@ func statusOf(t *testing.T, err error) int {
 	}
 	t.Fatalf("error = %v, want a *connection.Error", err)
 	return 0
-}
-
-func TestSuppliesListsBatchesWithActivityInTheRange(t *testing.T) {
-	db := testDB(t)
-	ctx := context.Background()
-	H := int64(hourBase)
-	seedSupply(t, db, 1, 9, 5, "alpha", 1, 1, "gpt-x,gpt-y")
-	seedSupply(t, db, 2, 10, 5, "beta", 1, 2, "gpt-x")
-	seedSupply(t, db, 3, 11, 6, "gamma", 2, 1, "gpt-z") // 时间范围内没有请求
-	seedSupply(t, db, 4, 12, 5, "delta", 1, 1, "gpt-x") // 请求都在范围之外
-	seedChannel(t, db, 10001, 1, 5, 9, "alpha-1", false)
-	seedChannel(t, db, 10002, 1, 5, 9, "alpha-gone", true) // 渠道已删：它产生的请求仍在批次的历史里
-	seedChannel(t, db, 10003, 2, 5, 10, "beta-1", false)
-	if err := db.Exec(`INSERT INTO sys_user (user_id, username) VALUES (9, 'alice'), (10, 'bob')`).Error; err != nil {
-		t.Fatalf("seed users: %v", err)
-	}
-	seedHour(t, db, 1, H, 10001, 9, 10, 5_000_000)
-	seedHour(t, db, 1, H+3600, 10002, 9, 5, 1_000_000)
-	seedHour(t, db, 2, H, 10003, 10, 20, 9_000_000)
-	seedHour(t, db, 4, H-7200, 10004, 12, 99, 99_000_000) // 范围外
-
-	page, err := Supplies(ctx, db, SuppliesQuery{Start: H, End: H + 7200, QuotaPerUnit: 5_000_000})
-	if err != nil {
-		t.Fatalf("supplies: %v", err)
-	}
-	if page.Count != 2 || len(page.List) != 2 {
-		t.Fatalf("count = %d / %d rows, want the 2 batches with activity", page.Count, len(page.List))
-	}
-	first, second := page.List[0], page.List[1]
-	if first.SupplyID != 2 || second.SupplyID != 1 {
-		t.Fatalf("order = %d then %d, want the most consumed batch first", first.SupplyID, second.SupplyID)
-	}
-	if second.Label != "alpha" || second.Requests != 15 || second.Channels != 2 ||
-		second.Quota != 6_000_000 || second.Used != 1.2 || second.AvgUseTime != 3 || second.OwnerName != "alice" ||
-		second.FirstAt != H || second.LastAt != H+4200 {
-		t.Fatalf("alpha row = %+v", second)
-	}
-	if len(second.Names) != 1 || second.Names[0] != "alpha-1" {
-		t.Fatalf("alpha names = %v, want the live channel's pushed name only", second.Names)
-	}
-	if page.Total.Supplies != 2 || page.Total.Requests != 35 || page.Total.Channels != 3 || page.Total.Used != 3.0 {
-		t.Fatalf("totals = %+v", page.Total)
-	}
-
-	// 站点单位未知时美元列答 0，而不是拿一个猜的单位去除。
-	page, err = Supplies(ctx, db, SuppliesQuery{Start: H, End: H + 7200})
-	if err != nil || page.List[0].Used != 0 || page.List[0].Quota != 9_000_000 {
-		t.Fatalf("without a unit: %+v err=%v", page.List, err)
-	}
-}
-
-func TestSuppliesScopeAndFilters(t *testing.T) {
-	db := testDB(t)
-	ctx := context.Background()
-	H := int64(hourBase)
-	seedSupply(t, db, 1, 9, 5, "alpha", 1, 1, "gpt-x,gpt-y")
-	seedSupply(t, db, 2, 10, 5, "beta", 1, 2, "gpt-x")
-	seedSupply(t, db, 3, 11, 6, "gamma", 2, 1, "gpt-z")
-	seedChannel(t, db, 10001, 1, 5, 9, "alpha-1", false)
-	seedChannel(t, db, 10003, 2, 5, 10, "beta-1", false)
-	seedChannel(t, db, 10004, 3, 6, 11, "gamma-1", false)
-	seedHour(t, db, 1, H, 10001, 9, 10, 100)
-	seedHour(t, db, 2, H, 10003, 10, 20, 200)
-
-	run := func(q SuppliesQuery) []int {
-		t.Helper()
-		q.Start, q.End = H, H+7200
-		page, err := Supplies(ctx, db, q)
-		if err != nil {
-			t.Fatalf("supplies %+v: %v", q, err)
-		}
-		if q.PageSize <= 0 && page.Count != len(page.List) {
-			t.Fatalf("count %d but %d rows listed", page.Count, len(page.List))
-		}
-		out := make([]int, 0, len(page.List))
-		for _, r := range page.List {
-			out = append(out, r.SupplyID)
-		}
-		return out
-	}
-	eq := func(name string, got []int, want ...int) {
-		t.Helper()
-		if fmt.Sprint(got) != fmt.Sprint(want) {
-			t.Fatalf("%s = %v, want %v", name, got, want)
-		}
-	}
-
-	base := SuppliesQuery{QuotaPerUnit: 1}
-	eq("all", run(base), 2, 1)
-	q := base
-	q.Scope = Scope{UserID: 9} // 一个供应商
-	eq("one owner", run(q), 1)
-	q.Scope = Scope{AdminID: 5} // 自建链：链上渠道的归属人
-	eq("own chain", run(q), 2, 1)
-	q.Scope = Scope{AdminID: 6} // 链上唯一的批次没有请求
-	eq("own chain, no activity", run(q))
-	q.Scope = Scope{AdminID: 99} // 链上没有任何人
-	eq("own chain, nobody", run(q))
-	q.Scope = Scope{UserIDs: []int64{10, 11}} // 总代的家族
-	eq("family", run(q), 2)
-
-	q = base
-	q.OwnerIDs = []int64{9} // 按人：与可见集取交集
-	eq("person filter", run(q), 1)
-	q = base
-	q.Scope, q.OwnerIDs = Scope{UserID: 10}, []int64{9}
-	eq("person outside the scope", run(q))
-
-	q = base
-	q.Label = "bet"
-	eq("label", run(q), 2)
-	q = base
-	q.Type = 2
-	eq("type", run(q))
-	q = base
-	q.Status = 2
-	eq("status", run(q), 2)
-	q = base
-	q.Type, q.Status = 1, 1
-	eq("type and status", run(q), 1)
-
-	// 分页切的是排好序的行；count 是筛选后的全部，不是本页。
-	q = base
-	q.PageSize = 1
-	eq("page 1", run(q), 2)
-	q.PageIndex = 2
-	eq("page 2", run(q), 1)
-	q.PageIndex = 9
-	eq("past the end", run(q))
-	// 不分页：排好序的全部行（run 只在它自己的拷贝上填时间范围）。
-	q = base
-	q.Start, q.End = H, H+7200
-	page, err := Supplies(ctx, db, q)
-	if err != nil || page.Count != 2 || len(page.List) != 2 || page.List[0].SupplyID != 2 {
-		t.Fatalf("without paging: count %d, %d rows, err %v", page.Count, len(page.List), err)
-	}
-
-	for _, tc := range []struct {
-		name       string
-		start, end int64
-		model      string
-		want       int
-	}{
-		{"inverted", H + 10, H, "", 400},
-		{"missing start", 0, H, "", 400},
-		{"wider than the retention", H, H + 16*day, "", 400},
-		{"by model, wider than the retention", H, H + 16*day, "gpt-x", 400},
-	} {
-		q = base
-		q.Start, q.End, q.Model = tc.start, tc.end, tc.model
-		_, err := Supplies(ctx, db, q)
-		if got := statusOf(t, err); got != tc.want {
-			t.Fatalf("%s: status %d, want %d", tc.name, got, tc.want)
-		}
-	}
-	// 上限只有一个数：整段保留期一次查得完，按模型时不再更短。
-	for _, model := range []string{"", "gpt-x"} {
-		q = base
-		q.Start, q.End, q.Model = H, H+int64(MaxKeepDays)*day, model
-		if _, err := Supplies(ctx, db, q); err != nil {
-			t.Fatalf("the whole retention in one query (model %q): %v", model, err)
-		}
-	}
-}
-
-func TestSuppliesByModelReadsTheDetail(t *testing.T) {
-	db := testDB(t)
-	ctx := context.Background()
-	H := int64(hourBase)
-	seedSupply(t, db, 1, 9, 5, "alpha", 1, 1, "gpt-x,gpt-y")
-	seedSupply(t, db, 2, 10, 5, "beta", 1, 1, "gpt-x")
-	for i := int64(0); i < 3; i++ {
-		seedLog(t, db, 7, H+100+i, 10+i, 1, 10001, 9, "gpt-x", 100)
-	}
-	seedLog(t, db, 7, H+200, 20, 1, 10001, 9, "gpt-x", 0) // 缓存命中的请求：不要钱也是一次请求
-	for i := int64(0); i < 2; i++ {
-		seedLog(t, db, 7, H+300+i, 30+i, 1, 10001, 9, "gpt-y", 7)
-	}
-	// 小时汇总里另有数字：按模型时必须无视它，只认明细。
-	seedHour(t, db, 1, H, 10001, 9, 1000, 999_999)
-	seedHour(t, db, 2, H, 10003, 10, 1000, 999_999) // beta 没有该模型的明细行
-
-	page, err := Supplies(ctx, db, SuppliesQuery{Start: H, End: H + 7200, Model: " gpt-x ", QuotaPerUnit: 100})
-	if err != nil {
-		t.Fatalf("supplies: %v", err)
-	}
-	if !page.ByModel || page.Count != 1 || len(page.List) != 1 {
-		t.Fatalf("by model: %+v count=%d", page, page.Count)
-	}
-	r := page.List[0]
-	if r.SupplyID != 1 || r.Requests != 4 || r.Quota != 300 || r.Used != 3 || r.Channels != 1 ||
-		r.FirstAt != H+100 || r.LastAt != H+200 {
-		t.Fatalf("by-model row = %+v, want the 4 gpt-x detail rows of alpha", r)
-	}
-	// 批次的模型清单里没有这个模型：直接没有它。
-	page, err = Supplies(ctx, db, SuppliesQuery{Start: H, End: H + 7200, Model: "gpt-z"})
-	if err != nil || page.Count != 0 || page.List == nil {
-		t.Fatalf("unknown model: %+v err=%v", page, err)
-	}
 }
 
 func TestLogsWalkKeysetPagesWithoutGapsOrRepeats(t *testing.T) {
@@ -336,7 +126,7 @@ func TestLogsWalkKeysetPagesWithoutGapsOrRepeats(t *testing.T) {
 		t.Fatalf("the deleted channel's rows = %+v err=%v", one, err)
 	}
 
-	// 人 → 主表 → 明细：批次不在可见范围内时查不到，且不确认它是否存在。
+	// 指名批次的钻取：批次不在可见范围内时查不到，且不确认它是否存在。
 	// 自建链上还没有任何渠道的管理员（可见集解析为空）同样什么都没有：
 	// 空集不能落成「不加过滤」。
 	baseQ := LogsQuery{SupplyID: 1, Start: base, End: base + 7200}
@@ -385,13 +175,151 @@ func TestLogsWalkKeysetPagesWithoutGapsOrRepeats(t *testing.T) {
 		q    LogsQuery
 		want int
 	}{
-		{"no batch", LogsQuery{Start: base, End: base + 10}, 400},
 		{"inverted range", LogsQuery{SupplyID: 1, Start: base + 10, End: base}, 400},
 		{"too wide", LogsQuery{SupplyID: 1, Start: base, End: base + 16*day}, 400},
+		{"inverted range, flat", LogsQuery{Start: base + 10, End: base}, 400},
 		{"no such batch", LogsQuery{SupplyID: 999, Start: base, End: base + 10}, 404},
 	} {
 		if _, err := Logs(ctx, db, tc.q); statusOf(t, err) != tc.want {
 			t.Fatalf("%s: status %v, want %d", tc.name, err, tc.want)
 		}
+	}
+}
+
+// TestLogsFlatAcrossBatches is the page's main read: no batch named, every
+// visible batch's rows in the range walked newest first, each row carrying
+// its batch (label, channel group) and its owner. Filters narrow it; a scope
+// that covers nobody answers an empty page — the flat read has no batch to
+// 404 about.
+func TestLogsFlatAcrossBatches(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	base := int64(hourBase)
+	seedSupply(t, db, 1, 9, 5, "alpha", 1, 1, "gpt-x")
+	seedSupply(t, db, 2, 10, 5, "beta", 1, 1, "gpt-x")
+	seedSupply(t, db, 3, 11, 6, "gamma", 1, 1, "gpt-z")
+	// alpha 挂在分组 30 下：分组名读侧补，批次没挂组就留空。
+	if err := db.Exec("UPDATE nasub_supply SET group_id = ? WHERE id = ?", 30, 1).Error; err != nil {
+		t.Fatalf("attach alpha to a group: %v", err)
+	}
+	g := models.ChannelGroup{Name: "fast", ChannelType: 1}
+	g.Id = 30
+	if err := db.Create(&g).Error; err != nil {
+		t.Fatalf("seed group 30: %v", err)
+	}
+	seedChannel(t, db, 10001, 1, 5, 9, "alpha-1", false)
+	seedChannel(t, db, 10003, 2, 5, 10, "beta-1", false)
+	seedChannel(t, db, 10009, 3, 6, 11, "gamma-1", false)
+	if err := db.Exec(`INSERT INTO sys_user (user_id, username) VALUES (9, 'alice'), (10, 'bob')`).Error; err != nil {
+		t.Fatalf("seed users: %v", err)
+	}
+	// 两个批次交替落行，同一秒也来一对（排序键跨批次仍然不重不漏）。
+	for i := 0; i < 6; i++ {
+		supply := int64(1 + i%2)
+		channel, owner := int64(10001), int64(9)
+		if supply == 2 {
+			channel, owner = 10003, 10
+		}
+		seedLog(t, db, 7, base+int64(i/2), int64(100+i), supply, channel, owner, "gpt-x", 10)
+	}
+	// gamma 的一行：在范围内、归属人 11（不在 sys_user 里，显示名留空）。
+	seedLog(t, db, 9, base+100, 200, 3, 10009, 11, "gpt-z", 10)
+
+	// 平铺一页：可见批次（此处=全部）的行都到，时间倒序；行带着批次、
+	// 分组与归属人。
+	page, err := Logs(ctx, db, LogsQuery{Start: base, End: base + 7200, Limit: 4, QuotaPerUnit: 10})
+	if err != nil || len(page.List) != 4 || page.Next == nil {
+		t.Fatalf("flat page: %d rows err=%v", len(page.List), err)
+	}
+	if got := page.List[0]; got.SupplyID != 3 || got.SupplyLabel != "gamma" || got.GroupName != "" ||
+		got.OwnerUserID != 11 || got.OwnerName != "" || got.Used != 1 || got.LogID != 200 {
+		t.Fatalf("first row = %+v", got)
+	}
+	if got := page.List[1]; got.SupplyID != 2 || got.SupplyLabel != "beta" || got.GroupName != "" ||
+		got.OwnerName != "bob" || got.ChannelName != "beta-1" {
+		t.Fatalf("second row = %+v", got)
+	}
+	if got := page.List[2]; got.SupplyID != 1 || got.SupplyLabel != "alpha" || got.GroupName != "fast" ||
+		got.OwnerName != "alice" || got.ChannelName != "alpha-1" {
+		t.Fatalf("third row = %+v", got)
+	}
+
+	// 游标跨批次续页：走完整个范围不重不漏。
+	q := LogsQuery{Start: base, End: base + 7200, Limit: 4}
+	seen := map[[3]int64]bool{}
+	rows := 0
+	for {
+		page, err := Logs(ctx, db, q)
+		if err != nil {
+			t.Fatalf("flat page: %v", err)
+		}
+		for _, r := range page.List {
+			key := [3]int64{r.CreatedAt, r.LogID, r.PoolID}
+			if seen[key] {
+				t.Fatalf("row %v repeated", key)
+			}
+			seen[key] = true
+		}
+		rows += len(page.List)
+		if page.Next == nil {
+			break
+		}
+		q.Cursor = *page.Next
+		if rows > 100 {
+			t.Fatalf("paging does not end")
+		}
+	}
+	if len(seen) != rows || rows != 7 { // 两个批次的 6 行 + gamma 的一行
+		t.Fatalf("walked %d rows (%d unique), want 7", rows, len(seen))
+	}
+
+	// 可见集：一个人只见自己的批次，自建链按渠道归属解析；链上没有任何人
+	// 是空页，不是 404——平铺读没有批次可指名。
+	for _, tc := range []struct {
+		scope Scope
+		want  int
+	}{
+		{Scope{UserID: 9}, 3},
+		{Scope{UserID: 10}, 3},
+		{Scope{UserIDs: []int64{9, 10}}, 6}, // 总代的家族
+		{Scope{AdminID: 5}, 6},              // 自建链：链上渠道的归属人
+		{Scope{AdminID: 6}, 1},              // gamma 的链
+		{Scope{AdminID: 99}, 0},             // 链上没有任何人：空页
+	} {
+		page, err := Logs(ctx, db, LogsQuery{Start: base, End: base + 7200, Scope: tc.scope})
+		if err != nil || len(page.List) != tc.want {
+			t.Fatalf("scope %+v: %d rows err=%v, want %d", tc.scope, len(page.List), err, tc.want)
+		}
+	}
+
+	// 筛选：按批次标识、按模型、按渠道；家族可见集（自己 + 子供应商）。
+	for _, tc := range []struct {
+		name    string
+		scope   Scope
+		label   string
+		model   string
+		channel int64
+		want    int
+	}{
+		{"label", Scope{}, "alp", "", 0, 3},
+		{"label outside the scope", Scope{UserID: 10}, "gamma", "", 0, 0}, // gamma 行归属 11，不在 10 的可见集
+		{"label hit nothing", Scope{}, "no-such", "", 0, 0},
+		{"model", Scope{}, "", "gpt-z", 0, 1},
+		{"family scope", Scope{UserIDs: []int64{9, 10}}, "", "", 0, 6},
+		{"channel", Scope{}, "", "", 10001, 3},
+	} {
+		q := LogsQuery{Start: base, End: base + 7200, Scope: tc.scope,
+			Label: tc.label, Model: tc.model, ChannelID: tc.channel}
+		page, err := Logs(ctx, db, q)
+		if err != nil || len(page.List) != tc.want {
+			t.Fatalf("%s: %d rows err=%v, want %d", tc.name, len(page.List), err, tc.want)
+		}
+	}
+
+	// 钻取旧路径还在：指名批次时行同样带着批次与归属人。
+	one, err := Logs(ctx, db, LogsQuery{SupplyID: 1, Start: base, End: base + 7200, Limit: 2})
+	if err != nil || len(one.List) != 2 || one.List[0].SupplyLabel != "alpha" ||
+		one.List[0].GroupName != "fast" || one.List[0].OwnerName != "alice" {
+		t.Fatalf("pinned batch rows = %+v err=%v", one.List, err)
 	}
 }

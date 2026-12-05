@@ -19,3 +19,11 @@ sub2api-main/
 nasub-test/
 nasub-release/
 gui-test-screenshots/
+
+# 本地草稿与临时产物（token/查询结果/mock 测试二进制，不入库）
+.scratch/
+/build/
+node_modules/
+
+# 部署环境凭据（docker-compose 的 ${VAR} 注入源，含密码/密钥，不入库）
+deploy/.env

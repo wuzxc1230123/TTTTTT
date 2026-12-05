@@ -538,26 +538,6 @@ export function setSupplyStatus(id: number, status: number) {
   })
 }
 
-/** 批次修改回执：改主表后按所选分组重跑交集匹配，子表渠道三态同步的
- *  数量（仍匹配=原位改 updated / 不再匹配=停用 disabled / 新命中=新增
- *  added）；matches 逐模板回执（action=add|update），pending_pools 是
- *  fast path 未送达、由 worker 补推的站点。 */
-export interface SupplyUpdateResult {
-  updated: number
-  disabled: number
-  added: number
-  matches?: ChannelMatchOutcome[]
-  pending_pools?: number[]
-}
-
-/** 批次修改：与上号同一张表单（分类/分组/模型/密钥模式/中继/附加配置），
- *  key 可选（留空保持各站点现有密钥；新增渠道或改密钥模式时必填）。 */
-export function updateSupply(id: number, data: Record<string, unknown>) {
-  return request<ApiResponse<SupplyUpdateResult>>({
-    url: `/api/v1/nasub/supplies/${id}`, method: 'put', data
-  })
-}
-
 /** 失联渠道：批次 status、渠道 want_status 与远端实际（快照）未收敛的
  *  渠道——推送收敛管道的对账页，一切正常时为空。 */
 export interface LostChannel {
@@ -803,66 +783,10 @@ export function listAuditLogs(params: Record<string, unknown>) {
   )
 }
 
-// ---- 请求日志（供货管理 · 后台专用） ----
+// ---- 请求日志（供货管理 · 后台专用；工作台走 /portal 前缀的同一份） ----
 
-/** 请求日志主表行（backend requestlog.SupplyLogRow）：一个上传批次在时间
- *  范围内的消费汇总，只列有请求的批次。quota 是站点原始整数配额，used 是
- *  按站点单位换算的美元（单位未知时为 0）。日志只落有归属的消费日志。 */
-export interface RequestLogSupplyRow {
-  supply_id: number
-  label: string
-  /** 批次下渠道的推送名（只列在用的）。 */
-  names: string[]
-  type: number
-  status: number
-  owner_user_id: number
-  owner_name: string
-  /** 时间范围内有请求的渠道数。 */
-  channels: number
-  requests: number
-  prompt_tokens: number
-  completion_tokens: number
-  quota: number
-  used: number
-  /** 平均耗时（秒）。 */
-  avg_use_time: number
-  /** 首 / 末一次请求的时间（unix 秒）。 */
-  first_at: number
-  last_at: number
-}
-
-/** 筛选结果的合计（主表页脚）：这些批次的数字加总。 */
-export interface RequestLogTotals {
-  supplies: number
-  channels: number
-  requests: number
-  prompt_tokens: number
-  completion_tokens: number
-  quota: number
-  used: number
-}
-
-/** 主表一页：list/count 是 useTable 读的两项，其余是页脚与明细弹窗要的。 */
-export interface RequestLogSuppliesPage {
-  list: RequestLogSupplyRow[]
-  /** 有请求的批次数（筛选后的全部，不是本页）。 */
-  count: number
-  total: RequestLogTotals
-  /** 实际生效的时间范围（unix 秒，左闭右开）。 */
-  start: number
-  end: number
-  /** true = 数字按模型收窄（改读明细，范围上限不变）。 */
-  by_model: boolean
-}
-
-/** 请求日志主表：start/end 必填（unix 秒），单次最多 15 天。 */
-export function listRequestLogSupplies(params: Record<string, unknown>) {
-  return request<ApiResponse<RequestLogSuppliesPage>>(
-    { url: '/api/v1/nasub/request-logs/supplies', method: 'get', params }
-  )
-}
-
-/** 请求日志明细行（backend requestlog.LogRow）：一条有归属的消费日志。 */
+/** 请求日志明细行（backend requestlog.LogRow）：一条有归属的消费日志，
+ *  行上带着它所属批次（标识 / 渠道分组）与请求发生时的归属人。 */
 export interface RequestLogRow {
   pool_id: number
   /** 站点自己的日志 id（无 id 的站点是负数的内容哈希）。 */
@@ -881,6 +805,13 @@ export interface RequestLogRow {
   channel_id: number
   /** 渠道的推送名（渠道删了也带着）。 */
   channel_name: string
+  /** 行所属批次与它的渠道分组（批次删了标识留空）。 */
+  supply_id: number
+  supply_label: string
+  group_name: string
+  /** 请求发生时的归属人（归属后来挪过也以当时为准）。 */
+  owner_user_id: number
+  owner_name: string
 }
 
 /** 续页游标 = 上一页最后一行的排序键，原样带回。 */
@@ -896,44 +827,21 @@ export interface RequestLogPage {
   next: RequestLogCursor | null
 }
 
-/** 请求日志明细：supply_id/start/end 必填，续页带游标三项。 */
+/** 请求日志明细：start/end 必填（unix 秒），单次最多 15 天；supply_id 缺省
+ *  = 可见集内全部批次（页面平铺读），给了就只看该批次；另有 label（批次
+ *  标识模糊）筛选。没有归属人参数——后台全可见集、工作台「自己 + 子供应
+ *  商」都由服务端写死；续页带游标三项。 */
 export function listRequestLogs(params: Record<string, unknown>) {
   return request<ApiResponse<RequestLogPage>>(
     { url: '/api/v1/nasub/request-logs', method: 'get', params }
   )
 }
 
-/** 供应商工作台 · 我的请求日志主表：同一份数据，服务端把归属写死为调用者（user_id 参数不被采信）。 */
-export function listOwnRequestLogSupplies(params: Record<string, unknown>) {
-  return request<ApiResponse<RequestLogSuppliesPage>>(
-    { url: '/api/v1/nasub/portal/request-logs/supplies', method: 'get', params }
-  )
-}
-
-/** 供应商工作台 · 我的请求日志明细：同上，归属写死为调用者。 */
+/** 供应商工作台 · 我的请求日志明细：同上，可见集写死为调用者的家族（自己 + 子供应商）。 */
 export function listOwnRequestLogs(params: Record<string, unknown>) {
   return request<ApiResponse<RequestLogPage>>(
     { url: '/api/v1/nasub/portal/request-logs', method: 'get', params }
   )
-}
-
-// ---- 数据看板 ----
-
-export interface OwnSettlements {
-  usedUsd: number
-  settledUsd: number
-  pendingUsd: number
-  /** 最近一笔结账时间（Unix 秒）；未结过账则无。 */
-  lastSettledAt?: number
-  asOf?: number
-  /** 自上次结账以来的增量（有上次结账才有）：面额与按折扣加权的应付。 */
-  sinceLastFaceUsd?: number
-  sinceLastPayableUsd?: number
-  payments: { id: number; amountUsd: number; note: string; paidAt?: number; createdAt: number }[]
-}
-
-export function getOwnSettlements() {
-  return request<ApiResponse<OwnSettlements>>({ url: '/api/v1/nasub/settlements', method: 'get' })
 }
 
 // ---- 模板 ----

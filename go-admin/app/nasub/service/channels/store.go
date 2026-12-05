@@ -645,7 +645,7 @@ type Filter struct {
 	// only the channels its round touched through it (the full-table read it
 	// replaced was the read amplifier of a large pool). Empty means "any".
 	IDs        []int
-	Name       string // 推送名（标识是其前缀）模糊匹配
+	Name       string // 关键字模糊匹配：渠道名（标识-日期-时间-随机码）或其批次名称（主表 label）
 	PoolID     int64  // 投放所在站点
 	TemplateID int64  // 上号所用模板
 	SupplyID   int    // 上传主表行（批次明细：只取该提交的子表渠道；0 = 不限）
@@ -688,7 +688,12 @@ func (f Filter) scope(db *gorm.DB) *gorm.DB {
 		db = db.Where("id = -1")
 	}
 	if f.Name != "" {
-		db = db.Where("name LIKE ?", "%"+f.Name+"%")
+		// 按主表（批次）的名字查数据：渠道挂 supply_id，关键字命中批次的
+		// 名称即命中其全部子表渠道——主表是查询口径（渠道名是「标识-日期-
+		// 时间-随机码」，改名只改主表）。渠道名本身也顺带匹配：按时间/随机
+		// 段搜单条渠道仍走得通。
+		db = db.Where("(name LIKE ? OR EXISTS (SELECT 1 FROM nasub_supply s WHERE s.id = nasub_channel.supply_id AND s.deleted_at = 0 AND s.label LIKE ?))",
+			"%"+f.Name+"%", "%"+f.Name+"%")
 	}
 	if f.PoolID > 0 {
 		db = db.Where("EXISTS (SELECT 1 FROM nasub_channel_placement p WHERE p.channel_id = nasub_channel.id AND p.pool_id = ? AND p.deleted_at = 0)", f.PoolID)
@@ -918,9 +923,6 @@ type NewChannel struct {
 	PoolID      int64
 	NewAPIID    int    // > 0: already pushed; the key was never stored
 	Remark      string // the marker the push looks the channel up by on the pool
-	// WantStatus 是渠道落库时的意图状态（0 = 启用）：批次修改在停用批次下
-	// 新增的渠道随主表意图落 2，推送后由 MarkCreated 自查标脏收敛。
-	WantStatus int
 }
 
 // KeyField is what a channel's key is sealed to.
@@ -969,28 +971,25 @@ var ErrNoBatch = errors.New("nasub: channel without a batch")
 
 // createChannels records a submission's 上传主表 row and the channels hanging
 // under it (子表, SupplyId) in one transaction — a half-recorded submission
-// would read as a batch with missing channels. supply is never nil: with
-// supply.Id > 0（批次修改往既有主表挂子表）it only links, the master row's
-// update being the caller's own transaction. The ids come from the table's
+// would read as a batch with missing channels. supply is never nil and is
+// created here (Id == 0 on the way in). The ids come from the table's
 // own allocation (which starts at 10000 — see the tables migration). The key
 // is NOT stored (方案 B): it rides the submission only — the synchronous push
 // carries it to the pool, and a pool that was down leaves a pending placement
 // the worker can never create (it has no key); the remedy is re-submitting
-// the key via the edit form, which pushes pending placements with the key in
-// hand. A queued channel (NewAPIID 0) still checks the pool takes new
-// channels and lands pending for the push worker; a synchronously pushed one
-// is recorded created with the new-api id it already has there.
+// the key via the channel key edit (SetKey), which pushes pending placements
+// with the key in hand. A queued channel (NewAPIID 0) still checks the pool
+// takes new channels and lands pending for the push worker; a synchronously
+// pushed one is recorded created with the new-api id it already has there.
 func createChannels(ctx context.Context, orm *gorm.DB, chs []NewChannel, supply *models.Supply) ([]int, error) {
 	if supply == nil {
 		return nil, ErrNoBatch
 	}
 	ids := make([]int, len(chs))
 	err := orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if supply.Id == 0 {
-			supply.CreateBy = int(supply.OwnerUserId)
-			if err := tx.Create(supply).Error; err != nil {
-				return err
-			}
+		supply.CreateBy = int(supply.OwnerUserId)
+		if err := tx.Create(supply).Error; err != nil {
+			return err
 		}
 		for i := range chs {
 			chs[i].SupplyID = supply.Id
@@ -1015,7 +1014,7 @@ func createChannels(ctx context.Context, orm *gorm.DB, chs []NewChannel, supply 
 		for i, c := range chs {
 			row := models.Channel{OwnerUserId: int(c.OwnerUserID), AdminId: int(c.AdminID),
 				TemplateId: tplPtr(c.TemplateID), SupplyId: intPtr(c.SupplyID),
-				Label: c.Label, Name: c.Name, Spec: c.Spec, WantStatus: cmp.Or(c.WantStatus, 1)}
+				Label: c.Label, Name: c.Name, Spec: c.Spec, WantStatus: 1}
 			row.CreateBy, row.UpdateBy = int(c.OwnerUserID), int(c.OwnerUserID)
 			if err := tx.Create(&row).Error; err != nil {
 				return err

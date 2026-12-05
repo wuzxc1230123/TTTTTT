@@ -15,11 +15,12 @@ import (
 
 // 「供货管理 · 请求日志」：站点请求日志落库。
 //
-// 结构：nasub_request_log（明细）、nasub_request_log_hour（主表读的小时
-// 汇总）、nasub_request_log_cursor（每站点的同步游标）。明细表先由
-// AutoMigrate 建好，MySQL 上再整表改成按天 RANGE 分区（此时表还是空的）：
-// 主键含分区列 created_at，条件满足；过期日靠删分区丢弃，瞬时完成。
-// 其他数据库保留整表，worker 改为分批删除过期行。
+// 结构：nasub_request_log（明细）、nasub_request_log_cursor（每站点的同步
+// 游标）。明细表先由 AutoMigrate 建好，MySQL 上再整表改成按天 RANGE 分区
+// （此时表还是空的）：主键含分区列 created_at，条件满足；过期日靠删分区
+// 丢弃，瞬时完成。其他数据库保留整表，worker 改为分批删除过期行。
+// （小时汇总表 nasub_request_log_hour 曾在此一并创建，随批次汇总读侧
+// 一起下线，由 1804000000000 回收。）
 //
 // 数据：菜单 9541（供货管理目录下，Sort 11）、接口 9585/9586。casbin 与
 // 菜单授 nasub_super / nasub_admin 两角色，菜单另授 admin（1800700000000
@@ -32,7 +33,7 @@ func init() {
 
 func _1803500000000NasubRequestLog(db *gorm.DB, version string) error {
 	// 结构变更：MySQL 的 DDL 隐式提交，不进事务。
-	if err := db.AutoMigrate(&models.RequestLog{}, &models.RequestLogHour{}, &models.RequestLogCursor{}); err != nil {
+	if err := db.AutoMigrate(&models.RequestLog{}, &models.RequestLogCursor{}); err != nil {
 		return err
 	}
 	if err := partitionRequestLog(db, time.Now()); err != nil {

@@ -18,9 +18,9 @@ type Supply struct {
 	OwnerUserId int `gorm:"index"` // the supplier list's scope filter
 	AdminId     int `gorm:"index"` // the admin "own chain" scope filter
 	// ---- 配置信息（表单原样）----
-	Label          string          `gorm:"size:64"` // 标识（名称）
+	Label          string          `gorm:"size:64"` // 批次名称：「标识-日期-时间-随机码」（标识是种子，生成名 ≤61 字符；渠道列表按它查询）
 	Type           int             // new-api 渠道类型号（渠道分类）
-	GroupID        int             // 渠道分组（nasub_channel_group）：批次修改重新匹配的口径（按它重跑交集匹配）；旧行由迁移从子表模板回填
+	GroupID        int             // 渠道分组（nasub_channel_group）：上号匹配的口径（只在该分组的启用模板里跑交集匹配）；旧行由迁移从子表模板回填
 	Models         string          `gorm:"type:text"` // 提交的模型清单，逗号分隔
 	Mode           string          `gorm:"size:16"`   // single / multi_to_single
 	MultiKeyMode   string          `gorm:"size:16"`   // 聚合模式的 random / polling

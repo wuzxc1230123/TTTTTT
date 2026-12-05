@@ -1261,30 +1261,31 @@ func settlementIds(rows []models.Settlement) []int {
 
 // ListAllSettlements answers one page of the settlements across every
 // supplier the caller may see (all of them on data scope 1, only ones they
-// created otherwise), filtered by account/nickname fuzz and a [start, end)
-// window in Unix seconds, newest first. A supplier caller gets exactly their
-// own rows -- the workspace's simplified view of the same page.
-// supplier the caller may see (all of them on data scope 1, only ones they
-// created otherwise), filtered by account/nickname fuzz and a [start, end)
-// window in Unix seconds, newest first. A supplier caller gets exactly their
-// own rows -- the workspace's simplified view of the same page. sumUsd is
-// the window's net total (all filtered rows, reversals deducted).
+// created otherwise; a supplier caller gets the family's rows -- itself plus
+// its sub-suppliers, the same breadth its channels page shows), filtered by
+// account/nickname fuzz and a [start, end) window in Unix seconds, newest
+// first. sumUsd is the window's net total (all filtered rows, reversals
+// deducted). 登记人（by）只下发给后台：结账由平台登记，登记账号是内部面。
 func (e *Suppliers) ListAllSettlements(ctx context.Context, c channels.Caller, q dto.SettlementsAllGetPageReq, list *[]dto.SettlementAllRow, count *int64) (sumUsd float64, err error) {
 	base := func() *gorm.DB {
 		db := e.Orm.Table("nasub_settlement s").
 			Joins("JOIN sys_user u ON u.user_id = s.user_id")
 		if c.Supplier {
-			db = db.Where("s.user_id = ?", c.UserID)
+			// 家族口径：总代的视野覆盖名下子供应商（与渠道页 Caller.Scope 同宽）；
+			// FamilyOf 恒含本人，空数组只可能是未带家族信息的调用方，退回仅本人。
+			if len(c.FamilyUserIDs) > 0 {
+				db = db.Where("s.user_id IN ?", c.FamilyUserIDs)
+			} else {
+				db = db.Where("s.user_id = ?", c.UserID)
+			}
 		} else if !c.AllData {
 			db = db.Where("s.create_by = ?", c.UserID)
 		}
-		if !c.Supplier {
-			if u := strings.TrimSpace(q.Username); u != "" {
-				db = db.Where("u.username LIKE ?", "%"+u+"%")
-			}
-			if n := strings.TrimSpace(q.NickName); n != "" {
-				db = db.Where("u.nick_name LIKE ?", "%"+n+"%")
-			}
+		if u := strings.TrimSpace(q.Username); u != "" {
+			db = db.Where("u.username LIKE ?", "%"+u+"%")
+		}
+		if n := strings.TrimSpace(q.NickName); n != "" {
+			db = db.Where("u.nick_name LIKE ?", "%"+n+"%")
 		}
 		if q.Start > 0 {
 			db = db.Where("COALESCE(s.paid_at, s.created_at) >= ?", time.Unix(q.Start, 0))
@@ -1298,6 +1299,8 @@ func (e *Suppliers) ListAllSettlements(ctx context.Context, c channels.Caller, q
 		return
 	}
 	// 时间列扫 time.Time 再转 Unix 秒：UNIX_TIMESTAMP/CAST 为 MySQL 专有（见 List）。
+	// paid_at/made_at 拿裸列、COALESCE 在 Go 里做——表达式列在 sqlite 里是
+	// 字符串，扫不进 time.Time（测试库跑不了这条查询）。
 	var rows []struct {
 		Id           int
 		UserId       int
@@ -1311,8 +1314,8 @@ func (e *Suppliers) ListAllSettlements(ctx context.Context, c channels.Caller, q
 		ReversesId   int
 		Reversed     float64
 		CreatedAt    time.Time
+		PaidAt       *time.Time
 		By           string
-		MadeAt       time.Time
 	}
 	if err = base().
 		Select("s.id, s.user_id, u.username, u.nick_name, s.amount_usd, " +
@@ -1321,10 +1324,8 @@ func (e *Suppliers) ListAllSettlements(ctx context.Context, c channels.Caller, q
 			// reversed：该行已被冲销的额度（正数；冲销行为负，取反即抵扣额）。
 			// 净额 = amount − reversed，原行自身带标记，避免 +X 与 -X 被当两笔加总
 			"(SELECT COALESCE(-SUM(s2.amount_usd), 0) FROM nasub_settlement s2 WHERE s2.reverses_id = s.id) AS reversed, " +
-			"s.created_at AS created_at, " +
-			"COALESCE((SELECT su.username FROM sys_user su WHERE su.user_id = s.create_by), '') AS `by`, " +
-			// made_at 为期间口径：补记的款显示它自己的期间时间
-			"COALESCE(s.paid_at, s.created_at) AS made_at").
+			"s.created_at AS created_at, s.paid_at AS paid_at, " +
+			"COALESCE((SELECT su.username FROM sys_user su WHERE su.user_id = s.create_by), '') AS `by`").
 		Order("s.id DESC").
 		Limit(q.GetPageSize()).
 		Offset((q.GetPageIndex() - 1) * q.GetPageSize()).
@@ -1335,11 +1336,21 @@ func (e *Suppliers) ListAllSettlements(ctx context.Context, c channels.Caller, q
 	ids := make([]int, len(rows))
 	for i, r := range rows {
 		ids[i] = r.Id
+		// by（登记人）是平台侧账号：供应商调用不下发（工作台旧页本就无此列）
+		by := r.By
+		if c.Supplier {
+			by = ""
+		}
+		// made_at 为期间口径：补记的款显示它自己的期间时间
+		madeAt := r.CreatedAt
+		if r.PaidAt != nil {
+			madeAt = *r.PaidAt
+		}
 		*list = append(*list, dto.SettlementAllRow{
 			Id: r.Id, UserId: r.UserId, Username: r.Username, NickName: r.NickName,
 			AmountUsd: r.AmountUsd, UsedUsd: r.UsedUsd, SettleUsd: r.SettleUsd, ExchangeRate: r.ExchangeRate,
 			Note: r.Note, ReversesId: r.ReversesId, Reversed: r.Reversed,
-			CreatedAt: r.CreatedAt.Unix(), By: r.By, MadeAt: r.MadeAt.Unix(),
+			CreatedAt: r.CreatedAt.Unix(), By: by, MadeAt: madeAt.Unix(),
 		})
 	}
 	items := itemsBySettlement(ctx, e.Orm, ids)

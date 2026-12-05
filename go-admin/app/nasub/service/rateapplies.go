@@ -85,12 +85,12 @@ func (e *RateApplies) Own(ctx context.Context, caller int64, q dto.OwnRateApplie
 }
 
 // OwnGroups answers the discount view the portal page opens with: one row per
-// ENABLED channel group the caller's ENABLED channels are bound to (want_status 1,
-// soft-deleted channels excluded, binding runs through each channel's template),
-// no paging. RefRate is the group's own settle rate（渠道分组页配置）；Rate is what
-// the caller's channels of that group actually bill at — their own latest approved
-// application, else their master's (the family rule EffectiveRates bills by), else
-// the group rate — so 没有申请折扣就按分组折扣计费 holds here by construction.
+// ENABLED channel group — the rows only concern groups and their rates，与
+// 名下渠道毫无关系（不看渠道绑定，行集 = 启用分组全集），no paging.
+// RefRate is the group's own settle rate（渠道分组页配置）；Rate is what the
+// caller bills that group at — their own latest approved application, else
+// their master's (the family rule EffectiveRates bills by), else the group
+// rate — so 没有申请折扣就按分组折扣计费 holds here by construction.
 // Pending marks a group whose application is still awaiting review (bills still run
 // at Rate until it passes), and PendingRate carries that application's rate so the
 // page can show both apart. Disabled groups are listed nowhere: a disabled group is
@@ -102,18 +102,13 @@ func (e *RateApplies) OwnGroups(ctx context.Context, caller int64, list *[]dto.R
 		ChannelType int     `gorm:"column:channel_type"`
 		RefRate     float64 `gorm:"column:ref_rate"`
 	}
-	// 启用按 want_status（供应商的开关意图）而非远端快照：折扣页关心的是
-	// 「我开着哪些渠道」，远端自动禁用是连通性问题，分组折扣不因它消失。
-	// 渠道经模板 INNER JOIN 绑定分组：模板已删/未绑定（存量行）或绑定了
-	// 停用分组的不进折扣视图（无折扣可谈），与账单解析的兜底一致。
-	if err := e.Orm.WithContext(ctx).Raw(`SELECT g.id AS group_id, g.name AS group_name,
-			g.channel_type AS channel_type, g.settle_rate AS ref_rate
-		FROM nasub_channel ch
-		JOIN nasub_template t ON t.id = ch.template_id
-		JOIN nasub_channel_group g ON g.id = t.group_id AND g.deleted_at = 0 AND g.enabled = 1
-		WHERE ch.owner_user_id = ? AND ch.want_status = 1 AND ch.deleted_at = 0
-		GROUP BY g.id, g.name, g.channel_type, g.settle_rate
-		ORDER BY g.id`, caller).Scan(&rows).Error; err != nil {
+	// 折扣视图直接读启用分组全集：停用分组不列（视同未分组，面价 1，
+	// 无处可申请）。
+	if err := e.Orm.WithContext(ctx).Raw(`SELECT id AS group_id, name AS group_name,
+			channel_type AS channel_type, settle_rate AS ref_rate
+		FROM nasub_channel_group
+		WHERE deleted_at = 0 AND enabled = 1
+		ORDER BY id`).Scan(&rows).Error; err != nil {
 		return err
 	}
 	out := make([]dto.RateApplyGroupRow, 0, len(rows))
@@ -301,10 +296,10 @@ func intKeys(set map[int]bool) []int {
 
 // Create files one application: the caller must be a supplier, the channel
 // group must exist and be ENABLED（只接受启用中的分组——停用组视同未分组，
-// 无处计价）AND in use by their channels (a channel whose template binds the
-// group), and the rate stays in (0, 1000]. Any earlier pending application by
-// the same supplier on the same group is automatically voided so only the
-// latest one remains for review.
+// 无处计价），and the rate stays in (0, 1000]. 申请与渠道解耦：不要求名下
+// 渠道绑定该分组——通过后名下绑定该分组的渠道才实际计价（现在没有就是
+// 暂不生效）。Any earlier pending application by the same supplier on the
+// same group is automatically voided so only the latest one remains for review.
 func (e *RateApplies) Create(ctx context.Context, caller int64, byName string, req dto.RateApplyCreateReq) (int, int64, error) {
 	if profileLevelOf(ctx, e.Orm, caller) == 0 {
 		return 0, 0, ValidationError{errors.New("仅供应商可以申请折扣")}
@@ -324,16 +319,6 @@ func (e *RateApplies) Create(ctx context.Context, caller int64, byName string, r
 	}
 	if !group.Enabled {
 		return 0, 0, ValidationError{errors.New("分组已停用，无法申请其折扣")}
-	}
-	var inUse int64
-	if err := e.Orm.WithContext(ctx).Raw(`SELECT COUNT(*) FROM nasub_channel ch
-		JOIN nasub_template t ON t.id = ch.template_id
-		WHERE ch.owner_user_id = ? AND t.group_id = ?`,
-		caller, req.ChannelGroupId).Scan(&inUse).Error; err != nil {
-		return 0, 0, err
-	}
-	if inUse == 0 {
-		return 0, 0, ValidationError{errors.New("您的渠道没有绑定该分组，无需申请其折扣")}
 	}
 	row := models.RateApply{ChannelGroupId: req.ChannelGroupId, OwnerUserId: int(caller),
 		Rate: req.Rate, Reason: strings.TrimSpace(req.Reason), Status: models.RateApplyPending}

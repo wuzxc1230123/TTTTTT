@@ -4,31 +4,15 @@ import (
 	"context"
 	"errors"
 
-	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
 	"gorm.io/gorm"
 
 	"go-admin/app/nasub/models"
-	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/dto"
 )
 
-// Settlements answers a supplier's own reconciliation page: what their
-// channels used, what part of that usage has been settled (the watermark
-// bases' sum, face 口径), and what is pending (used minus settled — the
-// unsettled consumption). The money actually paid stays in the payment rows.
-type Settlements struct {
-	service.Service
-}
-
-// Own answers the caller's own totals and payments. No role gate: anyone may
-// read their own reconciliation -- a non-supplier simply has none (zeros).
-func (e *Settlements) Own(ctx context.Context, c channels.Caller, out *dto.OwnSettlements) error {
-	return reconciliationOf(ctx, e.Orm, c.UserID, out)
-}
-
-// reconciliationOf answers one supplier's settlement figures. Both the
-// supplier's own page and the admin-side dialog run on it, so the two can
-// never disagree. 已用 includes soft-deleted channels (their usage still
+// reconciliationOf answers one supplier's settlement figures. The admin-side
+// dialog and the statement export run on it, so they can never disagree.
+// 已用 includes soft-deleted channels (their usage still
 // owes) and is one SQL aggregate over the family's snapshots — never a load
 // of every channel row; 已结 is the settled-consumption 口径 — the face sum of
 // the family's SETTLED bills, not the payments' money sum; 待结 = 已用 − 已结

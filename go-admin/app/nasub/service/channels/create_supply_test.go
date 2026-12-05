@@ -155,3 +155,18 @@ func TestCreateChannelsRecordsSupplyWithChildren(t *testing.T) {
 		t.Fatalf("a refused submission still recorded channels: %d -> %d", before, after)
 	}
 }
+
+// supplyExtraFor：供应商剥 base_url（上游地址不下发），管理员全量；非对象
+// 的 extra 原样返回。
+func TestSupplyExtraFor(t *testing.T) {
+	full := json.RawMessage(`{"base_url":"https://res.example","other":"2024-02-01","model_mapping":"{}"}`)
+	if got := supplyExtraFor(true, full); string(got) != `{"model_mapping":"{}","other":"2024-02-01"}` {
+		t.Errorf("供应商 extra = %s; base_url 必须被剥掉", got)
+	}
+	if got := supplyExtraFor(false, full); string(got) != string(full) {
+		t.Errorf("管理员 extra 应原样: %s", got)
+	}
+	if got := supplyExtraFor(true, nil); got != nil {
+		t.Errorf("空 extra 应原样: %s", got)
+	}
+}

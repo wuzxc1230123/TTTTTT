@@ -47,7 +47,7 @@ func TestOnMySQL(t *testing.T) {
 	ctx := context.Background()
 
 	// A clean slate, and the same when done: only the tables this test makes.
-	tables := []string{"nasub_request_log", "nasub_request_log_hour", "nasub_request_log_cursor",
+	tables := []string{"nasub_request_log", "nasub_request_log_cursor",
 		"nasub_supply", "nasub_channel", "nasub_channel_placement", "sys_user"}
 	drop := func() {
 		for _, tbl := range tables {
@@ -58,7 +58,7 @@ func TestOnMySQL(t *testing.T) {
 	}
 	drop()
 	t.Cleanup(drop)
-	if err := db.AutoMigrate(&models.RequestLog{}, &models.RequestLogHour{}, &models.RequestLogCursor{},
+	if err := db.AutoMigrate(&models.RequestLog{}, &models.RequestLogCursor{},
 		&models.Supply{}, &models.Channel{}, &models.ChannelPlacement{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -104,10 +104,6 @@ func TestOnMySQL(t *testing.T) {
 	if err := db.Create(&old).Error; err != nil {
 		t.Fatalf("seed the old row: %v", err)
 	}
-	stale := models.RequestLogHour{SupplyId: 3, Hour: today - (DefaultKeepDays+1)*day, ChannelId: 9201, OwnerUserId: 9, Requests: 1}
-	if err := db.Create(&stale).Error; err != nil {
-		t.Fatalf("seed the stale rollup row: %v", err)
-	}
 
 	// ── The sync on real keys: rows and cursor in one transaction, the second
 	// copy of a re-read dropped by the primary key of a partitioned table.
@@ -145,24 +141,7 @@ func TestOnMySQL(t *testing.T) {
 		t.Fatalf("%d rows of today, want 2", live)
 	}
 
-	// ── The rollup's upsert: twice is still two requests, not four. (The stale
-	// hour row seeded above stays until maintenance runs, further down.)
-	for range 2 {
-		if err := RollupRound(ctx, db, now, testKeep); err != nil {
-			t.Fatalf("rollup: %v", err)
-		}
-	}
-	var hour []models.RequestLogHour
-	db.Where("supply_id = ? AND hour >= ?", 3, today).Find(&hour)
-	if len(hour) != 1 || hour[0].Requests != 2 || hour[0].Quota != 55 || hour[0].PromptTokens != 11 {
-		t.Fatalf("rollup on mysql = %+v", hour)
-	}
-
-	// ── The page: the main table off the rollup, the detail by cursor.
-	page, err := Supplies(ctx, db, SuppliesQuery{Start: now - 3600, End: now + 3600, QuotaPerUnit: 100})
-	if err != nil || page.Count != 1 || page.List[0].Requests != 2 || page.List[0].Used != 0.55 {
-		t.Fatalf("supplies = %+v err=%v", page, err)
-	}
+	// ── The page: the detail by cursor, newest first.
 	first, err := Logs(ctx, db, LogsQuery{SupplyID: 3, Start: now - 3600, End: now + 3600, Limit: 1})
 	if err != nil || len(first.List) != 1 || first.Next == nil || first.List[0].LogID != 9 {
 		t.Fatalf("detail page 1 = %+v err=%v", first, err)
@@ -205,15 +184,14 @@ func TestOnMySQL(t *testing.T) {
 		t.Fatalf("the range did not prune the partitions: %q (want about 7 of 19): %v", touched, row)
 	}
 
-	// ── Maintenance: today only the stale rollup row goes (it predates the
-	// retention's first day); a day later the oldest partition goes with the
-	// row in it, and a new day is added in its place.
+	// ── Maintenance: a day later the oldest partition goes with the row in
+	// it, and a new day is added in its place.
 	rep, err := Maintain(ctx, db, testKeep, now)
-	if err != nil || rep.PartitionsAdded != 0 || rep.PartitionsDropped != 0 || rep.HourRowsDeleted != 1 {
-		t.Fatalf("maintain today = %+v err=%v, want only the stale rollup row gone", rep, err)
+	if err != nil || rep.PartitionsAdded != 0 || rep.PartitionsDropped != 0 {
+		t.Fatalf("maintain today = %+v err=%v, want nothing to do", rep, err)
 	}
 	rep, err = Maintain(ctx, db, testKeep, now+day)
-	if err != nil || rep.PartitionsAdded != 1 || rep.PartitionsDropped != 1 || rep.HourRowsDeleted != 0 {
+	if err != nil || rep.PartitionsAdded != 1 || rep.PartitionsDropped != 1 {
 		t.Fatalf("maintain a day later = %+v err=%v", rep, err)
 	}
 	var gone int64

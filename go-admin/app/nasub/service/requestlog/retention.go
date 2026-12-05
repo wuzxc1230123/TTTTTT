@@ -29,8 +29,7 @@ type MaintainReport struct {
 	PartitionsDropped int
 	// RowsDeleted counts the fallback's deletions (a table that is not
 	// partitioned); a partition drop leaves nothing to count.
-	RowsDeleted     int64
-	HourRowsDeleted int64
+	RowsDeleted int64
 }
 
 // partition is one day partition of the detail table on MySQL. bound is the
@@ -41,13 +40,12 @@ type partition struct {
 	bound int64 // -1 = MAXVALUE
 }
 
-// Maintain keeps the tables inside the retention. On MySQL the detail table's
-// day partitions reach partitionAhead days past today and stop at the
-// retention's first day: an expired day goes by dropping its partition, which
-// is instant and leaves nothing to purge afterwards. Where the table is not
-// partitioned — another database, or a table the migration left whole — the
-// expired rows are deleted in batches instead. The rollup rows go at the same
-// boundary, so the main table never sums a day whose detail is gone.
+// Maintain keeps the detail table inside the retention. On MySQL its day
+// partitions reach partitionAhead days past today and stop at the retention's
+// first day: an expired day goes by dropping its partition, which is instant
+// and leaves nothing to purge afterwards. Where the table is not partitioned
+// — another database, or a table the migration left whole — the expired rows
+// are deleted in batches instead.
 func Maintain(ctx context.Context, orm *gorm.DB, keep time.Duration, now int64) (MaintainReport, error) {
 	rep := MaintainReport{}
 	firstDay := models.RequestLogDayStart(now - int64(keep.Seconds()))
@@ -98,9 +96,7 @@ func Maintain(ctx context.Context, orm *gorm.DB, keep time.Duration, now int64) 
 			rep.PartitionsDropped = len(drop)
 		}
 	}
-	h := orm.WithContext(ctx).Where("hour < ?", firstDay).Delete(&models.RequestLogHour{})
-	rep.HourRowsDeleted = h.RowsAffected
-	return rep, h.Error
+	return rep, nil
 }
 
 // partitions lists the detail table's day partitions, none when the database

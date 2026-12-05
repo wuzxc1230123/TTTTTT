@@ -116,7 +116,7 @@ func (e RateApplies) ListOwnRateApplies(c *gin.Context) {
 // ListOwnRateGroups
 //
 //	@Summary      启用分组的折扣信息（供应商工作台）
-//	@Description  名下启用中渠道（经模板绑定）挂着的启用分组一行一条（全量返回）：分组折扣（渠道分组页配置）与当前生效折扣（最新通过的申请 > 总代家族折扣 > 分组折扣，与账单解析同规则），带启用渠道数与待审批标记；停用分组不列（视同未分组，面价 1）
+//	@Description  启用中的渠道分组一行一条（全量返回，与名下渠道无关）：分组折扣（渠道分组页配置）与当前生效折扣（最新通过的申请 > 总代家族折扣 > 分组折扣，与账单解析同规则），带待审批标记；停用分组不列（视同未分组，面价 1）
 //	@Tags         nasub-rates
 //	@Param        pageIndex  query  int  false  "页码，从 1 起（无实义，行数少全量返回）"
 //	@Param        pageSize   query  int  false  "每页条数（无实义）"
@@ -142,7 +142,7 @@ func (e RateApplies) ListOwnRateGroups(c *gin.Context) {
 // CreateRateApply
 //
 //	@Summary      发起折扣申请（按渠道分组）
-//	@Description  仅供应商；分组须启用中且申请人名下有渠道（经模板）绑定该分组；同分组再次提交时自动作废旧的待审批申请，仅保留最新一条待审核
+//	@Description  仅供应商；分组须启用中（与名下渠道无关，绑定与否都可申请）；同分组再次提交时自动作废旧的待审批申请，仅保留最新一条待审核
 //	@Tags         nasub-rates
 //	@Accept       json
 //	@Param        body  body  dto.RateApplyCreateReq  true  "分组/折扣/说明"

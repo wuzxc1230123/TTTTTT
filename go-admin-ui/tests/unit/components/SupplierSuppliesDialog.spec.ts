@@ -1,16 +1,17 @@
 import { describe, it, expect, vi, beforeAll } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { nextTick } from 'vue'
-import ElementPlus, { ElMessage } from 'element-plus'
+import { createPinia } from 'pinia'
+import ElementPlus from 'element-plus'
 import { i18n } from '@/lang'
 import SupplierSuppliesDialog from '@/components/nasub/SupplierSuppliesDialog.vue'
 
 /**
  * 供应商管理页「渠道管理」弹窗：与渠道管理页（/nasub/admin/channels）共用
- * 同一个主表面板 SuppliesPanel（这里把 ProTable 与三个子弹窗打桩，API 打桩），
+ * 同一个主表面板 SuppliesPanel（这里把 ProTable 与子弹窗打桩，API 打桩），
  * 本 spec 只验证弹窗自身的职责——标题带账号、把该供应商 user_id 传给主表
  * 查询（总代由后端按家族展开，前端只管把 user_id 带上）；并带两条冒烟
- * （批次启停开关、状态筛选），确保复用的面板在弹窗里跑通。
+ * （只读面无操作、状态筛选），确保复用的面板在弹窗里跑通。
  */
 
 const mocks = vi.hoisted(() => ({
@@ -19,7 +20,7 @@ const mocks = vi.hoisted(() => ({
     data: {
       list: [
         {
-          id: 11, label: 'batch-1', names: ['推送 A', '推送 B'], type: 1,
+          id: 11, label: 'batch-1', type: 1,
           models: 'gpt-4o,gpt-4o-mini', mode: 'multi_to_single', status: 1,
           key_count: 2, channels: 2, used: 1.75, settlement: 1.0, pending: 0.75,
           created_time: 1700000000
@@ -68,7 +69,7 @@ async function mountDialog() {
   const wrapper = mount(SupplierSuppliesDialog, {
     props: { visible: false, supplier },
     global: {
-      plugins: [ElementPlus],
+      plugins: [ElementPlus, createPinia()],
       stubs: {
         teleport: true,
         // 主表面板里的 ProTable 打桩：search/toolbar 照常渲染（筛选交互要测），
@@ -78,9 +79,8 @@ async function mountDialog() {
           props: ['table'],
           template: `<div class="protable-stub"><slot name="search" /><slot name="toolbar" /><el-table :data="table.rows"><slot /></el-table></div>`
         },
-        // 面板的三个子弹窗不在本测范围，桩掉
+        // 面板的子弹窗不在本测范围，桩掉
         SupplyDetailDialog: true,
-        SupplyEditDialog: true,
         ChannelTestDialog: true,
         // 真 el-select 在 jsdom 里递归更新到爆栈（导航/尺寸观察链，见
         // TemplatesPanel.spec 同款替身）；数值串转数字，下拉值语义不变
@@ -122,30 +122,24 @@ describe('SupplierSuppliesDialog 渠道管理弹窗（复用 SuppliesPanel）', 
     expect(wrapper.find('.el-dialog__title').text()).toBe(`${t('nasub.users.channelManage')} · sup_a`)
     const rows = wrapper.findAll('.el-table__row')
     expect(rows).toHaveLength(1)
-    // 渠道名称列：第一条实际名称 + 「等 1 条」；次行 = 标识 · #id · 模式
-    expect(rows[0].text()).toContain('推送 A')
-    expect(rows[0].text()).toContain(t('nasub.supplies.andMore', { n: 1 }))
-    expect(rows[0].text()).toContain('batch-1 · #11')
-    expect(rows[0].text()).toContain(t('nasub.upload.tabBatch'))
-    // 金额三列与批次状态开关（启用合上）
+    // 列 = 名称/分类/金额三列/状态/时间/归属人；名称可点（allowDetail 默认
+    // 开，进只读明细弹窗）
+    expect(rows[0].text()).toContain('batch-1')
+    expect(rows[0].text()).toContain('OpenAI')
+    expect(rows[0].find('.el-link').exists()).toBe(true)
+    // 金额三列与批次状态（只读面退为标签）
     expect(rows[0].text()).toContain('$1.75000')
     expect(rows[0].text()).toContain('$1.00000')
     expect(rows[0].text()).toContain('$0.75000')
-    expect(rows[0].find('.el-switch.is-checked').exists()).toBe(true)
+    expect(rows[0].text()).toContain(t('nasub.channels.enabled'))
     wrapper.unmount()
   })
 
-  it('批次启停开关经 setSupplyStatus 下发（主表意图先行），成功后回读刷新', async() => {
+  it('只读面无操作：无启停开关、无测试按钮，不发启停请求', async() => {
     const wrapper = await mountDialog()
-    mocks.listSupplies.mockClear()
-    mocks.setSupplyStatus.mockClear()
-    // 启用中的 11 号批次开关关闭 → 主表 status=2
-    await wrapper.find('.el-table__row .el-switch').trigger('click')
-    await flushPromises()
-    expect(mocks.setSupplyStatus).toHaveBeenCalledWith(11, 2)
-    expect(ElMessage.success).toHaveBeenCalled()
-    // 动作后回读主表（子表由 worker 收敛，主表汇总随回读刷新）
-    expect(mocks.listSupplies).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.el-table__row .el-switch').exists()).toBe(false)
+    expect(wrapper.findAll('.el-table__row button')).toHaveLength(0)
+    expect(mocks.setSupplyStatus).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

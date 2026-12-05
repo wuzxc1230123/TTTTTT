@@ -27,19 +27,24 @@ func TestPickModelsKeepsTheTemplateOrder(t *testing.T) {
 	}
 }
 
-func TestPushNameBuildsLabelTimestampNonce(t *testing.T) {
+func TestPushNameBuildsLabelDateTimeNonce(t *testing.T) {
 	for _, label := range []string{"主渠道", "abc"} {
 		name := PushName(label)
+		// 「标识-日期-时间-随机码」：label-YYYYMMDD-HHMMSS-xxxx，标签后
+		// 1+8+1+6+1+4 = 21 个字符
 		if !strings.HasPrefix(name, label+"-") {
 			t.Errorf("PushName(%q) = %q; want the label first", label, name)
 		}
-		// label-20060102150405SSS-xxxx: 17-digit time and 4 random, dash-joined
-		if got := len([]rune(name)) - len([]rune(label)); got != 23 {
-			t.Errorf("PushName(%q) suffix = %d chars; want 23", label, got)
+		if got := len([]rune(name)) - len([]rune(label)); got != 21 {
+			t.Errorf("PushName(%q) suffix = %d chars; want 21 (date-time-nonce)", label, got)
 		}
 	}
 	if a, b := PushName("x"), PushName("x"); a == b {
 		t.Errorf("two pushes of one label share a name: %q", a)
+	}
+	// 种子上限 40：生成名 ≤61 字符，在主表 label 列（64）与 new-api 的 128 之内
+	if got := len([]rune(PushName(strings.Repeat("a", 40)))); got > 64 {
+		t.Errorf("PushName of a 40-rune seed = %d runes; want ≤64", got)
 	}
 }
 
@@ -47,32 +52,16 @@ func TestValidLabel(t *testing.T) {
 	if got, err := validLabel("  x  "); err != nil || got != "x" {
 		t.Errorf("a plain label refused: %q, %v", got, err)
 	}
-	// Empty is allowed now: Create fills it with an auto- label, so a
-	// supplier never has to invent one.
-	if got, err := validLabel("   "); err != nil || got != "" {
-		t.Errorf("a blank label must pass clean: %q, %v", got, err)
+	// Empty is refused: the 批次名称 is the main table's own name and the
+	// query key — a submission without one has nothing to hang under.
+	if _, err := validLabel("   "); err == nil {
+		t.Error("a blank label accepted")
 	}
 	if _, err := validLabel(strings.Repeat("a", 41)); err == nil {
 		t.Error("41 characters accepted")
 	}
 	if _, err := validLabel("a\x00b"); err == nil {
 		t.Error("a control character accepted")
-	}
-}
-
-func TestAutoLabel(t *testing.T) {
-	l := autoLabel()
-	// auto-YYYYMMDD-HHMMSS-xxxx, the suffix from PushName's alphabet
-	if !strings.HasPrefix(l, "auto-") || len(l) != len("auto-20060102-150405-abcd") {
-		t.Errorf("autoLabel = %q; want auto-YYYYMMDD-HHMMSS-xxxx", l)
-	}
-	for _, r := range l[len(l)-4:] {
-		if !strings.ContainsRune(nameAlphabet, r) {
-			t.Errorf("autoLabel = %q; suffix rune %q outside the alphabet", l, r)
-		}
-	}
-	if a, b := autoLabel(), autoLabel(); a == b {
-		t.Errorf("two auto labels collided: %q", a)
 	}
 }
 

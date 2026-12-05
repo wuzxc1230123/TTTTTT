@@ -139,15 +139,15 @@ type SettlementsGetPageReq struct {
 }
 
 // SettlementsAllGetPageReq 结账日志（跨供应商）搜索：账号/昵称模糊 + 时间范围。
-// 供应商调用固定为本人流水（角色分流：管理员按 data_scope 看全部/名下）。
-// SumUsd 是响应侧输出：当前筛选窗口的净额合计（含冲销，全部行非仅本页）。
+// 供应商调用为家族流水（本人+名下子供应商；角色分流：管理员按 data_scope
+// 看全部/名下）。SumUsd 是响应侧输出：当前筛选窗口的净额合计（含冲销，
+// 全部行非仅本页）。
 type SettlementsAllGetPageReq struct {
 	dto.Pagination `search:"-"`
 	Username       string `form:"username"`  // 账号模糊匹配
 	NickName       string `form:"nick_name"` // 昵称模糊匹配
 	Start          int64  `form:"start"`     // Unix 秒，含
 	End            int64  `form:"end"`       // Unix 秒，不含
-	Self           bool   `form:"self"`      // 工作台口径：只看给自己的结算（任何角色）
 }
 
 // SettlementAllRow 结账日志的一行：金额之外还带供应商是谁。

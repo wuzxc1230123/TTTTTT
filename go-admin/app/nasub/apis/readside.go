@@ -18,31 +18,11 @@ type ReadSide struct {
 	api.Api
 }
 
-// OwnSettlements
-//
-//	@Summary      我的结账（供应商自见）
-//	@Tags         nasub-settlements
-//	@Security    Bearer
-//	@Success      200  {object} response.Response
-//	@Router       /api/v1/nasub/settlements [get]
-func (e ReadSide) OwnSettlements(c *gin.Context) {
-	s := service.Settlements{}
-	var out dto.OwnSettlements
-	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
-		e.Errors = err
-		return
-	}
-	if err := s.Own(c.Request.Context(), nasubCaller(c), &out); err != nil {
-		e.Error(500, err, "查询结账汇总失败")
-		return
-	}
-	e.OK(out, "ok")
-}
-
 // AllSettlements
 //
 //	@Summary      结账日志（跨供应商，分页）
-//	@Description  data_scope=1 见全部；否则仅自己创建账号的流水。账号/昵称模糊 + 时间范围
+//	@Description  data_scope=1 见全部；否则仅自己创建账号的流水；供应商为
+//	@Description  家族流水（本人+名下子供应商），登记人不下发。账号/昵称模糊 + 时间范围
 //	@Tags         nasub-settlements
 //	@Param        username   query string  false  "账号模糊匹配"
 //	@Param        nick_name  query string  false  "昵称模糊匹配"

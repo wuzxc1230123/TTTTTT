@@ -1,0 +1,50 @@
+# nasub 测试部署配置(deploy/docker-compose.yml 挂载到容器 /config/settings.yml)
+# 凭据说明:
+#   NASUB_MASTER_KEY / NASUB_JWT_SECRET 经环境变量注入(见 docker-compose.yml),
+#   不落本文件;MySQL 密码仅本地测试用。
+settings:
+  application:
+    # prod:强制图片验证码登录;非 dev 模式弱 JWT 密钥拒绝启动
+    mode: prod
+    host: 0.0.0.0
+    name: nasub
+    port: 8000
+    readtimeout: 30
+    # 必须盖过最慢业务请求(跨公网站点预检 5s+);nginx 侧超时 ≥ 此值
+    writertimeout: 120
+    enabledp: false
+  logger:
+    path: temp/logs
+    # default = 输出到命令行(docker logs 可见)
+    stdout: default
+    level: info
+    enableddb: false
+  jwt:
+    # NASUB_JWT_SECRET 环境变量优先于本值
+    secret: please-override-via-NASUB_JWT_SECRET-env-0123456789abcdef
+    timeout: 3600
+  database:
+    driver: mysql
+    source: root:3d3bcb16d492ec3f1588632782a7435d@tcp(mysql:3306)/goadmin?charset=utf8mb4&parseTime=True&loc=Local&timeout=5000ms
+    maxIdleConns: 20
+    maxOpenConns: 100
+    connMaxLifeTime: 3600
+  gen:
+    dbname: goadmin
+    frontpath: ../go-admin-ui/src
+  extend:
+    # nasub.masterKey 只走 NASUB_MASTER_KEY 环境变量,不落盘
+    # 请求日志落库:留空 = 开启、保留 15 天
+    rateLimit:
+      inboundQPS: 200
+    shutdown:
+      drain: 0
+      server: 5
+      cleanup: 3
+  cache:
+    memory: ''
+  queue:
+    memory:
+      poolSize: 1000
+  locker:
+    redis:

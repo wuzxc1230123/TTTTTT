@@ -2,17 +2,14 @@ package channels
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"log"
-	"math/big"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -35,11 +32,12 @@ const (
 // ignored. UserID counts for admins only (a key on behalf of one of their
 // suppliers). The channel always uses its template's base URL — BaseURL in a
 // submission is ignored for every caller (an address the operator did not
-// choose is an attack surface). Label is the supplier-chosen 标识 the pushed
-// name is generated from; the name itself is no longer the caller's. Extra
-// holds the new-api fields the type needs — Azure's default API version
-// (other) and Vertex AI's key format / project id (settings) and deployment
-// region (other) — validated by ParseExtra.
+// choose is an attack surface). Label is the required 标识: the seed the
+// 批次名称 is generated from (「标识-日期-时间-随机码」, stored as the main
+// table's own name; see PushName) — every channel name follows the same rule.
+// Extra holds the new-api fields the type needs — Azure's default API
+// version (other) and Vertex AI's key format / project id (settings) and
+// deployment region (other) — validated by ParseExtra.
 //
 // 匹配上号是唯一的上号路径：TemplateID 必须为 0（传了即 400），GroupID 必选。
 // 旧的单模板路径（TemplateID>0，一模板一条渠道、批量一行一密钥）已下线——
@@ -72,63 +70,20 @@ func errf(status int, format string, args ...any) error {
 	return &connection.Error{Status: status, Msg: fmt.Sprintf(format, args...)}
 }
 
-// UpdateRequest is the body of a 批次修改 (supply edit): the same form a
-// matching submission takes — 分类/分组/模型是主键，密钥模式与中继随表单。
-// 提交后按所选分组的启用模板重跑交集匹配，子表渠道三态同步：仍匹配的原位
-// 改（新配置随推送下发），不再匹配的停用（意图先行，worker 收敛远端），新
-// 命中的新建并同步推送。Key 可选（密钥不落库）：留空保持各站点现有密钥——
-// 但新增渠道必须有密钥（随请求飞行），改密钥模式也必须连同新密钥。
-type UpdateRequest struct {
-	Type           int             `json:"type"`
-	Label          string          `json:"label"`
-	GroupID        int             `json:"group_id"`
-	Models         string          `json:"models"`
-	Mode           string          `json:"mode"`
-	MultiKeyMode   string          `json:"multi_key_mode"`
-	Key            string          `json:"key"`
-	Proxy          string          `json:"proxy"`
-	RpmLimit       int             `json:"rpm_limit"`
-	RpmRampMinutes int             `json:"rpm_ramp_minutes"`
-	Extra          json.RawMessage `json:"extra"`
-}
-
-// asCreate widens the edit body into the submission shape the shared helpers
-// take（shapeMatched / relayPolicyOf / checkMode 与上号同一把尺子，两条入口
-// 不能漂移）。
-func (u UpdateRequest) asCreate() CreateRequest {
-	return CreateRequest{Type: u.Type, Label: u.Label, Proxy: u.Proxy, RpmLimit: u.RpmLimit,
-		RpmRampMinutes: u.RpmRampMinutes, Key: u.Key, Mode: u.Mode, MultiKeyMode: u.MultiKeyMode,
-		Models: u.Models, GroupID: u.GroupID, Extra: u.Extra}
-}
-
-// validLabel trims and checks a channel 标识: 1-40 characters, no control
-// characters. Empty is allowed — Create fills it with an auto- label, so a
-// supplier never has to invent one (the batch shares it, which makes it the
-// batch key in the grouped view). The pushed name appends 21 more (17-digit
-// timestamp + 4 random), well inside new-api's 128.
+// validLabel trims and checks a 标识 (the batch-name seed): required, 1-40
+// characters, no control characters. The stored 批次名称 is generated from
+// it as 「标识-日期-时间-随机码」 (PushName), so 40 seed runes keep the
+// generated name ≤ 61 — inside the label column's 64 and new-api's 128.
 func validLabel(label string) (string, error) {
 	label = strings.TrimSpace(label)
 	if label == "" {
-		return "", nil
+		return "", errf(http.StatusBadRequest, "批次名称（标识）不能为空")
 	}
 	n := utf8.RuneCountInString(label)
 	if n > 40 || !utf8.ValidString(label) || strings.ContainsFunc(label, unicode.IsControl) {
-		return "", errf(http.StatusBadRequest, "渠道标识须为 1–40 个字符且不含控制字符")
+		return "", errf(http.StatusBadRequest, "批次名称（标识）须为 1–40 个字符且不含控制字符")
 	}
 	return label, nil
-}
-
-// autoLabel replaces a blank 标识: auto-YYYYMMDD-HHMMSS-xxxx. The four random
-// chars (PushName's alphabet) keep two submissions in the same second apart;
-// the pushed name stays unique regardless, so no uniqueness is claimed here.
-func autoLabel() string {
-	now := time.Now()
-	suffix := make([]byte, 4)
-	for i := range suffix {
-		n, _ := rand.Int(rand.Reader, big.NewInt(int64(len(nameAlphabet))))
-		suffix[i] = nameAlphabet[n.Int64()]
-	}
-	return fmt.Sprintf("auto-%s-%s", now.Format("20060102-150405"), string(suffix))
 }
 
 // CleanKey trims every line and drops the empty ones, in every mode: a pasted
@@ -482,9 +437,10 @@ type Created struct {
 }
 
 // CreateResult is what a submission produced: the channels recorded (one per
-// hit template), the 标识 they share (the submitted one or the generated
-// auto-…), its 上传主表 row and the per-template outcomes (Matches): one
-// channel per hit, the intersection as its models.
+// hit template), the generated 批次名称 (「标识-日期-时间-随机码」— what the
+// result card shows and the channel list searches by), its 上传主表 row and
+// the per-template outcomes (Matches): one channel per hit, the intersection
+// as its models.
 type CreateResult struct {
 	Channels []Created
 	Label    string
@@ -494,16 +450,13 @@ type CreateResult struct {
 
 // MatchOutcome is one template a matching submission hit: the intersection
 // pushed as the channel's models and where the channel landed — or why this
-// template failed while its siblings went through. Action marks what the
-// 批次修改 (UpdateSupply) did with this template: "add"（新命中，渠道新建）
-// or "update"（仍匹配，渠道原位改）——上号回执不带它。
+// template failed while its siblings went through.
 type MatchOutcome struct {
 	TemplateID   int64  `json:"template_id"`
 	TemplateName string `json:"template_name"`
 	PoolID       int64  `json:"pool_id"`
 	Models       string `json:"models"`
 	OK           bool   `json:"ok"`
-	Action       string `json:"action,omitempty"`
 	ChannelID    int    `json:"channel_id,omitempty"`
 	NewAPIID     int    `json:"newapi_channel_id,omitempty"`
 	Msg          string `json:"msg,omitempty"`
@@ -610,6 +563,10 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 	if mode == "multi_to_single" {
 		keyCount = len(strings.Split(key, "\n")) // 聚合：多行并成一把多密钥
 	}
+	// 批次名称按「标识-日期-时间-随机码」生成（主表自己的名字，一次提交
+	// 一个）；标识是种子。命中的渠道随后各自再调 PushName——同名规则、
+	// 独立的时间与随机码。
+	batchLabel := PushName(label)
 
 	// 第一遍逐命中定型（含站点可达性），全部完成后才开始推送：定型阶段
 	// 不碰站点，推出去的渠道才需要补偿。
@@ -777,7 +734,7 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 	}
 	_ = json.Unmarshal(req.Extra, &mmOf) // 非 JSON 已被 ParseExtra 拒过；映射显式落主表列
 	supply := models.Supply{OwnerUserId: int(owner.UserID), AdminId: int(owner.AdminID),
-		Label: label, Type: req.Type, GroupID: req.GroupID, Models: strings.Join(want, ","),
+		Label: batchLabel, Type: req.Type, GroupID: req.GroupID, Models: strings.Join(want, ","),
 		Mode: mode, MultiKeyMode: req.MultiKeyMode, Proxy: proxyLine,
 		RpmLimit: req.RpmLimit, RpmRampMinutes: req.RpmRampMinutes,
 		ModelMapping: mmOf.ModelMapping,
@@ -796,7 +753,7 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 		matches[done[k].pos].ChannelID = ids[k]
 	}
 	// 立刻回填缓存：worker 的定时快照几分钟才跑一趟，没有这份 state_json，
-	// 紧跟着的第一次修改/启停会把渠道当成「站点不可读」（t.down）而不推
+	// 紧跟着的第一次启停会把渠道当成「站点不可读」（t.down）而不推
 	// 送。新渠道必在站点列表的最新一页——按远端 id 认领，逐站点处理。
 	byPool := map[int64][]int{}
 	for k, d := range done {
@@ -815,12 +772,12 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 	for i, id := range ids {
 		out[i] = Created{ID: id}
 	}
-	return CreateResult{Channels: out, Label: label, SupplyID: int(supply.Id), Matches: matches}, nil
+	return CreateResult{Channels: out, Label: batchLabel, SupplyID: int(supply.Id), Matches: matches}, nil
 }
 
 // backfillFreshCache 回填刚推送成功的渠道：按站点最新一页认领远端 id，把
-// 读到的行写进投放缓存（state_json）并把渠道快照置为启用——上号与批次修改
-// 的新增共用。读失败只留日志：worker 的下一轮快照会补上。
+// 读到的行写进投放缓存（state_json）并把渠道快照置为启用——上号落库后
+// 调用。读失败只留日志：worker 的下一轮快照会补上。
 func backfillFreshCache(ctx context.Context, orm *gorm.DB, pool *connection.Pool, newapiIDs, channelIDs []int) {
 	if pool == nil || len(newapiIDs) == 0 {
 		return
@@ -853,10 +810,11 @@ func backfillFreshCache(ctx context.Context, orm *gorm.DB, pool *connection.Pool
 // createMatched) is the only one. The push happens inside the request
 // (方案 B): the key exists only in flight — it is never stored — so the pools
 // are pushed right here and the rows are recorded created with the remote ids
-// they got. A blank 标识 becomes an auto- label shared by the whole
-// submission. The single-template path (TemplateID > 0) is retired: it built
-// channels that hang under no 上传主表 row, and a channel without a batch has
-// no billing or settlement to belong to.
+// they got. The 批次名称 is required: it is the main-table's own name and the
+// query key the channel list searches by. The single-template path
+// (TemplateID > 0) is retired: it built channels that hang under no 上传主表
+// row, and a channel without a batch has no billing or settlement to belong
+// to.
 func Create(ctx context.Context, orm *gorm.DB, caller int64, allData bool, req CreateRequest) (CreateResult, error) {
 	if req.TemplateID != 0 {
 		return CreateResult{}, errf(http.StatusBadRequest,
@@ -865,9 +823,6 @@ func Create(ctx context.Context, orm *gorm.DB, caller int64, allData bool, req C
 	label, err := validLabel(req.Label)
 	if err != nil {
 		return CreateResult{}, err
-	}
-	if label == "" {
-		label = autoLabel()
 	}
 	key := CleanKey(req.Key)
 	if key == "" || len(key) > maxKeyBytes {

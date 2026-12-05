@@ -7,11 +7,12 @@ import (
 )
 
 // 请求日志落库（供货管理 · 请求日志页）。worker 把站点 /api/log/export 流
-// 里有归属的消费日志按行抄进来，页面按「人 → 主表（上传批次）→ 明细」查询。
+// 里有归属的消费日志按行抄进来，页面直接平铺读明细（可按批次收窄）；
+// 数字由页面自己聚合，不落汇总表。
 //
-// 三张表的键都不是自增 id，也不需要软删除：日志只插不改，过期整段丢弃
-// （明细按天分区直接删分区，汇总按小时删行），所以都不内嵌 Model /
-// ModelTime（约定见 channel.go 的包注释）。
+// 两张表的键都不是自增 id，也不需要软删除：日志只插不改，过期整段丢弃
+// （明细按天分区直接删分区，游标随站点的同步状态走），所以都不内嵌
+// Model / ModelTime（约定见 channel.go 的包注释）。
 
 // RequestLogConsume 是 new-api 的「消费」日志类型（一次成功的请求），也是同步
 // 唯一落库的类型：只保存有归属的消费日志。错误日志不是一次请求的用量，
@@ -71,15 +72,19 @@ func RequestLogPartitionDDL(from, to int64) string {
 // happened: a channel deleted later keeps its history under the batch it
 // belonged to.
 //
-// The page reaches a row one way only — 人 → 主表 (the hour rollup, which is
-// where the owner is settled) → 明细 by batch — so the detail carries a single
-// secondary index, on the batch, holding the page's whole sort key
-// (created_at, log_id, pool_id): a detail page is one backward walk of it,
-// LIMIT rows deep, whatever the range holds.
+// The page reads the detail flat — every visible batch's rows, newest first,
+// narrowed by time / person / batch label / model / channel — or pinned to
+// one batch. Either order it can ask for is carried by one secondary index:
+// idx_nasub_request_log_supply (on the batch) and idx_nasub_request_log_time
+// (created_at, log_id, pool_id), the detail's whole sort key. A page is one
+// backward walk of whichever index the filter picked, LIMIT rows deep,
+// whatever the range holds — without the time index a flat newest-first page
+// over the whole retention is exactly the full scan a log table should
+// never run.
 type RequestLog struct {
-	PoolId    int64 `gorm:"primaryKey;autoIncrement:false;type:int;index:idx_nasub_request_log_supply,priority:4"`
-	CreatedAt int64 `gorm:"primaryKey;autoIncrement:false;type:int;autoCreateTime:false;index:idx_nasub_request_log_supply,priority:2"` // 请求时间，unix 秒；MySQL 上是分区列
-	LogId     int64 `gorm:"primaryKey;autoIncrement:false;type:bigint;index:idx_nasub_request_log_supply,priority:3"`
+	PoolId    int64 `gorm:"primaryKey;autoIncrement:false;type:int;index:idx_nasub_request_log_supply,priority:4;index:idx_nasub_request_log_time,priority:3"`
+	CreatedAt int64 `gorm:"primaryKey;autoIncrement:false;type:int;autoCreateTime:false;index:idx_nasub_request_log_supply,priority:2;index:idx_nasub_request_log_time,priority:1"` // 请求时间，unix 秒；MySQL 上是分区列
+	LogId     int64 `gorm:"primaryKey;autoIncrement:false;type:bigint;index:idx_nasub_request_log_supply,priority:3;index:idx_nasub_request_log_time,priority:2"`
 
 	OwnerUserId int64  `gorm:"type:int"`
 	SupplyId    int64  `gorm:"index:idx_nasub_request_log_supply,priority:1;type:int"`
@@ -95,33 +100,6 @@ type RequestLog struct {
 
 func (*RequestLog) TableName() string { return "nasub_request_log" }
 
-// RequestLogHour is the hour rollup the main table reads: one row per
-// (batch, hour, channel). The page lists batches with their numbers for a
-// time range; over a month of detail that is millions of rows per batch, and
-// here it is at most 24 × channels.
-//
-// The rollup is derived, and always rewritten whole from the detail rows of
-// its hour — never incremented: the sync re-reads overlaps, and a counter fed
-// from the stream would count those twice. The primary key starts with the
-// batch so a batch's hours are one range.
-type RequestLogHour struct {
-	SupplyId  int64 `gorm:"primaryKey;autoIncrement:false;type:int"`
-	Hour      int64 `gorm:"primaryKey;autoIncrement:false;type:int"` // 整点，unix 秒
-	ChannelId int64 `gorm:"primaryKey;autoIncrement:false;type:int"`
-
-	OwnerUserId      int64 `gorm:"index;type:int"`
-	Requests         int64
-	Quota            int64
-	PromptTokens     int64
-	CompletionTokens int64
-	UseTimeSum       int64
-	UseTimeMax       int64
-	FirstAt          int64
-	LastAt           int64
-}
-
-func (*RequestLogHour) TableName() string { return "nasub_request_log_hour" }
-
 // RequestLogCursor is the sync state of one pool. CursorAt is the moment up
 // to which the pool's logs are stored: the next window starts CursorAt minus
 // the overlap, and the second copy of a row is dropped by the detail key. It
@@ -134,8 +112,6 @@ func (*RequestLogHour) TableName() string { return "nasub_request_log_hour" }
 type RequestLogCursor struct {
 	PoolId   int64 `gorm:"primaryKey;autoIncrement:false"`
 	CursorAt int64 // unix 秒
-	// RolledUntil 是尚未固化进汇总表的第一个整点。
-	RolledUntil int64
 	// Unsupported：站点没有 /api/log/export，无从同步。
 	Unsupported   bool
 	DiscardedFrom int64

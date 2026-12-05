@@ -52,8 +52,7 @@ const (
 	// before the first pass.
 	requestLogStartDelay = 15 * time.Second
 	// requestLogBudget bounds one pool's pass, catching up included; what is
-	// left of a backlog resumes on the next pass, and so does the rollup
-	// after the pools.
+	// left of a backlog resumes on the next pass.
 	requestLogBudget = 2 * time.Minute
 	// requestLogMaxWindows is the most exports one pool's pass makes. A
 	// backlog is read an hour an export (the sync's largest window), so this
@@ -563,11 +562,10 @@ func (p *Pusher) requestLogLoop(ctx context.Context) {
 }
 
 // RequestLogTick is one pass of the request-log sync: every live pool whose
-// client streams the export is brought up to now, one pool at a time, and
-// then the hour rollup the page reads is brought up to the rows. It keeps
-// its own rhythm (requestLogEvery) apart from the realtime spend tick: the
-// copy is for querying, so it is minutes late at worst — and it never adds
-// to the site's export load on the ten-second beat.
+// client streams the export is brought up to now, one pool at a time. It
+// keeps its own rhythm (requestLogEvery) apart from the realtime spend tick:
+// the copy is for querying, so it is minutes late at worst — and it never
+// adds to the site's export load on the ten-second beat.
 func (p *Pusher) RequestLogTick(ctx context.Context) {
 	sync := p.LogSync
 	if sync == nil {
@@ -601,15 +599,6 @@ func (p *Pusher) RequestLogTick(ctx context.Context) {
 			continue
 		}
 		p.syncRequestLogs(ctx, pool, stream, sync)
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	// 汇总跟着行走：页面的数字最多比已入库的晚这一轮。
-	rctx, cancel := context.WithTimeout(ctx, requestLogBudget)
-	defer cancel()
-	if err := requestlog.RollupRound(rctx, p.DB, time.Now().Unix(), sync.Retention()); err != nil {
-		log.Printf("request log sync: roll up: %v", err)
 	}
 }
 

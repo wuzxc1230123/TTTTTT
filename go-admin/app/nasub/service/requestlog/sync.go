@@ -125,10 +125,6 @@ func (s *Syncer) keep() time.Duration {
 	return s.Keep
 }
 
-// Retention is the resolved Keep (the default when none was set): what the
-// worker hands the rollup so the rollup and the sync share one boundary.
-func (s *Syncer) Retention() time.Duration { return s.keep() }
-
 func (s *Syncer) backfill() time.Duration {
 	if s.Backfill <= 0 {
 		return 0

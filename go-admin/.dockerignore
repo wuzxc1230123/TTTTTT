@@ -1,0 +1,18 @@
+# 构建上下文瘦身:镜像只需要源码与 go.mod/go.sum,以下均为本地开发/测试遗留物
+.git
+node_modules
+temp
+static
+docs
+ssh
+example
+test
+scripts
+main
+*.db
+*.exe
+*.log
+docker-compose.yml
+Dockerfile
+Dockerfile.build
+Makefile

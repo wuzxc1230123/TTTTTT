@@ -2,8 +2,8 @@
   <el-dialog v-model="visible" :title="title" width="1020px" top="8vh">
     <!-- 结账明细：这笔结账覆盖了哪些账单——哪个批次、哪一天、按什么折扣
          结算了多少（金额全部是记账/登记时点的冻结值）。三种口径同一张表：
-         批次账单（当前口径）带账单日、分类、分组与渠道数；批次口径之前的
-         渠道账单带模板与站点；更早的冻结明细没有账单日，退回结算窗口列。 -->
+         批次账单（当前口径）带账单日、分类与分组；批次口径之前的渠道账单带
+         模板；更早的冻结明细没有账单日，退回结算窗口列。 -->
     <div v-if="payment">
       <el-descriptions :column="2" border size="small" class="detail-desc">
         <el-descriptions-item :label="$t('nasub.users.time')">
@@ -43,24 +43,19 @@
             </template>
           </el-table-column>
           <el-table-column :label="$t('nasub.settlements.itemObject')" min-width="160" show-overflow-tooltip>
+            <template #default="{ row: r }">{{ r.name || '—' }}</template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.settlements.itemType')" min-width="100" show-overflow-tooltip>
             <template #default="{ row: r }">
-              <span>{{ r.name || '—' }}</span>
-              <span v-if="r.supplyId || r.channelId" class="sub-id">#{{ r.supplyId || r.channelId }}</span>
+              {{ r.kind === 'supply' ? channelTypeOf(r.type || 0).name : '—' }}
             </template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.settlements.itemTypeGroup')" min-width="130" show-overflow-tooltip>
-            <template #default="{ row: r }">
-              <template v-if="r.kind === 'supply'">
-                {{ channelTypeOf(r.type || 0).name }}<span v-if="r.group"> · {{ r.group }}</span>
-              </template>
-              <template v-else>{{ r.template || '—' }}</template>
-            </template>
+          <el-table-column :label="$t('nasub.settlements.itemGroup')" min-width="110" show-overflow-tooltip>
+            <template #default="{ row: r }">{{ r.kind === 'supply' ? (r.group || '—') : '—' }}</template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.channels.pool')" min-width="90" show-overflow-tooltip>
-            <template #default="{ row: r }">{{ r.kind === 'supply' ? '—' : (r.pool || '—') }}</template>
-          </el-table-column>
-          <el-table-column :label="$t('nasub.channels.supplyChannels')" width="70">
-            <template #default="{ row: r }">{{ r.kind === 'supply' ? r.channelCount : '—' }}</template>
+          <!-- 存量渠道账单/冻结明细没有类型与分组，只有模板名：模板列只在混有这类行时出现 -->
+          <el-table-column v-if="hasTemplate" :label="$t('nasub.settlements.template')" min-width="110" show-overflow-tooltip>
+            <template #default="{ row: r }">{{ r.kind === 'supply' ? '—' : (r.template || '—') }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.face')" width="95">
             <template #default="{ row: r }">{{ Number(r.faceUsd ?? 0).toFixed(5) }}</template>
@@ -142,6 +137,9 @@ const netOf = (p: SettlementDetailLike) => Number(p.amountUsd || 0) - Number(p.r
 // 更早的冻结明细没有账单日：结算窗口列只在混着这类行时出现
 const hasLegacy = computed(() => items.value.some(it => !it.billDate))
 
+// 存量行（渠道账单/冻结明细）没有类型/分组，只有模板名：模板列只在混有时出现
+const hasTemplate = computed(() => items.value.some(it => it.kind !== 'supply' && it.template))
+
 /** Timestamp to the minute -- settlement times are recorded to the minute. */
 const fmtMinute = (v: number | string) => {
   if (!v) return ''
@@ -157,12 +155,6 @@ const fmtMinute = (v: number | string) => {
 .form-hint { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.5; }
 
 .items-detail { margin-top: 12px; padding: 6px 12px 10px 8px; }
-
-.sub-id {
-  margin-left: 4px;
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-}
 
 .time-link {
   font-weight: 500;

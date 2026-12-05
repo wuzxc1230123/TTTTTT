@@ -1,11 +1,12 @@
 <template>
   <div class="supplies-panel">
-    <!-- 主表视图：一次提交一行，渠道名称列 = 子表回传的实际名称；
+    <!-- 主表视图：一次提交一行，批次名称列 = 主表自己的名字（子表渠道
+         明细在弹窗里，渠道按「标识-日期-时间-随机码」各自命名）；
          金额三列 = 名下渠道（含软删）的汇总。筛选/工具栏与站点管理页同款
          （ProTable 的 search/toolbar 槽）。 -->
     <ProTable :table="table">
       <template #search>
-        <el-form-item :label="$t('nasub.supplies.channelName')">
+        <el-form-item :label="$t('nasub.supplies.batchName')">
           <el-input
             v-model="table.query.label"
             clearable
@@ -26,6 +27,19 @@
             <el-option :label="$t('nasub.channels.allStatus')" :value="0" />
           </el-select>
         </el-form-item>
+        <!-- 总代按归属人收窄（family-filter，工作台）：清空 = 全家族（默认） -->
+        <el-form-item v-if="showFamilyFilter" :label="$t('nasub.channels.owner')">
+          <el-select
+            v-model="table.query.user_id"
+            clearable
+            class="owner-select"
+            :placeholder="$t('nasub.channels.allStatus')"
+            @change="table.search()"
+          >
+            <el-option v-if="ownerSelfId > 0" :label="$t('nasub.channels.ownerSelf')" :value="ownerSelfId" />
+            <el-option v-for="o in ownerOptions" :key="o.userId" :label="o.username" :value="o.userId" />
+          </el-select>
+        </el-form-item>
       </template>
 
       <template #toolbar>
@@ -34,25 +48,19 @@
         </el-button>
       </template>
 
-      <el-table-column :label="$t('nasub.supplies.channelName')" min-width="190">
+      <!-- 主表列：批次名称。allowDetail=true（管理端）可点开子表渠道明细
+           弹窗；false（工作台）名称不可点——渠道明细只在管理端开放 -->
+      <el-table-column :label="$t('nasub.supplies.name')" min-width="190">
         <template #default="{ row }">
-          <!-- allowDetail=false（工作台）时名称不可点，只留汇总信息 -->
           <el-link
             v-if="allowDetail"
             type="primary"
             :underline="false"
             @click="openDetail(row)"
           >
-            {{ firstName(row) }}<span v-if="(row.names || []).length > 1" class="more-count">
-              {{ $t('nasub.supplies.andMore', { n: (row.names || []).length - 1 }) }}
-            </span>
+            {{ row.label }}
           </el-link>
-          <span v-else>
-            {{ firstName(row) }}<span v-if="(row.names || []).length > 1" class="more-count">
-              {{ $t('nasub.supplies.andMore', { n: (row.names || []).length - 1 }) }}
-            </span>
-          </span>
-          <div class="sub-line">{{ row.label }} · #{{ row.id }} · {{ modeLabel(row.mode) }}</div>
+          <span v-else>{{ row.label }}</span>
         </template>
       </el-table-column>
       <el-table-column :label="$t('nasub.portal.colType')" min-width="100">
@@ -61,14 +69,15 @@
         </template>
       </el-table-column>
       <!-- 金额三列 = 主表的已用（子表消耗实时汇总）/已结（落库列）/待结（= 已用 − 已结）；
-           5 位小数与渠道消耗列同口径 -->
-      <el-table-column :label="$t('nasub.channels.supplyUsed')" min-width="110">
+           5 位小数与渠道消耗列同口径。失联渠道页（lostOnly）不渲染——
+           该页只对账未收敛批次，列面收窄为 名称/类型/状态/创建时间/归属人 -->
+      <el-table-column v-if="!lostOnly" :label="$t('nasub.channels.supplyUsed')" min-width="110">
         <template #default="{ row }">${{ Number(row.used ?? 0).toFixed(5) }}</template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.channels.supplySettled')" min-width="110">
+      <el-table-column v-if="!lostOnly" :label="$t('nasub.channels.supplySettled')" min-width="110">
         <template #default="{ row }">${{ Number(row.settlement ?? 0).toFixed(5) }}</template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.channels.supplyPending')" min-width="110">
+      <el-table-column v-if="!lostOnly" :label="$t('nasub.channels.supplyPending')" min-width="110">
         <template #default="{ row }">${{ Number(row.pending ?? 0).toFixed(5) }}</template>
       </el-table-column>
       <!-- 批次状态（主表意图）：只读面（失联渠道页）退为标签；可操作面
@@ -99,11 +108,14 @@
       <el-table-column :label="$t('nasub.channels.owner')" min-width="120">
         <template #default="{ row }">{{ row.owner?.username || row.owner?.admin_username || '—' }}</template>
       </el-table-column>
-      <!-- 操作：测试 = 随机选该批次的一个渠道/站点开测试弹窗；
-           修改 = 批次修改弹窗（与上号同款表单：改主表 + 重新匹配 + 三态推送）。
-           只读面（失联渠道页）整列不渲染 -->
+      <!-- 操作：查看 = 批次配置只读弹窗（提交原样：分类/分组/模型/密钥模式
+           /代理/RPM/映射/类型附加字段）；测试 = 随机选该批次的一个渠道/站点
+           开测试弹窗。只读面（失联渠道页）整列不渲染 -->
       <el-table-column v-if="!readonly" :label="$t('nasub.channels.testActions')" width="130">
         <template #default="{ row }">
+          <el-button link type="primary" size="small" @click="openView(row)">
+            {{ $t('nasub.supplies.view') }}
+          </el-button>
           <el-button
             link
             type="primary"
@@ -111,18 +123,15 @@
             :loading="testingIds.has(row.id)"
             @click="openBatchTest(row)"
           >{{ $t('nasub.channels.test') }}</el-button>
-          <el-button link type="primary" size="small" @click="openEdit(row)">
-            {{ $t('nasub.channels.keyAction') }}
-          </el-button>
         </template>
       </el-table-column>
     </ProTable>
 
-    <!-- 批次修改弹窗：与上号同一张表单，改主表 + 重新匹配 + 子表三态同步
-         （只读面不挂） -->
-    <SupplyEditDialog v-if="!readonly" v-model:visible="edit.visible" :supply="edit.supply" @changed="refresh" />
+    <!-- 批次查看弹窗（只读）：批次提交时的配置一览，两页共用 -->
+    <SupplyViewDialog v-model:visible="view.visible" :supply="view.supply" />
 
-    <!-- 批次明细弹窗：子表渠道（分页查询，操作只有测试）；点渠道名称进入。
+    <!-- 批次明细弹窗：子表渠道（分页查询，操作只有测试）；点批次名称进入
+         （仅 allowDetail=true 的管理端挂载）。
          工作台（allowDetail=false）不挂——只看汇总，不允许点进明细；
          失联渠道页（readonly）挂只读形态：明细里同样没有操作 -->
     <SupplyDetailDialog
@@ -139,70 +148,97 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 
 import ProTable from '@/components/ProTable/index.vue'
 import StatusTag from '@/components/nasub/StatusTag.vue'
-import SupplyEditDialog from '@/components/nasub/SupplyEditDialog.vue'
+import SupplyViewDialog from '@/components/nasub/SupplyViewDialog.vue'
 import SupplyDetailDialog from '@/components/nasub/SupplyDetailDialog.vue'
 import ChannelTestDialog from '@/components/nasub/ChannelTestDialog.vue'
 import { useTable } from '@/composables'
 import { ElMessage } from 'element-plus'
+import { useUserStore } from '@/stores/user'
 import { channelTypeOf, CHANNEL_TYPE_CATALOG } from '@/constants/nasubChannelTypes'
 import {
-  listSupplies, listChannels, setSupplyStatus,
-  type SupplyRow, type ChannelItem
+  listSupplies, listChannels, listSubSuppliers, setSupplyStatus,
+  type SupplyRow, type ChannelItem, type SupplierView
 } from '@/api/nasub'
 
 /**
  * 管理端「上号」页（/nasub/admin/channels）——主表视图：一次上号提交一行
- * （上传主表 nasub_supply + 子表渠道汇总），点标识在弹窗里看并管理该批次
- * 的渠道（子表）。工作台「我的渠道」（/nasub/portal/channels）与供应商
+ * （上传主表 nasub_supply + 子表渠道汇总），点批次名称在弹窗里看并管理该
+ * 批次的渠道（子表）。工作台「我的渠道」（/nasub/portal/channels）与供应商
  * 管理页「渠道管理」弹窗（SupplierSuppliesDialog）复用本面板：前者数据由
- * 后端按 Caller 可见集划定（供应商=自己/家族），后者传 userId 收窄到单个
- * 供应商。失联渠道页（/nasub/admin/lost-channels）也复用：lostOnly 收窄
- * 到未收敛批次 + readonly 整面只读（明细只读）。两侧同一套列/筛选逻辑，
- * 不另起一份实现。
+ * 后端按 Caller 可见集划定（供应商=自己/总代=家族），可选 familyFilter
+ * 让总代按归属人收窄到单个子代理；后者传 userId 收窄到单个供应商。失联
+ * 渠道页（/nasub/admin/lost-channels）也复用：lostOnly 收窄到未收敛批次 +
+ * readonly 整面只读（明细只读）。两侧同一套列/筛选逻辑，不另起一份实现。
+ * 差异面只有渠道明细——管理端（allowDetail 默认开）点批次名称进子表明细
+ * 弹窗；工作台传 :allow-detail="false" 收掉，只留查看配置/测试/启停。
  */
 const route = useRoute()
 const { t } = useI18n()
 
 /** 弹窗复用时按供应商收窄；不传 = 管理端全量（后端按调用者可见集兜底）。
- *  allowDetail=false（工作台）：渠道名称不可点、不挂子表明细弹窗——只看
- *  主表汇总；测试/修改/启停不受影响。lostOnly=true（失联渠道页）：列表收
- *  窄到「存在主表/子表/远端未收敛渠道」的批次（后端 lost 参数）。readonly
- *  （与 lostOnly 同页）：主表整面只读——状态退为标签、无测试/修改，明细
- *  弹窗同样只读。 */
+ *  allowDetail=false（工作台）：渠道名称不可点、不挂子表明细弹窗——渠道
+ *  明细只在管理端开放，工作台只看主表汇总（查看配置/测试/启停不受影响）。
+ *  lostOnly=true（失联渠道页）：列表收
+ *  窄到「存在主表/子表/远端未收敛渠道」的批次（后端 lost 参数），金额三列
+ *  （已用/已结/待结）不渲染——列面只留 名称/类型/状态/创建时间/归属人。readonly
+ *  （与 lostOnly 同页）：主表整面只读——状态退为标签、无测试，明细
+ *  弹窗同样只读。familyFilter=true（工作台）：总代在搜索区多一个归属人
+ *  下拉（自己/名下子供应商），只看单个子代理的批次；普通供应商不渲染。
+ *  收窄范围由后端 coversUser 兜底（只放行自己/家族成员，越界 400）。 */
 const props = withDefaults(defineProps<{
   userId?: number
   allowDetail?: boolean
   lostOnly?: boolean
   readonly?: boolean
+  familyFilter?: boolean
 }>(), {
   userId: undefined,
   allowDetail: true,
   lostOnly: false,
-  readonly: false
+  readonly: false,
+  familyFilter: false
 })
+
+// ---- 总代归属人收窄（familyFilter）：选项 = 自己 + 名下子供应商 ----
+const isMaster = useUserStore().roles.includes('nasub_portal_master')
+// userId 弹窗已按单个供应商收窄，不再叠归属人下拉
+const showFamilyFilter = computed(() => props.familyFilter && isMaster && !props.userId)
+
+const ownerOptions = ref<SupplierView[]>([])
+// 自己的 userId：listSubSuppliers 行上的 create_by 即建号总代——列表里取
+// 一份；一个子供应商都没有的总代不需要收窄面（下拉直接不渲染）。
+const ownerSelfId = ref(0)
+
+watch(showFamilyFilter, v => {
+  if (v && ownerOptions.value.length === 0) void loadOwners()
+}, { immediate: true })
+
+async function loadOwners() {
+  try {
+    const res = await listSubSuppliers({ pageIndex: 1, pageSize: 100 })
+    const list = (res.data as unknown as { list?: SupplierView[] }).list ?? []
+    ownerOptions.value = list
+    ownerSelfId.value = list[0]?.createBy || 0
+  } catch { /* 拦截器已报错：下拉留空，不挡列表 */ }
+}
 
 const typeName = (id: number) => channelTypeOf(id).name
 const formatTime = (sec?: number) => (sec ? new Date(sec * 1000).toLocaleString() : '—')
 
-/** 渠道名称列：子表回传的实际名称（多条取第一条 + 「等 N 条」）。 */
-const firstName = (row: SupplyRow) => (row.names || [])[0] || '—'
-
-const modeLabel = (mode: string) =>
-  mode === 'multi_to_single' ? t('nasub.upload.tabBatch') : t('nasub.upload.tabSingle')
-
 // 分类筛选项：全量类型目录（提交时记录的类型号都在其中）
 const typeOptions = CHANNEL_TYPE_CATALOG.map(ct => ({ value: ct.id, label: ct.name }))
 
-const table = useTable<SupplyRow, { label?: string; type?: number; status?: number }>({
+const table = useTable<SupplyRow, { label?: string; type?: number; status?: number; user_id?: number }>({
   api: async q => {
     const res = await listSupplies({
-      user_id: props.userId || undefined,
+      // props.userId（弹窗收窄）优先于归属人下拉；后端 coversUser 兜底范围
+      user_id: props.userId || q.user_id || undefined,
       label: q.label, type: q.type, status: q.status || undefined,
       lost: props.lostOnly || undefined,
       pageIndex: q.pageIndex, pageSize: q.pageSize
@@ -211,8 +247,10 @@ const table = useTable<SupplyRow, { label?: string; type?: number; status?: numb
   },
   idKey: 'id',
   defaultQuery: () => ({
-    // 上号结果卡「去渠道管理」带回的批次标识（keyword）落在标识搜索上
-    label: (route.query.keyword as string) || undefined, type: undefined, status: 0
+    // 上号结果卡「去渠道管理」带回的批次名称（keyword）落在批次名称搜索上；
+    // user_id = 归属人下拉（总代 family-filter）
+    label: (route.query.keyword as string) || undefined, type: undefined, status: 0,
+    user_id: undefined
   })
 })
 
@@ -228,12 +266,12 @@ function openDetail(row: SupplyRow) {
   detail.visible = true
 }
 
-// ---- 批次修改弹窗（改主表 + 重新匹配 + 三态推送） ----
-const edit = reactive<{ visible: boolean; supply: SupplyRow | null }>({ visible: false, supply: null })
+// ---- 批次查看弹窗（只读配置一览） ----
+const view = reactive<{ visible: boolean; supply: SupplyRow | null }>({ visible: false, supply: null })
 
-function openEdit(row: SupplyRow) {
-  edit.supply = row
-  edit.visible = true
+function openView(row: SupplyRow) {
+  view.supply = row
+  view.visible = true
 }
 
 // ---- 批次测试：随机选该批次的一个渠道（随机站点）开测试弹窗 ----
@@ -286,20 +324,11 @@ async function toggleStatus(row: SupplyRow, on: unknown) {
 </script>
 
 <style lang="scss" scoped>
-.sub-line {
-  margin-top: 2px;
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-}
-
-.more-count {
-  margin-left: 4px;
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-}
-
 .muted { color: var(--el-text-color-secondary); }
 
 // 状态筛选下拉
 .status-select { width: 130px; }
+
+// 归属人筛选下拉（总代 family-filter）
+.owner-select { width: 160px; }
 </style>

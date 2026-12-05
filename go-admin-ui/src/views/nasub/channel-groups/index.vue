@@ -203,7 +203,7 @@ const table = useTable<ChannelGroupItem, { name?: string; enabled?: string }>({
   idKey: 'id',
   paginated: false,
   immediate: false,
-  defaultQuery: () => ({ name: undefined, enabled: undefined })
+  defaultQuery: () => ({ name: undefined, enabled: 'enabled' })
 })
 
 // 各类型的可选项 = 类型白名单去掉停用模型（「可选模型」页只停用不删除，

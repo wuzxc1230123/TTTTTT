@@ -1,6 +1,6 @@
 <template>
   <PageContainer>
-    <!-- 查询条件：状态只作用于申请记录（折扣信息表无筛选——行数 ≤ 绑定分组数）。 -->
+    <!-- 查询条件：状态只作用于申请记录（折扣信息表无筛选——行数 ≤ 启用分组数）。 -->
     <el-card shadow="never" class="filter-card">
       <el-form :model="query" inline label-width="auto" class="shared-search" @submit.prevent="searchRun">
         <el-form-item :label="$t('nasub.rates.status')">
@@ -25,7 +25,7 @@
       </el-form>
     </el-card>
 
-    <!-- 折扣信息：启用中渠道（经模板绑定）挂着的启用分组一行一条——分组折扣
+    <!-- 折扣信息：启用中的渠道分组一行一条（与名下渠道无关）——分组折扣
          是「渠道分组」页配置的口径价，生效折扣是当前实际计价（最新通过的申请；
          没有就按分组折扣，账单同规则） -->
     <el-row :gutter="16">
@@ -113,7 +113,8 @@
       </el-col>
     </el-row>
 
-    <!-- 发起申请：对某个启用中的渠道分组申请折扣（名下绑定该分组的全部渠道生效），
+    <!-- 发起申请：对某个启用中的渠道分组申请折扣（无需名下渠道绑定该分组；
+         通过后名下绑定该分组的渠道按新折扣计价，现在没有就是暂不生效），
          提交后待管理员审批；通过后自下一张每日账单起按新折扣计价 -->
     <el-dialog v-model="apply.visible" :title="$t('nasub.rates.applyTitle')" width="440px" :close-on-click-modal="false">
       <el-form :model="apply.model" label-width="auto" @submit.prevent>
@@ -164,7 +165,7 @@ const query = reactive({ status: undefined as number | undefined, groupId: undef
 // 类型分类：目录一次映射（未知类型显示 #号）。
 const typeOf = (id: number) => channelTypeOf(id) ?? CHANNEL_TYPE_CATALOG[0]
 
-// ── 折扣信息表：名下渠道绑定的启用分组一行一条（全量返回，只含启用分组）。
+// ── 折扣信息表：启用中的渠道分组一行一条（全量返回，与名下渠道无关）。
 // 首挂由 useTable immediate 加载；keep-alive 缓存后从「渠道分组」页启停分
 // 组再切回时组件不重挂，由下方 onActivated 重查——让折扣视图跟上最新的
 // 启用分组。
@@ -173,7 +174,7 @@ const grpTable = useTable<RateGroupRow>({
   idKey: 'groupId'
 })
 
-// 分组下拉/筛选选项 = 折扣信息表里的启用分组（名下有渠道绑定的全集）
+// 分组下拉/筛选选项 = 折扣信息表里的启用分组（启用分组全集）
 const groupOptions = computed(() => grpTable.rows.map(r => ({ id: r.groupId, name: r.groupName })))
 
 // 有通过的申请在计价：生效折扣不同于分组折扣（后端已按

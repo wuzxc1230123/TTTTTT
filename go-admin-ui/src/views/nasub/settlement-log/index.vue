@@ -4,12 +4,10 @@
       <el-col :span="24" :xs="24">
         <ProTable :table="table" row-key="id">
           <template #search>
-            <el-form-item :label="$t('nasub.users.username')">
-              <el-select v-model="table.query.username" clearable filterable>
-                <el-option v-for="s in suppliers" :key="s.userId" :value="s.username" :label="s.username" />
-              </el-select>
+            <el-form-item v-if="canFilterAccount" :label="$t('nasub.users.username')">
+              <el-input v-model="table.query.username" clearable />
             </el-form-item>
-            <el-form-item :label="$t('nasub.users.nickName')">
+            <el-form-item v-if="canFilterAccount" :label="$t('nasub.users.nickName')">
               <el-input v-model="table.query.nickName" clearable />
             </el-form-item>
             <el-form-item :label="$t('nasub.settlementLog.time')" class="is-wide">
@@ -68,7 +66,8 @@
             </template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.note')" prop="note" min-width="180" show-overflow-tooltip />
-          <el-table-column :label="$t('nasub.settlementLog.by')" prop="by" min-width="110" show-overflow-tooltip />
+          <!-- 登记人（平台登记账号）只对后台显示——供应商行服务端已置空 -->
+          <el-table-column v-if="!isPortal" :label="$t('nasub.settlementLog.by')" prop="by" min-width="110" show-overflow-tooltip />
 
           <!-- 窗口合计：当前筛选（全部行）的净结额。放 footer 槽里，跟分页同一张
                数据卡片——悬在卡片外的灰底上读起来像游离的孤行 -->
@@ -83,28 +82,42 @@
     </el-row>
 
     <!-- 结账明细弹窗（流水行的时间点击打开）：共享组件 SettlementDetailDialog
-         ——这笔结账覆盖了哪些批次账单，面额/折扣/应付都是冻结值 -->
-    <SettlementDetailDialog v-model:visible="detail.visible" :payment="detail.row" />
+         ——这笔结账覆盖了哪些批次账单，面额/折扣/应付都是冻结值。消耗明细
+         （批次行的账单日再展开）只对后台开启：接口挂在后台 /users 前缀且
+         SupplierGuard 把门，工作台角色无此授权 -->
+    <SettlementDetailDialog v-model:visible="detail.visible" :payment="detail.row" :enable-bill-detail="!isPortal" @bill-open="openDetailItem" />
+
+    <!-- 账单渠道消耗明细弹窗（后台：结账明细里批次行的账单日点击打开） -->
+    <SettleBillChannelsDialog v-model:visible="billDetail.visible" :user-id="billDetail.userId" :bill="billDetail.bill" />
   </PageContainer>
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { reactive, ref } from 'vue'
 
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
+import SettleBillChannelsDialog from '@/components/nasub/SettleBillChannelsDialog.vue'
 import SettlementDetailDialog from '@/components/nasub/SettlementDetailDialog.vue'
 import { useTable } from '@/composables'
+import { useUserStore } from '@/stores/user'
 import {
-  listAllSettlements, listSuppliers,
-  type SettlementLogRow, type SupplierView
+  listAllSettlements,
+  type SettleBillRow, type SettlementItemRow, type SettlementLogRow
 } from '@/api/nasub'
 
-// 结账日志：所有人的结账流水（跨供应商），账号/昵称模糊 + 时间范围过滤，
-// 服务端分页；数据范围（全部/仅名下）由后端 data_scope 决定。点流水时间
-// 弹结账明细（该笔结账覆盖的批次账单，面额/折扣/应付冻结）。金额列一律
-// 净额口径（原行扣掉已冲销部分），补记行带标记。
+// 结账日志：结账流水（跨供应商），账号/昵称模糊 + 时间范围过滤，服务端
+// 分页；数据范围由后端按调用者收口——管理员按 data_scope（全部/仅名下），
+// 供应商为家族流水（本人+名下子供应商）。点流水时间弹结账明细（该笔结账
+// 覆盖的批次账单，面额/折扣/应付冻结）。金额列一律净额口径（原行扣掉已
+// 冲销部分），补记行带标记。工作台与后台共用本页（路由不同、组件同一）。
 defineOptions({ name: 'NaSubSettlementLog' })
+
+const roles = useUserStore().roles
+const isPortal = roles.some(r => r.startsWith('nasub_portal'))
+// 账号/昵称筛选：文本框模糊匹配；普通供应商/子供应商只见本人流水，
+// 筛选无意义——不渲染。
+const canFilterAccount = !isPortal || roles.includes('nasub_portal_master')
 
 const day = 86400
 const range = ref<[string, string]>([
@@ -151,16 +164,22 @@ const openDetail = (row: SettlementLogRow) => {
   detail.visible = true
 }
 
-// ── 账号下拉（与渠道页一致；值仍传 username，后端 LIKE 全匹配） ──
-const suppliers = ref<SupplierView[]>([])
-onMounted(async() => {
-  try {
-    const res = await listSuppliers({ pageIndex: 1, pageSize: 100 })
-    suppliers.value = res.data?.list ?? []
-  } catch {
-    // interceptor 已提示；下拉留空退化为手输不可用（原为文本框）
+// ── 账单渠道消耗明细（仅后台；enable-bill-detail 随角色关闭，工作台不会
+//    触发 bill-open）：明细行冻结值直接展开，userId 取该笔流水的账号 ──
+const billDetail = reactive<{ visible: boolean; userId: number; bill: SettleBillRow | null }>(
+  { visible: false, userId: 0, bill: null }
+)
+
+const openDetailItem = (item: SettlementItemRow) => {
+  if (!item.billId) return
+  billDetail.userId = detail.row?.userId ?? 0
+  billDetail.bill = {
+    billId: item.billId, billDate: item.billDate || '', supplyId: item.supplyId || 0,
+    label: item.name || '', type: item.type || 0, groupId: 0, group: item.group || '',
+    faceUsd: item.faceUsd, rate: item.rate, payableUsd: item.payableUsd
   }
-})
+  billDetail.visible = true
+}
 </script>
 
 <style lang="scss" scoped>

@@ -1,39 +1,17 @@
 <template>
-  <!-- 添加供货/上号（匹配口径）：不再选站点与模板——渠道分类 + 分组 +
-       模型是主键，分组随分类自动带出；提交后由后端只在所选分组的启用模板
-       里按「请求模型 ∩ 模板模型」挑模板，每个交集非空的模板落一条渠道
-       （配置存主表，渠道挂 supply_id 作子表）。Tab 双口径与 new-api 渠道
-       创建对齐：批量上传（聚合）= 多密钥并成一把（multi_to_single，策略
-       随机/轮询），单个上传 = 单密钥。供应商工作台（/portal/upload，复用
-       /nasub/admin/upload 的页面组件）与供货管理后台共用本面板，入口侧按
-       当前路由推导，结果卡的「去渠道列表」随之回各自的管理页。 -->
+  <!-- 添加供货/上号（匹配口径）：表单顺序「先标识后选择」——批次名称
+       （标识，必填）在最前，随后渠道分类 + 分组 + 模型（分组随分类自动
+       带出）；提交后由后端只在所选分组的启用模板里按「请求模型 ∩ 模板
+       模型」挑模板，每个交集非空的模板落一条渠道（配置存主表，渠道挂
+       supply_id 作子表；渠道名按「标识-日期-时间-随机码」生成，渠道列表
+       按批次名称查询）。Tab 双口径与 new-api 渠道创建对齐：批量上传（聚合）
+       = 多密钥并成一把（multi_to_single，策略随机/轮询），单个上传 = 单密钥。
+       供应商工作台（/portal/upload，复用 /nasub/admin/upload 的页面组件）
+       与供货管理后台共用本面板；提交成功的弹窗只给确认按钮，要看进度去
+       「我的渠道/渠道管理」页。 -->
   <div class="upload-page">
-    <!-- 提交后的结果卡：只给主表信息（批次标识 + 命中/失败数量），不展示
-         子表渠道明细（渠道名称/推送状态不下发给用户）；明细与运维入口在
-         管理端「渠道管理」页 -->
-    <div v-if="result.visible" class="result-card">
-      <div class="result-head">
-        <el-icon class="result-icon"><CircleCheckFilled /></el-icon>
-        <div>
-          <div class="result-title">{{ $t('nasub.upload.resultTitle', { count: okCount, deduped: 0 }) }}</div>
-          <div class="result-batch">
-            {{ $t('nasub.upload.resultBatch', { label: result.label }) }}
-            <template v-if="failedCount > 0">
-              · {{ $t('nasub.upload.resultFailed', { failed: failedCount }) }}
-            </template>
-          </div>
-          <div class="result-batch">{{ $t('nasub.upload.resultMainOnly') }}</div>
-        </div>
-      </div>
-
-      <div class="result-actions">
-        <el-button @click="continueAdd">{{ $t('nasub.upload.continue') }}</el-button>
-        <el-button type="primary" @click="goChannels">{{ $t(isAdminEntry ? 'nasub.upload.goChannelsAdmin' : 'nasub.upload.goChannels') }}</el-button>
-      </div>
-    </div>
-
-    <!-- 表单卡 -->
-    <div v-else class="form-card">
+    <!-- 表单卡：提交成功不切页，表单保留（密钥就地清空） -->
+    <div class="form-card">
       <div class="page-head">
         <div>
           <h2 class="page-title">{{ $t('nasub.upload.title') }}</h2>
@@ -54,10 +32,33 @@
         </el-tab-pane>
       </el-tabs>
 
-      <!-- 左右分栏：左=渠道分类 → 模型（必选）→ 标识（可选）→ 高级选项，
-           右=随所选分类的配置（类型说明、类型附加字段、密钥） -->
+      <!-- 左右分栏：左=批次名称（必填，先定批次）→ 渠道分类 → 分组 →
+           模型（必选）→ 高级选项，右=随所选分类的配置（类型说明、类型
+           附加字段、密钥） -->
       <div class="upload-grid">
         <div class="pane">
+          <!-- 批次名称（标识，必填）：主表自己的名字，先定批次再选目标；
+               命中的渠道按「标识-日期-时间-随机码」各自生成渠道名，渠道
+               列表按批次名称查询 -->
+          <el-form-item
+            :label="$t('nasub.upload.label')"
+            class="label-item"
+            required
+            :error="labelTouched && !labelOk ? t('nasub.upload.labelRequired') : ''"
+          >
+            <el-input
+              v-model="label"
+              maxlength="40"
+              :placeholder="$t('nasub.upload.labelPh')"
+              clearable
+              @update:model-value="labelTouched = true"
+              @clear="labelTouched = true"
+            >
+              <template #suffix><el-icon><PriceTag /></el-icon></template>
+            </el-input>
+            <div class="form-hint">{{ $t('nasub.upload.labelHint') }}</div>
+          </el-form-item>
+
           <!-- 渠道分类：启用模板跨站点聚合出的类型卡片（该类型有启用模板才
                出现）；推送目标（站点/分组/地址）由后端按交集在这些模板里挑 -->
           <CategoryPicker
@@ -118,18 +119,6 @@
               <el-option v-for="m in candidateModels" :key="m" :label="m" :value="m" />
             </el-select>
             <div class="form-hint">{{ $t('nasub.upload.modelsHint') }}</div>
-          </el-form-item>
-
-          <el-form-item :label="$t('nasub.upload.label')" class="label-item">
-            <el-input
-              v-model="label"
-              maxlength="40"
-              :placeholder="$t('nasub.upload.labelPh')"
-              clearable
-            >
-              <template #suffix><el-icon><PriceTag /></el-icon></template>
-            </el-input>
-            <div class="form-hint">{{ $t('nasub.upload.labelHint') }}</div>
           </el-form-item>
 
           <!-- 高级选项：模型映射 + RPM 保护 + 出口代理（匹配口径代理只收
@@ -249,15 +238,37 @@
         </el-button>
       </div>
     </div>
+
+    <!-- 提交成功弹窗：不整页跳结果卡，表单保留、密钥已就地清空；只给主表
+         信息（批次名称 + 命中/失败数量），不展示子表渠道明细（渠道名称/
+         推送状态不下发给用户）；明细与运维入口在管理端「渠道管理」页 -->
+    <el-dialog
+      v-model="result.visible"
+      :title="$t('nasub.upload.resultTitle', { count: okCount })"
+      width="460px"
+      :close-on-click-modal="false"
+    >
+      <div class="result-batch">
+        {{ $t('nasub.upload.resultBatch', { label: result.label }) }}
+        <template v-if="failedCount > 0">
+          · {{ $t('nasub.upload.resultFailed', { failed: failedCount }) }}
+        </template>
+      </div>
+      <div class="result-batch">{{ $t('nasub.upload.resultMainOnly') }}</div>
+      <div class="result-batch">{{ $t('nasub.upload.resultKeyCleared') }}</div>
+
+      <template #footer>
+        <el-button type="primary" @click="result.visible = false">{{ $t('common.dialogConfirm') }}</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { CircleCheckFilled, PriceTag } from '@element-plus/icons-vue'
+import { PriceTag } from '@element-plus/icons-vue'
 
 import CategoryPicker from '@/components/nasub/CategoryPicker.vue'
 import ChannelKeyInput from '@/components/nasub/ChannelKeyInput.vue'
@@ -280,20 +291,15 @@ import {
  * 上传 = 一把密钥（single）。目标选择只剩渠道分类（启用模板跨站点聚合的
  * 类型卡片）+ 模型多选（该分类启用模板模型的并集）；提交后由后端按「请求
  * 模型 ∩ 启用模板模型」挑模板，每个交集非空的模板落一条渠道：配置存主表
- * （nasub_supply），渠道挂 supply_id 作子表，逐命中回执在结果卡。治理红线
+ * （nasub_supply），渠道挂 supply_id 作子表，回执走成功弹窗。治理红线
  * 不变：没有地址输入（Azure 逐资源地址随密钥走）、模型只能选启用模板清单
  * 里出现过的名字、提交体由后端按命中模板合并基线。
  *
  * 两侧入口共用同一份页面（工作台 /portal/upload 直接复用 /nasub/admin/upload
- * 的页面组件）：入口侧按当前路由推导，不靠调用方传 prop——结果卡的
- * 「去渠道列表」随之回各自的管理页（后台渠道管理 / 工作台我的渠道）。
+ * 的页面组件）：提交成功的弹窗只给一个确认按钮，收下回执继续下一批；
+ * 查进度走侧边菜单的「我的渠道/渠道管理」页。
  */
-const router = useRouter()
-const route = useRoute()
 const { t } = useI18n()
-
-/** 入口侧：管理端入口（/nasub/admin 前缀）= 后台上号页，其余 = 工作台。 */
-const isAdminEntry = computed(() => route.path.startsWith('/nasub/admin'))
 
 // ---- 可选方案（各取一次，失败可重试）----
 const types = ref<ChannelTypeView[]>([])
@@ -396,7 +402,7 @@ function onFieldSet(key: string, value: unknown) {
   providerModel[key] = value
 }
 
-/** 换分类后重置分组、模型，并按 schema 重置动态字段与映射（标识保留）。 */
+/** 换分类后重置分组、模型，并按 schema 重置动态字段与映射（批次名称保留）。 */
 watch(pickedType, () => {
   typeTouched.value = true
   pickedGroup.value = 0
@@ -431,12 +437,15 @@ function resetRelay() {
 
 // ---- 提交 ----
 const label = ref('')
+const labelTouched = ref(false)
 const submitting = ref(false)
 
 const modelsOk = computed(() => pickedModels.value.length > 0)
+/** 批次名称必填：主表的名字，渠道按它命名、渠道列表按它查询。 */
+const labelOk = computed(() => label.value.trim().length > 0)
 
 const ready = computed(() =>
-  pickedType.value > 0 && pickedGroup.value > 0 && modelsOk.value && keyOk.value &&
+  pickedType.value > 0 && pickedGroup.value > 0 && modelsOk.value && labelOk.value && keyOk.value &&
   providerFieldsReady(channelFields.value, providerModel))
 
 async function runSubmit() {
@@ -471,6 +480,7 @@ function submit() {
   typeTouched.value = true
   groupTouched.value = true
   modelsTouched.value = true
+  labelTouched.value = true
   // 匹配口径代理只有共用一行：多行没有可对应的命中序，弹窗拦截
   if (proxyLines.value.length > 1) {
     void ElMessageBox.alert(
@@ -495,7 +505,8 @@ function submit() {
   void runSubmit()
 }
 
-// ---- 结果卡：逐命中回执 + 轮询本批渠道的推送状态，全部落定或超时即停 ----
+// ---- 结果弹窗：提交成功不整页切换，表单保留、密钥就地清空，可继续贴
+// 下一批密钥；其余选择（分类/分组/模型/批次名称）不动 ----
 const result = reactive({
   visible: false, label: '',
   matches: [] as ChannelMatchOutcome[]
@@ -508,24 +519,11 @@ function startResult(matches: ChannelMatchOutcome[], label: string) {
   result.visible = true
   result.matches = matches
   result.label = label
-}
-
-// ---- 结果卡的动作与重置 ----
-function continueAdd() {
-  result.visible = false
+  // 弹窗提示的同时清空密钥输入（换 Tab / 换分类的清空口径一致）
   keyRaw.value = ''
-  label.value = ''
-  modelMapping.value = ''
-  resetRelay()
-  Object.assign(providerModel, blankProviderModel(channelFields.value))
 }
 
-/** 结果卡的「去渠道列表」：供应商回工作台「我的渠道」，管理员回后台
- *  「渠道管理」（菜单路径即路由路径，与种子一致；入口侧按路由推导）。 */
-function goChannels() {
-  void router.push({ path: isAdminEntry.value ? '/nasub/admin/channels' : '/portal/channels', query: result.label ? { keyword: result.label } : {}})
-}
-
+// ---- 结果弹窗与重置 ----
 function resetForm() {
   keyRaw.value = ''
   label.value = ''
@@ -538,8 +536,7 @@ function resetForm() {
 <style lang="scss" scoped>
 .upload-page { max-width: 1180px; }
 
-.form-card,
-.result-card {
+.form-card {
   padding: 20px 24px;
   background: var(--el-bg-color);
   border-radius: 6px;
@@ -677,8 +674,10 @@ function resetForm() {
   width: 100%;
 }
 
+// 批次名称是表单第一个字段（先定批次再选目标），与下方分类卡片拉开间距
 .label-item {
-  margin-top: 4px;
+  margin-top: 0;
+  margin-bottom: 18px;
   width: 100%;
 }
 
@@ -763,37 +762,12 @@ function resetForm() {
   border-top: 1px solid var(--el-border-color-lighter);
 }
 
-// 结果卡
-.result-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  margin-bottom: 14px;
-}
-
-.result-icon {
-  margin-top: 2px;
-  color: var(--el-color-success);
-  font-size: 22px;
-}
-
-.result-title {
-  font-size: 16px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
-}
-
+// 结果弹窗内容行
 .result-batch {
   margin-top: 4px;
   color: var(--el-text-color-secondary);
   font-size: 13px;
-}
-
-.result-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 14px;
+  line-height: 1.6;
 }
 
 .muted { color: var(--el-text-color-secondary); }

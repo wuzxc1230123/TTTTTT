@@ -73,7 +73,7 @@ func fanOutOK(e *api.Api, pending []int64) {
 //	@Summary      渠道列表（分页）
 //	@Description  合并视图（快照+缓存行+实时消耗）；供应商只见自己的活动渠道；usage 为整个过滤集的消耗汇总（结算口径）
 //	@Tags         nasub-channels
-//	@Param        name         query  string  false  "推送名模糊匹配"
+//	@Param        name         query  string  false  "关键字模糊匹配：渠道名（标识-日期-时间-随机码）或批次名称（主表）"
 //	@Param        pool_id      query  int     false  "投放所在站点"
 //	@Param        template_id  query  int     false  "上号所用模板"
 //	@Param        type         query  int     false  "渠道类型（经模板过滤）"
@@ -117,7 +117,7 @@ func (e Channels) GetChannelsList(c *gin.Context) {
 // InsertChannel
 //
 //	@Summary      提交渠道（上号）
-//	@Description  匹配上号（template_id 须为 0，传非 0 即 400——单模板上号已下线）：按模型交集匹配所选渠道分组的启用模板，每命中一条渠道，请求内同步推送到站点并落库（密钥不落库，随请求飞行）；配置存主表 nasub_supply，渠道挂 supply_id，matches 逐命中回执；标识留空自动生成 auto- 前缀批次标识
+//	@Description  匹配上号（template_id 须为 0，传非 0 即 400——单模板上号已下线）：按模型交集匹配所选渠道分组的启用模板，每命中一条渠道，请求内同步推送到站点并落库（密钥不落库，随请求飞行）；配置存主表 nasub_supply，渠道挂 supply_id，matches 逐命中回执；标识必填，批次名称与渠道名均按「标识-日期-时间-随机码」生成
 //	@Tags         nasub-channels
 //	@Accept       json
 //	@Param        body  body  channels.CreateRequest  true  "上号表单"
@@ -200,47 +200,6 @@ func (e Channels) SetSupplyStatus(c *gin.Context) {
 		return
 	}
 	e.OK(gin.H{"channels": n}, "批次状态已下发，渠道由推送服务收敛")
-}
-
-// UpdateSupply
-//
-//	@Summary      批次修改（改主表 + 重新匹配 + 子表三态同步）
-//	@Description  按所选分组重跑交集匹配：仍匹配的原位改（新配置随推送下发，密钥留空保持现有密钥）；不再匹配的停用（意图先行，worker 收敛远端）；新命中的新建并同步推送（需密钥）。返回 updated/disabled/added 与逐模板回执
-//	@Tags         nasub-channels
-//	@Accept       json
-//	@Param        id    path  int  true  "批次（上传主表）id"
-//	@Param        body  body  channels.UpdateRequest  true  "批次修改表单"
-//	@Security    Bearer
-//	@Success     200  {object} response.Response
-//	@Router       /api/v1/nasub/supplies/{id} [put]
-func (e Channels) UpdateSupply(c *gin.Context) {
-	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
-		e.Errors = err
-		return
-	}
-	id, err := pathID(c)
-	if err != nil || id <= 0 {
-		e.Error(400, nil, "无效的批次 id")
-		return
-	}
-	req := channels.UpdateRequest{}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		e.Error(400, err, "参数不合法")
-		return
-	}
-	cl := nasubCaller(c)
-	res, err := channels.Service{}.UpdateSupply(c.Request.Context(), cl, id, req, int(cl.UserID), cl.Username)
-	if err != nil {
-		e.Logger.Error("nasub supply update: ", err)
-		clientErr(&e.Api, err, "批次修改失败")
-		return
-	}
-	msg := "批次已更新"
-	if res.Disabled > 0 || len(res.PendingPools) > 0 {
-		msg += "，停用与未送达站点由推送服务收敛"
-	}
-	e.OK(gin.H{"updated": res.Updated, "disabled": res.Disabled, "added": res.Added,
-		"matches": res.Matches, "pending_pools": res.PendingPools}, msg)
 }
 
 // LostSync

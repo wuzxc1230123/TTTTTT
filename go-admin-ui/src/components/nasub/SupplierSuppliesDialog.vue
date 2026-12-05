@@ -7,10 +7,11 @@
     destroy-on-close
     class="supplier-supplies-dialog"
   >
-    <!-- 与渠道管理页（/nasub/admin/channels）同一个主表面板：同一套筛选/
-         列/批次启停/测试/修改，点渠道名称进子表明细。数据按该供应商
-         user_id 收窄（总代由后端按家族展开，与供应商行的家族合计同口径）。 -->
-    <SuppliesPanel v-if="supplier" :user-id="supplier.userId" />
+    <!-- 与渠道管理页（/nasub/admin/channels）同一个主表面板：同一套筛选
+         与列，只显示批次名称；readonly = 纯读——无测试/修改按钮、批次状态
+         退为标签、明细弹窗同样只读。数据按该供应商 user_id 收窄（总代由
+         后端按家族展开，与供应商行的家族合计同口径）。 -->
+    <SuppliesPanel v-if="supplier" :user-id="supplier.userId" readonly />
   </el-dialog>
 </template>
 
@@ -21,9 +22,11 @@ import SuppliesPanel from '@/components/nasub/SuppliesPanel.vue'
 import type { SupplierView } from '@/api/nasub'
 
 /**
- * 供应商管理页「渠道管理」弹窗：不再自持一份主表实现，直接复用渠道管理
- * 页的 SuppliesPanel（传 userId 只看该供应商名下批次），保证两侧逻辑
- * 永远一致；destroy-on-close 让每次打开都按当前供应商重挂载重查。
+ * 「渠道管理」弹窗（供应商管理页 / 工作台子供应商管理页共用）：不再自持
+ * 一份主表实现，直接复用渠道管理页的 SuppliesPanel（传 userId 只看该
+ * 供应商名下批次，readonly 纯读——无测试/修改/启停，明细弹窗同样只读），
+ * 保证各入口逻辑永远一致；destroy-on-close 让每次打开都按当前供应商
+ * 重挂载重查。
  */
 const props = defineProps<{ visible: boolean; supplier: SupplierView | null }>()
 const emit = defineEmits<{ 'update:visible': [value: boolean] }>()
