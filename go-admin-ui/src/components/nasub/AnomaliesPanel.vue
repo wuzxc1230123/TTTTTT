@@ -1,27 +1,51 @@
 <template>
   <div class="anomalies-panel">
     <!-- 同步异常台账：一行 = 一个问题实例（指纹去重，复现只涨次数与最近
-         时间）。快照列（渠道/标识/分组/站点/归属人）在发现时刻定格；证据
-         列展开 detail JSON（消耗 old→new / 配置外模型清单）。只读：台账由
-         worker 的同步轮写入，页面没有裁决动作。 -->
+         时间）。快照列（批次/渠道/分组/站点/归属人）在发现时刻定格。
+         只读：台账由 worker 的同步轮写入，页面没有裁决动作。筛选定版四
+         个：时间范围 / 异常类型 / 批次名称 / 渠道名称。 -->
     <ProTable :table="table">
       <template #search>
+        <el-form-item :label="$t('nasub.anomalies.timeRange')">
+          <el-date-picker
+            v-model="range"
+            type="datetimerange"
+            value-format="X"
+            :start-placeholder="$t('nasub.anomalies.startPh')"
+            :end-placeholder="$t('nasub.anomalies.endPh')"
+            @change="applyRange"
+          />
+        </el-form-item>
         <el-form-item :label="$t('nasub.anomalies.kind')">
           <el-select v-model="table.query.kind" clearable @change="table.search()">
-            <el-option :label="$t('nasub.anomalies.kindQuota')" value="quota_drop" />
-            <el-option :label="$t('nasub.anomalies.kindModels')" value="models_mismatch" />
+            <el-option-group
+              v-for="cat in anomalyCategories"
+              :key="cat"
+              :label="$t(categoryView(cat)!.labelKey)"
+            >
+              <el-option
+                v-for="k in kindsOf(cat)"
+                :key="k"
+                :label="$t(anomalyKindView(k).labelKey)"
+                :value="k"
+              />
+            </el-option-group>
           </el-select>
         </el-form-item>
-        <el-form-item :label="$t('nasub.channels.pool')">
-          <el-select v-model="table.query.pool_id" clearable filterable @change="table.search()">
-            <el-option v-for="p in pools" :key="p.id" :label="p.name" :value="p.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item :label="$t('nasub.channels.label')">
+        <el-form-item :label="$t('nasub.anomalies.supply')">
           <el-input
-            v-model="table.query.label"
+            v-model="table.query.supply_label"
             clearable
             :placeholder="$t('nasub.supplies.labelPh')"
+            @keyup.enter="table.search()"
+            @clear="table.search()"
+          />
+        </el-form-item>
+        <el-form-item :label="$t('nasub.anomalies.channel')">
+          <el-input
+            v-model="table.query.channel_name"
+            clearable
+            :placeholder="$t('nasub.anomalies.channelNamePh')"
             @keyup.enter="table.search()"
             @clear="table.search()"
           />
@@ -42,10 +66,29 @@
       </el-table-column>
       <el-table-column :label="$t('nasub.anomalies.kind')" min-width="130">
         <template #default="{ row }">
-          <el-tag :type="kindTag(row.kind)" size="small" disable-transitions>{{ kindLabel(row.kind) }}</el-tag>
+          <el-tag :type="anomalyKindView(row.kind).tag" size="small" disable-transitions>
+            {{ anomalyKindLabel(row.kind, t) }}
+          </el-tag>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.channels.name')" min-width="200" show-overflow-tooltip>
+      <!-- 类别列：类型的粗分组（后端按 kind 派生随行下发；未知退 —） -->
+      <el-table-column :label="$t('nasub.anomalies.category')" min-width="90">
+        <template #default="{ row }">
+          <el-tag
+            v-if="categoryView(row.category)"
+            :type="categoryView(row.category)!.tag"
+            size="small"
+            disable-transitions
+          >{{ $t(categoryView(row.category)!.labelKey) }}</el-tag>
+          <span v-else>—</span>
+        </template>
+      </el-table-column>
+      <!-- 批次名称与渠道名称分列：批次名是主表自己的名字（读侧按渠道挂
+           的批次现解析，批次行没了退 —）；渠道名是推送名，副行保留标识。 -->
+      <el-table-column :label="$t('nasub.anomalies.supply')" min-width="200" show-overflow-tooltip>
+        <template #default="{ row }">{{ row.supply_label || '—' }}</template>
+      </el-table-column>
+      <el-table-column :label="$t('nasub.anomalies.channel')" min-width="200" show-overflow-tooltip>
         <template #default="{ row }">
           <div>{{ row.channel_name }}</div>
           <div class="sub-line">{{ row.channel_label }}</div>
@@ -59,25 +102,6 @@
       </el-table-column>
       <el-table-column :label="$t('nasub.channels.owner')" min-width="110">
         <template #default="{ row }">{{ row.owner_name || '—' }}</template>
-      </el-table-column>
-      <!-- 证据列：消耗变少 old→new；模型超出配置列出配置外模型。JSON 解析
-           失败（异常证据不可读）时原样透出，不给静默吞掉。 -->
-      <el-table-column :label="$t('nasub.anomalies.evidence')" min-width="220">
-        <template #default="{ row }">
-          <template v-if="evidenceOf(row)">
-            <span v-if="row.kind === 'quota_drop'" class="evidence">
-              {{ $t('nasub.anomalies.evidenceQuota', { old: evidenceOf(row)!.old, now: evidenceOf(row)!.new }) }}
-            </span>
-            <template v-else>
-              <el-tooltip :content="(evidenceOf(row)!.extra || []).join(', ')" placement="top">
-                <span class="evidence">
-                  {{ $t('nasub.anomalies.evidenceModels', { count: (evidenceOf(row)!.extra || []).length, models: (evidenceOf(row)!.extra || []).join(', ') }) }}
-                </span>
-              </el-tooltip>
-            </template>
-          </template>
-          <span v-else class="evidence">{{ row.detail }}</span>
-        </template>
       </el-table-column>
       <el-table-column :label="$t('nasub.anomalies.occurrences')" width="90">
         <template #default="{ row }">
@@ -99,54 +123,65 @@ import { useI18n } from 'vue-i18n'
 
 import ProTable from '@/components/ProTable/index.vue'
 import { useTable } from '@/composables'
-import { listChannelAnomalies, listPoolNames, type ChannelAnomalyRow, type PoolName } from '@/api/nasub'
+import { listChannelAnomalies, type ChannelAnomalyRow } from '@/api/nasub'
+import {
+  anomalyCategories, anomalyKindView, anomalyKindLabel, anomalyCategoryView,
+  type AnomalyCategory
+} from '@/constants/anomalies'
 
 /**
  * 「同步异常」页（供货管理）：同步轮写进台账的问题清单——消耗变少
- * （quota_drop，站点计数被清零或渠道被带外重建）与站点模型超出配置
- * （models_mismatch，远端 models 比我方 spec 多出模型）。行上的渠道/分组/
- * 站点/归属人是发现时刻的快照，渠道改名、迁移、删除后仍能定位问题。
- * 只读页：台账由 worker 写入，这里没有裁决动作。
+ * （quota_drop，账务）、站点模型超出配置（models_mismatch，配置）、远端
+ * 已删（remote_deleted，生命周期：站点点读确认渠道行已不存在，本地仍是
+ * 「启用」幽灵；批次状态由兜底轮自动翻停）。行上的批次/渠道/分组/站点/
+ * 归属人是发现时刻的快照，渠道改名、迁移、删除后仍能定位问题。只读页。
  */
 const { t } = useI18n()
 
-const pools = ref<PoolName[]>([])
+// 类型按类别分组进异常类型下拉（group 只做展示，筛选值仍是 kind 本身）。
+const kindsOf = (cat: AnomalyCategory) =>
+  Object.keys(kindCategoryOf).filter(kind => kindCategoryOf[kind] === cat)
+const kindCategoryOf: Record<string, AnomalyCategory> = {
+  quota_drop: 'billing', models_mismatch: 'config', remote_deleted: 'lifecycle'
+}
+const categoryView = anomalyCategoryView
 
-const table = useTable<ChannelAnomalyRow, { kind?: string; pool_id?: number; label?: string }>({
+// ---- 四个筛选 ----
+// 时间范围打在「最近复现」上（页面按它排序，运营的读序）：value-format="X"
+// 让选择器直接产出 unix 秒，含端点，与后端 start_time/end_time 同尺。
+const range = ref<[number, number] | null>(null)
+function applyRange(v: [number, number] | null) {
+  if (v && v[0] && v[1]) {
+    table.query.start_time = Number(v[0])
+    table.query.end_time = Number(v[1])
+  } else {
+    table.query.start_time = undefined
+    table.query.end_time = undefined
+  }
+  void table.search()
+}
+
+const table = useTable<ChannelAnomalyRow, {
+  kind?: string; start_time?: number; end_time?: number
+  supply_label?: string; channel_name?: string
+}>({
   api: async q => {
     const res = await listChannelAnomalies({
-      kind: q.kind || undefined, pool_id: q.pool_id || undefined,
-      label: (q.label || '').trim() || undefined,
+      kind: q.kind || undefined,
+      start_time: q.start_time || undefined, end_time: q.end_time || undefined,
+      supply_label: (q.supply_label || '').trim() || undefined,
+      channel_name: (q.channel_name || '').trim() || undefined,
       pageIndex: q.pageIndex, pageSize: q.pageSize
     })
     return res
   },
   idKey: 'id',
-  defaultQuery: () => ({ kind: undefined, pool_id: undefined, label: undefined })
+  defaultQuery: () => ({ kind: undefined, start_time: undefined, end_time: undefined,
+    supply_label: undefined, channel_name: undefined })
 })
-
-void listPoolNames().then(res => { pools.value = res.data ?? [] }).catch(() => { /* 拦截器已报错：站点筛选退化不可用 */ })
 
 function refresh() {
   void table.getList()
-}
-
-/** 证据 JSON 的读取：不可读的 detail 返回 undefined，模板退原样透出。 */
-function evidenceOf(row: ChannelAnomalyRow): { old?: number; new?: number; extra?: string[] } | undefined {
-  try {
-    return JSON.parse(row.detail || '') as { old?: number; new?: number; extra?: string[] }
-  } catch {
-    return undefined
-  }
-}
-
-function kindLabel(kind: string): string {
-  return kind === 'quota_drop' ? t('nasub.anomalies.kindQuota')
-    : kind === 'models_mismatch' ? t('nasub.anomalies.kindModels') : kind
-}
-
-function kindTag(kind: string): 'danger' | 'warning' {
-  return kind === 'quota_drop' ? 'danger' : 'warning'
 }
 
 function formatAt(sec?: number): string {
@@ -158,11 +193,5 @@ function formatAt(sec?: number): string {
 .sub-line {
   color: var(--el-text-color-secondary);
   font-size: 12px;
-}
-
-.evidence {
-  font-size: 12px;
-  color: var(--el-text-color-regular);
-  word-break: break-all;
 }
 </style>

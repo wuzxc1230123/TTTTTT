@@ -138,17 +138,23 @@ func TestSyncSupplyAutoOffWaitsForCleanDelivery(t *testing.T) {
 		t.Fatalf("未翻转不应写审计, 得 %d", n)
 	}
 
-	// 失败投放同样算未收口（与失联页第三判据同尺）
+	// 失败投放不算未收口：创建失败是终态（方案 B 无钥可重试，永远不会把
+	// 人工启用送达），快照已被 DemoteGoneStatuses 降成 2 的全关实况由此能
+	// 落成停用——「远端已删/创建失败」批次不再被死投放撑住。
 	if err := db.Model(&models.ChannelPlacement{}).Where("channel_id = 51").
 		Updates(map[string]any{"status_dirty": false, "state": "failed"}).Error; err != nil {
 		t.Fatalf("stage failed placement: %v", err)
 	}
 	SyncSupplyStatuses(ctx, db, []int{9})
-	if got := supplyStatus(t, db, 9); got != 1 {
-		t.Fatalf("failed 投放在途仍不得判停用, 得 %d", got)
+	if got := supplyStatus(t, db, 9); got != 2 {
+		t.Fatalf("failed 投放是终态，全关实况应判停用, 得 %d", got)
+	}
+	if n := auditCount(t, db, "supply.auto_status"); n != 1 {
+		t.Fatalf("翻转应写 1 条审计, 得 %d", n)
 	}
 
-	// 收口 + 快照跟上来（投递成功、复刻读回启用）→ 保持启用，不写审计
+	// 收口 + 快照跟上来（重推成功、复刻读回启用）→ on_intent 规则把批次
+	// 自愈翻回启用
 	if err := db.Model(&models.ChannelPlacement{}).Where("channel_id = 51").
 		Update("state", "created").Error; err != nil {
 		t.Fatalf("stage delivered: %v", err)
@@ -158,10 +164,10 @@ func TestSyncSupplyAutoOffWaitsForCleanDelivery(t *testing.T) {
 	}
 	SyncSupplyStatuses(ctx, db, []int{9})
 	if got := supplyStatus(t, db, 9); got != 1 {
-		t.Fatalf("收口且实况启用应保持 1, 得 %d", got)
+		t.Fatalf("收口且实况启用应把批次翻回 1, 得 %d", got)
 	}
-	if n := auditCount(t, db, "supply.auto_status"); n != 0 {
-		t.Fatalf("无翻转不应写审计, 得 %d", n)
+	if n := auditCount(t, db, "supply.auto_status"); n != 2 {
+		t.Fatalf("两次真实翻转应共 2 条审计, 得 %d", n)
 	}
 
 	// 投放干净之后站点自动禁用（快照 3）→ 实况赢了，照常判停用
@@ -172,8 +178,8 @@ func TestSyncSupplyAutoOffWaitsForCleanDelivery(t *testing.T) {
 	if got := supplyStatus(t, db, 9); got != 2 {
 		t.Fatalf("投递收口后站点自动禁用应把批次翻成 2, 得 %d", got)
 	}
-	if n := auditCount(t, db, "supply.auto_status"); n != 1 {
-		t.Fatalf("真实翻转应写 1 条审计, 得 %d", n)
+	if n := auditCount(t, db, "supply.auto_status"); n != 3 {
+		t.Fatalf("三次真实翻转应共 3 条审计, 得 %d", n)
 	}
 }
 

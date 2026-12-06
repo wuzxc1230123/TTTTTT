@@ -152,7 +152,7 @@
       </el-collapse-item>
     </el-collapse>
 
-    <ProTable :table="table" row-key="id" selection :actions-width="280">
+    <ProTable :table="table" row-key="id" selection :actions-width="240">
       <!-- 渠道ID：本地 id 主显（系统内沟通/筛选都用它），远端 new-api 的
            id 次行小字——在远端平台操作时才需要它 -->
       <el-table-column :label="$t('nasub.channels.channelId')" min-width="110">

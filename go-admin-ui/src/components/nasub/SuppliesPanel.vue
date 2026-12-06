@@ -159,7 +159,7 @@
       <!-- 操作：查看 = 批次配置只读弹窗（提交原样：分类/分组/模型/密钥模式
            /代理/RPM/映射/类型附加字段）；测试 = 随机选该批次的一个渠道/站点
            开测试弹窗。只读面（失联渠道页）整列不渲染，换成补齐入口 -->
-      <el-table-column v-if="!readonly" :label="$t('nasub.channels.testActions')" width="130">
+      <el-table-column v-if="!readonly" :label="$t('nasub.channels.testActions')" width="130" fixed="right">
         <template #default="{ row }">
           <el-button link type="primary" size="small" @click="openView(row)">
             {{ $t('nasub.supplies.view') }}
@@ -175,7 +175,7 @@
       </el-table-column>
       <!-- 失联渠道页（lostOnly）：补齐失败命中——带上批次定位字段跳上号页
            （?retry=），配置沿用主表，密钥重新粘贴 -->
-      <el-table-column v-if="lostOnly" :label="$t('nasub.channels.testActions')" width="100">
+      <el-table-column v-if="lostOnly" :label="$t('nasub.channels.testActions')" width="100" fixed="right">
         <template #default="{ row }">
           <el-button link type="primary" size="small" @click="goRetry(row)">
             {{ $t('nasub.supplies.retryHits') }}
@@ -379,7 +379,7 @@ const table = useTable<SupplyRow, { label?: string; type?: number; status?: numb
   defaultQuery: () => ({
     // 上号结果卡「去渠道管理」带回的批次名称（keyword）落在批次名称搜索上；
     // user_id = 归属人下拉（总代 family-filter）
-    label: (route.query.keyword as string) || undefined, type: undefined, status: 0,
+    label: (route.query.keyword as string) || undefined, type: undefined, status: 1,
     user_id: undefined
   })
 })

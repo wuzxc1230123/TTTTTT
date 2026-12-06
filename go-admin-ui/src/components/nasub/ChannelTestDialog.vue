@@ -97,7 +97,7 @@
           <span v-else class="test-muted">-</span>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.channels.testActions')" width="72" align="center">
+      <el-table-column :label="$t('nasub.channels.testActions')" width="72" align="center" fixed="right">
         <template #default="{ row }">
           <el-button
             link

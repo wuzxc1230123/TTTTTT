@@ -2,7 +2,7 @@
   <PageContainer>
     <el-row :gutter="16">
       <el-col :span="24" :xs="24">
-        <ProTable :table="table" row-key="userId" :actions-width="280">
+        <ProTable :table="table" row-key="userId" :actions-width="240">
           <template #search>
             <el-form-item :label="$t('nasub.users.username')">
               <el-input v-model="table.query.username" clearable />
@@ -46,8 +46,11 @@
               {{ $t('nasub.users.channelManage') }}
             </el-button>
             <!-- 折扣：弹窗看该供应商在全部启用分组上的生效折扣，并可直接设
-                 定/恢复分组价（管理员直调，动的是下一张账的计价） -->
+                 定/恢复分组价（管理员直调，动的是下一张账的计价）。子供应商
+                 不显示：计价与折扣是总代/供应商层的事，子账号用量归结到其
+                 总代结算（level 3） -->
             <el-button
+              v-if="row.level !== 3"
               v-permisaction="['nasub:users:rates']"
               link
               type="primary"
@@ -60,16 +63,18 @@
               type="primary"
               @click="openEdit(row)"
             >{{ $t('common.edit') }}</el-button>
-            <!-- 子供应商同样有登记结账/结账记录：账单勾自己名下的（家族里它
-                 自己的批次），结算行仍记在其总代名下（家族同一本账），后端
-                 负责落到总代 -->
+            <!-- 登记结账/结账记录：子供应商不显示（用量归结到其总代，家族
+                 同一本账——收付款动作在总代/供应商行做）；此前子供应商也有
+                 入口，账单勾自己名下的批次，现按子账号口径收掉 -->
             <el-button
+              v-if="row.level !== 3"
               v-permisaction="['nasub:users:settle']"
               link
               type="primary"
               @click="openSettle(row)"
             >{{ $t('nasub.users.settle') }}</el-button>
             <el-button
+              v-if="row.level !== 3"
               v-permisaction="['nasub:users:settle']"
               link
               type="primary"

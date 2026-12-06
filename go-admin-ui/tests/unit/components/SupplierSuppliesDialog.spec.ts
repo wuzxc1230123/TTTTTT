@@ -122,7 +122,7 @@ describe('SupplierSuppliesDialog 渠道管理弹窗（复用 SuppliesPanel）', 
   it('打开即按该供应商 user_id 拉批次：标题带账号、主表行渲染', async() => {
     const wrapper = await mountDialog()
     expect(mocks.listSupplies).toHaveBeenCalledWith(
-      { user_id: 42, label: undefined, type: undefined, status: undefined, pageIndex: 1, pageSize: 10 })
+      { user_id: 42, label: undefined, type: undefined, status: 1, pageIndex: 1, pageSize: 10 })
     expect(wrapper.find('.el-dialog__title').text()).toBe(`${t('nasub.users.channelManage')} · sup_a`)
     const rows = wrapper.findAll('.el-table__row')
     expect(rows).toHaveLength(1)

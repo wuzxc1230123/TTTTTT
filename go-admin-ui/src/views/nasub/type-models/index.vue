@@ -267,7 +267,9 @@ const table = useTable<{ name: string; enabled: boolean }, { name?: string; enab
     } as ApiResponse<PageResult<{ name: string; enabled: boolean }>>
   },
   idKey: 'name',
-  defaultQuery: () => ({ name: undefined, enabled: undefined }),
+  // 状态筛选默认「启用」：清单只增不删，停用的是少数，默认视图给在用的；
+  // 要看停用的切下拉或清空（undefined = 不过滤）
+  defaultQuery: () => ({ name: undefined, enabled: 'enabled' }),
   immediate: false
 })
 

@@ -112,7 +112,8 @@ export function publicationView(pub: SupplierPublication): PublicationView | nul
   return publicationViews[pub.state] ?? { labelKey: 'nasub.channels.publicationFallback', tag: 'warning' }
 }
 
-type Translate = (key: string, params?: Record<string, unknown>) => string
+/** 翻译函数形（发布文案/兜底文案都按它注入；台账等模块复用）。 */
+export type Translate = (key: string, params?: Record<string, unknown>) => string
 
 const publicationNoteKeys: Record<string, string> = {
   multi_key_publication_unsupported: 'nasub.channels.publicationNoteMultiKey',

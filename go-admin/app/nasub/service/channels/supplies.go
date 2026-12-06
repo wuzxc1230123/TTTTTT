@@ -521,11 +521,14 @@ func (s Service) SetSupplyStatus(ctx context.Context, c Caller, supplyID, status
 // （remoteStatusExpr：快照优先、意图兜底，2/3 都算「关」），两个方向非对称，
 // 各有一把护栏：
 //   - 全关（批次下有渠道且合并状态全为关）→ 批次 2，但**投递未收口不判**：
-//     批次下任一渠道还有未送达/在途/失败的推送（placement 脏标志或非 created
-//     态，与失联页第三判据同尺）时，旧快照的「关」可能是人工启用收敛在途的
-//     残影——此刻翻转会把人工启用打回去（站点宕机时永远翻不回来）。护栏让
-//     停用方向也和启用方向一样「意图先行、实况收口后才认」：站点自动禁用/
-//     带外改动发生在上次投递之后（投放干净），护栏不挡。
+//     批次下任一渠道还有未送达/在途的推送（placement 脏标志或 pending/pushing
+//     态）时，旧快照的「关」可能是人工启用收敛在途的残影——此刻翻转会把人工
+//     启用打回去（站点宕机时永远翻不回来）。failed 不算在途：创建失败是终态
+//     （方案 B 无钥可重试），永远不会把启用送达——「远端已删/创建失败」批次
+//     的全关实况（快照已被 DemoteGoneStatuses 降成停用）由此能落成停用；事后
+//     若真推成功，on_intent 规则把批次翻回来。护栏让停用方向也和启用方向一样
+//     「意图先行、实况收口后才认」：站点自动禁用/带外改动发生在上次投递之后
+//     （投放干净），护栏不挡。
 //   - 有一条「启用」且 want=1 → 批次 1。want=1 是人工停批次的护栏——收敛
 //     完成前未刷新渠道的旧快照仍是「启用」，没有这把尺子过渡窗内会把人工
 //     停用翻回去；而自动禁用的恢复路径（站点重开、单渠道重开）want 从未
@@ -567,6 +570,56 @@ func SyncAllSupplyStatuses(ctx context.Context, orm *gorm.DB) {
 	syncSupplyStatusRollup(ctx, orm, ``, nil)
 }
 
+// livePlacementCond 是「一个投放仍承载着渠道」的判据（p = 投放别名）：
+// 在途创建（pending/pushing）、已建且站点还有行（state_json 非空）或刚推完
+// 还没读过（state_at=0）、带未落地的改动（脏标志）。已建但点读确认站点已
+// 无此行（读过之后 state_json 落空）与创建失败（方案 B 不存密钥，重试无钥
+// 可用，终态——ResubmitKeyHint 的口径）都不承载任何东西：渠道在这些站点
+// 上已不存在。
+const livePlacementCond = `(p.state IN ('pending', 'pushing')
+	OR (p.state = 'created' AND (p.state_json IS NOT NULL OR COALESCE(p.state_at, 0) = 0))
+	OR p.status_dirty = 1 OR p.config_dirty = 1 OR p.keys_dirty = 1)`
+
+// DemoteGoneStatuses 把「幽灵启用」的渠道快照按实况降为停用：渠道的远端
+// 归属全部落空（有投放，但没有任何一个投放仍承载渠道——站点已删或创建
+// 失败）而快照语义还读「启用」（cached=1，或 cached 从未落过回退 want=1）
+// 时，把快照写成 2。快照不降，明细汇总条、已启用筛选与批次状态派生就都
+// 被死渠道撑住——批次永远翻不回停用，这正是「本地在册、远端已删」批次
+// 自动禁用的第一半；第二半是 syncSupplyStatusRollup 的在途守卫不再把
+// failed 当在途。
+//
+// 与 WriteSnapshots 的 0-保留不冲突：0-保留防的是「轻量读没带 status」误杀
+// 启用渠道，这里动手的恰恰是有「站点已无行」明确事实的渠道——确认缺席与
+// 创建失败都是终态，事后渠道真被重建/重推成功时，recache/快照轮会把实况
+// 写回来。无投放行的老渠道不判（没有站点归属可言）；pending/pushing/脏
+// 投放、未读的 created 投放（刚推完）都算仍在承载，不动。
+//
+// 只写渠道快照两列，不动 want——意图仍是人工的领地，失联页的对账与裁决
+// 照常（远端已删的渠道以 remote_expr ≠ want 进失联页）。幂等（同值
+// no-op），best-effort，失败等下一轮。随批次状态兜底轮分钟级调用。
+func DemoteGoneStatuses(ctx context.Context, orm *gorm.DB) {
+	if orm == nil {
+		return
+	}
+	// 目标表只有 nasub_channel；子查询只碰投放表，MySQL 的 1093 不沾边。
+	// CASE 与 remoteStatusExpr 同尺（快照优先、意图兜底），只是 UPDATE 目标
+	// 表的列在两种方言下都得裸写（带别名 sqlite 不认）。
+	db := orm.WithContext(ctx).Exec(`UPDATE nasub_channel
+		SET cached_status = 2, cached_updated_at = ?
+		WHERE deleted_at = 0
+		  AND (CASE WHEN COALESCE(cached_status, 0) = 0 THEN want_status
+			WHEN cached_status IN (2, 3) THEN 2
+			ELSE cached_status END) = 1
+		  AND EXISTS (SELECT 1 FROM nasub_channel_placement p
+			WHERE p.channel_id = nasub_channel.id AND p.deleted_at = 0)
+		  AND NOT EXISTS (SELECT 1 FROM nasub_channel_placement p
+			WHERE p.channel_id = nasub_channel.id AND p.deleted_at = 0 AND ` + livePlacementCond + `)`,
+		time.Now().Unix())
+	if db.Error != nil {
+		logf("demote gone statuses: %v", db.Error)
+	}
+}
+
 // syncSupplyStatusRollup 跑派生 SQL 并落地翻转；extra 是追加在批次过滤后的
 // WHERE 片段（IN 命中或空=全量），args 是它的绑定参数。两处调用共用同一份
 // 判定与审计，规则漂移只可能发生在这一处。
@@ -581,15 +634,18 @@ func syncSupplyStatusRollup(ctx context.Context, orm *gorm.DB, extra string, arg
 	}
 	// LEFT JOIN 让无渠道的批次也回行（total=0 跳过）；GROUP BY 带上 s.status
 	// 过 ONLY_FULL_GROUP_BY。合并状态沿用 remoteStatusExpr（别名同为 c）；
-	// inflight 是投递收口判据，与 lostChannelCond 的第三判据同尺，EXISTS 走
-	// placement 的 channel_id 主键前缀索引。
+	// inflight 是投递收口判据，EXISTS 走 placement 的 channel_id 主键前缀
+	// 索引。failed 不算在途：创建失败是终态（方案 B 无钥可重试），它永远
+	// 不会把人工启用送达——挡在守卫外，「远端已删/创建失败」批次的全关实况
+	// 才能落成停用（DemoteGoneStatuses 已把这类渠道的快照降成 2；万一事后
+	// 真推成功了，on_intent 规则自然把批次翻回来，翻转是自愈的）。
 	q := `SELECT s.id AS supply_id, s.status AS cur_status,
 		COUNT(c.id) AS total,
 		COALESCE(SUM(CASE WHEN (` + remoteStatusExpr + `) = 1 THEN 1 ELSE 0 END), 0) AS on_cnt,
 		COALESCE(SUM(CASE WHEN (` + remoteStatusExpr + `) = 1 AND c.want_status = 1 THEN 1 ELSE 0 END), 0) AS on_intent,
 		COALESCE(MAX(CASE WHEN EXISTS (SELECT 1 FROM nasub_channel_placement p
 			WHERE p.channel_id = c.id AND p.deleted_at = 0
-			  AND (p.status_dirty = 1 OR p.state IN ('pending', 'pushing', 'failed')))
+			  AND (p.status_dirty = 1 OR p.state IN ('pending', 'pushing')))
 			THEN 1 ELSE 0 END), 0) AS inflight
 		FROM nasub_supply s
 		LEFT JOIN nasub_channel c ON c.supply_id = s.id AND c.deleted_at = 0

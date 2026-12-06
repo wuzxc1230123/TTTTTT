@@ -31,11 +31,16 @@ type SuppliesGetPageReq struct {
 }
 
 // AnomaliesGetPageReq 同步异常台账搜索：一行 = 一个问题实例（指纹去重），
-// 供货管理「同步异常」页的主视图。
+// 供货管理「同步异常」页的主视图。四个筛选：时间范围（最近复现）、异常
+// 类型、批次名称、渠道名称；category 是类型的粗分组（服务端能力，页面按
+// kind 分组呈现）。
 type AnomaliesGetPageReq struct {
 	dto.Pagination `search:"-"`
-	Kind           string `form:"kind"`    // 异常类型：quota_drop / models_mismatch；空 = 全部
-	PoolID         int64  `form:"pool_id"` // 发现时所在站点
-	Label          string `form:"label"`   // 批次标识模糊匹配
-	UserID         int64  `form:"user_id"` // 归属供应商（管理员任意，总代含名下家族）
+	Kind           string `form:"kind"`         // 异常类型：quota_drop / models_mismatch / remote_deleted；空 = 全部
+	Category       string `form:"category"`     // 类别：billing / config / lifecycle；空 = 全部
+	StartTime      int64  `form:"start_time"`   // 最近复现起点（unix 秒，含）
+	EndTime        int64  `form:"end_time"`     // 最近复现终点（unix 秒，含）
+	SupplyLabel    string `form:"supply_label"` // 批次名称模糊匹配
+	ChannelName    string `form:"channel_name"` // 渠道名称模糊匹配
+	UserID         int64  `form:"user_id"`      // 归属供应商（管理员任意，总代含名下家族）
 }

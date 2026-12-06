@@ -15,8 +15,9 @@ import (
 	"gorm.io/gorm"
 )
 
-// 同步异常台账：检测（消耗变少 / 站点模型超出配置）、指纹去重（复现只涨
-// 次数与最近时间）与台账列表（可见集收窄 + 归属人解析）。
+// 同步异常台账：检测（消耗变少 / 站点模型超出配置 / 远端已删）、类别映射、
+// 指纹去重（复现只涨次数与最近时间）与台账列表（可见集收窄、归属人解析、
+// 时间/批次/渠道/类别筛选）。
 
 var anomalyDBRun atomic.Int64
 
@@ -26,7 +27,7 @@ func anomalyDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	if err := db.AutoMigrate(&models.ChannelAnomaly{}); err != nil {
+	if err := db.AutoMigrate(&models.ChannelAnomaly{}, &models.Channel{}, &models.Supply{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	// 台账列表按 user_id 解析归属人：最小 sys_user 表即可。
@@ -64,6 +65,9 @@ func TestAnomalyWatcherQuotaDrop(t *testing.T) {
 	a := w.anoms[0]
 	if a.Kind != AnomalyQuotaDrop || a.ChannelId != 1 || a.PoolName != "本地测试站" {
 		t.Fatalf("anomaly = %s channel %d pool %q", a.Kind, a.ChannelId, a.PoolName)
+	}
+	if a.GroupName != "默认分组" {
+		t.Fatalf("quota_drop group = %q; want the spec's frozen group (both kinds snapshot it)", a.GroupName)
 	}
 	var detail struct {
 		Old float64 `json:"old"`
@@ -106,6 +110,152 @@ func TestAnomalyWatcherModelsMismatch(t *testing.T) {
 	}
 	if len(detail.Extra) != 1 || detail.Extra[0] != "m-extra" {
 		t.Fatalf("extra = %v; want [m-extra]", detail.Extra)
+	}
+}
+
+// 远端已删：本池投放声称站点有行，而本轮点读确认没了（fresh 里该 id 带
+// nil 条目）→ 记 remote_deleted，类别 lifecycle，证据带 newapi id；本轮没
+// 读过该 id（fresh 无此键）、读到了行、投放不在本池/未在建——都不判。
+func TestAnomalyWatcherRemoteDeleted(t *testing.T) {
+	m := anomalyMapping(1, 0, "m-a") // placement {pool 9, newapi 501, created}
+
+	gone := NewAnomalyWatcher(&connection.Pool{ID: 9, Name: "本地测试站"}, 9,
+		map[int]*newapi.Channel{501: nil})
+	gone.Watch(m, 0)
+	if len(gone.anoms) != 1 {
+		t.Fatalf("candidates = %d; want the single remote_deleted", len(gone.anoms))
+	}
+	a := gone.anoms[0]
+	if a.Kind != AnomalyRemoteDeleted || a.ChannelId != 1 || a.PoolName != "本地测试站" {
+		t.Fatalf("anomaly = %s channel %d pool %q", a.Kind, a.ChannelId, a.PoolName)
+	}
+	if AnomalyCategoryOf(a.Kind) != AnomalyCatLifecycle {
+		t.Fatalf("category = %q; want lifecycle", AnomalyCategoryOf(a.Kind))
+	}
+	var detail struct {
+		NewapiChannelId int `json:"newapi_channel_id"`
+	}
+	if err := json.Unmarshal([]byte(a.Detail), &detail); err != nil || detail.NewapiChannelId != 501 {
+		t.Fatalf("detail = %s (%v); want newapi_channel_id 501", a.Detail, err)
+	}
+
+	// 本轮没读过该 id（fresh 无此键）→ 不判：缺席要有证据，不能凭页面上没见到
+	unread := NewAnomalyWatcher(nil, 9, map[int]*newapi.Channel{})
+	unread.Watch(m, 0)
+	if len(unread.anoms) != 0 {
+		t.Fatalf("unread id must not be judged, got %d candidates", len(unread.anoms))
+	}
+	// 读到了行（站点还在）→ 不判
+	alive := NewAnomalyWatcher(nil, 9, map[int]*newapi.Channel{501: {ID: 501, Models: "m-a"}})
+	alive.Watch(m, 0)
+	if len(alive.anoms) != 0 {
+		t.Fatalf("live row must not be judged, got %d candidates", len(alive.anoms))
+	}
+	// 投放在别的池（本池没有它的投放）→ 不判
+	other := m
+	other.Placements = []Placement{{PoolID: 8, NewAPIID: 501, State: "created"}}
+	elsewhere := NewAnomalyWatcher(nil, 9, map[int]*newapi.Channel{501: nil})
+	elsewhere.Watch(other, 0)
+	if len(elsewhere.anoms) != 0 {
+		t.Fatalf("another pool's placement must not be judged here, got %d candidates", len(elsewhere.anoms))
+	}
+}
+
+// 类别映射：三档各归其类，未知 kind 退空串（页面显示 —，过滤匹配不到）。
+func TestAnomalyCategoryOf(t *testing.T) {
+	cases := map[string]string{
+		AnomalyQuotaDrop:      AnomalyCatBilling,
+		AnomalyModelsMismatch: AnomalyCatConfig,
+		AnomalyRemoteDeleted:  AnomalyCatLifecycle,
+		"unknown_kind":        "",
+		"":                    "",
+	}
+	for kind, want := range cases {
+		if got := AnomalyCategoryOf(kind); got != want {
+			t.Fatalf("AnomalyCategoryOf(%q) = %q; want %q", kind, got, want)
+		}
+	}
+	if kinds := anomalyCategoryKinds(AnomalyCatLifecycle); len(kinds) != 1 || kinds[0] != AnomalyRemoteDeleted {
+		t.Fatalf("category kinds = %v; want [remote_deleted]", kinds)
+	}
+	if kinds := anomalyCategoryKinds("nope"); len(kinds) != 0 {
+		t.Fatalf("unknown category kinds = %v; want empty", kinds)
+	}
+}
+
+// 台账筛选：类别（kind IN 下探）、未知类别短路为空、最近复现时间窗、
+// 渠道名称与批次名称（IN 下探到主表 label）模糊匹配。
+func TestListAnomaliesCategoryAndTimeFilters(t *testing.T) {
+	db := anomalyDB(t)
+	ctx := context.Background()
+
+	batch := models.Supply{Label: "客户A-20260101-000000-aa11"}
+	if err := db.Create(&batch).Error; err != nil {
+		t.Fatal(err)
+	}
+	ch := models.Channel{SupplyId: &batch.Id, Name: "客户A-20260101-000000-abcd"}
+	if err := db.Create(&ch).Error; err != nil {
+		t.Fatal(err)
+	}
+	rows := []models.ChannelAnomaly{
+		{ChannelId: ch.Id, PoolId: 9, Kind: AnomalyQuotaDrop, Fingerprint: "c1", ChannelName: ch.Name,
+			OwnerUserId: 7, AdminId: 7, OwnerName: "gys", FirstSeenAt: 100, LastSeenAt: 400, Detail: "{}"},
+		{ChannelId: ch.Id, PoolId: 9, Kind: AnomalyModelsMismatch, Fingerprint: "c2", ChannelName: ch.Name,
+			OwnerUserId: 7, AdminId: 7, OwnerName: "gys", FirstSeenAt: 100, LastSeenAt: 300, Detail: "{}"},
+		{ChannelId: ch.Id, PoolId: 9, Kind: AnomalyRemoteDeleted, Fingerprint: "c3", ChannelName: "别的名字-20260102-000000-ef01",
+			OwnerUserId: 7, AdminId: 7, OwnerName: "gys", FirstSeenAt: 100, LastSeenAt: 200, Detail: "{}"},
+	}
+	for i := range rows {
+		if err := db.Create(&rows[i]).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	previous := jwtsdk.Runtime.GetDbByTenant("*")
+	jwtsdk.Runtime.SetDbByTenant("*", db)
+	t.Cleanup(func() { jwtsdk.Runtime.SetDbByTenant("*", previous) })
+
+	// 类别：billing 只出 quota_drop；lifecycle 只出 remote_deleted；行带类别。
+	got, count, err := Service{}.ListAnomalies(ctx, Caller{UserID: 1, AllData: true},
+		AnomaliesQuery{Category: AnomalyCatBilling})
+	if err != nil || count != 1 || got[0].Kind != AnomalyQuotaDrop || got[0].Category != AnomalyCatBilling {
+		t.Fatalf("billing = %d/%d %v %+v", len(got), count, err, got)
+	}
+	got, count, err = Service{}.ListAnomalies(ctx, Caller{UserID: 1, AllData: true},
+		AnomaliesQuery{Category: AnomalyCatLifecycle})
+	if err != nil || count != 1 || got[0].Kind != AnomalyRemoteDeleted {
+		t.Fatalf("lifecycle = %d/%d %v", len(got), count, err)
+	}
+	if _, count, err = (Service{}).ListAnomalies(ctx, Caller{UserID: 1, AllData: true},
+		AnomaliesQuery{Category: "nope"}); err != nil || count != 0 {
+		t.Fatalf("unknown category = %d, %v; want empty", count, err)
+	}
+
+	// 时间窗（最近复现，含端点）：[250, ∞) → 400/300 两行；[100, 250] → 200 一行。
+	got, count, err = Service{}.ListAnomalies(ctx, Caller{UserID: 1, AllData: true},
+		AnomaliesQuery{StartTime: 250})
+	if err != nil || count != 2 || got[0].LastSeenAt != 400 {
+		t.Fatalf("start window = %d/%d %v", len(got), count, err)
+	}
+	got, count, err = Service{}.ListAnomalies(ctx, Caller{UserID: 1, AllData: true},
+		AnomaliesQuery{StartTime: 100, EndTime: 250})
+	if err != nil || count != 1 || got[0].LastSeenAt != 200 {
+		t.Fatalf("closed window = %d/%d %v", len(got), count, err)
+	}
+
+	// 渠道名称与批次名称：快照列 LIKE；批次名称经渠道下探主表 label。
+	got, _, err = Service{}.ListAnomalies(ctx, Caller{UserID: 1, AllData: true},
+		AnomaliesQuery{ChannelName: "别的名字"})
+	if err != nil || len(got) != 1 || got[0].Kind != AnomalyRemoteDeleted {
+		t.Fatalf("channel_name filter = %d %v", len(got), err)
+	}
+	got, count, err = Service{}.ListAnomalies(ctx, Caller{UserID: 1, AllData: true},
+		AnomaliesQuery{SupplyLabel: "客户A"})
+	if err != nil || count != 3 {
+		t.Fatalf("supply_label filter = %d/%d %v", len(got), count, err)
+	}
+	if _, count, err = (Service{}).ListAnomalies(ctx, Caller{UserID: 1, AllData: true},
+		AnomaliesQuery{SupplyLabel: "客户B"}); err != nil || count != 0 {
+		t.Fatalf("missed supply_label = %d, %v; want empty", count, err)
 	}
 }
 
@@ -196,5 +346,67 @@ func TestListAnomaliesScopesAndOrdersByLastSeen(t *testing.T) {
 	_, count, err = Service{}.ListAnomalies(ctx, Caller{UserID: 2}, AnomaliesQuery{Kind: AnomalyQuotaDrop})
 	if err != nil || count != 0 {
 		t.Fatalf("kind filter = %d, %v; want none on this chain", count, err)
+	}
+}
+
+// 台账列表的批次名称解析：channel_id → 子表 supply_id → 主表 label。
+// 批次名生成即定（修改已下线），现读即快照；软删的渠道/批次也认（台账是
+// 历史），挂不上批次的行退空串（页面显示 —）。
+func TestListAnomaliesResolvesSupplyLabel(t *testing.T) {
+	db := anomalyDB(t)
+	ctx := context.Background()
+
+	batch := models.Supply{Label: "客户A-20260101-000000-aa11"}
+	if err := db.Create(&batch).Error; err != nil {
+		t.Fatal(err)
+	}
+	gone := models.Supply{Label: "客户B-20260102-000000-bb22"}
+	if err := db.Create(&gone).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Delete(&gone).Error; err != nil { // 软删：行没了名字还在
+		t.Fatal(err)
+	}
+	chs := []models.Channel{
+		{SupplyId: &batch.Id, Name: "客户A-20260101-000000-abcd"},
+		{SupplyId: &gone.Id, Name: "客户B-20260102-000000-cdef"}, // 批次已软删
+		{Name: "客户C-20260103-000000-ef01"},                     // 无主表行（批次被硬删后的存量）
+	}
+	for i := range chs {
+		if err := db.Create(&chs[i]).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := []models.ChannelAnomaly{
+		{ChannelId: chs[0].Id, PoolId: 9, Kind: AnomalyQuotaDrop, Fingerprint: "s1", OwnerUserId: 7,
+			AdminId: 7, OwnerName: "gys", FirstSeenAt: 100, LastSeenAt: 300, Detail: "{}"},
+		{ChannelId: chs[1].Id, PoolId: 9, Kind: AnomalyQuotaDrop, Fingerprint: "s2", OwnerUserId: 7,
+			AdminId: 7, OwnerName: "gys", FirstSeenAt: 100, LastSeenAt: 200, Detail: "{}"},
+		{ChannelId: chs[2].Id, PoolId: 9, Kind: AnomalyQuotaDrop, Fingerprint: "s3", OwnerUserId: 7,
+			AdminId: 7, OwnerName: "gys", FirstSeenAt: 100, LastSeenAt: 100, Detail: "{}"},
+	}
+	for i := range rows {
+		if err := db.Create(&rows[i]).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	previous := jwtsdk.Runtime.GetDbByTenant("*")
+	jwtsdk.Runtime.SetDbByTenant("*", db)
+	t.Cleanup(func() { jwtsdk.Runtime.SetDbByTenant("*", previous) })
+
+	got, count, err := Service{}.ListAnomalies(ctx, Caller{UserID: 1, AllData: true}, AnomaliesQuery{})
+	if err != nil || count != 3 || len(got) != 3 {
+		t.Fatalf("list = %d/%d, %v", len(got), count, err)
+	}
+	// 最近复现倒序：got[0]=渠道1（批次在）、got[1]=渠道2（批次软删）、
+	// got[2]=渠道3（无批次）。
+	if got[0].SupplyLabel != "客户A-20260101-000000-aa11" {
+		t.Fatalf("live batch label = %q; want the main-table label", got[0].SupplyLabel)
+	}
+	if got[1].SupplyLabel != "客户B-20260102-000000-bb22" {
+		t.Fatalf("soft-deleted batch label = %q; want the label to survive the delete", got[1].SupplyLabel)
+	}
+	if got[2].SupplyLabel != "" {
+		t.Fatalf("orphan channel label = %q; want empty (page shows —)", got[2].SupplyLabel)
 	}
 }

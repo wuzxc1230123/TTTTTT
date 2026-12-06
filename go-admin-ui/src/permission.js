@@ -118,6 +118,24 @@ router.beforeEach(async(to, from, next) => {
   }
 })
 
+/**
+ * 发版后仍在运行的旧会话：它持有旧构建的 chunk 清单，懒加载任何一个
+ * 部署后换了名字的路由都会 "Failed to fetch dynamically imported module"，
+ * 导航中止、页面停在原地。整页刷新一次即拿到新构建；sessionStorage 里的
+ * 标记保证真坏了的部署不会刷新循环。
+ */
+let chunkReloaded = false
+router.onError(error => {
+  const msg = error?.message || ''
+  if (!chunkReloaded && /failed to fetch dynamically imported module|importing a module script failed|unable to preload/i.test(msg)) {
+    const last = Number(window.sessionStorage.getItem('protableChunkReload') || 0)
+    if (Date.now() - last < 10_000) return
+    chunkReloaded = true
+    window.sessionStorage.setItem('protableChunkReload', String(Date.now()))
+    window.location.reload()
+  }
+})
+
 router.afterEach((to, from, failure) => {
   // finish progress bar
   NProgress.done()

@@ -88,20 +88,21 @@ describe('SupplyDetailDialog 批次渠道明细弹窗', () => {
     wrapper.unmount()
   })
 
-  it('上传模型列：冻结交集计数 + tooltip；同步现值分叉时次行显示「当前」', async() => {
+  it('上传模型列：冻结清单全量铺开；同步现值分叉时次行显示「当前」现值', async() => {
     const wrapper = await mountDialog({}, { uploaded_models: 'm-a,m-b,m-c', synced_models: 'm-a' })
     expect(wrapper.find('.el-table__header').text()).toContain('上传模型')
     const cell = wrapper.find('.el-table__row').text()
-    expect(cell).toContain('3 个')
+    expect(cell).toContain('m-a,m-b,m-c')
+    expect(cell).not.toContain('个')
     expect(cell).toContain('当前')
-    expect(cell).toContain('1 个')
+    expect(cell).toContain('m-a')
     wrapper.unmount()
   })
 
   it('上传模型列：现值未分叉（未编辑/未同步）时不显示「当前」次行', async() => {
     const wrapper = await mountDialog({}, { uploaded_models: 'm-a,m-b', synced_models: 'm-a,m-b' })
     const cell = wrapper.find('.el-table__row').text()
-    expect(cell).toContain('2 个')
+    expect(cell).toContain('m-a,m-b')
     expect(cell).not.toContain('当前')
     wrapper.unmount()
   })

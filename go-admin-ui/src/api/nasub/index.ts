@@ -610,27 +610,33 @@ export function listSupplies(params?: Record<string, unknown>) {
 }
 
 /** 同步异常台账一行：一个问题实例（指纹去重，复现只涨次数）。快照列
- *  （渠道/标识/分组/站点/归属人）在发现时刻定格；detail 是证据 JSON
- *  （quota_drop: old/new；models_mismatch: configured/actual/extra）。 */
+ *  （批次/渠道/标识/分组/站点/归属人）在发现时刻定格；类别是类型的粗
+ *  分组（后端按 kind 派生，billing/config/lifecycle），证据 JSON 只留在
+ *  后端台账（detail 列），接口不再下发。 */
 export interface ChannelAnomalyRow {
   id: number
   channel_id: number
   pool_id: number
   pool_name: string
-  /** quota_drop（消耗变少）/ models_mismatch（站点模型超出配置）。 */
+  /** quota_drop（消耗变少）/ models_mismatch（站点模型超出配置）/ remote_deleted（远端已删）。 */
   kind: string
+  /** 类别（后端按 kind 派生）：billing 账务 / config 配置 / lifecycle 生命周期；未知 kind 缺省。 */
+  category?: string
+  /** 批次名称（主表 label，读侧按渠道挂的批次现解析；批次行没了退空串）。 */
+  supply_label: string
   channel_name: string
   channel_label: string
   group_name: string
   owner_user_id: number
   owner_name: string
-  detail?: string
   occurrences: number
   first_seen_at: number
   last_seen_at: number
 }
 
-/** 同步异常台账（服务端分页）：同步轮检测出的「不能对」的问题清单。 */
+/** 同步异常台账（服务端分页）：同步轮检测出的「不能对」的问题清单。四个
+ *  筛选：时间范围（最近复现，unix 秒含端点）、异常类型、批次名称、渠道
+ *  名称；category 为类型的粗分组（页面按 kind 分组呈现，亦可直传）。 */
 export function listChannelAnomalies(params?: Record<string, unknown>) {
   return request<ApiResponse<{ list: ChannelAnomalyRow[]; count: number; pageIndex?: number; pageSize?: number }>>({
     url: '/api/v1/nasub/channel-anomalies', method: 'get', params

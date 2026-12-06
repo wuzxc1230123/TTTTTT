@@ -4,7 +4,8 @@ export default {
     showResults: 'Show Results',
     pageActions: 'Page actions',
     expand: 'Expand',
-    collapse: 'Collapse'
+    collapse: 'Collapse',
+    more: 'More'
   },
   cards: {
     collapse: 'Collapse',

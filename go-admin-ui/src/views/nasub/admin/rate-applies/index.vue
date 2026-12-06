@@ -118,7 +118,8 @@ const table = useTable<RateApplyView, { username?: string; status?: number; grou
     pageIndex: q.pageIndex, pageSize: q.pageSize
   }),
   idKey: 'id',
-  defaultQuery: () => ({ username: undefined, status: undefined, groupId: undefined })
+  // 状态筛选默认「待审批」：审批页的日常工作是处理挂起的申请
+  defaultQuery: () => ({ username: undefined, status: 1, groupId: undefined })
 })
 
 const statusText = (status: number) => t(

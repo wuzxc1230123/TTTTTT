@@ -182,8 +182,18 @@
             :width="actionsWidth"
             class-name="pro-table__actions"
           >
+            <!--
+              The fit is per button, not per row: ActionsCell measures the
+              page's buttons as they render, keeps the prefix that fits inline,
+              and puts only the rest behind a 「更多」 flyout. Before this,
+              anything past the width was clipped by the cell's ellipsis and
+              simply unreachable -- a button users cannot click is worse than a
+              column they have to scroll for.
+            -->
             <template #default="scope">
-              <slot name="actions" v-bind="scope" />
+              <ActionsCell :scope="scope">
+                <slot name="actions" v-bind="scope" />
+              </ActionsCell>
             </template>
           </el-table-column>
           <template #empty>
@@ -250,6 +260,7 @@
 import { ref, computed, watch, useSlots, type Ref } from 'vue'
 import { ArrowDown, Plus, Refresh, Search } from '@element-plus/icons-vue'
 import Pagination from '@/components/Pagination/index.vue'
+import ActionsCell from './ActionsCell'
 import MobileCards from './MobileCards.vue'
 import { readCardColumns } from './columns'
 import { searchFieldSpans, colsFor, collapseTo } from './search'
@@ -302,9 +313,10 @@ const props = withDefaults(defineProps<{
    */
   paginated?: boolean
   /**
-   * Width of the action column. Two text buttons need about 120px, two plus an
-   * overflow menu about 140. Keep it tight: this column is pinned, so whatever
-   * it takes is taken from the columns that have to scroll past it.
+   * Width of the action column. Two text buttons need about 120px. Keep it
+   * tight: this column is pinned, so whatever it takes is taken from the
+   * columns that have to scroll past it. A floor, not a promise -- actions a
+   * row cannot fit collapse into its 「更多」 menu rather than being clipped.
    */
   actionsWidth?: number | string
   /**
@@ -818,5 +830,136 @@ defineExpose({
    component that emits the class rather than in the global stylesheet. */
 .pro-table :deep(.pro-table__actions .cell) {
   white-space: nowrap;
+}
+
+/*
+ * The per-button fit (ActionsCell.ts renders these; the :deep chain runs
+ * from .pro-table, whose scope id the slot-rendered elements do not carry).
+ *
+ * The flyout anchors to the sticky cell (the nearest positioned ancestor --
+ * .cell is static), which is why the cell's own overflow: hidden does not
+ * clip it: clipping only reaches descendants whose containing block passes
+ * through the clipper. A transparent fixed mask under it catches the
+ * outside click, the way a popper would, without owing Element Plus a
+ * controlled dropdown.
+ */
+.pro-table :deep(.pro-table__actions-cell) {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  min-width: 0;
+
+  /* The flex gaps own the spacing; Element Plus's own 12px between sibling
+     buttons would double it. */
+  .el-button + .el-button { margin-left: 0; }
+}
+
+/* The full button run, invisible and out of flow -- what measure() reads so
+   the fit is computed from real widths, never from a clipped layout. */
+.pro-table :deep(.pro-table__actions-ghost) {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: nowrap;
+
+  .el-button + .el-button { margin-left: 0; }
+}
+
+.pro-table :deep(.pro-table__actions-row) {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+
+  .el-button + .el-button { margin-left: 0; }
+}
+
+.pro-table :deep(.pro-table__actions-more) {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 2px;
+  align-items: center;
+  padding: 0;
+  font-size: 13px;
+  color: var(--el-color-primary);
+  cursor: pointer;
+  background: none;
+  border: none;
+}
+
+.pro-table :deep(.pro-table__actions-more-icon) {
+  /* The More icon is a horizontal ⋯; stood on end it is the ⋮ the rest of
+     the admin reads as "more". */
+  transform: rotate(90deg);
+}
+
+/*
+ * The mask and flyout teleport to <body>, so they leave this component's
+ * subtree and every .pro-table-anchored selector stops matching -- :global
+ * it is. Coordinates arrive inline (top/right from the trigger's rect at
+ * open time); fixed against the viewport beats the sticky cells' paint
+ * order, which is what covered an in-table flyout.
+ */
+:global(.pro-table__actions-mask) {
+  position: fixed;
+  inset: 0;
+  z-index: 1999;
+}
+
+:global(.pro-table__actions-flyout) {
+  position: fixed;
+  z-index: 2000;
+  display: flex;
+  min-width: 130px;
+  flex-direction: column;
+  align-items: stretch;
+  padding: 6px;
+  background: var(--el-bg-color-overlay, #fff);
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 10px;
+  box-shadow: var(--el-box-shadow-light);
+}
+
+/* Flat :global selectors, not nested under the block above: a selector nested
+   in :global still gets the scoped attribute appended, and the menu's buttons
+   -- rendered by the page's slot -- carry the page's scope id, not this
+   component's. Nested rules would never match.
+ *
+ * Menu rows: a hairline divider between rows and a soft hover so the rows
+ * read as menu items. The color is NOT overridden -- these are the page's
+ * link buttons, and forcing the menu's dark text made a hovered row read as
+ * a different kind of control than the inline links beside it; the flyout
+ * rows keep the same primary blue the row shows. */
+:global(.pro-table__actions-flyout .el-button) {
+  justify-content: center;
+  margin: 0;
+  padding: 7px 14px;
+  border-radius: 6px;
+}
+
+:global(.pro-table__actions-flyout .el-button:hover) {
+  background: var(--el-fill-color-light);
+}
+
+/* The divider: an inset hairline on every row after the first -- the button's
+   own width, inset by the container's 6px padding, so the line reads as a
+   separator inside the card rather than a rule across the whole menu. */
+:global(.pro-table__actions-flyout .el-button + .el-button) {
+  margin-left: 0;
+  border-top: 1px solid var(--el-border-color-extra-light);
+  border-top-right-radius: 0;
+  border-top-left-radius: 0;
+}
+
+:global(.pro-table__actions-flyout .el-button + .el-button:last-child) {
+  border-bottom-right-radius: 6px;
+  border-bottom-left-radius: 6px;
 }
 </style>

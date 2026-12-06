@@ -129,11 +129,15 @@ const { t } = useI18n()
 // 节奏轮询。轮询带 version 短路，内容未变即 {unchanged:true} 空响应；
 // 页面隐藏即暂停，回来后的下一跳自动补。写入侧是否存活由服务端
 // worker_stale 判断（按缓存行心跳，时钟以服务端为准）；内容版本只在数据
-// 变化时移动。
+// 变化时移动。同步文案据此分两态：版本动了是“数据更新于 …”，版本原地
+// 是“数据无变化 · 最后变动 …”——静默是健康态，别让时间戳自己说话。
 const POLL_MS = 180_000
 
 const pkg = ref<BoardPackage | null>(null)
 const version = ref(0)
+// 最近一次成功加载里版本是否原地没动（轮询短路或整包内容相同）：文案据此
+// 区分“刚有更新”与“链路确认过无变化”，后者正是容易被读成“数据停更”的状态。
+const quiet = ref(false)
 const workerStale = ref(false)
 const loading = ref(false)
 const failed = ref(false)
@@ -228,7 +232,9 @@ const syncText = computed(() => {
   const at = new Date(version.value * 1000)
   const p = (v: number) => String(v).padStart(2, '0')
   const hhmmss = `${p(at.getHours())}:${p(at.getMinutes())}:${p(at.getSeconds())}`
-  return `${t('dashboard.board.syncedAt')} ${hhmmss}`
+  return quiet.value
+    ? `${t('dashboard.board.syncedQuiet')} ${hhmmss}`
+    : `${t('dashboard.board.syncedAt')} ${hhmmss}`
 })
 
 function metricsOf(s: BoardSite) {
@@ -247,6 +253,7 @@ function siteLabel(s: BoardSite): string {
  *  于零。 */
 async function load(force = false) {
   loading.value = true
+  const before = version.value
   try {
     const res = await getBoard(force ? undefined : version.value || undefined)
     const env = res.data
@@ -255,6 +262,9 @@ async function load(force = false) {
     }
     workerStale.value = !!env.worker_stale
     version.value = env.generated_at
+    // 版本原地没动 = 这一轮（含手动刷新的整包）向服务端确认过内容无变化。
+    // 比较的是版本本身，不碰两端时钟，静默多久都不误判。
+    quiet.value = before === env.generated_at
     failed.value = false
   } catch {
     // 拦截器已提示过一次；首页不重复弹错，仅在无数据时落空态。

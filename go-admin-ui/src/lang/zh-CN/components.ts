@@ -16,7 +16,9 @@ export default {
     pageActions: '页面操作',
     /** Toggle on the search panel, shown only when a filter is hidden by it. */
     expand: '展开',
-    collapse: '收起'
+    collapse: '收起',
+    /** Per-row menu on the actions column, holding what the width cannot fit. */
+    more: '更多'
   },
   cards: {
     collapse: '收起',

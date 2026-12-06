@@ -184,8 +184,12 @@ const deriveEvery = time.Minute
 // supplyStatusLoop runs the batch-status derivation's fallback sweep
 // (channels.SyncAllSupplyStatuses): same rules as the sync chain's derivation
 // step, but over every batch regardless of whether a round read its channels.
-// Runs only in the writer; idempotent (same-value no-op), so overlaps with the
-// chain's own calls are harmless.
+// The ghost sweep runs first (channels.DemoteGoneStatuses): channels whose
+// site rows are confirmed gone (or whose creation failed — 方案 B has no key
+// to retry) drop their stale「启用」snapshot, so the rollup that follows sees
+// the real all-off and flips the batch to 停用. Runs only in the writer;
+// both steps are idempotent (same-value no-op), so overlaps with the chain's
+// own calls are harmless.
 func supplyStatusLoop(ctx context.Context, orm *gorm.DB) {
 	tick := time.NewTicker(deriveEvery)
 	defer tick.Stop()
@@ -195,6 +199,7 @@ func supplyStatusLoop(ctx context.Context, orm *gorm.DB) {
 			return
 		case <-tick.C:
 		}
+		channels.DemoteGoneStatuses(ctx, orm)
 		channels.SyncAllSupplyStatuses(ctx, orm)
 	}
 }

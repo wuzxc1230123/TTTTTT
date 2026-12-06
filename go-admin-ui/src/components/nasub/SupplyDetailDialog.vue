@@ -38,23 +38,19 @@
       <el-table-column :label="$t('nasub.channels.template')" min-width="120" show-overflow-tooltip>
         <template #default="{ row }">{{ row.template_name || '—' }}</template>
       </el-table-column>
-      <!-- 上传模型 = 上号冻结的交集（models_upload，编辑/同步不改）；次行
-           「当前」= 最近同步的现值（models_synced），只在两者分叉时显示 -->
-      <el-table-column :label="$t('nasub.channels.uploadedModels')" min-width="110">
+      <!-- 上传模型 = 上号冻结的交集（models_upload，编辑/同步不改），清单
+           全量铺开不再折叠计数；次行「当前」= 最近同步的现值
+           （models_synced），只在两者分叉时显示 -->
+      <el-table-column :label="$t('nasub.channels.uploadedModels')" min-width="160">
         <template #default="{ row }">
           <template v-if="row.uploaded_models">
-            <el-tooltip :content="row.uploaded_models" placement="top">
-              <span>{{ $t('nasub.portal.modelCount', { count: modelCount(row.uploaded_models) }) }}</span>
-            </el-tooltip>
-            <el-tooltip
+            <div class="models-line">{{ row.uploaded_models }}</div>
+            <div
               v-if="row.synced_models && row.synced_models !== row.uploaded_models"
-              :content="row.synced_models"
-              placement="top"
+              class="label-line"
             >
-              <div class="label-line">
-                {{ $t('nasub.channels.syncedModels') }} {{ $t('nasub.portal.modelCount', { count: modelCount(row.synced_models) }) }}
-              </div>
-            </el-tooltip>
+              {{ $t('nasub.channels.syncedModels') }} {{ row.synced_models }}
+            </div>
           </template>
           <span v-else>—</span>
         </template>
@@ -87,7 +83,7 @@
           <span v-else>—</span>
         </template>
       </el-table-column>
-      <el-table-column v-if="readonly" :label="$t('nasub.channels.testActions')" width="160">
+      <el-table-column v-if="readonly" :label="$t('nasub.channels.testActions')" width="160" fixed="right">
         <template #default="{ row }">
           <template v-if="lostOf(row)">
             <el-button
@@ -103,7 +99,7 @@
           </template>
         </template>
       </el-table-column>
-      <el-table-column v-if="!readonly" :label="$t('nasub.channels.testActions')" width="90">
+      <el-table-column v-if="!readonly" :label="$t('nasub.channels.testActions')" width="90" fixed="right">
         <template #default="{ row }">
           <el-button link type="primary" size="small" @click="openTest(row)">{{ $t('nasub.channels.test') }}</el-button>
         </template>
@@ -187,11 +183,6 @@ const loading = ref(false)
 const pageIndex = ref(1)
 const pageSize = 10
 const total = ref(0)
-
-/** 逗号分隔模型清单的个数（上传/当前两口径共用；与渠道页 modelCount 同尺）。 */
-function modelCount(list?: string): number {
-  return (list || '').split(',').map(s => s.trim()).filter(Boolean).length
-}
 
 async function load() {
   if (!props.supply) return
@@ -323,6 +314,11 @@ function openTest(row: ChannelItem) {
 .label-line {
   color: var(--el-text-color-secondary);
   font-size: 12px;
+}
+
+.models-line {
+  word-break: break-all;
+  line-height: 1.5;
 }
 
 .detail-pager {
