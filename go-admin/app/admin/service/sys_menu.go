@@ -21,7 +21,10 @@ type SysMenu struct {
 	service.Service
 }
 
-// GetPage 获取SysMenu列表
+// GetPage 获取SysMenu列表：结果是一片森林——父节点不在本页的行各自领一棵树。
+// 不带条件时这就是库里的菜单树（只有 parent 0 的行领头）；带搜索条件时本页
+// 只剩命中的行，它们的父节点多半没命中，若仍只认 parent 0 的行，除顶级菜单
+// 外什么都搜不到。
 func (e *SysMenu) GetPage(c *dto.SysMenuGetPageReq, menus *[]models.SysMenu) *SysMenu {
 	var menu = make([]models.SysMenu, 0)
 	err := e.getPage(c, &menu).Error
@@ -29,9 +32,13 @@ func (e *SysMenu) GetPage(c *dto.SysMenuGetPageReq, menus *[]models.SysMenu) *Sy
 		_ = e.AddError(err)
 		return e
 	}
+	inPage := make(map[int]bool, len(menu))
+	for i := range menu {
+		inPage[menu[i].MenuId] = true
+	}
 	for i := 0; i < len(menu); i++ {
-		if menu[i].ParentId != 0 {
-			continue
+		if inPage[menu[i].ParentId] {
+			continue // 父节点在本页：menuCall 组树时会把它挂上去
 		}
 		menusInfo := menuCall(&menu, menu[i])
 		*menus = append(*menus, menusInfo)

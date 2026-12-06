@@ -28,6 +28,15 @@ func AuthInit() (*jwt.GinJWTMiddleware, error) {
 			timeout = time.Duration(config.JwtConfig.Timeout) * time.Second
 		}
 	}
+	// MaxRefresh is the sliding-renewal absolute cap, not the removed
+	// /refresh_token route's window: core renews only while now-orig_iat is
+	// inside it, so a token lives at most Timeout + MaxRefresh (see
+	// sliding_token.go). Core leaves the zero value to the user of the struct;
+	// default to a week so an unset setting still bounds a stolen token.
+	maxRefresh := 7 * 24 * time.Hour
+	if config.JwtConfig.MaxRefresh > 0 {
+		maxRefresh = time.Duration(config.JwtConfig.MaxRefresh) * time.Second
+	}
 	secret := jwtSecret()
 	if err := guardJwtSecret(secret); err != nil {
 		return nil, err
@@ -36,7 +45,7 @@ func AuthInit() (*jwt.GinJWTMiddleware, error) {
 		Realm:           "test zone",
 		Key:             []byte(secret),
 		Timeout:         timeout,
-		MaxRefresh:      time.Hour,
+		MaxRefresh:      maxRefresh,
 		PayloadFunc:     handler.PayloadFunc,
 		IdentityHandler: handler.IdentityHandler,
 		Authenticator:   handler.Authenticator,
@@ -84,12 +93,20 @@ func jwtSecret() string {
 	return config.JwtConfig.Secret
 }
 
+// deployJwtPlaceholder is the JWT secret checked into
+// deploy/config/settings.yml. It is publicly readable in the repository, and
+// long enough to pass the length check below — so a deployment that forgot to
+// set JwtSecretEnv would silently boot on it and let anyone mint admin
+// tokens. It is therefore blacklisted like the template default.
+const deployJwtPlaceholder = "please-override-via-NASUB_JWT_SECRET-env-0123456789abcdef"
+
 // guardJwtSecret refuses to serve on a JWT secret anyone can guess: the
-// upstream template's default ("go-admin") or anything under 32 bytes lets a
-// caller mint admin tokens. Dev mode gets a loud warning and continues (the
-// template's dev flow depends on it); every other mode fails the boot.
+// upstream template's default ("go-admin"), the repository-visible deploy
+// placeholder, or anything under 32 bytes lets a caller mint admin tokens.
+// Dev mode gets a loud warning and continues (the template's dev flow depends
+// on it); every other mode fails the boot.
 func guardJwtSecret(secret string) error {
-	weak := secret == "" || secret == "go-admin" || len(secret) < 32
+	weak := secret == "" || secret == "go-admin" || secret == deployJwtPlaceholder || len(secret) < 32
 	if !weak {
 		return nil
 	}

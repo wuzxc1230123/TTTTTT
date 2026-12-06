@@ -20,6 +20,7 @@ import (
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/newapi"
+	"go-admin/app/nasub/service/syncinfra"
 )
 
 // A channel is one local record and a placement in every pool it goes to; each
@@ -117,7 +118,7 @@ func recache(ctx context.Context, orm *gorm.DB, pool *connection.Pool, newapiID 
 	edit(&c)
 	raw, err := json.Marshal(c)
 	if err == nil {
-		err = CacheStates(ctx, orm, pool.ID, map[int]*newapi.Channel{newapiID: &c})
+		_, err = CacheStates(ctx, orm, pool.ID, map[int]*newapi.Channel{newapiID: &c})
 	}
 	if err != nil {
 		log.Printf("cache channel %d of pool %d: %v", newapiID, pool.ID, err)
@@ -134,14 +135,19 @@ func recache(ctx context.Context, orm *gorm.DB, pool *connection.Pool, newapiID 
 				used = scale(used, f)
 			}
 		}
-		WriteSnapshot(ctx, orm, snapshotFor, Snapshot{Status: c.Status, UsedQuota: used})
+		// Models 一并刷进 models_synced：编辑模型范围后现值当请求落列，
+		// 不等 worker 的下一轮快照。
+		WriteSnapshot(ctx, orm, snapshotFor, Snapshot{Status: c.Status, UsedQuota: used, Models: c.Models})
 	}
 }
 
 // Snapshot is the merged view of one channel as the list columns hold it.
+// Models 是模型现值（merged 口径，spec 优先）：空串保留列里的旧值（读失败/
+// 轻量行没有模型可写），与 Status 0 的语义同款。
 type Snapshot struct {
 	Status    int
 	UsedQuota int64
+	Models    string
 }
 
 // SnapshotRow is one channel's snapshot on its way to the columns.
@@ -174,6 +180,16 @@ func WriteSnapshot(ctx context.Context, orm *gorm.DB, channelID int, s Snapshot)
 // A status of 0 keeps the column's current value (the CASE arm reads the
 // column itself), exactly as WriteSnapshot always did.
 func WriteSnapshots(ctx context.Context, orm *gorm.DB, rows []SnapshotRow) error {
+	return WriteSnapshotsFenced(ctx, orm, rows, nil)
+}
+
+// WriteSnapshotsFenced is WriteSnapshots under the writer's fencing lease:
+// with a guard, each batch's statement runs in a transaction that renews the
+// lease first, on itself (the reasoning is CacheStatesFenced's — a snapshot
+// committed late by a demoted writer overwrites the successor's fresher one,
+// and the successor's own skip cache never asks for it again). Without a
+// guard the statement runs as it always did.
+func WriteSnapshotsFenced(ctx context.Context, orm *gorm.DB, rows []SnapshotRow, fence *syncinfra.LeaseGuard) error {
 	now := time.Now().Unix()
 	for len(rows) > 0 {
 		batch := rows
@@ -200,7 +216,19 @@ func WriteSnapshots(ctx context.Context, orm *gorm.DB, rows []SnapshotRow) error
 			sb.WriteString(" WHEN ? THEN ?")
 			args = append(args, r.ChannelID, r.Snapshot.UsedQuota)
 		}
-		sb.WriteString(" ELSE cached_used_quota END, cached_updated_at = ? WHERE id IN (")
+		// models_synced 只在快照真带了模型（非空）时覆盖：空 = 本次读没有
+		// 模型可记，保留旧值——与 cached_status 的 0 同款语义。
+		sb.WriteString(" ELSE cached_used_quota END, models_synced = CASE id")
+		for _, r := range batch {
+			args = append(args, r.ChannelID)
+			if r.Snapshot.Models != "" {
+				sb.WriteString(" WHEN ? THEN ?")
+				args = append(args, r.Snapshot.Models)
+			} else {
+				sb.WriteString(" WHEN ? THEN models_synced")
+			}
+		}
+		sb.WriteString(" ELSE models_synced END, cached_updated_at = ? WHERE id IN (")
 		args = append(args, now)
 		for i, r := range batch {
 			if i > 0 {
@@ -211,7 +239,20 @@ func WriteSnapshots(ctx context.Context, orm *gorm.DB, rows []SnapshotRow) error
 		}
 		sb.WriteString(")")
 
-		if err := orm.WithContext(ctx).Exec(sb.String(), args...).Error; err != nil {
+		run := func(db *gorm.DB) error { return db.Exec(sb.String(), args...).Error }
+		var err error
+		if fence == nil {
+			err = run(orm.WithContext(ctx))
+		} else {
+			err = orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				// 续约是事务的第一条语句：与快照一起落、一起作废。
+				if !fence.FenceOn(ctx, tx) {
+					return syncinfra.ErrLeaseLost
+				}
+				return run(tx)
+			})
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -305,12 +346,6 @@ func (t target) fanOut(fn func(live) error) (pending []int64, err error) {
 	return pending, err
 }
 
-// failed says a change reached no pool and none is left to bring it to later:
-// it did not happen, and is answered as the error it met.
-func (t target) failed(pending []int64, err error) bool {
-	return err != nil && len(pending) == len(t.lives) && len(t.down) == 0 && !t.pushing()
-}
-
 // Spec is what every pool gets of a channel: its key, name, remark and status
 // are added when it is pushed. ProxySealed is the template's egress proxy
 // snapshotted at submission ([]byte marshals as base64): the pusher opens it
@@ -384,6 +419,14 @@ func merged(pools *connection.Pools, t target) (c newapi.Channel, exists bool) {
 		}
 		if t.m.CachedUsedQuota != nil { // 站点读不到：消耗列保留最后一次同步的已使用
 			c.UsedQuota = int64(math.Round(*t.m.CachedUsedQuota))
+		}
+		// 失联行没有站点缓存可透传：注入最后同步留存的上架状态（lead 站点
+		// 优先），失联页明细的状态列靠它继续显示远端原因。
+		for _, p := range t.m.Placements {
+			if p.CachedPublication != "" {
+				c.OtherInfo = p.CachedPublication
+				break
+			}
 		}
 		return c, len(t.down) > 0
 	}

@@ -132,12 +132,13 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, reactive, ref } from 'vue'
+import { reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import ProTable from '@/components/ProTable/index.vue'
 import { useTable } from '@/composables'
+import { useVisiblePolling } from '@/composables/useVisiblePolling'
 import {
   listProxyPool, addProxyPool, deleteProxyPool, type ProxyPoolItem, type ProxyPoolAddItem, type ProxyPoolAddResult
 } from '@/api/nasub'
@@ -174,14 +175,9 @@ function refresh() {
   void table.getList()
 }
 
-// ---- 30s 轻轮询：跟上心跳的状态翻转（失联渠道页 15s 同款） ----
-let pollTimer: ReturnType<typeof setInterval> | null = null
-onMounted(() => {
-  pollTimer = setInterval(refresh, 30_000)
-})
-onUnmounted(() => {
-  if (pollTimer) clearInterval(pollTimer)
-})
+// ---- 30s 轻轮询：跟上心跳的状态翻转。页面隐藏（后台标签页）、或页面在
+// keep-alive 缓存里（人已切到别的页）时不轮询，回来先补一拍 ----
+useVisiblePolling(30_000, refresh)
 
 // ---- 批量入库：备注一个输入框（整批复用）+ 地址多行逐行解析 ----
 const add = reactive<{ visible: boolean; label: string; lines: string; result: ProxyPoolAddResult | null }>({

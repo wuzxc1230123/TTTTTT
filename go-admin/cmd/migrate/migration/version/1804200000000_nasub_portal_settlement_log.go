@@ -27,14 +27,25 @@ func init() {
 
 func _1804200000000NasubPortalSettlementLog(db *gorm.DB, version string) error {
 	return db.Transaction(func(tx *gorm.DB) error {
-		// 1) 菜单 9605 换组件与路由（upsert 按非零字段 Updates，全字段重申）
-		menu := adminmodels.SysMenu{MenuId: 9605, MenuName: "NaSubSettlements", Title: "结账记录",
+		// 1) 结账记录换装为独立菜单 9609：同一菜单 id 跨迁移重种会撞
+		//    checksilent 的 menu-id-collision（种子 upsert、后跑者赢是隐患
+		//    不是设计），换装语义上就是新入口——9609 上线，旧 9605 连同
+		//    角色关联一并下线，原授权角色（nasub_portal / nasub_portal_
+		//    master）按 9605 的既有授权转授 9609。
+		menu := adminmodels.SysMenu{MenuId: 9609, MenuName: "NaSubSettlementLog", Title: "结账记录",
 			Icon: "money", Path: "/portal/settlement-log", MenuType: "C", ParentId: 9600,
 			Component: "/nasub/settlement-log/index", Sort: 4, Visible: "0", IsFrame: "1"}
-		menu.Paths = "/0/9600/9605"
+		menu.Paths = "/0/9600/9609"
 		if err := upsert(tx, &adminmodels.SysMenu{}, "menu_id = ?", menu.MenuId, &menu); err != nil {
 			return err
 		}
+		if err := tx.Exec("INSERT INTO sys_role_menu (role_id, menu_id) " +
+			"SELECT rm.role_id, 9609 FROM sys_role_menu rm WHERE rm.menu_id = 9605 " +
+			"AND NOT EXISTS (SELECT 1 FROM sys_role_menu x WHERE x.role_id = rm.role_id AND x.menu_id = 9609)").Error; err != nil {
+			return err
+		}
+		tx.Exec("DELETE FROM sys_role_menu WHERE menu_id = 9605")
+		tx.Exec("DELETE FROM sys_menu WHERE menu_id = 9605")
 
 		// 2) 下线 GET /api/v1/nasub/settlements：先删 sys_menu_api_rule 子行，
 		//    否则 FK 挡住 sys_api 的删除（同 1801500000000 的做法）

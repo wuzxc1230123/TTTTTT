@@ -220,11 +220,14 @@ func (b ShutdownBudget) Overrun() int {
 //	    nasub:
 //	      masterkey: ""            # ≥32 bytes; env NASUB_MASTER_KEY wins over this
 //	      trustedproxies: ""       # CIDRs comma separated, for audit client IPs
-//	      channelevery: 300        # 渠道快照同步间隔（秒），60–3600，默认 300
+//	      channelevery: 120        # 渠道快照同步间隔（秒），60–3600，默认 120
 //	      siteevery: 300           # 站点巡检间隔（秒），60–3600，默认 300
-//	      boardevery: 60           # 平台看板数据包同步间隔（秒），60–3600，默认 60
+//	      boardevery: 180          # 平台看板数据包同步间隔（秒），60–3600，默认 180
 //	      auditkeepdays: 90        # 审计保留期（天），7–1095，默认 90
 //	      statecalls: 240          # 每站点每 180s 读调用预算，30–2000，默认 240（调大须抬高上游 GLOBAL_API_RATE_LIMIT）
+//	                                 # 全量对账容量/节拍 ≈ min(300页×100行, StateCalls×100行×300s/180s)；
+//	                                 # 上限受站点限速约束（GLOBAL_API_RATE_LIMIT 默认 360/180s → StateCalls 实际 ≤330）；
+//	                                 # >3 万渠道/站的站点请升级带 /api/channel/search 的版本（bulk 2000 行/页，容量 ×20）
 //	      proxyevery: 300          # 代理池心跳间隔（秒），30–3600，默认 300
 //	      proxyprobeurl: ""        # 代理池心跳探测目标 URL，默认 https://www.gstatic.com/generate_204
 //	      requestlog:             # 请求日志落库（每 10 分钟同步一轮），留空 = 开启、保留 15 天、不回填；见 RequestLog
@@ -244,6 +247,11 @@ type NaSub struct {
 	SiteEvery     int // 站点巡检间隔（秒）
 	BoardEvery    int // 平台看板数据包同步间隔（秒）
 	AuditKeepDays int // 审计保留期（天）
+	// 请求日志落库的同步间隔（秒，yaml 键 requestlogevery）：零值 = 默认
+	// 120（原 600）。落库写方只有 worker 单写者，每轮只多一次导出调用
+	//（≈1.5 次/180s 预算），可以放心加密；重叠窗口 + 幂等键保证密节奏不
+	// 产生重复行。
+	RequestLogEvery int
 	// 每站点每 180 秒的读调用预算（列表翻页/逐 id 点读/日志尾随/探针共用）。
 	// 零值 = 默认 240。上限受上游 new-api 的 GA 桶约束（GLOBAL_API_RATE_LIMIT，
 	// 默认 360 次/180s 按源 IP 计）:预算 + 推送 60 + 巡检/看板 ≈ 40 不得超过它,
@@ -332,19 +340,30 @@ type ResolvedNaSub struct {
 	RequestLog             bool
 	RequestLogKeepDays     int
 	RequestLogBackfillDays int
+	// 请求日志落库的同步间隔（秒，默认已填）。
+	RequestLogEvery int
 }
 
 // The tunables' defaults and bounds. The bounds keep a typo from quietly
 // crippling the sync (too slow) or hammering the pools (too fast), and the
 // audit retention from being wiped weekly or kept forever.
 const (
-	defaultChannelEvery  = 300
+	// 渠道快照同步间隔默认 60s：上游 240/180s 预算下，大池（500 渠道 = 10 次
+	// 批量调用）每轮占 25%–50%，安全；更密的节奏交给空闲池的自适应回退与
+	// 事件驱动定向刷新（见 worker/pusher.go 的 refresh 节奏）。
+	defaultChannelEvery  = 60
 	defaultSiteEvery     = 300
-	defaultBoardEvery    = 60
+	// 看板同步间隔默认 180s（3 分钟）：与首页前端轮询统一节奏（首页每
+	// 3 分钟刷新一次，只读缓存包，不触碰站点）。轮询带内容版本短路，静默
+	// 站点占多数时更密的轮询只是空响应，白耗一次请求。
+	defaultBoardEvery    = 180
 	defaultAuditKeepDays = 90
 	defaultStateCalls    = 240
 	defaultProxyEvery    = 300
 	defaultProxyProbeURL = "https://www.gstatic.com/generate_204"
+	// 请求日志落库默认 120s（原 600s）：每轮一次导出 ≈ 1.5 次/180s 预算，
+	// 且与十秒级实时消耗拍共用 TryLock 串行化，不叠加导出负载。
+	defaultRequestLogEvery = 120
 )
 
 // Resolve applies the env override and validates the result. Every problem is
@@ -361,7 +380,8 @@ func (n NaSub) Resolve() (ResolvedNaSub, error) {
 		RedisDB: n.RedisDB, SyncProxies: append([]string(nil), n.SyncProxies...),
 		RequestLog:             n.RequestLog.Enabled == nil || *n.RequestLog.Enabled,
 		RequestLogKeepDays:     n.RequestLog.KeepDays,
-		RequestLogBackfillDays: n.RequestLog.BackfillDays}
+		RequestLogBackfillDays: n.RequestLog.BackfillDays,
+		RequestLogEvery:        n.RequestLogEvery}
 	if v := os.Getenv(MasterKeyEnv); v != "" {
 		out.MasterKey = []byte(v)
 	}
@@ -378,19 +398,22 @@ func (n NaSub) Resolve() (ResolvedNaSub, error) {
 			"或 settings.extend.nasub.masterkey（openssl rand -hex 32）")
 	}
 	if n.ChannelEvery != 0 && (n.ChannelEvery < 60 || n.ChannelEvery > 3600) {
-		problems = append(problems, "settings.extend.nasub.channelevery 须在 60–3600 秒之间（留空默认 300）")
+		problems = append(problems, "settings.extend.nasub.channelevery 须在 60–3600 秒之间（留空默认 60）")
+	}
+	if n.RequestLogEvery != 0 && (n.RequestLogEvery < 60 || n.RequestLogEvery > 3600) {
+		problems = append(problems, "settings.extend.nasub.requestlogevery 须在 60–3600 秒之间（留空默认 120；请求日志每轮一次导出，密节奏不加重站点导出负载）")
 	}
 	if n.SiteEvery != 0 && (n.SiteEvery < 60 || n.SiteEvery > 3600) {
 		problems = append(problems, "settings.extend.nasub.siteevery 须在 60–3600 秒之间（留空默认 300）")
 	}
 	if n.BoardEvery != 0 && (n.BoardEvery < 60 || n.BoardEvery > 3600) {
-		problems = append(problems, "settings.extend.nasub.boardevery 须在 60–3600 秒之间（留空默认 60）")
+		problems = append(problems, "settings.extend.nasub.boardevery 须在 60–3600 秒之间（留空默认 180）")
 	}
 	if n.AuditKeepDays != 0 && (n.AuditKeepDays < 7 || n.AuditKeepDays > 1095) {
 		problems = append(problems, "settings.extend.nasub.auditkeepdays 须在 7–1095 天之间（留空默认 90）")
 	}
 	if n.StateCalls != 0 && (n.StateCalls < 30 || n.StateCalls > 2000) {
-		problems = append(problems, "settings.extend.nasub.statecalls 须在 30–2000 之间（每站点每 180 秒的读调用预算，留空默认 240；调大须同步抬高上游 GLOBAL_API_RATE_LIMIT）")
+		problems = append(problems, "settings.extend.nasub.statecalls 须在 30–2000 之间（每站点每 180 秒的读调用预算，留空默认 240；调大须同步抬高上游 GLOBAL_API_RATE_LIMIT——站点默认 360/180s，StateCalls 实际上限约 330；全量对账容量/节拍 ≈ min(300 页×100 行, StateCalls×100×300/180)，>3 万渠道/站建议升级站点用 /search 大页）")
 	}
 	if n.ProxyEvery != 0 && (n.ProxyEvery < 30 || n.ProxyEvery > 3600) {
 		problems = append(problems, "settings.extend.nasub.proxyevery 须在 30–3600 秒之间（留空默认 300）")
@@ -438,6 +461,9 @@ func (n NaSub) Resolve() (ResolvedNaSub, error) {
 	}
 	if out.RequestLogKeepDays == 0 {
 		out.RequestLogKeepDays = DefaultRequestLogKeepDays
+	}
+	if out.RequestLogEvery == 0 {
+		out.RequestLogEvery = defaultRequestLogEvery
 	}
 	return out, nil
 }

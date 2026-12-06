@@ -79,4 +79,48 @@ describe('RightPanel', () => {
     const live = added.filter(fn => !removed.includes(fn))
     expect(live).toHaveLength(0)
   })
+
+  const opened = async() => {
+    const wrapper = open()
+    await wrapper.setProps({ modelValue: true })
+    vi.runAllTimers()
+    return wrapper
+  }
+
+  it('closes on a click outside the panel, and drops its listener with it', async() => {
+    const wrapper = await opened()
+
+    const outside = document.createElement('button')
+    document.body.appendChild(outside)
+    added[0]({ target: outside })
+
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([false])
+    expect(removed).toContain(added[0])
+  })
+
+  it('stays open for a click inside the panel', async() => {
+    const wrapper = await opened()
+
+    added[0]({ target: wrapper.element.querySelector('.rightPanel-close') })
+
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(removed).not.toContain(added[0])
+  })
+
+  // The colour picker's dropdown is teleported to <body>: outside the panel by
+  // the DOM, and still the setting being changed.
+  it('stays open for a click inside a popup teleported out of the panel', async() => {
+    const wrapper = await opened()
+
+    const popper = document.createElement('div')
+    popper.className = 'el-popper'
+    const swatch = document.createElement('button')
+    popper.appendChild(swatch)
+    document.body.appendChild(popper)
+
+    added[0]({ target: swatch })
+
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(removed).not.toContain(added[0])
+  })
 })

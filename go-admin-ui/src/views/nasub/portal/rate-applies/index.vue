@@ -96,7 +96,13 @@
               <el-tag :type="statusTag(row.status)" size="small" disable-transitions>{{ statusText(row.status) }}</el-tag>
             </template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.users.note')" prop="reason" min-width="150" show-overflow-tooltip />
+          <el-table-column :label="$t('nasub.users.note')" min-width="150" show-overflow-tooltip>
+            <template #default="{ row }">
+              <div>{{ row.reason || '—' }}</div>
+              <!-- 审批备注：驳回理由 / 分组调价作废 / 管理员撤销的原因 -->
+              <div v-if="row.reviewNote" class="review-note">{{ $t('nasub.rates.reviewNotePrefix') }}{{ row.reviewNote }}</div>
+            </template>
+          </el-table-column>
           <el-table-column :label="$t('nasub.users.time')" min-width="140">
             <template #default="{ row }">{{ fmtMinute(row.createdAt * 1000) }}</template>
           </el-table-column>
@@ -305,5 +311,11 @@ const fmtMinute = (v: number | string) => {
   margin-top: 4px;
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+
+.review-note {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.4;
 }
 </style>

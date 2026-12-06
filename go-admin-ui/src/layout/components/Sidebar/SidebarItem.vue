@@ -50,10 +50,10 @@
 </template>
 
 <script>
-import path from 'path'
 import { isExternal } from '@/utils/validate'
 import { routeTitle } from '@/lang/backend'
 import FixiOSBug from './FixiOSBug'
+import { resolveMenuPath } from './submenuIndexes'
 
 export default {
   name: 'SidebarItem',
@@ -117,13 +117,8 @@ export default {
       return false
     },
     resolvePath(routePath) {
-      if (isExternal(routePath)) {
-        return routePath
-      }
-      if (isExternal(this.basePath)) {
-        return this.basePath
-      }
-      return path.resolve(this.basePath, routePath)
+      // 与 submenuIndexes 共用：子菜单的 index 就是这里的结果
+      return resolveMenuPath(this.basePath, routePath)
     }
   }
 }

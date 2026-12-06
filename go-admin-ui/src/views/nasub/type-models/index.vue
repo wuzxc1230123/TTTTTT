@@ -111,12 +111,14 @@
       </el-col>
     </el-row>
 
-    <!-- 新增模型：逗号分隔批量；确定即落库，新模型默认启用 -->
+    <!-- 新增模型：逗号分隔批量；确定即落库，新模型默认启用。
+         Escape 不直接关窗（与渠道分组同款）：批量输入半截误触不丢内容 -->
     <el-dialog
       v-model="add.visible"
       :title="$t('nasub.typeModels.addTitle')"
       width="440px"
       :close-on-click-modal="false"
+      :close-on-press-escape="false"
     >
       <el-form :model="add.model" label-width="auto" @submit.prevent>
         <el-form-item :label="$t('nasub.typeModels.model')" required>
@@ -146,11 +148,14 @@
       :title="$t('nasub.typeModels.editTitle')"
       width="440px"
       :close-on-click-modal="false"
+      :close-on-press-escape="false"
     >
       <el-form :model="edit.model" label-width="auto" @submit.prevent>
         <el-form-item :label="$t('nasub.typeModels.model')" required>
-          <el-input v-model="edit.model.name" @keyup.enter="confirmEdit" />
+          <!-- 128 上限与后端 validModelName 对齐，show-word-limit 写在框上 -->
+          <el-input v-model="edit.model.name" maxlength="128" show-word-limit @keyup.enter="confirmEdit" />
           <div v-if="editDup" class="form-hint hint-bad">{{ $t('nasub.typeModels.editDup') }}</div>
+          <div v-else-if="editInvalid" class="form-hint hint-bad">{{ $t('nasub.typeModels.modelInvalid') }}</div>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -324,10 +329,13 @@ const add = reactive({ visible: false, model: { names: '' }})
 const addParts = computed(() =>
   add.model.names.split(',').map(s => s.trim()).filter(Boolean))
 
-// 确定键常备禁用（users 弹窗模式）：名字为空或带空白时不可提交，
-// 而不是提交后再弹错误——错误在输入时就写在键上
+// 确定键常备禁用（users 弹窗模式）：名字为空、带空白或超过后端上限
+// （validModelName 的 128）时不可提交，而不是提交后再弹错误——错误在
+// 输入时就写在键上
+const MODEL_NAME_MAX = 128
+
 const addReady = computed(() =>
-  addParts.value.length > 0 && addParts.value.every(n => !/\s/.test(n)))
+  addParts.value.length > 0 && addParts.value.every(n => !/\s/.test(n) && n.length <= MODEL_NAME_MAX))
 
 const openAdd = () => {
   add.model.names = ''
@@ -367,9 +375,15 @@ const editDup = computed(() => {
   return name !== edit.original && models.value.includes(name)
 })
 
+// 除重名外的不合法（空白/逗号/超长）：红字当面写明，别让确定键无声变灰
+const editInvalid = computed(() => {
+  const name = edit.model.name.trim()
+  return name !== '' && (/[\s,]/.test(name) || name.length > MODEL_NAME_MAX)
+})
+
 const editReady = computed(() => {
   const name = edit.model.name.trim()
-  return name !== '' && !/[\s,]/.test(name) && !editDup.value
+  return name !== '' && !/[\s,]/.test(name) && name.length <= MODEL_NAME_MAX && !editDup.value
 })
 
 const openEdit = (row: { name: string }) => {

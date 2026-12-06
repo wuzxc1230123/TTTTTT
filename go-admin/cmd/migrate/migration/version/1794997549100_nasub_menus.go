@@ -119,18 +119,9 @@ func _1794997549100NasubMenus(db *gorm.DB, version string) error {
 		}
 
 		// ---- 授权：菜单给角色，casbin 按接口键集合 ----
-		adminAPIs := map[string]bool{}
-		for _, k := range []string{
-			"GET /api/v1/nasub/channels", "POST /api/v1/nasub/channels",
-			"POST /api/v1/nasub/channels/:id/test", "POST /api/v1/nasub/channels/:id/status",
-			"POST /api/v1/nasub/channels/:id/placements/:pool_id/retry",
-			"GET /api/v1/nasub/channel-types", "GET /api/v1/nasub/pool-names",
-			"GET /api/v1/nasub/users", "POST /api/v1/nasub/users/:id/supplier", "DELETE /api/v1/nasub/users/:id/supplier",
-			"POST /api/v1/nasub/users/:id/settlements", "GET /api/v1/nasub/users/:id/settlements",
-			"POST /api/v1/nasub/security/proof",
-		} {
-			adminAPIs[k] = true
-		}
+		// 后台侧菜单/接口不再授角色模板——admin 的可见面走
+		// 1800700000000 起的 sys_role_menu 固化口径（AuthCheckRole 豁免
+		// Enforce）；这里只授工作台角色。
 		// 工作台白名单：渠道的提交与自查，不含结账登记/用户管理
 		portalAPIs := map[string]bool{}
 		for _, k := range []string{
@@ -174,24 +165,7 @@ func _1794997549100NasubMenus(db *gorm.DB, version string) error {
 			return nil
 		}
 
-		adminMenus := []int{nasubAdminChannelsMenu, 9511, nasubUsersMenu, 9517, 9518}
 		portalMenus := []int{workspaceDir, 9601, 9605, 9607}
-		for _, role := range []struct {
-			key string
-			id  int
-		}{
-			{roleNasubSuper, roleID(roleNasubSuper)}, {roleNasubAdmin, roleID(roleNasubAdmin)},
-		} {
-			if role.id == 0 {
-				continue
-			}
-			if err := grantMenus(role.id, adminMenus...); err != nil {
-				return err
-			}
-			if err := policy(role.key, adminAPIs); err != nil {
-				return err
-			}
-		}
 		if id := roleID(roleNasubPortal); id > 0 {
 			if err := grantMenus(id, portalMenus...); err != nil {
 				return err

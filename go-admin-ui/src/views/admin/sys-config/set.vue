@@ -308,6 +308,13 @@ const load = async() => {
   try {
     const response = await getSetConfig()
     form.value = { ...defaults(), ...(response.data ?? {}) }
+    // 皮肤只有「蓝色」一套样式（skinOptions）。库里的值可能是旧默认——
+    // db.sql 种的是 skin-green——或空：不在选项里的值会让选择器裸显原始
+    // 码，保存时还会把它当成用户的选择原样写回。统一按蓝色对齐，显示与
+    // 保存才说的是同一件事。
+    if (!skinOptions.value.some(o => o.value === form.value.sys_index_skinName)) {
+      form.value.sys_index_skinName = 'skin-blue'
+    }
     formRef.value?.clearValidate()
   } catch {
     // Reported by the interceptor
@@ -318,10 +325,41 @@ const load = async() => {
 
 onMounted(load)
 
+/**
+ * Runs the rules before a save, from either section.
+ *
+ * The form they belong to is mounted on the basic section only. From the
+ * appearance section `formRef.value?.validate().catch(...)` answered
+ * undefined — the whole chain short-circuits — which read as "not valid", so
+ * saving there returned without a request and without a word. With no form on
+ * screen the required keys are checked by hand; one left blank brings the
+ * basic section back and lets the form put the message next to its field.
+ */
+const runMountedRules = () =>
+  formRef.value ? formRef.value.validate().then(() => true, () => false) : Promise.resolve(true)
+
+const validates = async() => {
+  // formRef 在分区卸载后被 Vue 置为 null（不是 undefined）：按 undefined 判
+  // "表单是否挂载"会让 null 走进 runMountedRules 的空分支返回 true——外观
+  // 分区的保存就此绕过必填直接放行。真值判断两种空形态都拦住。
+  if (formRef.value) return runMountedRules()
+  const blank = (value: unknown) => value == null || value === ''
+  const missing = Object.entries(rules.value).some(([key, fieldRules]) =>
+    (Array.isArray(fieldRules) ? fieldRules : [fieldRules])
+      .some(rule => rule?.required && blank(form.value[key as keyof ConfigForm])))
+  if (!missing) return true
+  activeSection.value = 0
+  // out-in: the section swap is animated, so the form is not there on the next tick
+  for (let i = 0; i < 25 && !formRef.value; i++) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  await runMountedRules()
+  return false
+}
+
 const submit = async() => {
   if (saving.value) return
-  const valid = await formRef.value?.validate().catch(() => false)
-  if (!valid) return
+  if (!(await validates())) return
 
   saving.value = true
   try {

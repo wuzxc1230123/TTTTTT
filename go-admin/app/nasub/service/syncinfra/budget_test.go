@@ -44,13 +44,13 @@ func TestEgressPoolMultiSlotScaling(t *testing.T) {
 	b := NewStrictBudget(2, time.Minute)
 	slotsHit := map[int]int{}
 	for i := 0; i < 6; i++ {
-		_, slot, ok := eg.Take(ctx, b, 10)
+		_, slot, ok := eg.TakeWait(ctx, b, 10, 0)
 		if !ok {
 			t.Fatalf("take %d failed; 3 slots * 2 calls should allow 6", i)
 		}
 		slotsHit[slot]++
 	}
-	if _, _, ok := eg.Take(ctx, b, 10); ok {
+	if _, _, ok := eg.TakeWait(ctx, b, 10, 0); ok {
 		t.Fatalf("7th take should be denied")
 	}
 	for s := 0; s < 3; s++ {

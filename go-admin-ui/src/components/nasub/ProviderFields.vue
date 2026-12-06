@@ -25,8 +25,9 @@
           :label="o.labelKey ? t(o.labelKey) : o.label"
         />
       </el-select>
-      <!-- Vertex 部署区域：纯 JSON 编辑框（校验/格式化复用 CodeJsonEditor），
-           「填入默认选项」按钮带入默认区域（模板基线，无则内置默认） -->
+      <!-- Vertex 部署区域：双模式 JSON 编辑框（可视化 ↔ 代码，复用
+           CodeJsonEditor），「填入默认选项」按钮带入默认区域（模板基线，
+           无则内置默认） -->
       <CodeJsonEditor
         v-else-if="f.widget === 'vertexRegion'"
         :model-value="String(model[f.key] ?? '')"
@@ -51,8 +52,8 @@
  * 随密钥走的类型附加配置（other/settings/organization）。字段规格、显隐
  * 条件与文案键都来自 schema（src/constants/nasubChannelTypes.ts），本组件
  * 只管渲染；值经 set 事件回写父级 model，不直接改 prop。Vertex 的部署
- * 地区是纯 JSON 编辑框（CodeJsonEditor），「填入默认选项」一键带入模板
- * 基线（templateOther，未配置时用内置默认区域）。
+ * 地区是双模式 JSON 编辑框（CodeJsonEditor，可视化 ↔ 代码），「填入默认
+ * 选项」一键带入模板基线（templateOther，未配置时用内置默认区域）。
  */
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'

@@ -99,4 +99,37 @@ test.describe('sys-config set', () => {
     await page.waitForTimeout(300)
     expect(calls.extra.setConfigSaves).toBe(0)
   })
+
+  // The form carrying the rules is mounted on the basic section only; from the
+  // appearance section the save used to return without a request or a word.
+  test('saving from the appearance section reaches the endpoint', async({ page }) => {
+    const { calls } = await installApiMocks(page)
+
+    await page.goto('/#/admin/sys-config/set')
+    await page.waitForSelector('.config-section')
+
+    await page.locator('.nav-item').filter({ hasText: '外观设置' }).click()
+    await page.locator('.theme-card').first().click()
+    await page.getByRole('button', { name: '保存设置' }).click()
+
+    await expect.poll(() => calls.extra.setConfigSaves).toBe(1)
+    const sent = JSON.parse(calls.extra.setConfigBody || '[]')
+    expect(sent).toContainEqual({ configKey: 'sys_index_sideTheme', configValue: 'theme-dark' })
+  })
+
+  test('a required field blanked earlier still blocks a save from the appearance section', async({ page }) => {
+    const { calls } = await installApiMocks(page)
+
+    await page.goto('/#/admin/sys-config/set')
+    await page.waitForSelector('.config-section')
+
+    await page.getByPlaceholder('请输入系统名称').fill('')
+    await page.locator('.nav-item').filter({ hasText: '外观设置' }).click()
+    await page.getByRole('button', { name: '保存设置' }).click()
+
+    // Back on the basic section, with the reason next to the field
+    await expect(page.getByText('请输入系统名称')).toBeVisible()
+    await page.waitForTimeout(300)
+    expect(calls.extra.setConfigSaves).toBe(0)
+  })
 })

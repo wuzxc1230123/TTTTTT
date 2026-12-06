@@ -28,7 +28,11 @@ type Pool struct {
 	Dialect      string  `gorm:"size:20;default:newapi"` // 站点方言：newapi / subapi（设计文档 pool-dialect-design.md）
 	AcceptNew    bool    // off: keep pushing to channels already placed, take no new ones
 	QuotaPerUnit float64 `gorm:"type:decimal(18,6)"`
-	Version      int     `` // optimistic lock
+	// ServiceIdentity 是本系统在该站点的服务身份（用户名，非密）：站点审计
+	// 行的操作者与它相等 = 我方推送的回声，不等 = 站点带外改动。连接层开池
+	// 时自动发现（登录模式取登录名；PAT 模式经 /api/user/self）并回写本列。
+	ServiceIdentity string `gorm:"size:64"`
+	Version         int    `` // optimistic lock
 	UpdatedBy    int
 	models.ControlBy
 	models.ModelTime

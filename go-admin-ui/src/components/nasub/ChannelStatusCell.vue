@@ -35,6 +35,12 @@
         {{ $t('nasub.channels.disableFailed') }}
       </el-tag>
     </el-tooltip>
+    <!-- 远端上架状态：供应商版站点的上架管线回填（同步透传 other_info.supplier_publication） -->
+    <el-tooltip v-if="pubView" :content="pubHint" placement="top">
+      <el-tag size="small" :type="pubView.tag" disable-transitions class="status-mark">
+        {{ $t(pubView.labelKey) }}
+      </el-tag>
+    </el-tooltip>
   </div>
 </template>
 
@@ -48,7 +54,10 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import StatusTag from '@/components/nasub/StatusTag.vue'
-import { channelStatusView, statusReasonOf, isPushing } from '@/constants/channelStatus'
+import {
+  channelStatusView, isPushing, autoDisabledReasonOf,
+  publicationOf, publicationView, publicationHint
+} from '@/constants/channelStatus'
 import type { ChannelItem } from '@/api/nasub'
 
 const props = withDefaults(defineProps<{
@@ -71,10 +80,21 @@ const main = computed(() => channelStatusView(props.row))
 const extraTag = computed(() =>
   isPushing(props.row) || (props.row.status === 2 && !!props.row.status_pending) || props.row.status === 3)
 
-// 自动禁用才带「!」：远端的 status_reason 优先，没有走通用文案
+// 自动禁用才带「!」：远端报错优先（status_reason → 多密钥按 key 报错），
+// 都没有走通用文案
 const reason = computed(() => {
   if (props.row.status !== 3) return ''
-  return statusReasonOf(props.row) || t('nasub.channels.autoDisabled')
+  return autoDisabledReasonOf(props.row) || t('nasub.channels.autoDisabled')
+})
+
+// 远端上架状态标签：published（成功）不渲染，其余状态常驻 + 悬浮看原因
+const pubView = computed(() => {
+  const pub = publicationOf(props.row)
+  return pub ? publicationView(pub) : null
+})
+const pubHint = computed(() => {
+  const pub = publicationOf(props.row)
+  return pub ? publicationHint(pub, (key, params) => t(key, params ?? {})) : ''
 })
 </script>
 

@@ -15,10 +15,10 @@ import (
 // 供应商三级（供应商/总代/子供应商）的种子，四件事：
 // 1) nasub_portal_profile 加 level 列（存量行落默认 1=供应商；父子链复用
 //    sys_user.create_by，不加冗余父列——所有权链的那一列兼任家族链）；
-// 2) 建 nasub_portal_master（供应商总代）角色：菜单拿工作台 9600 子树的
-//    全部（动态 INSERT SELECT，对历史/未来新增菜单免疫），casbin 从
-//    nasub_portal 复制全部策略再追加子供应商两条——两角色同基线，总代
-//    只多「子供应商管理」；
+	// 2) 建 nasub_portal_master（总供应商）角色：菜单拿工作台 9600 子树的
+	//    全部（动态 INSERT SELECT，对历史/未来新增菜单免疫），casbin 从
+	//    nasub_portal 复制全部策略再追加子供应商两条——两角色同基线，总
+	//    供应商只多「子供应商管理」；
 // 3) 工作台菜单 9620「子供应商管理」+ 按钮位 9621（nasub:subs:manage），
 //    只授给总代角色：普通供应商/子供应商按角色下发菜单，天然看不到；
 // 4) sys_api 9570/9571 登记 GET/POST /api/v1/nasub/portal/subs。
@@ -30,7 +30,7 @@ func init() {
 }
 
 const (
-	roleNasubPortalMaster = "nasub_portal_master" // 供应商总代
+	roleNasubPortalMaster = "nasub_portal_master" // 总供应商
 	nasubSubsMenu         = 9620                  // 子供应商管理（9612 之后）
 	nasubSubsMenuButton   = 9621                  // 创建子供应商按钮位
 	nasubSubsApiBase      = 9570                  // sys_api id 段（9568 之后）
@@ -50,9 +50,9 @@ func _1799900000000NasubSupplierLevels(db *gorm.DB, version string) error {
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
-			role = adminmodels.SysRole{RoleName: "供应商总代", RoleKey: roleNasubPortalMaster,
-				DataScope: "5", Status: "2", RoleSort: 4,
-				Remark: "nasub 初始模板：供应商总代（可发展子供应商，家族归结结算）"}
+			role = adminmodels.SysRole{RoleName: "总供应商", RoleKey: roleNasubPortalMaster,
+				DataScope: "5", Status: "2", RoleSort: 3,
+				Remark: "nasub 初始模板：总供应商（可发展子供应商，家族归结结算）"}
 			if err := tx.Create(&role).Error; err != nil {
 				return err
 			}

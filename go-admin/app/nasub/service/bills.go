@@ -37,11 +37,6 @@ var dailyNow = func() time.Time { return time.Now().UTC() }
 // transaction. Batches without channels are never read at all.
 const billChunk = 500
 
-// staleRunAfter is how long a running ledger row must have gone untouched
-// (every committed step moves it) before it counts as a dead writer's — the
-// next round then resumes from its cursor instead of waiting a day.
-const staleRunAfter = 30 * time.Minute
-
 // errBillConflict says a chunk's inserts or watermark advances did not land
 // whole; the chunk rolled back and the round is retried from its cursor.
 var errBillConflict = errors.New("出账分块与已有数据冲突，整块回滚")
@@ -51,8 +46,11 @@ var errBillConflict = errors.New("出账分块与已有数据冲突，整块回�
 // of that day answers zero at once, a dead writer's row resumes from its
 // cursor, and a failed one retries from it — nothing already committed is
 // redone (the (batch, day) unique index and the watermark compare-and-set
-// are the backstops). Only the supplier-owned batches are billed: an owner
-// without a portal profile never reaches a settlement.
+// are the backstops). Ledger rows of OTHER days left running or failed by a
+// crashed writer are swept up first (resumeStaleRuns): the daily round only
+// ever claims yesterday, so nobody else would come for them. Only the
+// supplier-owned batches are billed: an owner without a portal profile never
+// reaches a settlement.
 func FreezeDailyBills(ctx context.Context, orm *gorm.DB) (int, error) {
 	unit := homeUnitUsd()
 	if unit <= 0 {
@@ -60,9 +58,13 @@ func FreezeDailyBills(ctx context.Context, orm *gorm.DB) (int, error) {
 	}
 	now := dailyNow()
 	day := now.AddDate(0, 0, -1).Format("2006-01-02")
+	resumed, err := resumeStaleRuns(ctx, orm, day, now, unit)
+	if err != nil {
+		return 0, fmt.Errorf("resume stale runs: %w", err)
+	}
 	run, err := claimRun(ctx, orm, day, now)
 	if err != nil || run == nil {
-		return 0, err
+		return resumed, err
 	}
 	created, err := freezeRound(ctx, orm, run, unit, day, now)
 	// 收尾不跟随已取消的上下文：台账要立刻记下这一轮的结局，而不是等它
@@ -75,9 +77,9 @@ func FreezeDailyBills(ctx context.Context, orm *gorm.DB) (int, error) {
 	}
 	if cerr := orm.WithContext(fctx).Model(&models.SettleRun{}).Where("id = ?", run.Id).
 		Updates(map[string]any{"status": state, "error": msg, "finished_at": dailyNow().Unix()}).Error; cerr != nil && err == nil {
-		return created, cerr
+		return resumed + created, cerr
 	}
-	return created, err
+	return resumed + created, err
 }
 
 // runError keeps a failure text inside the ledger's column.
@@ -89,17 +91,19 @@ func runError(err error) string {
 	return msg
 }
 
-// claimRun answers the ledger row the caller now owns, nil when there is
-// nothing to do: the day's round is done, or a live writer holds it. A
-// running row nobody touched for staleRunAfter is a dead writer's and a
-// failed row is a retry — both resume from the cursor they stopped at.
+// claimRun answers the ledger row the caller now owns, nil when the day's
+// round is already done. The writer lease is the only liveness proof there
+// is — a new writer only holds it after the previous one's TTL ran out —
+// so a running row always belongs to a dead writer and is taken over at
+// once; a failed row is a retry. Both resume from the cursor they stopped
+// at, and nothing already committed is redone (the (batch, day) unique
+// index and the watermark compare-and-set are the backstops).
 func claimRun(ctx context.Context, orm *gorm.DB, day string, now time.Time) (*models.SettleRun, error) {
 	var run models.SettleRun
 	err := orm.WithContext(ctx).Where("bill_date = ?", day).Order("id DESC").First(&run).Error
 	switch {
 	case err == nil:
-		if run.Status == models.RunDone ||
-			(run.Status == models.RunRunning && now.Sub(time.Unix(run.HeartbeatAt, 0)) < staleRunAfter) {
+		if run.Status == models.RunDone {
 			return nil, nil
 		}
 	case errors.Is(err, gorm.ErrRecordNotFound):
@@ -121,12 +125,70 @@ func claimRun(ctx context.Context, orm *gorm.DB, day string, now time.Time) (*mo
 	run.Status = models.RunRunning
 	run.Error = ""
 	run.HeartbeatAt = now.Unix()
-	if uerr := orm.WithContext(ctx).Model(&models.SettleRun{}).Where("id = ?", run.Id).
+	if uerr := orm.WithContext(ctx).Model(&models.SettleRun{}).
+		Where("id = ? AND status <> ?", run.Id, models.RunDone).
 		Updates(map[string]any{"status": models.RunRunning, "attempts": run.Attempts, "error": "",
 			"heartbeat_at": run.HeartbeatAt}).Error; uerr != nil {
 		return nil, uerr
 	}
 	return &run, nil
+}
+
+// resumeRunCap 是一轮清收最多接管的残行数：台账按账单日一行，残行只在
+// 写者崩溃后出现，3 远超实际存量——封顶只是防御性的，一轮的时长因此有界。
+const resumeRunCap = 3
+
+// resumeStaleRuns 清收别的账单日留下的残行：主轮只认领当天的账单日
+// （claimRun 按 day 查），别的账单日的 running/failed 残行再没有哪轮来
+// 认领——不在这里收，它就永远停在原状态，那天的账单被拖进下一轮的跨度里
+// （钱不丢，但台账失真、出账延迟）。running 行必是死写者的（租约是唯一的
+// 活性证明），failed 行是没人回头的重试：一并立即接手。抢占只认行原有的
+// 状态（另一清收者先动手就退出），再从它的游标复用主轮的分块跑到完，收尾
+// done/failed 与主轮同一套。已提交的分块靠查重、(batch, day) 唯一索引与
+// 水位 CAS 幂等——清收与失败重试走的是同一条路。best-effort：清收失败即
+// 整轮失败（worker 的 dailyRetry 重试自然接手），通常它一行都找不到。
+func resumeStaleRuns(ctx context.Context, orm *gorm.DB, day string, now time.Time, unit float64) (int, error) {
+	var runs []models.SettleRun
+	if err := orm.WithContext(ctx).
+		Where("bill_date <> ? AND status IN ?", day, []string{models.RunRunning, models.RunFailed}).
+		Order("bill_date").Limit(resumeRunCap).Find(&runs).Error; err != nil {
+		return 0, err
+	}
+	resumed := 0
+	for i := range runs {
+		stale := &runs[i]
+		// 抢占只认行原有的状态：已被别的清收者翻成 running 的行就退出。
+		q := orm.WithContext(ctx).Model(&models.SettleRun{}).
+			Where("id = ? AND status = ?", stale.Id, stale.Status).
+			Updates(map[string]any{"status": models.RunRunning, "attempts": stale.Attempts + 1,
+				"error": "", "heartbeat_at": now.Unix()})
+		if q.Error != nil {
+			return resumed, q.Error
+		}
+		if q.RowsAffected == 0 {
+			continue // 输给了复活的原写者或并发的清收者
+		}
+		stale.Attempts++
+		created, err := freezeRound(ctx, orm, stale, unit, stale.BillDate, now)
+		// 收尾不跟随已取消的上下文：残行的结局要立刻在台账上可见，而不是
+		// 到龄后再被下一轮当成残行。
+		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		state, msg := models.RunDone, ""
+		if err != nil {
+			state, msg = models.RunFailed, runError(err)
+		}
+		cerr := orm.WithContext(fctx).Model(&models.SettleRun{}).Where("id = ?", stale.Id).
+			Updates(map[string]any{"status": state, "error": msg, "finished_at": dailyNow().Unix()}).Error
+		cancel()
+		resumed += created
+		if err != nil {
+			return resumed, err
+		}
+		if cerr != nil {
+			return resumed, cerr
+		}
+	}
+	return resumed, nil
 }
 
 // freezeRound walks the batches in id order from the ledger's cursor, one
@@ -179,7 +241,7 @@ func freezeRound(ctx context.Context, orm *gorm.DB, run *models.SettleRun, unit 
 		if err := orm.WithContext(ctx).Model(&models.SettleRun{}).Where("id = ?", run.Id).
 			Updates(map[string]any{"cursor_id": cursor, "scanned": run.Scanned, "created": created,
 				"below_node": run.BelowNode, "face_usd": face, "payable_usd": payable,
-				"heartbeat_at": now.Unix()}).Error; err != nil {
+				"heartbeat_at": dailyNow().Unix()}).Error; err != nil {
 			return created, err
 		}
 	}

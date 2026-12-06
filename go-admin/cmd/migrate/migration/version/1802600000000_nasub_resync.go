@@ -11,10 +11,10 @@ import (
 	common "go-admin/common/models"
 )
 
-// 全量复刻：nasub_resync_job 任务台账 + 失联对账页的 JOIN 索引。API 与
-// casbin 同批登记（POST/GET /nasub/channels/resync），授后台两角色——
-// 与失联渠道页同一口径（admin 角色不在此授予，角色管理里配）。幂等：
-// AutoMigrate 建表、HasIndex 守住索引、upsert + NOT EXISTS 守授权。
+// 全量复刻：nasub_resync_job 任务台账 + 失联对账页的 JOIN 索引。API 同批
+// 登记（POST/GET /nasub/channels/resync）——后台可见面走 admin 的
+// sys_role_menu 固化口径（1800700000000，AuthCheckRole 豁免 Enforce）。
+// 幂等：AutoMigrate 建表、HasIndex 守住索引、upsert。
 func init() {
 	_, fileName, _, _ := runtime.Caller(0)
 	migration.Migrate.SetVersion(migration.GetFilename(fileName), _1802600000000NasubResync)
@@ -43,34 +43,6 @@ func _1802600000000NasubResync(db *gorm.DB, version string) error {
 			}
 		}
 
-		roleID := func(key string) int {
-			var r adminmodels.SysRole
-			if err := tx.Where("role_key = ?", key).First(&r).Error; err != nil {
-				return 0
-			}
-			return r.RoleId
-		}
-		paths := []struct{ path, method string }{
-			{"/api/v1/nasub/channels/resync", "POST"},
-			{"/api/v1/nasub/channels/resync", "GET"},
-		}
-		for _, role := range []struct {
-			key string
-			id  int
-		}{
-			{roleNasubSuper, roleID(roleNasubSuper)}, {roleNasubAdmin, roleID(roleNasubAdmin)},
-		} {
-			if role.id == 0 {
-				continue
-			}
-			for _, p := range paths {
-				if err := tx.Exec(
-					"INSERT INTO casbin_rule (ptype, v0, v1, v2, v3, v4, v5) SELECT 'p', ?, ?, ?, '', '', '' WHERE NOT EXISTS (SELECT 1 FROM casbin_rule WHERE ptype='p' AND v0=? AND v1=? AND v2=?)",
-					role.key, p.path, p.method, role.key, p.path, p.method).Error; err != nil {
-					return err
-				}
-			}
-		}
 		return tx.Create(&common.Migration{Version: version}).Error
 	})
 }

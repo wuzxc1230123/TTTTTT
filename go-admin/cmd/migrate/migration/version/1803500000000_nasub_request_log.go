@@ -22,9 +22,9 @@ import (
 // （小时汇总表 nasub_request_log_hour 曾在此一并创建，随批次汇总读侧
 // 一起下线，由 1804000000000 回收。）
 //
-// 数据：菜单 9541（供货管理目录下，Sort 11）、接口 9585/9586。casbin 与
-// 菜单授 nasub_super / nasub_admin 两角色，菜单另授 admin（1800700000000
-// 起 admin 的可见面全靠 sys_role_menu，漏授的教训见 1803200000000）。
+// 数据：菜单 9541（供货管理目录下，Sort 11）、接口 9585/9586。菜单授
+// admin 角色（1800700000000 起 admin 的可见面全靠 sys_role_menu，漏授的
+// 教训见 1803200000000）；admin 账号豁免 Enforce，无需 casbin 行。
 // 幂等：upsert + NOT EXISTS。
 func init() {
 	_, fileName, _, _ := runtime.Caller(0)
@@ -61,38 +61,16 @@ func _1803500000000NasubRequestLog(db *gorm.DB, version string) error {
 			}
 		}
 
-		roleID := func(key string) int {
-			var r adminmodels.SysRole
-			if err := tx.Where("role_key = ?", key).First(&r).Error; err != nil {
-				return 0
-			}
-			return r.RoleId
+		// 菜单授 admin 角色；平台 admin 账号在 AuthCheckRole 里豁免
+		// Enforce，无需 casbin 行。
+		var role adminmodels.SysRole
+		if err := tx.Where("role_key = ?", "admin").First(&role).Error; err != nil {
+			return err // 基础种子必然建 admin 角色；缺角色说明库未初始化
 		}
-		for _, role := range []struct {
-			key string
-			id  int
-		}{
-			{roleNasubSuper, roleID(roleNasubSuper)}, {roleNasubAdmin, roleID(roleNasubAdmin)},
-			{"admin", roleID("admin")},
-		} {
-			if role.id == 0 {
-				continue // 角色模板被删：授予跳过，代码不依赖角色
-			}
-			if err := tx.Exec(
-				"INSERT INTO sys_role_menu (role_id, menu_id) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sys_role_menu WHERE role_id = ? AND menu_id = ?)",
-				role.id, page.MenuId, role.id, page.MenuId).Error; err != nil {
-				return err
-			}
-			if role.key == "admin" {
-				continue // 平台 admin 账号在 AuthCheckRole 里豁免 Enforce，无需 casbin 行
-			}
-			for _, a := range apis {
-				if err := tx.Exec(
-					"INSERT INTO casbin_rule (ptype, v0, v1, v2, v3, v4, v5) SELECT 'p', ?, ?, ?, '', '', '' WHERE NOT EXISTS (SELECT 1 FROM casbin_rule WHERE ptype='p' AND v0=? AND v1=? AND v2=?)",
-					role.key, a.Path, a.Action, role.key, a.Path, a.Action).Error; err != nil {
-					return err
-				}
-			}
+		if err := tx.Exec(
+			"INSERT INTO sys_role_menu (role_id, menu_id) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sys_role_menu WHERE role_id = ? AND menu_id = ?)",
+			role.RoleId, page.MenuId, role.RoleId, page.MenuId).Error; err != nil {
+			return err
 		}
 		return tx.Create(&common.Migration{Version: version}).Error
 	})

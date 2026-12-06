@@ -36,8 +36,12 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/api/nasub', () => mocks)
 
 // SuppliesPanel 读 route.query.keyword（上号结果卡带标识跳转的管理页场景）；
-// 弹窗挂载没有路由上下文，给个空 query
-vi.mock('vue-router', () => ({ useRoute: () => ({ query: {}}) }))
+// 弹窗挂载没有路由上下文，给个空 query。补齐失败命中（goRetry）用 router
+// 跳上号页——mock 一个桩，断言不覆盖导航本身。
+vi.mock('vue-router', () => ({
+  useRoute: () => ({ query: {}}),
+  useRouter: () => ({ push: vi.fn() })
+}))
 
 // 只把 ElMessage 换成桩便于断言；其余 element-plus 原样
 vi.mock('element-plus', async importOriginal => ({

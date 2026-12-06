@@ -28,6 +28,12 @@ func _1801800000000NasubTemplateGroup(db *gorm.DB, version string) error {
 		if err := tx.AutoMigrate(&models.Template{}); err != nil {
 			return err
 		}
+		// 模板分组绑定后来改为多选（group_ids 列接管，group_id 列由
+		// 1804800000000 删除）：全新库按新模型建表、本就没有 group_id 列，
+		// 单选回填无从谈起——只记版本；本迁移的加列与回填只服务历史存量库。
+		if !tx.Migrator().HasColumn("nasub_template", "group_id") {
+			return tx.Create(&common.Migration{Version: version}).Error
+		}
 		var groups []models.ChannelGroup
 		if err := tx.Find(&groups).Error; err != nil {
 			return err

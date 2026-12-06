@@ -16,7 +16,7 @@ func init() {
 
 // registerTemplatesRouter 模板管理（后台，SupplierGuard 保护；授权给谁由
 // Casbin 决定——种子只给「全部数据」模板，可按需再配给名下管理员）。
-// 保存与快捷启停需一次性 proof（与站点一致，§4.4）。无删除接口：模板
+// 保存与快捷启停是敏感操作、审计留痕。无删除接口：模板
 // 只增不删，不要的模板停用即可（1802200000000 下线删除面）。
 func registerTemplatesRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.Templates{}

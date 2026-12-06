@@ -18,6 +18,7 @@ package board
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"math"
 	"reflect"
@@ -124,6 +125,35 @@ type FetchState struct {
 	mu   sync.Mutex
 	stat map[int64]statTriple
 	hour map[int64]int64
+
+	// Take hands out the context for one upstream call of poolID and answers
+	// whether the caller's budget lets it go; Note receives the outcome of
+	// every call that went (a rate limit cools the slot it left on). The
+	// writer wires both to the shared read budget — the board is one more of
+	// its sources, and one site is asked twice a round. Both optional: a
+	// round without them calls freely.
+	Take func(ctx context.Context, poolID int64) (context.Context, bool)
+	Note func(poolID int64, err error)
+}
+
+// errBoardBudget is what a call answers that the budget did not let go.
+var errBoardBudget = errors.New("no read budget left this round")
+
+// budgeted answers whether poolID may make one more upstream call, with the
+// context to make it in.
+func (f *FetchState) budgeted(ctx context.Context, poolID int64) (context.Context, bool) {
+	if f == nil || f.Take == nil {
+		return ctx, true
+	}
+	return f.Take(ctx, poolID)
+}
+
+// noted reports the outcome of one upstream call of poolID (err nil = it
+// answered).
+func (f *FetchState) noted(poolID int64, err error) {
+	if f != nil && f.Note != nil {
+		f.Note(poolID, err)
+	}
 }
 
 // statTriple is a pool's SiteStat answer as a fingerprint: the card window's
@@ -159,15 +189,7 @@ func (f *FetchState) fetched(poolID, hour int64) {
 	f.hour[poolID] = hour
 }
 
-// Round fetches every live pool and returns the new package. Down pools keep
-// their previous row (stale, up=false) from prev, so a dead site ages on the
-// page rather than vanishing; pools that were deleted disappear. The caller
-// hands over the pool list it already loaded (Pools.List); nil means none.
-func Round(ctx context.Context, orm *gorm.DB, live []*connection.Pool, prev *Package) *Package {
-	return RoundWith(ctx, orm, live, prev, nil)
-}
-
-// RoundWith is Round carrying the writer's FetchState across rounds: with it
+// RoundWith carries the writer's FetchState across rounds: with it
 // a pool whose stat fingerprint did not move since its last usage read, in
 // the same hour, keeps that read's series and card sums — exactly what a
 // fresh /api/data/ call would compute, at none of its cost. The returned
@@ -257,15 +279,21 @@ func fetchSite(ctx context.Context, p *connection.Pool, prev SiteBoard, online i
 
 	statOK := false
 	var triple statTriple
-	if stat, err := p.API.SiteStat(fctx, newapi.LogQuery{Start: cardStart.Unix(), End: end}); err == nil {
-		statOK = true
-		triple = statTriple{stat.Quota, int64(stat.Rpm), int64(stat.Tpm)}
-		s.Rpm, s.Tpm = triple.Rpm, triple.Tpm
-		if unit > 0 {
-			s.QuotaUsd = roundUsd(float64(stat.Quota) / unit)
+	if cctx, ok := fs.budgeted(fctx, p.ID); ok {
+		stat, err := p.API.SiteStat(cctx, newapi.LogQuery{Start: cardStart.Unix(), End: end})
+		fs.noted(p.ID, err)
+		if err == nil {
+			statOK = true
+			triple = statTriple{stat.Quota, int64(stat.Rpm), int64(stat.Tpm)}
+			s.Rpm, s.Tpm = triple.Rpm, triple.Tpm
+			if unit > 0 {
+				s.QuotaUsd = roundUsd(float64(stat.Quota) / unit)
+			}
+		} else if ctx.Err() == nil {
+			log.Printf("board round: site stat of pool %d: %v", p.ID, err)
 		}
 	} else if ctx.Err() == nil {
-		log.Printf("board round: site stat of pool %d: %v", p.ID, err)
+		log.Printf("board round: site stat of pool %d: %v", p.ID, errBoardBudget)
 	}
 
 	// The carry needs a previous row of this pool and a fingerprint+hour
@@ -274,14 +302,21 @@ func fetchSite(ctx context.Context, p *connection.Pool, prev SiteBoard, online i
 	// a previously failed read leaves the hour stale, which reuse already
 	// refuses. (hasBoardData here re-fetched a quiet no-history site every
 	// round — found on the real rig.)
-		if statOK && fs != nil && fs.reuse(p.ID, triple, hourFloor) && prev.PoolID == p.ID {
-			kept := prev
-			kept.Name, kept.Up, kept.Stale, kept.OnlineAccounts = p.Name, true, false, online
-			kept.Rpm, kept.Tpm = triple.Rpm, triple.Tpm
-			return kept
-		}
+	if statOK && fs != nil && fs.reuse(p.ID, triple, hourFloor) && prev.PoolID == p.ID {
+		kept := prev
+		kept.Name, kept.Up, kept.Stale, kept.OnlineAccounts = p.Name, true, false, online
+		kept.Rpm, kept.Tpm = triple.Rpm, triple.Tpm
+		return kept
+	}
 
-	rows, err := p.API.QuotaData(fctx, dayStart.Unix(), end)
+	var rows []newapi.QuotaDataRow
+	var err error
+	if cctx, ok := fs.budgeted(fctx, p.ID); ok {
+		rows, err = p.API.QuotaData(cctx, dayStart.Unix(), end)
+		fs.noted(p.ID, err)
+	} else {
+		err = errBoardBudget
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("board round: usage series of pool %d: %v", p.ID, err)
@@ -471,13 +506,13 @@ func onlineAccounts(ctx context.Context, orm *gorm.DB) map[int64]int {
 		PoolId int64
 		N      int64
 	}
-		err := orm.WithContext(ctx).
-			Table("nasub_channel_placement p").
-			Select("p.pool_id AS pool_id, COUNT(*) AS n").
-			Joins("JOIN nasub_channel c ON c.id = p.channel_id").
-			Where("p.state = ? AND c.cached_status = ? AND p.deleted_at = 0 AND c.deleted_at = 0", models.PlacementCreated, 1).
-			Group("p.pool_id").
-			Scan(&rows).Error
+	err := orm.WithContext(ctx).
+		Table("nasub_channel_placement p").
+		Select("p.pool_id AS pool_id, COUNT(*) AS n").
+		Joins("JOIN nasub_channel c ON c.id = p.channel_id").
+		Where("p.state = ? AND c.cached_status = ? AND p.deleted_at = 0 AND c.deleted_at = 0", models.PlacementCreated, 1).
+		Group("p.pool_id").
+		Scan(&rows).Error
 	if err != nil {
 		log.Printf("board round: online accounts: %v", err)
 		return out

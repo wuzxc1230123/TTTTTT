@@ -12,8 +12,8 @@ import (
 )
 
 // 平台数据看板（首页）：看板缓存包的表（单行，id 固定 1，worker 每轮整包
-// 重写，读接口只读这一行）+ 接口登记与角色授权。所有登录用户可见：三个
-// nasub 角色授予（admin 角色框架层绕过 casbin）；复用 9119 种子、9121 已
+// 重写，读接口只读这一行）+ 接口登记与角色授权。所有登录用户可见：供应商
+// 角色授予（admin 角色框架层绕过 casbin）；复用 9119 种子、9121 已
 // 释放的 sys_api id 段 +29。
 func init() {
 	_, fileName, _, _ := runtime.Caller(0)
@@ -30,7 +30,7 @@ func _1798400000000NasubBoard(db *gorm.DB, version string) error {
 		if err := upsert(tx, &adminmodels.SysApi{}, "id = ?", row.Id, &row); err != nil {
 			return err
 		}
-		for _, key := range []string{roleNasubSuper, roleNasubAdmin, roleNasubPortal} {
+		for _, key := range []string{roleNasubPortal} {
 			if err := tx.Exec(
 				"INSERT INTO casbin_rule (ptype, v0, v1, v2, v3, v4, v5) SELECT 'p', ?, ?, ?, '', '', '' WHERE NOT EXISTS (SELECT 1 FROM casbin_rule WHERE ptype='p' AND v0=? AND v1=? AND v2=?)",
 				key, row.Path, row.Action, key, row.Path, row.Action).Error; err != nil {

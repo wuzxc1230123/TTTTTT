@@ -1,6 +1,7 @@
 package channels
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -114,6 +115,11 @@ type ListItem struct {
 	// 防线），供应商可见自己的。
 	SupplyID  int        `json:"supply_id"`
 	SupplyCfg *SupplyCfg `json:"supply_config,omitempty"`
+	// UploadedModels/SyncedModels 是两个模型口径列的读影：上传时冻结的
+	// 交集（批次明细弹窗的「上传模型」列）与最近同步的现值。存量行列为
+	// 空时回退 spec.models（未被改过范围的老行即真实交集）。
+	UploadedModels string `json:"uploaded_models,omitempty"`
+	SyncedModels   string `json:"synced_models,omitempty"`
 }
 
 // SupplyCfg is one 上传主表 row's edit-prefill config: what the channel 修改
@@ -223,6 +229,10 @@ func item(c Caller, pools *connection.Pools, m Mapping, found map[PoolChannel]ne
 	it.SpecMode = sp.Mode
 	it.SpecMultiKeyMode = sp.MultiKeyMode
 	it.SpecGroup = sp.Group
+	// 两个模型口径列：冻结交集为空（存量行）回退 spec.models；同步现值
+	// 为空再回退冻结值——三个来源同源时字段一致，分叉只在编辑/同步之后。
+	it.UploadedModels = cmp.Or(m.ModelsUpload, sp.Models)
+	it.SyncedModels = cmp.Or(m.ModelsSynced, it.UploadedModels)
 	// 修改弹窗的回填源：spec 里冻结的 extra（上号时的口径）。
 	// 远端轻量读不带 other/settings，只有 spec 是完整的。供应商端不含
 	// base_url（与 BaseURL 的隐藏同规则：留空即「不动」，编辑提交时不会
@@ -626,13 +636,6 @@ func supplySettled(ctx context.Context, orm *gorm.DB, supplyIDs []int) map[int]f
 		out[r.SupplyID] = r.Settled
 	}
 	return out
-}
-
-// templateNames answers every template's id and name, disabled ones too: a
-// channel's template may have been disabled since.
-func templateNames(ctx context.Context, orm *gorm.DB) map[int64]string {
-	names, _ := templateInfo(ctx, orm)
-	return names
 }
 
 // templateInfo answers every template's name and its type's default settle
@@ -1076,15 +1079,22 @@ func (s Service) SoftDelete(ctx context.Context, c Caller, channelID int, by int
 	return pending, nil
 }
 
-// RetryPlacement starts a failed create again.
+// RetryPlacement starts a failed create again. 站点禁用（accept_new=false）
+// 时拒绝：ClaimJob 只认领 `accept_new = 1` 站点的新建投放，重试排进 disabled
+// 站点会变成永远无人认领的 pending（静默死端，只有失联页可见）——宁可让
+// 调用方当场拿到原因。down 站点不拦：pending 只是排队，worker 对其退避、
+// 恢复后自动续推，不是死端。
 func (s Service) RetryPlacement(ctx context.Context, c Caller, channelID int, poolID int64, by int, byName string) error {
 	orm := runtime.Orm()
 	if _, err := s.lookup(ctx, orm, c, channelID); err != nil {
 		return err
 	}
 	if err := RetryPlacement(ctx, orm, channelID, poolID); err != nil {
-		if errors.Is(err, ErrNotFound) {
+		switch {
+		case errors.Is(err, ErrNotFound):
 			return errf(http.StatusConflict, "该投放未失败，无法重试")
+		case errors.Is(err, ErrPoolNoNew):
+			return errf(http.StatusConflict, "该渠道所在站点已停止接收新渠道，暂不能重试推送，请先启用站点")
 		}
 		return err
 	}
@@ -1107,31 +1117,48 @@ func (s Service) Types(ctx context.Context, c Caller) ([]map[string]any, error) 
 	if err != nil {
 		return nil, err
 	}
+	// 站点禁用（accept_new=false）→ 其模板从上传表单的选择面整体退场：类型
+	// 卡/分组/模型级联随之收窄（「站点禁用→模板不可选」）。down 站点（连接
+	// 故障，瞬态）不在此列——模板仍可选，提交时有「站点暂时不可用」的重试
+	// 语义；提交侧 createMatched 的按命中校验保留作竞态兜底。
+	disabled, err := DisabledPoolIDs(ctx, runtime.Orm())
+	if err != nil {
+		return nil, err
+	}
+	ts = FilterTemplatesTakingNew(ts, disabled)
 	// 分组级联（上传表单）：group_id/group_name 随模板行下发，前端按它把
 	// 同分类的模板聚成分组选项、模型候选收窄到所选分组——匹配口径（后端
-	// createMatched 的 GroupID 过滤）与此处所见一致。
+	// createMatched 的 GroupID 过滤）与此处所见一致。模板可绑多个分组（同
+	// 类型集合）：每个绑定分组展开一行，同一模板在其每个分组下都可选、都
+	// 参与 createMatched 的匹配；未绑定的存量行仍发一行 group_id=0。
 	gnames := channelGroupNames(ctx, runtime.Orm())
-	out := make([]map[string]any, len(ts))
-	for i, t := range ts {
-		row := map[string]any{"type": t.ChannelType, "template_id": t.ID, "template_name": t.Name,
-			"models": t.Models, "pool_id": t.PoolID,
-			"group": t.Group, "group_id": t.GroupID, "group_name": gnames[t.GroupID],
-			"priority": t.Priority, "weight": t.Weight}
-		if t.Extra != nil {
-			row["other"] = t.Extra.Other
-			row["model_mapping"] = t.Extra.ModelMapping
+	out := make([]map[string]any, 0, len(ts))
+	for _, t := range ts {
+		gids := t.GroupIDs
+		if len(gids) == 0 {
+			gids = []int{0}
 		}
-		if !c.Supplier {
-			// 模板出口代理（socks5）：管理员侧表单才带入（解密失败按未配置
-			// 处理）；供应商不下发，代理与 base_url 同一防线。
-			if len(t.ProxySealed) > 0 && runtime.Box() != nil {
-				if plain, perr := runtime.Box().ChannelKey.Open(ProxyField, t.ProxySealed); perr == nil {
-					row["proxy"] = string(plain)
-				}
+		for _, gid := range gids {
+			row := map[string]any{"type": t.ChannelType, "template_id": t.ID, "template_name": t.Name,
+				"models": t.Models, "pool_id": t.PoolID,
+				"group": t.Group, "group_id": gid, "group_name": gnames[gid],
+				"priority": t.Priority, "weight": t.Weight}
+			if t.Extra != nil {
+				row["other"] = t.Extra.Other
+				row["model_mapping"] = t.Extra.ModelMapping
 			}
-			row["base_url"] = t.BaseURL
+			if !c.Supplier {
+				// 模板出口代理（socks5）：管理员侧表单才带入（解密失败按未配置
+				// 处理）；供应商不下发，代理与 base_url 同一防线。
+				if len(t.ProxySealed) > 0 && runtime.Box() != nil {
+					if plain, perr := runtime.Box().ChannelKey.Open(ProxyField, t.ProxySealed); perr == nil {
+						row["proxy"] = string(plain)
+					}
+				}
+				row["base_url"] = t.BaseURL
+			}
+			out = append(out, row)
 		}
-		out[i] = row
 	}
 	return out, nil
 }

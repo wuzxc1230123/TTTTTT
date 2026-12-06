@@ -12,7 +12,8 @@ import (
 )
 
 // 模板管理页面与接口种子（设计 §4.3 templates 族；P1 注释说的分阶段补齐
-// 到此补上——上号依赖模板）。授权：菜单给两个管理员模板，casbin 同步。
+// 到此补上——上号依赖模板）。授权：后台菜单统一走 admin 的 sys_role_menu
+// 固化口径（1800700000000），不再单独授角色模板。
 func init() {
 	_, fileName, _, _ := runtime.Caller(0)
 	migration.Migrate.SetVersion(migration.GetFilename(fileName), _1794997549104NasubTemplates)
@@ -51,33 +52,6 @@ func _1794997549104NasubTemplates(db *gorm.DB, version string) error {
 			b.Paths = "/0/9500/" + strconv.Itoa(nasubTemplatesMenu) + "/" + strconv.Itoa(b.MenuId)
 			if err := menu(b); err != nil {
 				return err
-			}
-		}
-		roleID := func(key string) int {
-			var r adminmodels.SysRole
-			if err := tx.Where("role_key = ?", key).First(&r).Error; err != nil {
-				return 0
-			}
-			return r.RoleId
-		}
-		for _, key := range []string{roleNasubSuper} {
-			id := roleID(key)
-			if id == 0 {
-				continue
-			}
-			for _, menuID := range []int{nasubTemplatesMenu, 9523, 9524, 9525} {
-				if err := tx.Exec(
-					"INSERT INTO sys_role_menu (role_id, menu_id) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sys_role_menu WHERE role_id = ? AND menu_id = ?)",
-					id, menuID, id, menuID).Error; err != nil {
-					return err
-				}
-			}
-			for _, a := range apis {
-				if err := tx.Exec(
-					"INSERT INTO casbin_rule (ptype, v0, v1, v2, v3, v4, v5) SELECT 'p', ?, ?, ?, '', '', '' WHERE NOT EXISTS (SELECT 1 FROM casbin_rule WHERE ptype='p' AND v0=? AND v1=? AND v2=?)",
-					key, a.Path, a.Action, key, a.Path, a.Action).Error; err != nil {
-					return err
-				}
 			}
 		}
 		return tx.Create(&common.Migration{Version: version}).Error

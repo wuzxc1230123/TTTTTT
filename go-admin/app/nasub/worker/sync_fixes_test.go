@@ -2,6 +2,8 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -131,15 +133,21 @@ func TestBillCheckUnknownUnitStaysOpenAndStateJsonUpdated(t *testing.T) {
 	}
 	seedPlacement(t, p.DB, 700, 92, "created", idPtr(44))
 	// Seed an older placement state_json with used_quota=100.
-	if err := channels.CacheStates(context.Background(), p.DB, 92, map[int]*newapi.Channel{
+	if _, err := channels.CacheStates(context.Background(), p.DB, 92, map[int]*newapi.Channel{
 		44: {ID: 44, Status: 2, UsedQuota: 100},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	channels.RegisterBillCheck(context.Background(), p.DB, 92, 44, 700, "disabled", "ch700")
-	// Pretend settle floor already passed.
-	p.DB.Model(&models.BillCheck{}).Where("channel_id = ?", 700).
-		Updates(map[string]any{"first_seen": time.Now().Add(-time.Hour).Unix(), "stable_read": 2, "last_quota": 500_000})
+	// Pretend settle floor already passed, and that the task fires at the
+	// row's due time (a read before it is put off, see checkOneBill).
+	due := func() {
+		t.Helper()
+		p.DB.Model(&models.BillCheck{}).Where("channel_id = ?", 700).
+			Updates(map[string]any{"first_seen": time.Now().Add(-time.Hour).Unix(), "stable_read": 2, "last_quota": 500_000,
+				"due_at": time.Now().Unix()})
+	}
+	due()
 
 	// Unit unknown: CheckOneBill MUST NOT close the row!
 	closed, _, err := p.CheckOneBill(context.Background(), 92, 700, 44)
@@ -157,6 +165,7 @@ func TestBillCheckUnknownUnitStaysOpenAndStateJsonUpdated(t *testing.T) {
 
 	// Now unit becomes known: CheckOneBill writes both placement.state_json and snapshot.
 	unknownPool.QuotaPerUnit = 500000
+	due()
 	closed, _, err = p.CheckOneBill(context.Background(), 92, 700, 44)
 	if err != nil {
 		t.Fatal(err)
@@ -413,9 +422,9 @@ func TestFastBulkPassAndAutoFallback(t *testing.T) {
 	if _, err := p2.refreshPool(context.Background(), pool2, time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if !p2.bulkDisabled[97] || len(api2.multiPageAPI.enabledCalls) != 2 {
+	if !p2.driver.Flag(97, "bulk") || len(api2.multiPageAPI.enabledCalls) != 2 {
 		t.Fatalf("clamped /search should disable bulk and fall back to RecentEnabled, disabled=%v paged=%v",
-			p2.bulkDisabled[97], api2.multiPageAPI.enabledCalls)
+			p2.driver.Flag(97, "bulk"), api2.multiPageAPI.enabledCalls)
 	}
 }
 
@@ -447,8 +456,8 @@ func TestRealtimeExportAndUnsupportedFallback(t *testing.T) {
 	p.realtimeAt[98] = time.Now().Unix() - 30
 	p.RealtimeTick(context.Background())
 	p.RealtimeTick(context.Background())
-	if !p.exportDisabled[98] || api.exportCalls != 1 {
-		t.Fatalf("expected exportDisabled=true after 1 probe, got disabled=%v calls=%d", p.exportDisabled[98], api.exportCalls)
+	if !p.driver.Flag(98, "export") || api.exportCalls != 1 {
+		t.Fatalf("expected exportDisabled=true after 1 probe, got disabled=%v calls=%d", p.driver.Flag(98, "export"), api.exportCalls)
 	}
 }
 
@@ -499,8 +508,8 @@ func TestRealtimeAuditDetectsManualDisableAndDowngrades(t *testing.T) {
 	p.auditAt[100] = time.Now().Unix() - 30
 	p.RealtimeTick(context.Background())
 	p.RealtimeTick(context.Background())
-	if !p.auditDisabled[100] || api.auditCalls != 1 {
-		t.Fatalf("expected auditDisabled=true after 1 probe, got disabled=%v calls=%d", p.auditDisabled[100], api.auditCalls)
+	if !p.driver.Flag(100, "audit") || api.auditCalls != 1 {
+		t.Fatalf("expected auditDisabled=true after 1 probe, got disabled=%v calls=%d", p.driver.Flag(100, "audit"), api.auditCalls)
 	}
 }
 
@@ -551,5 +560,131 @@ func TestRealtimeAuditCapsItsPointReads(t *testing.T) {
 		if id != ids[i] {
 			t.Fatalf("read #%d = channel %d, want %d (the newest entries first)", i, id, ids[i])
 		}
+	}
+}
+
+// 失联归因：审计事件的操作者与池的服务身份比对——他人 = 在投放上留
+// external_note（失联渠道页「来源」列的数据源），且他人禁用照旧登记账单
+// 核对；我方回声 = 只刷缓存不留痕；旧行无操作者 = 不留痕（来源不明）。
+func TestRealtimeAuditAttributesExternalChanges(t *testing.T) {
+	base := &multiPageAPI{rows: map[int]*newapi.Channel{
+		71: {ID: 71, Status: 2, UsedQuota: 10}, // 他人改的
+		72: {ID: 72, Status: 1, UsedQuota: 20}, // 我方推送的回声
+		73: {ID: 73, Status: 1, UsedQuota: 30}, // 旧行无操作者
+	}}
+	api := &fastPoolAPI{
+		multiPageAPI: base,
+		exportErr:    newapi.ErrExportUnsupported,
+		auditSum: newapi.ChannelAuditSummary{
+			ChannelIDs: []int{71, 72, 73},
+			Events: []newapi.ChannelAuditEvent{
+				{ChannelID: 71, Action: "channel.status_update", Username: "ops-alice", At: 100},
+				{ChannelID: 72, Action: "channel.update", Username: "svc-connector", At: 101},
+				{ChannelID: 73, Action: "channel.update", At: 102},
+			},
+		},
+	}
+	pool := &connection.Pool{ID: 100, Name: "p100", QuotaPerUnit: 500000, ServiceIdentity: "svc-connector", API: api}
+	set := connection.Fixed(pool)
+	p := &Pusher{
+		DB:     refreshDB(t),
+		Pools:  func() *connection.Pools { return set },
+		Budget: syncinfra.NewStrictBudget(50, time.Hour),
+		Egress: syncinfra.NewEgressPool(nil),
+	}
+	seedPlacement(t, p.DB, 9401, 100, "created", idPtr(71))
+	seedPlacement(t, p.DB, 9402, 100, "created", idPtr(72))
+	seedPlacement(t, p.DB, 9403, 100, "created", idPtr(73))
+
+	p.RealtimeTick(context.Background())
+
+	var ext, mine, legacy models.ChannelPlacement
+	if err := p.DB.Where("channel_id = ?", 9401).First(&ext).Error; err != nil {
+		t.Fatalf("reload external: %v", err)
+	}
+	if !strings.Contains(ext.ExternalNote, "ops-alice") {
+		t.Fatalf("他人改动应留归因, 得 %q", ext.ExternalNote)
+	}
+	if err := p.DB.Where("channel_id = ?", 9402).First(&mine).Error; err != nil {
+		t.Fatalf("reload mine: %v", err)
+	}
+	if mine.ExternalNote != "" {
+		t.Fatalf("我方回声不应留归因, 得 %q", mine.ExternalNote)
+	}
+	if err := p.DB.Where("channel_id = ?", 9403).First(&legacy).Error; err != nil {
+		t.Fatalf("reload legacy: %v", err)
+	}
+	if legacy.ExternalNote != "" {
+		t.Fatalf("无操作者的旧行不应留归因, 得 %q", legacy.ExternalNote)
+	}
+	var bc models.BillCheck
+	if err := p.DB.Where("channel_id = ?", 9401).First(&bc).Error; err != nil {
+		t.Fatalf("他人禁用照旧登记账单核对, err=%v", err)
+	}
+}
+
+// 每日兜底 sweep：窗口内已关闭的账单核对被重读并只向前折叠——
+// 迟到入账折进缓存；更低的读数不得把快照拉回去。
+func TestSweepRecentBillChecksFoldsForward(t *testing.T) {
+	db := refreshDB(t)
+	if err := db.Create(&models.Channel{Id: 9501, OwnerUserId: 9, Name: "ch9501"}).Error; err != nil {
+		t.Fatalf("seed channel: %v", err)
+	}
+	cachedJSON := []byte(`{"id":55,"name":"ch9501","status":1,"used_quota":100}`)
+	if err := db.Create(&models.ChannelPlacement{ChannelId: 9501, PoolId: 100, State: "created",
+		NewapiChannelId: idPtr(55), StateJson: cachedJSON}).Error; err != nil {
+		t.Fatalf("seed placement: %v", err)
+	}
+	if err := db.Create(&models.BillCheck{ChannelId: 9501, PoolId: 100, NewApiId: 55,
+		Done: true, FirstSeen: time.Now().Unix(), Until: time.Now().Unix()}).Error; err != nil {
+		t.Fatalf("seed bill check: %v", err)
+	}
+
+	fake := &statAPI{stat: newapi.LogStat{Quota: 250}}
+	pool := &connection.Pool{ID: 100, Name: "p100", QuotaPerUnit: 500000, API: fake}
+	p := &Pusher{DB: db, Pools: func() *connection.Pools { return connection.Fixed(pool) }}
+
+	p.sweepRecentBillChecks(context.Background())
+
+	var pl models.ChannelPlacement
+	if err := db.Where("channel_id = ?", 9501).First(&pl).Error; err != nil {
+		t.Fatalf("reload placement: %v", err)
+	}
+	var cachedRow newapi.Channel
+	if err := json.Unmarshal(pl.StateJson, &cachedRow); err != nil {
+		t.Fatalf("parse state json: %v", err)
+	}
+	if cachedRow.UsedQuota != 250 {
+		t.Fatalf("迟到入账应折进投放缓存, 得 %v", cachedRow.UsedQuota)
+	}
+	var ch models.Channel
+	if err := db.First(&ch, "id = ?", 9501).Error; err != nil {
+		t.Fatalf("reload channel: %v", err)
+	}
+	if ch.CachedUsedQuota == nil || *ch.CachedUsedQuota < 250 {
+		t.Fatalf("渠道合并读数应 >= 250, 得 %v", ch.CachedUsedQuota)
+	}
+
+	// 只向前：更低的站点读数不得回退快照。上一趟刚盖过戳，把戳拨回一个
+	// 周期之前——下一趟才会再读它。
+	fake.stat = newapi.LogStat{Quota: 50}
+	if err := db.Model(&models.BillCheck{}).Where("channel_id = ?", 9501).
+		UpdateColumn("due_at", time.Now().Add(-2*channels.BillCheckEvery).Unix()).Error; err != nil {
+		t.Fatal(err)
+	}
+	p.sweepRecentBillChecks(context.Background())
+	if fake.calls != 2 {
+		t.Fatalf("log-stat read %d times over two sweeps, want 2", fake.calls)
+	}
+	var again models.ChannelPlacement
+	if err := db.Where("channel_id = ?", 9501).First(&again).Error; err != nil {
+		t.Fatalf("reload placement: %v", err)
+	}
+	var still newapi.Channel
+	if err := json.Unmarshal(again.StateJson, &still); err != nil {
+		t.Fatalf("parse state json: %v", err)
+	}
+	if still.UsedQuota != 250 {
+		t.Fatalf("低读数不得回退快照, 得 %v", still.UsedQuota)
 	}
 }

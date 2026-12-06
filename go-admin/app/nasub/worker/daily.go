@@ -8,6 +8,8 @@ import (
 	"gorm.io/gorm"
 
 	"go-admin/app/nasub/service"
+	"go-admin/app/nasub/service/channels"
+	"go-admin/app/nasub/service/newapi"
 )
 
 // 每日出账的节奏：每天 UTC 00:05 跑一轮，给有增量的上传批次落前一天的
@@ -15,19 +17,49 @@ import (
 // 单写者锁保证多副本只有 writer 会跑；一轮的台账（nasub_settle_run）按账单
 // 日唯一，幂等由 (supply_id, bill_date) 唯一索引与主表出账水位兜底，错过
 // 00:05 的重启在启动轮追上（追赶不做按日插值：一条账单覆盖实际跨度）。
-// 失败不再等第二天：主站点单位未就绪、库抖动这类失败按 dailyRetry 重试，
-// 从台账游标续跑。
+// 窗口硬边界：00:05 的常规轮预算封到当天 UTC 00:30（roundBudget）。sweep
+// 与冻结同轮且 sweep 在前：正常量级几分钟读空窗口、冻结紧随，远早于墙收
+// 工；积压天 sweep 读到 00:25（墙 − freezeReserve——不再卡老的 3 分钟盒，
+// 积压多大都读满窗口），冻结用预留收尾。00:30 后仍未完（数据量真超出容量）
+// 按 dailyRetry（2 分钟）当天续跑——绝不推迟到第二天、绝不丢增量，超窗由
+// settleDeadlineHits 计数可见。租约易主即证明旧写者已死，running 的台账
+// 行被立即接管、从游标继续。
 
 // dailyBillAt is the UTC wall-clock the daily round fires at.
 var dailyBillAt = time.Date(0, 1, 1, 0, 5, 0, 0, time.UTC)
 
-// dailyRetry is how soon a failed round is tried again (the round resumes
-// from its ledger cursor, so a retry costs only what was not committed).
-const dailyRetry = 10 * time.Minute
+// dailyRetry is how soon a failed or cut round is tried again (the round
+// resumes from its ledger cursor, so a retry costs only what was not
+// committed). Two minutes keeps the day's billing inside its 00:05–00:30
+// window even after a few failed attempts.
+const dailyRetry = 2 * time.Minute
 
-// roundTimeout bounds one round: a large deployment freezes in chunks, and
-// one that stalls must not hold the writer's other jobs hostage.
-const roundTimeout = 30 * time.Minute
+// dailyDeadline is the UTC wall-clock a day's billing must be done by.
+var dailyDeadline = time.Date(0, 1, 1, 0, 30, 0, 0, time.UTC)
+
+// roundBudgetMax is the largest budget a round may take. The scheduled
+// 00:05 round never gets more than this anyway: its window to UTC 00:30 is
+// exactly 25 minutes.
+const roundBudgetMax = 25 * time.Minute
+
+// afterWindowBudget bounds a catch-up round that starts past the day's
+// 00:30 wall (a failed or cut round resuming): still bounded so a stalled
+// round cannot hold the writer's other jobs hostage, but long enough to
+// finish the remaining chunks instead of re-looping forever.
+const afterWindowBudget = 10 * time.Minute
+
+// roundBudget answers the time one round starting at now may take: the
+// time left to the day's 00:30 UTC wall while the wall is ahead (the
+// scheduled 00:05 round therefore ends at 00:30 at the latest), and
+// afterWindowBudget once past it.
+func roundBudget(now time.Time) time.Duration {
+	wall := time.Date(now.Year(), now.Month(), now.Day(),
+		dailyDeadline.Hour(), dailyDeadline.Minute(), 0, 0, time.UTC)
+	if now.Before(wall) {
+		return wall.Sub(now)
+	}
+	return afterWindowBudget
+}
 
 // nextDailyBill answers the next UTC 00:05 strictly after now.
 func nextDailyBill(now time.Time) time.Time {
@@ -51,14 +83,35 @@ func nextRoundAt(now, retryAt time.Time) time.Time {
 
 // dailyLoop runs one freeze round a day at UTC 00:05; the first round fires
 // immediately so a restarted writer catches up instead of waiting a day. A
-// round that fails is retried every dailyRetry until it goes through.
-func dailyLoop(ctx context.Context, orm *gorm.DB) {
+// round that fails is retried every dailyRetry until it goes through. Each
+// round sweeps the recently closed bill checks first (below) so the freeze
+// reads the final figures.
+func dailyLoop(ctx context.Context, orm *gorm.DB, pusher *Pusher) {
 	var retryAt time.Time
 	round := func() {
-		rctx, cancel := context.WithTimeout(ctx, roundTimeout)
+		startedAt := time.Now()
+		rctx, cancel := context.WithTimeout(ctx, roundBudget(startedAt))
 		defer cancel()
+		// 核对行补登记先行：sweep 只扫已有的核对行，applyStatus「先改缓存
+		// 后登记」的崩溃洞要在这里补上，晚到的尾款才进得了快照列。DB-only，
+		// 失败按出账失败的同一节奏重试。
+		if n, berr := channels.BackfillDisabledBillChecks(rctx, orm, billSweepWindow); berr != nil {
+			log.Printf("nasub daily bills: backfill bill checks: %v (retrying in %s)", berr, dailyRetry)
+			retryAt = time.Now().Add(dailyRetry)
+			return
+		} else if n > 0 {
+			log.Printf("nasub daily bills: backfilled %d bill check rows", n)
+		}
+		if pusher != nil {
+			pusher.sweepRecentBillChecks(rctx)
+		}
 		n, err := service.FreezeDailyBills(rctx, orm)
 		if err != nil {
+			if rctx.Err() == context.DeadlineExceeded {
+				settleDeadlineHits.Inc()
+				log.Printf("WARN nasub daily bills: round cut at its %s wall after %s, the ledger cursor resumes it in %s",
+					dailyDeadline.Format("15:04"), time.Since(startedAt).Round(time.Second), dailyRetry)
+			}
 			log.Printf("nasub daily bills: %v (retrying in %s)", err, dailyRetry)
 			retryAt = time.Now().Add(dailyRetry)
 			return
@@ -75,5 +128,152 @@ func dailyLoop(ctx context.Context, orm *gorm.DB) {
 			return
 		}
 		round()
+	}
+}
+
+// billSweepWindow 是兜底复核窗口：账单核对关闭后 48h 内，每日冻结前把站点
+// log-stat 的最新值重读一遍并只向前折叠——20 分钟观察窗用尽之后的迟到入账
+// （长流式请求在禁用后很久才结算）在当日冻结前落到缓存，账单自然吸收。
+// 读失败/站点不可达静默跳过：明天再来，快照列不会因失败而回退。
+const billSweepWindow = 48 * time.Hour
+
+// billSweepPage 是一页候选的条数：整趟按「最久没复核」翻页，能读的读空为
+// 止。旧实现一条 100 的硬上限，持续高停用量的日子里排在第 101 位之后
+// 的迟到入账永远不会被补读——账单少记且无任何信号。
+const billSweepPage = 100
+
+// freezeReserve 是 sweep 必须给随后的冻结留出的整轮余量：sweep 读到墙根会
+// 把冻结挤进重试轮，白白多绕一天。
+const freezeReserve = 5 * time.Minute
+
+// billSweepBudget 是一趟 sweep 时间盒的保底值。盒的本体是「整轮剩余预算 −
+// freezeReserve」——常规轮里 sweep 因此一直读到 00:25，积压多大都当天读空
+// 窗口，不再被 3 分钟截住把尾巴留给明天。保底只服务于过墙后的短补跑轮：
+// 那种轮剩余小，按剩余算不出有意义的盒。
+const billSweepBudget = 3 * time.Minute
+
+// sweepRecentBillChecks re-reads the watched bills closed inside the window
+// and folds the current figures forward (WriteWatchedBill is only-forward, so
+// a sweep can never regress a snapshot). 禁用渠道的常规刷新在观察窗后被
+// StaleDisabledIDs 跳过——这里是它们的账面数字唯一仍在动的自动路径。
+//
+// 顺序是最久没复核的先来（SweepableBillChecks）：读过的行盖上这次的时
+// 刻，排到队尾。窗口里的行比一趟的时间盒读得完的多时，每一趟接上一趟
+// 往后读，没有哪一行等到滚出窗口也没轮到。
+//
+// 每一笔都走统一读预算（站点限速、代理出口、429 冷却一并生效——原来直打
+// 站点，绕过了自己的护栏契约）。预算没回来的池**只跳过它自己的行**：一个
+// 池干涸就整趟中止会让别的池一条都扫不到。被跳过的行盖了戳、明天仍在窗口
+// 内，计入 nasub_bill_sweep_left_total 让缺口可见。无预算的裸装配（测试）
+// 与读路径的兜底一致：放行。
+// sweepBox answers the context one sweep pass runs under: the round's
+// remaining budget minus freezeReserve, floored at billSweepBudget while
+// the remaining budget covers it — 常规轮里 sweep 因此一直读到 00:25（墙
+// 00:30 − 预留 5 分钟），积压多大都当天读空窗口；过墙的短补跑轮退到保底
+// 盒。没有 deadline 的裸上下文（测试）原样放行。
+func sweepBox(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	remaining := time.Until(deadline)
+	box := remaining - freezeReserve
+	if remaining < billSweepBudget {
+		box = remaining // 剩余不足保底：整个剩余给 sweep（与裸装配同口径）
+	} else if box < billSweepBudget {
+		box = billSweepBudget
+	}
+	if box < 0 {
+		box = 0
+	}
+	return context.WithTimeout(ctx, box)
+}
+
+func (p *Pusher) sweepRecentBillChecks(ctx context.Context) {
+	ctx, cancel := sweepBox(ctx)
+	defer cancel()
+	now := time.Now()
+	since := now.Add(-billSweepWindow).Unix()
+	// 资格线只取一次：这一趟里盖的戳都晚于它，同一趟不会把读过的行再读一遍。
+	sweptBefore := now.Add(-channels.BillCheckEvery)
+	gated := p.Budget != nil || p.stateRate.limit > 0
+	dry := map[int64]bool{} // 本趟预算没回来的池：余下的行不再逐行去等
+	swept, total, left := 0, 0, 0
+	for ctx.Err() == nil {
+		rows := channels.SweepableBillChecks(ctx, p.DB, since, sweptBefore, billSweepPage)
+		if len(rows) == 0 {
+			break
+		}
+		total += len(rows)
+		read := make([]int, 0, len(rows))     // 这一页读到了的
+		deferred := make([]int, 0, len(rows)) // 这一页没读成的（池不可用或预算没回来、读失败）
+		for _, row := range rows {
+			if ctx.Err() != nil {
+				break
+			}
+			pool := poolOf(p.Pools(), row.PoolId)
+			if pool == nil || pool.Reason != "" || pool.API == nil || dry[pool.ID] {
+				left++
+				billSweepLeft.WithLabelValues(poolLabel(row.PoolId)).Inc()
+				deferred = append(deferred, row.Id)
+				continue
+			}
+			rctx, slot := ctx, 0
+			if gated {
+				var ok bool
+				rctx, slot, ok = p.takeReadWait(ctx, pool.ID, smoothWaitCap)
+				if !ok {
+					dry[pool.ID] = true
+					left++
+					billSweepLeft.WithLabelValues(poolLabel(pool.ID)).Inc()
+					deferred = append(deferred, row.Id)
+					continue
+				}
+			}
+			stat, err := pool.API.LogStat(rctx, row.NewApiId, newapi.LogQuery{})
+			if err != nil {
+				p.noteUpstreamErr(pool.ID, slot, err)
+				deferred = append(deferred, row.Id)
+				continue
+			}
+			read = append(read, row.Id)
+			if channels.WriteWatchedBill(ctx, p.DB, p.Pools(), row.PoolId, row.ChannelId, stat.Quota) {
+				p.invalidateSnap(row.ChannelId)
+				swept++
+			}
+		}
+		p.markSwept(ctx, read, deferred)
+	}
+	if ctx.Err() != nil {
+		log.Printf("WARN nasub bill sweep: cut at the time box after %d rows", total)
+	}
+	log.Printf("nasub bill sweep: %d/%d watched bills refreshed, %d left for the next sweep", swept, total, left)
+}
+
+// billSweepLag is how much older than the rows that were read a row the sweep
+// had to leave behind is stamped: the next run reaches it first. Stamped
+// alike, a run that every day reads as many rows as its budget allows would
+// read the same front rows every day and the ones behind them never.
+const billSweepLag = channels.BillCheckEvery / 2
+
+// markSwept stamps the rows this run got through — read ones as swept now,
+// deferred ones as swept billSweepLag earlier — cut short or not: the next
+// run starts behind them, so a run cut at its time box every day still
+// advances through the window, and rows it never reached stay at the front.
+// Both stamps land after this run's eligibility line, so nothing this run
+// touched comes back within it. The stamp is written outside the round's
+// cancellation on purpose.
+func (p *Pusher) markSwept(ctx context.Context, read, deferred []int) {
+	if len(read) == 0 && len(deferred) == 0 {
+		return
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	now := time.Now()
+	if err := channels.MarkBillChecksSwept(sctx, p.DB, read, now.Unix()); err != nil {
+		log.Printf("nasub bill sweep: stamp %d rows as swept: %v", len(read), err)
+	}
+	if err := channels.MarkBillChecksSwept(sctx, p.DB, deferred, now.Add(-billSweepLag).Unix()); err != nil {
+		log.Printf("nasub bill sweep: stamp %d deferred rows: %v", len(deferred), err)
 	}
 }

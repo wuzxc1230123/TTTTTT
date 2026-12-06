@@ -53,6 +53,15 @@ type Channel struct {
 	CachedStatus    *int            ``
 	CachedUsedQuota *float64        `gorm:"type:decimal(18,6)"`
 	CachedUpdatedAt *int64          // Unix seconds of the snapshot
+	// ModelsUpload 是上号时冻结的模型清单（请求模型 ∩ 命中模板模型的交集，
+	// 模板顺序）：写入一次，SetKey 调整模型范围与同步链路都不碰它——「这条
+	// 渠道上传了哪些模型」的权威答案。spec.models 与 models_synced 都是现值
+	// 口径，会随编辑/同步走远；存量行（迁移前）为空，读侧回退 spec.models。
+	ModelsUpload string `gorm:"type:text"`
+	// ModelsSynced 是最近一次同步落库的模型现值（merged 口径，spec 优先）：
+	// worker 快照轮与编辑后的 recache 刷新，空读保留旧值（与 cached_status
+	// 的 0 同款语义）。空 = 从未同步过。
+	ModelsSynced string `gorm:"type:text"`
 	// 结算折扣不落在渠道/模板上：渠道按其模板绑定的「渠道分组」折扣计
 	//（nasub_channel_group），供应商可按分组申请特殊折扣（nasub_rate_apply，管理
 	// 员通过后生效）——生效价解析见 service/channels 的 EffectiveRates。
@@ -95,8 +104,23 @@ type ChannelPlacement struct {
 	StatusDirty      bool
 	ConfigDirty      bool
 	KeysDirty        bool
-	StateJson        json.RawMessage `gorm:"type:json"` // cached channel row of pools without a database — here, of every pool
-	StateAt          int64           // Unix seconds of the cache
+	// ExternalNote 是最近一次站点带外改动的归因 JSON（操作人/动作/时间）：
+	// 失联渠道页「来源」列的数据源；空 = 无带外改动记录。我方自己的推送
+	// （审计操作者 == 池的 service_identity）不落此列。
+	ExternalNote string          `gorm:"size:255"`
+	StateJson    json.RawMessage `gorm:"type:json"` // cached channel row of pools without a database — here, of every pool
+	StateAt      int64           // Unix seconds of the cache
+	// StateHash 是 StateJson 的缓存指纹（CacheRowHash，FNV-64）：同步的
+	// diff 落在这一列上——NULL = 从未缓存过（含迁移前的旧行），0 = 远端已
+	// 消失（state_json 为 NULL），其余 = 行内容的哈希（按位重解释为有符号
+	// int64 存储——sqlite 绑定不了高位为 1 的 uint64）。同步在事务里对着这
+	// 列比对，重启后不重写、两个写者也不重复写同一份内容。
+	StateHash *int64 `gorm:"type:bigint"`
+	// cached_publication 是远端 other_info 里 supplier_publication 的单独留存：
+	// 渠道被站点删除时同步会把 state_json 清 NULL（"gone"），最后一次上架状态
+	// 靠这列在失联页明细继续显示。同步缓存时随 state_json 一并更新；消失时
+	// 保留旧值。
+	CachedPublication string `gorm:"type:text"`
 	models.ControlBy
 	models.ModelTime
 }

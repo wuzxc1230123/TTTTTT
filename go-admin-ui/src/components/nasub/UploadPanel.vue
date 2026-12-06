@@ -32,6 +32,16 @@
         </el-tab-pane>
       </el-tabs>
 
+      <!-- 补齐失败命中：批次行跳转而来（?retry=），配置沿用主表只贴密钥 -->
+      <el-alert
+        v-if="retryOfSupply > 0"
+        :title="$t('nasub.upload.retryBanner', { label: retryLabel })"
+        type="warning"
+        :closable="false"
+        class="retry-banner"
+        show-icon
+      />
+
       <!-- 左右分栏：左=批次名称（必填，先定批次）→ 渠道分类 → 分组 →
            模型（必选）→ 高级选项，右=随所选分类的配置（类型说明、类型
            附加字段、密钥） -->
@@ -110,8 +120,6 @@
               v-model="pickedModels"
               multiple
               filterable
-              collapse-tags
-              collapse-tags-tooltip
               :placeholder="pickedGroup === 0 ? $t('nasub.upload.modelsLockedPh') : $t('nasub.upload.modelsPh')"
               :disabled="pickedType === 0 || pickedGroup === 0"
               @update:model-value="modelsTouched = true"
@@ -254,6 +262,14 @@
           · {{ $t('nasub.upload.resultFailed', { failed: failedCount }) }}
         </template>
       </div>
+      <!-- 失败命中逐条列出：模板名 + 拒绝原因（站点停收/失联/定型失败） -->
+      <div v-if="failedCount > 0" class="result-failed">
+        <div class="result-failed-title">{{ $t('nasub.upload.resultFailedList', { failed: failedCount }) }}</div>
+        <div v-for="m in failedMatches" :key="`${m.template_id}-${m.pool_id}`" class="result-failed-row">
+          <span class="result-failed-name">{{ m.template_name || `#${m.template_id}` }}</span>
+          <span class="result-failed-msg">{{ m.msg }}</span>
+        </div>
+      </div>
       <div class="result-batch">{{ $t('nasub.upload.resultMainOnly') }}</div>
       <div class="result-batch">{{ $t('nasub.upload.resultKeyCleared') }}</div>
 
@@ -265,7 +281,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { PriceTag } from '@element-plus/icons-vue'
@@ -308,7 +325,35 @@ async function loadOnce() {
   const typesRes = await listChannelTypes()
   types.value = (typesRes as unknown as { data: ChannelTypeView[] }).data ?? []
 }
-void loadOnce()
+void loadOnce().then(() => applyRetryPrefill())
+
+// ---- 补齐失败命中（?retry=<批次id>&type&group&label&models）：失联渠道页
+// 的批次行跳转过来——配置沿用批次主表（服务端以主表为准，retry_of_supply
+// 挂回原批次不新建行），这里只预填定位字段方便核对；密钥必须重新粘贴。
+const route = useRoute()
+const retryOfSupply = ref(Number(route.query.retry ?? 0) || 0)
+const retryLabel = String(route.query.label ?? '')
+
+async function applyRetryPrefill() {
+  if (!retryOfSupply.value) return
+  let tries = 0
+  while (types.value.length === 0 && tries < 50) {
+    await new Promise(r => setTimeout(r, 100))
+    tries++
+  }
+  const type = Number(route.query.type ?? 0)
+  const group = Number(route.query.group ?? 0)
+  if (type && types.value.some(x => x.type === type)) {
+    pickedType.value = type
+    await nextTick()
+    if (group && groups.value.some(g => g.id === group)) {
+      pickedGroup.value = group
+      await nextTick()
+    }
+    const models = String(route.query.models ?? '').split(',').filter(Boolean)
+    if (models.length) pickedModels.value = models
+  }
+}
 
 // ---- Tab 与目标选择：分类必选、分组必选（随分类带出）、模型必选，模板由
 // 后端在所选分组的启用模板里按交集挑 ----
@@ -441,8 +486,9 @@ const labelTouched = ref(false)
 const submitting = ref(false)
 
 const modelsOk = computed(() => pickedModels.value.length > 0)
-/** 批次名称必填：主表的名字，渠道按它命名、渠道列表按它查询。 */
-const labelOk = computed(() => label.value.trim().length > 0)
+/** 批次名称必填：主表的名字，渠道按它命名、渠道列表按它查询。补齐模式
+ *  （retry_of_supply）例外：不重述标识也行，服务端回落批次主表名。 */
+const labelOk = computed(() => retryOfSupply.value > 0 || label.value.trim().length > 0)
 
 const ready = computed(() =>
   pickedType.value > 0 && pickedGroup.value > 0 && modelsOk.value && labelOk.value && keyOk.value &&
@@ -468,6 +514,10 @@ async function runSubmit() {
       rpm_ramp_minutes: rpmEnabled.value ? rpmRamp.value : 0,
       extra
     })
+    // 提交幂等键：表单每次重置生成新值——双击/网络重试带着同一个键，
+    // 服务端命中唯一键即返回原批次，不再建出第二份渠道
+    payload.request_id = requestId.value
+    if (retryOfSupply.value > 0) payload.retry_of_supply = retryOfSupply.value
     const res = await addChannel(payload)
     const data = (res.data ?? {}) as { ids?: number[]; label?: string; deduped?: number; matches?: ChannelMatchOutcome[] }
     startResult(data.matches ?? [], data.label ?? label.value.trim())
@@ -514,6 +564,9 @@ const result = reactive({
 
 const okCount = computed(() => result.matches.filter(m => m.ok).length)
 const failedCount = computed(() => result.matches.filter(m => !m.ok).length)
+// 失败命中逐条列出：模板名 + 原因（站点停收/失联等拒绝文案在此可见）——
+// 只显示数量会让「该模板的站点已停止接收新渠道」这类原因被吞掉。
+const failedMatches = computed(() => result.matches.filter(m => !m.ok))
 
 function startResult(matches: ChannelMatchOutcome[], label: string) {
   result.visible = true
@@ -530,7 +583,18 @@ function resetForm() {
   modelMapping.value = ''
   resetRelay()
   Object.assign(providerModel, blankProviderModel(channelFields.value))
+  requestId.value = nextRequestId()
 }
+
+// 提交幂等键：每次表单重置（即下一次全新提交）换新；同一次填写的重复
+// 提交共享一个键。crypto.randomUUID 现代浏览器全支持；退化用时间戳+随机。
+function nextRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+}
+const requestId = ref(nextRequestId())
 </script>
 
 <style lang="scss" scoped>
@@ -589,6 +653,10 @@ function resetForm() {
   color: var(--el-text-color-secondary);
   font-size: 12px;
   line-height: 1.5;
+}
+
+.retry-banner {
+  margin-bottom: 14px;
 }
 
 // 左右分栏（11/13 配比）；窄屏退化为单栏
@@ -768,6 +836,41 @@ function resetForm() {
   color: var(--el-text-color-secondary);
   font-size: 13px;
   line-height: 1.6;
+}
+
+// 失败命中列表：逐条模板 + 原因，超出弹窗高度就内滚
+.result-failed {
+  margin-top: 10px;
+  max-height: 180px;
+  overflow: auto;
+  padding: 8px 10px;
+  background: var(--el-fill-color-light);
+  border-radius: 6px;
+
+  .result-failed-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--el-color-danger);
+    margin-bottom: 4px;
+  }
+
+  .result-failed-row {
+    display: flex;
+    gap: 8px;
+    font-size: 12px;
+    line-height: 1.7;
+    align-items: baseline;
+  }
+
+  .result-failed-name {
+    color: var(--el-text-color-primary);
+    flex-shrink: 0;
+  }
+
+  .result-failed-msg {
+    color: var(--el-text-color-secondary);
+    word-break: break-all;
+  }
 }
 
 .muted { color: var(--el-text-color-secondary); }

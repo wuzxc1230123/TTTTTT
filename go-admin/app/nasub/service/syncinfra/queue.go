@@ -101,23 +101,37 @@ func (q *Queue) RedisOpt() asynq.RedisClientOpt {
 	}
 }
 
-// Close releases the Asynq and Redis clients.
-func (q *Queue) Close() {
-	if q == nil {
-		return
-	}
-	if q.client != nil {
-		_ = q.client.Close()
-	}
-	if q.rdb != nil {
-		_ = q.rdb.Close()
-	}
+// EnqueueBillCheck schedules a bill-check task on the high-priority queue after
+// delay. The task id deduplicates pending/active checks per channel: whoever
+// asks for a channel's check — the registration, the regular round, the
+// startup seeding — it has at most one task of this kind at a time.
+func (q *Queue) EnqueueBillCheck(ctx context.Context, p BillCheckPayload, delay time.Duration) error {
+	return q.enqueueBillCheck(ctx, p, delay, fmt.Sprintf("billcheck:%d", p.ChannelID))
 }
 
-// EnqueueBillCheck schedules a bill-check task on the high-priority queue after
-// delay. TaskID deduplicates pending/active checks per channel without blocking
-// immediate re-enqueue once the previous run finishes.
-func (q *Queue) EnqueueBillCheck(ctx context.Context, p BillCheckPayload, delay time.Duration) error {
+// RequeueBillCheck schedules the follow-up of a running bill check — the
+// Asynq handler's own next read — for fire. Its id carries that moment
+// (BillCheckRequeueID), for two reasons. The running task's id stays held in
+// Redis until its handler returns, so a follow-up under that same id was
+// refused as a duplicate and — the refusal being silent by design — every
+// chain ended after its first read. And every path asking for the same read
+// at the same moment (the chain itself, a second chain, a task racing it)
+// lands on the one task instead of piling up.
+func (q *Queue) RequeueBillCheck(ctx context.Context, p BillCheckPayload, fire time.Time) error {
+	if fire.IsZero() {
+		fire = time.Now()
+	}
+	return q.enqueueBillCheck(ctx, p, time.Until(fire), BillCheckRequeueID(p, fire))
+}
+
+// BillCheckRequeueID is the task id of a bill check's follow-up due at fire.
+// It never equals the channel's own id (EnqueueBillCheck), which the running
+// task still holds.
+func BillCheckRequeueID(p BillCheckPayload, fire time.Time) string {
+	return fmt.Sprintf("billcheck:%d:%d", p.ChannelID, fire.Unix())
+}
+
+func (q *Queue) enqueueBillCheck(ctx context.Context, p BillCheckPayload, delay time.Duration, taskID string) error {
 	if q == nil || q.client == nil || p.ChannelID <= 0 || p.PoolID <= 0 {
 		return nil
 	}
@@ -131,7 +145,7 @@ func (q *Queue) EnqueueBillCheck(ctx context.Context, p BillCheckPayload, delay 
 	opts := []asynq.Option{
 		asynq.Queue(QueueHigh),
 		asynq.ProcessIn(delay),
-		asynq.TaskID(fmt.Sprintf("billcheck:%d", p.ChannelID)),
+		asynq.TaskID(taskID),
 		asynq.MaxRetry(5),
 		asynq.Timeout(30 * time.Second),
 	}

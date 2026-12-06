@@ -19,8 +19,9 @@ import (
 //     9539 换权限串（nasub:channel-groups:edit）——menu_id 不变，已有
 //     role_menu 绑定自动沿用；
 //  4. sys_api：9579-9580 原地改为分组清单/保存，新增 9581-9583（新建/
-//     删除/启停），casbin 只授 nasub_super（分组折扣是全局定价，同原
-//     「折扣模板」口径），并清理旧 type-rates 路径的策略残留。
+//     删除/启停）——分组折扣是全局定价，后台可见面走 admin 的
+//     sys_role_menu 固化口径（1800700000000，AuthCheckRole 豁免 Enforce），
+//     并清理旧 type-rates 路径的策略残留。
 //
 // 幂等：AutoMigrate 建表补列（含中期形态 channel_group_item 的回收）、
 // DropTable 幂等、菜单 UPDATE + 接口 upsert、授权 NOT EXISTS。
@@ -93,35 +94,8 @@ func _1801600000000NasubChannelGroups(db *gorm.DB, version string) error {
 		if err := tx.Exec(`DELETE FROM casbin_rule WHERE v1 LIKE '/api/v1/nasub/type-rates%'`).Error; err != nil {
 			return err
 		}
-		// 授权：只授 nasub_super（同原「折扣模板」口径）；menu_id 未变，
-		// 既有绑定沿用，NOT EXISTS 兜底全新链
-		roleID := func(key string) int {
-			var r adminmodels.SysRole
-			if err := tx.Where("role_key = ?", key).First(&r).Error; err != nil {
-				return 0
-			}
-			return r.RoleId
-		}
-		for _, key := range []string{roleNasubSuper} {
-			id := roleID(key)
-			if id == 0 {
-				continue
-			}
-			for _, menuID := range []int{nasubChannelGroupsMenu, nasubChannelGroupsBtn} {
-				if err := tx.Exec(
-					"INSERT INTO sys_role_menu (role_id, menu_id) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sys_role_menu WHERE role_id = ? AND menu_id = ?)",
-					id, menuID, id, menuID).Error; err != nil {
-					return err
-				}
-			}
-			for _, a := range apis {
-				if err := tx.Exec(
-					"INSERT INTO casbin_rule (ptype, v0, v1, v2, v3, v4, v5) SELECT 'p', ?, ?, ?, '', '', '' WHERE NOT EXISTS (SELECT 1 FROM casbin_rule WHERE ptype='p' AND v0=? AND v1=? AND v2=?)",
-					key, a.Path, a.Action, key, a.Path, a.Action).Error; err != nil {
-					return err
-				}
-			}
-		}
+		// 授权：menu_id 未变，既有绑定沿用；后台可见面走 admin 的
+		// sys_role_menu 固化口径（1800700000000），不再单独授角色模板。
 		return tx.Create(&common.Migration{Version: version}).Error
 	})
 }

@@ -148,25 +148,25 @@ func TestCheckTypeModels(t *testing.T) {
 	}
 
 	// 未配置：自由
-	if err := checkTypeModels(db, disabledGroup(1), "anything,at-all"); err != nil {
+	if err := checkTypeModels(db, []models.ChannelGroup{disabledGroup(1)}, "anything,at-all"); err != nil {
 		t.Fatalf("unrestricted: %v", err)
 	}
 	// 空清单行 = 不限
 	if err := db.Create(&models.TypeModels{ChannelType: 1, Models: ""}).Error; err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	if err := checkTypeModels(db, disabledGroup(1), "anything"); err != nil {
+	if err := checkTypeModels(db, []models.ChannelGroup{disabledGroup(1)}, "anything"); err != nil {
 		t.Fatalf("empty whitelist: %v", err)
 	}
 	// 有配置：子集放行（claude-sonnet-4 停用，其余启用）
 	if err := db.Create(&models.TypeModels{ChannelType: 14, Models: "claude-opus-4,claude-sonnet-4", Disabled: "claude-sonnet-4"}).Error; err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	if err := checkTypeModels(db, disabledGroup(14), "claude-opus-4"); err != nil {
+	if err := checkTypeModels(db, []models.ChannelGroup{disabledGroup(14)}, "claude-opus-4"); err != nil {
 		t.Fatalf("subset: %v", err)
 	}
 	// 停用的模型：白名单口径下拒（点名 + 指路「可选模型」页）
-	err := checkTypeModels(db, disabledGroup(14), "claude-opus-4,claude-sonnet-4")
+	err := checkTypeModels(db, []models.ChannelGroup{disabledGroup(14)}, "claude-opus-4,claude-sonnet-4")
 	if err == nil || !isValidation(err) {
 		t.Fatalf("disabled model: want ValidationError, got %v", err)
 	}
@@ -174,7 +174,7 @@ func TestCheckTypeModels(t *testing.T) {
 		t.Fatalf("error should name the disabled model, got %v", err)
 	}
 	// 越界：拒
-	err = checkTypeModels(db, disabledGroup(14), "claude-opus-4,gpt-4o")
+	err = checkTypeModels(db, []models.ChannelGroup{disabledGroup(14)}, "claude-opus-4,gpt-4o")
 	if err == nil || !isValidation(err) {
 		t.Fatalf("outside: want ValidationError, got %v", err)
 	}
@@ -190,20 +190,20 @@ func TestCheckTypeModels(t *testing.T) {
 	if err := db.Where("name = ?", "g-check").First(&bound).Error; err != nil {
 		t.Fatalf("load bound: %v", err)
 	}
-	if err := checkTypeModels(db, bound, "claude-opus-4"); err != nil {
+	if err := checkTypeModels(db, []models.ChannelGroup{bound}, "claude-opus-4"); err != nil {
 		t.Fatalf("in group scope: %v", err)
 	}
 	// 模型在分组范围内、但被类型级停用：拒，指路「可选模型」页
-	err = checkTypeModels(db, bound, "claude-sonnet-4")
+	err = checkTypeModels(db, []models.ChannelGroup{bound}, "claude-sonnet-4")
 	if err == nil || !isValidation(err) || !strings.Contains(err.Error(), "可选模型") {
 		t.Fatalf("type-disabled in group scope: want disabled error, got %v", err)
 	}
-	err = checkTypeModels(db, bound, "gpt-4o")
+	err = checkTypeModels(db, []models.ChannelGroup{bound}, "gpt-4o")
 	if err == nil || !isValidation(err) || !strings.Contains(err.Error(), "渠道分组") {
 		t.Fatalf("out of group scope: want group-scope error, got %v", err)
 	}
 	// 停用同名语义的另一个组：落回白名单（claude-opus-4 未停用 → 放行）
-	if err := checkTypeModels(db, models.ChannelGroup{ChannelType: 14, Enabled: false}, "claude-opus-4"); err != nil {
+	if err := checkTypeModels(db, []models.ChannelGroup{{ChannelType: 14, Enabled: false}}, "claude-opus-4"); err != nil {
 		t.Fatalf("disabled bound falls back to whitelist: %v", err)
 	}
 }

@@ -63,6 +63,15 @@ test.describe('app shell', () => {
       '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#22c55e"/></svg>'
     ).toString('base64')
 
+    // 守卫每会话会用 GET /app-config 覆盖本地缓存的品牌（permission.js 不
+    // await 它）；不桩这条，catch-all 的空 data 会把下面的 logo 抹掉。
+    // 真实部署里服务端与缓存本就一致，这里让 mock 给出同一份。
+    await page.route('**/api/v1/app-config*', route => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ code: 200, data: { sys_app_name: 'AI 供应商系统', sys_app_logo: logo }})
+    }))
+
     await page.addInitScript(([name, src]) => {
       localStorage.setItem('app_info', JSON.stringify({ sys_app_name: name, sys_app_logo: src }))
     }, ['AI 供应商系统', logo])

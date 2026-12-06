@@ -14,8 +14,8 @@ func init() {
 }
 
 // registerProxyPoolRouter 代理池（后台，SupplierGuard 保护）：出口代理的
-// 集中管理 + 心跳保状态（worker 定期探测）。入库与删除需一次性 proof
-//（proxypool.save）；列表只读。本期只做池子管理，不接业务分配。
+// 集中管理 + 心跳保状态（worker 定期探测）。入库与删除是敏感操作、
+// 审计留痕；列表只读。本期只做池子管理，不接业务分配。
 func registerProxyPoolRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.ProxyPool{}
 	r := v1.Group("/nasub/proxy-pool").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).

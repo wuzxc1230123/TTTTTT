@@ -30,8 +30,14 @@ settings:
     # 或过短时非 dev 模式拒绝启动；环境变量 NASUB_JWT_SECRET 优先于本值，
     # 生产部署建议只走环境变量，密钥不落配置文件
     secret: go-admin
-    # token 过期时间 单位：秒
-    timeout: 3600
+    # token 过期时间 单位：秒——空闲时效：最后一次请求 2 小时后过期。
+    # 活跃用户由滑动重签自动续期：过半衰期时后端在响应头下发 New-Token，
+    # 前端 request.ts 拦截器自动换新（见 common/middleware/sliding_token.go）
+    timeout: 7200
+    # 滑动续期绝对上限 单位：秒：自首次签发起算，超过后不再续期、必须重登，
+    # 防止被盗 token 无限续命；token 最长寿命 = timeout + maxrefresh。
+    # 0/缺省时后端兜底 7 天（AuthInit）
+    maxrefresh: 604800
   database:
     # 数据库类型 mysql, sqlite3, postgres, sqlserver
     # sqlserver: sqlserver://用户名:密码@地址?database=数据库名

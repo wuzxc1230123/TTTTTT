@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
@@ -81,7 +83,7 @@ func (e *ChannelGroups) Update(ctx context.Context, req dto.ChannelGroupIdReq, b
 			}
 			return err
 		}
-		oldType := g.ChannelType
+		oldType, oldRate := g.ChannelType, g.SettleRate
 		g.Name, g.ChannelType, g.SettleRate, g.Models = name, body.ChannelType, body.SettleRate, strings.Join(scoped, ",")
 		g.UpdateBy = by
 		if err := tx.Save(&g).Error; err != nil {
@@ -91,14 +93,39 @@ func (e *ChannelGroups) Update(ctx context.Context, req dto.ChannelGroupIdReq, b
 		// （nasub_template.channel_type）一并刷新——推送、结算与供应商类型
 		// 面都读这列；折扣与模型范围本就按类型实时解析，无需回填。
 		if oldType != g.ChannelType {
-			if err := tx.Model(&models.Template{}).Where("group_id = ?", g.Id).
-				Update("channel_type", g.ChannelType).Error; err != nil {
+			bound, err := templatesWithGroup(tx, g.Id)
+			if err != nil {
 				return err
 			}
+			if len(bound) > 0 {
+				if err := tx.Model(&models.Template{}).Where("id IN ?", bound).
+					Update("channel_type", g.ChannelType).Error; err != nil {
+					return err
+				}
+			}
+		}
+		// 改价即重置：分组折扣是默认价，调价后该分组全部已通过的特殊折扣
+		// 申请自动作废——解析链读「最新通过的行」，整组清除后自然回落新分
+		// 组价（含总代家族链），四个读取方零改动。待审批申请保留（还不是
+		// 折扣，审批人界面能以新分组价作参考再定）。只动下一张账。
+		voided := int64(0)
+		if oldRate != g.SettleRate {
+			res := tx.Model(&models.RateApply{}).
+				Where("channel_group_id = ? AND status = ?", g.Id, models.RateApplyApproved).
+				Updates(map[string]any{"status": models.RateApplyVoided,
+					"review_note": "分组调价作废", "reviewed_by": by, "reviewed_at": time.Now().Unix()})
+			if res.Error != nil {
+				return res.Error
+			}
+			voided = res.RowsAffected
+		}
+		detail := audit.Detail{"name": name, "channel_type": body.ChannelType,
+			"settle_rate": body.SettleRate, "models": len(scoped)}
+		if oldRate != g.SettleRate {
+			detail["rate_from"], detail["voided_approved"] = oldRate, voided
 		}
 		_ = audit.Write(ctx, tx, audit.Record{ActorID: by, ActorName: byName, Action: "channel_groups.save",
-			Target: "channel_group", TargetID: itoa(g.Id), Success: true,
-			Detail: audit.Detail{"name": name, "channel_type": body.ChannelType, "settle_rate": body.SettleRate, "models": len(scoped)}})
+			Target: "channel_group", TargetID: itoa(g.Id), Success: true, Detail: detail})
 		return nil
 	})
 }
@@ -131,12 +158,24 @@ func (e *ChannelGroups) Remove(ctx context.Context, req dto.ChannelGroupIdReq, b
 			}
 			return err
 		}
-		// 解绑：绑定模板回到未绑定态（group_id = 0），派生快照类型保留——
-		// 折扣面价 1、模型可选按类型白名单，与该类型「未分组」语义一致；
-		// 模板下次编辑时补选一次分组（保存即重新锁定）。
-		if err := tx.Model(&models.Template{}).Where("group_id = ?", g.Id).
-			Update("group_id", 0).Error; err != nil {
+		// 解绑：把该分组从各模板的绑定集合里摘除（集合为逗号分隔 id，SQL
+		// 层做不了精确包含——id 7 会 LIKE 中 17/70——模板行数小，全量读回
+		// Go 侧过滤）。集合被摘空的模板回到未绑定态（""），派生快照类型保
+		// 留——折扣面价 1、模型可选按类型白名单，与该类型「未分组」语义一
+		// 致；模板下次编辑时重新绑定分组。
+		var tpls []models.Template
+		if err := tx.Select("id", "group_ids").Find(&tpls).Error; err != nil {
 			return err
+		}
+		for _, t := range tpls {
+			ids := channels.GroupIdList(t.GroupIds)
+			if !slices.Contains(ids, g.Id) {
+				continue
+			}
+			if err := tx.Model(&models.Template{}).Where("id = ?", t.Id).
+				Update("group_ids", withoutGroup(ids, g.Id)).Error; err != nil {
+				return err
+			}
 		}
 		if err := tx.Unscoped().Delete(&models.ChannelGroup{}, req.Id).Error; err != nil {
 			return err
@@ -191,4 +230,33 @@ func (e *ChannelGroups) validate(req dto.ChannelGroupSaveReq, exclude int) (stri
 		return "", nil, ValidationError{fmt.Errorf("模型数超过上限 %d", maxTypeModels)}
 	}
 	return name, scoped, nil
+}
+
+// templatesWithGroup answers the ids of templates whose binding set contains
+// the group（集合列是逗号分隔 id，SQL 层做不了精确包含；模板行数小，全量
+// 读回 Go 侧过滤）。
+func templatesWithGroup(tx *gorm.DB, groupID int) ([]int, error) {
+	var rows []models.Template
+	if err := tx.Select("id", "group_ids").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	var out []int
+	for _, r := range rows {
+		if slices.Contains(channels.GroupIdList(r.GroupIds), groupID) {
+			out = append(out, r.Id)
+		}
+	}
+	return out, nil
+}
+
+// withoutGroup drops one id from a binding set, keeping stored order; the
+// emptied set serializes as ""（未绑定态）.
+func withoutGroup(ids []int, drop int) string {
+	rest := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id != drop {
+			rest = append(rest, strconv.Itoa(id))
+		}
+	}
+	return strings.Join(rest, ",")
 }

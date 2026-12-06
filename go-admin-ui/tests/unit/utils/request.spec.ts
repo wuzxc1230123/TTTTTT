@@ -42,8 +42,9 @@ vi.mock('axios', () => ({
 }))
 
 const resetToken = vi.hoisted(() => vi.fn())
+const updateToken = vi.hoisted(() => vi.fn())
 vi.mock('@/stores/user', () => ({
-  useUserStore: () => ({ token: 'tok', resetToken })
+  useUserStore: () => ({ token: 'tok', resetToken, updateToken })
 }))
 vi.mock('@/utils/auth', () => ({ getToken: () => 'tok' }))
 
@@ -58,11 +59,11 @@ vi.mock('element-plus', () => ({
 import '@/utils/request'
 
 /** An axios response carrying the given envelope. */
-const envelope = (body: Partial<ApiResponse>): AxiosResponse<ApiResponse> => ({
+const envelope = (body: Partial<ApiResponse>, headers: Record<string, string> = {}): AxiosResponse<ApiResponse> => ({
   data: { code: 200, msg: 'ok', data: null, ...body } as ApiResponse,
   status: 200,
   statusText: 'OK',
-  headers: {},
+  headers,
   config: {}
 } as AxiosResponse<ApiResponse>)
 
@@ -122,6 +123,38 @@ describe('request response interceptor', () => {
         .then(() => 'resolved', (e: Error) => e)
 
       expect(settled).toBeInstanceOf(Error)
+      expect(resetToken).toHaveBeenCalled()
+    })
+  })
+
+  describe('sliding renewal (New-Token response header)', () => {
+    beforeEach(() => {
+      updateToken.mockClear()
+    })
+
+    // 后端滑动重签(common/middleware/sliding_token.go)在 token 过半衰期时
+    // 经响应头下发新 token,拦截器必须静默换新 —— 这是活跃用户不撞 6401 的
+    // 全部机制;调用地必须在读取 body code 之前,与 401/6401 分支互斥。
+    it('swaps in the re-signed token when the header is present', async() => {
+      const out = await Promise.resolve(
+        captured.fulfilled!(envelope({ code: 200 }, { 'new-token': 'tok-2' }))
+      )
+
+      expect(updateToken).toHaveBeenCalledWith('tok-2')
+      expect(out).toEqual({ code: 200, msg: 'ok', data: null })
+    })
+
+    it('touches nothing when the header is absent', async() => {
+      await Promise.resolve(captured.fulfilled!(envelope({ code: 200 })))
+
+      expect(updateToken).not.toHaveBeenCalled()
+    })
+
+    it('keeps working on an expired session that also carries no header', async() => {
+      await Promise.resolve(captured.fulfilled!(envelope({ code: 6401 })))
+        .catch(() => 'rejected')
+
+      expect(updateToken).not.toHaveBeenCalled()
       expect(resetToken).toHaveBeenCalled()
     })
   })

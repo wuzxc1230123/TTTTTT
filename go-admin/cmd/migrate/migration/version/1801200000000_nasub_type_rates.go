@@ -20,9 +20,10 @@ import (
 // 3) 删除 nasub_template.settle_rate 列——折扣不再落在模板上，生效价 =
 //    最新通过的 (owner, 渠道类型) 特殊折扣 > 类型默认折扣 > 1；
 // 4) 后台菜单 9538「折扣模板」+ 按钮位 9539（nasub:type-rates:edit），
-//    sys_api 9579-9580 登记 + casbin 策略，只授 nasub_super（配置影响全部
-//    类型定价，同「模型配置」口径）；接口 9576（工作台折扣信息）换 Handle
-//    与标题——服务端已改按类型出行，路由路径不变。
+//    sys_api 9579-9580 登记（配置影响全部类型定价，同「模型配置」口径；
+//    后台可见面走 admin 的 sys_role_menu 固化口径 1800700000000）；
+//    接口 9576（工作台折扣信息）换 Handle 与标题——服务端已改按类型出行，
+//    路由路径不变。
 //
 // 幂等：AutoMigrate 建表补列、HasColumn 守卫删列与回填、菜单/接口 upsert、
 // 种子与授权 NOT EXISTS。
@@ -110,34 +111,8 @@ func _1801200000000NasubTypeRates(db *gorm.DB, version string) error {
 			}
 		}
 
-		// 授权：只授 nasub_super（折扣是全局定价，不该落在「仅名下」角色手里）
-		roleID := func(key string) int {
-			var r adminmodels.SysRole
-			if err := tx.Where("role_key = ?", key).First(&r).Error; err != nil {
-				return 0
-			}
-			return r.RoleId
-		}
-		for _, key := range []string{roleNasubSuper} {
-			id := roleID(key)
-			if id == 0 {
-				continue
-			}
-			for _, menuID := range []int{nasubTypeRatesMenu, nasubTypeRatesBtn} {
-				if err := tx.Exec(
-					"INSERT INTO sys_role_menu (role_id, menu_id) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sys_role_menu WHERE role_id = ? AND menu_id = ?)",
-					id, menuID, id, menuID).Error; err != nil {
-					return err
-				}
-			}
-			for _, a := range apis[:2] { // 9576 的 casbin 策略（path 未变）早已存在
-				if err := tx.Exec(
-					"INSERT INTO casbin_rule (ptype, v0, v1, v2, v3, v4, v5) SELECT 'p', ?, ?, ?, '', '', '' WHERE NOT EXISTS (SELECT 1 FROM casbin_rule WHERE ptype='p' AND v0=? AND v1=? AND v2=?)",
-					key, a.Path, a.Action, key, a.Path, a.Action).Error; err != nil {
-					return err
-				}
-			}
-		}
+		// 授权：后台可见面走 admin 的 sys_role_menu 固化口径
+		// （1800700000000，AuthCheckRole 豁免 Enforce），不再单独授角色模板。
 
 		return tx.Create(&common.Migration{Version: version}).Error
 	})

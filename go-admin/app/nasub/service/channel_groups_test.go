@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -45,7 +46,7 @@ func TestChannelGroupsLifecycle(t *testing.T) {
 	}
 
 	// 折扣解析（按模板绑定）：绑 A 的模板按 A 的费率；未绑定模板缺席 = 面价 1
-	tpl := models.Template{Name: "tpl-cg", ChannelType: 1, GroupId: g.Id, PoolId: 1}
+	tpl := models.Template{Name: "tpl-cg", ChannelType: 1, GroupIds: strconv.Itoa(g.Id), PoolId: 1}
 	if err := db.Create(&tpl).Error; err != nil {
 		t.Fatalf("seed template: %v", err)
 	}
@@ -93,10 +94,10 @@ func TestChannelGroupsLifecycle(t *testing.T) {
 	if err := db.First(&boundA, g.Id).Error; err != nil {
 		t.Fatalf("load bound group: %v", err)
 	}
-	if err := checkTypeModels(db, boundA, "gpt-4o"); err != nil {
+	if err := checkTypeModels(db, []models.ChannelGroup{boundA}, "gpt-4o"); err != nil {
 		t.Fatalf("in-scope model: %v", err)
 	}
-	err = checkTypeModels(db, boundA, "o3-mini")
+	err = checkTypeModels(db, []models.ChannelGroup{boundA}, "o3-mini")
 	if err == nil || !isValidation(err) || !strings.Contains(err.Error(), "渠道分组") {
 		t.Fatalf("out-of-scope model: want group-scope error naming the page, got %v", err)
 	}
@@ -109,7 +110,7 @@ func TestChannelGroupsLifecycle(t *testing.T) {
 	if _, ok := tplRates[int64(tpl.Id)]; ok {
 		t.Fatalf("disabled group's template should fall back to face value, got %v", tplRates)
 	}
-	disabledBound := models.ChannelGroup{ChannelType: 14, Enabled: false}
+	disabledBound := []models.ChannelGroup{{ChannelType: 14, Enabled: false}}
 	if err := checkTypeModels(db, disabledBound, "gpt-4o"); err != nil { // 类型 14 无白名单 → 自由
 		t.Fatalf("disabled group falls back to unrestricted: %v", err)
 	}
@@ -153,8 +154,8 @@ func channelGroupsSvc(db *gorm.DB) *ChannelGroups {
 }
 
 // 分组与模板的绑定联动：分组换类型时，绑定模板的派生快照（channel_type）
-// 级联刷新、未绑定模板不动；删组时绑定模板解绑（group_id = 0）、快照类型
-// 保留（回「未分组」语义）。
+// 级联刷新、未绑定模板不动；删组时该分组从绑定集合中摘除（摘空 = ""）、
+// 快照类型保留（回「未分组」语义）。多绑定模板只摘除被删的那一个。
 func TestChannelGroupsTemplateBinding(t *testing.T) {
 	db := familyDB(t)
 	s := channelGroupsSvc(db)
@@ -167,8 +168,16 @@ func TestChannelGroupsTemplateBinding(t *testing.T) {
 	if err := db.First(&g, "name = ?", "G").Error; err != nil {
 		t.Fatalf("load group: %v", err)
 	}
-	bound := models.Template{Name: "bound", GroupId: g.Id, ChannelType: 1, PoolId: 1}
-	legacy := models.Template{Name: "legacy", GroupId: 0, ChannelType: 1, PoolId: 1}
+	// 再建一组 H（同类型）：绑 G 的模板同时绑 H，验证删组只摘一个
+	if err := s.Create(ctx, dto.ChannelGroupSaveReq{Name: "H", ChannelType: 1, SettleRate: 1, Models: "h-model"}, 1, "ops"); err != nil {
+		t.Fatalf("create H: %v", err)
+	}
+	var h models.ChannelGroup
+	if err := db.First(&h, "name = ?", "H").Error; err != nil {
+		t.Fatalf("load group H: %v", err)
+	}
+	bound := models.Template{Name: "bound", GroupIds: strconv.Itoa(g.Id) + "," + strconv.Itoa(h.Id), ChannelType: 1, PoolId: 1}
+	legacy := models.Template{Name: "legacy", GroupIds: "", ChannelType: 1, PoolId: 1}
 	if err := db.Create(&bound).Error; err != nil {
 		t.Fatalf("seed bound template: %v", err)
 	}
@@ -185,18 +194,19 @@ func TestChannelGroupsTemplateBinding(t *testing.T) {
 	if err := db.First(&got, "id = ?", bound.Id).Error; err != nil {
 		t.Fatalf("reload bound: %v", err)
 	}
-	if got.ChannelType != 24 || got.GroupId != g.Id {
-		t.Fatalf("bound template after type move = type %d group %d, want type 24, group %d", got.ChannelType, got.GroupId, g.Id)
+	if got.ChannelType != 24 || got.GroupIds != strconv.Itoa(g.Id)+","+strconv.Itoa(h.Id) {
+		t.Fatalf("bound template after type move = type %d groups %q, want type 24, groups %q", got.ChannelType, got.GroupIds, strconv.Itoa(g.Id)+","+strconv.Itoa(h.Id))
 	}
 	var legacyRow models.Template
 	if err := db.First(&legacyRow, "id = ?", legacy.Id).Error; err != nil {
 		t.Fatalf("reload legacy: %v", err)
 	}
-	if legacyRow.ChannelType != 1 || legacyRow.GroupId != 0 {
-		t.Fatalf("legacy template must keep its snapshot: type %d group %d, want type 1 group 0", legacyRow.ChannelType, legacyRow.GroupId)
+	if legacyRow.ChannelType != 1 || legacyRow.GroupIds != "" {
+		t.Fatalf("legacy template must keep its snapshot: type %d groups %q, want type 1 groups \"\"", legacyRow.ChannelType, legacyRow.GroupIds)
 	}
 
-	// 删组：绑定模板解绑但快照类型保留（折扣面价 1、模型按类型白名单）
+	// 删组：绑定模板摘除该分组（H 保留）但快照类型保留（折扣面价 1、模型
+	// 按类型白名单）
 	if err := s.Remove(ctx, dto.ChannelGroupIdReq{Id: g.Id}, 1, "ops"); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
@@ -204,8 +214,8 @@ func TestChannelGroupsTemplateBinding(t *testing.T) {
 	if err := db.First(&after, "id = ?", bound.Id).Error; err != nil {
 		t.Fatalf("reload after remove: %v", err)
 	}
-	if after.GroupId != 0 || after.ChannelType != 24 {
-		t.Fatalf("after group remove = group %d type %d, want unbound with snapshot type 24", after.GroupId, after.ChannelType)
+	if after.GroupIds != strconv.Itoa(h.Id) || after.ChannelType != 24 {
+		t.Fatalf("after group remove = groups %q type %d, want only %q with snapshot type 24", after.GroupIds, after.ChannelType, strconv.Itoa(h.Id))
 	}
 }
 

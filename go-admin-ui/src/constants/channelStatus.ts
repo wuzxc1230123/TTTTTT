@@ -4,7 +4,7 @@
  * 平台管控与禁用失败是叠加的小标签（设计 portal-upload-and-my-channels §4.5）。
  * 文案键复用 nasub.channels.* 现有命名，新增的只补「停用中」。
  */
-import type { ChannelItem } from '@/api/nasub'
+import type { ChannelItem, SupplyRow, SupplySyncError } from '@/api/nasub'
 
 export interface StatusView {
   labelKey: string
@@ -33,7 +33,156 @@ export function statusReasonOf(row: { other_info?: string }): string {
   return ''
 }
 
+// 上游全 key 禁用的占位话术——有更具体的按 key 报错时让位。
+const upstreamAllKeysDisabled = 'All keys are disabled'
+
+/** 多密钥渠道的按 key 禁用原因（channel_info.multi_key_disabled_reason，key
+ *  索引 → 报错）：按 key 序拼成一句话；没有得空串。 */
+export function multiKeyReasonOf(row: {
+  channel_info?: { multi_key_disabled_reason?: Record<string, string> | null } | null
+}): string {
+  const reasons = row.channel_info?.multi_key_disabled_reason
+  if (!reasons || typeof reasons !== 'object') return ''
+  const parts = Object.keys(reasons)
+    .sort((a, b) => Number(a) - Number(b))
+    .map(k => {
+      const reason = (reasons[k] || '').trim()
+      return reason ? `#${Number(k) + 1} ${reason}` : ''
+    })
+    .filter(Boolean)
+  return parts.join('；')
+}
+
+/** 自动禁用的悬浮原因链：status_reason → 多密钥按 key 报错 →（调用方兜底
+ *  通用文案）。上游「All keys are disabled」是占位话术，让位给具体报错。 */
+export function autoDisabledReasonOf(row: {
+  other_info?: string
+  channel_info?: { multi_key_disabled_reason?: Record<string, string> | null } | null
+}): string {
+  const sr = statusReasonOf(row)
+  const mk = multiKeyReasonOf(row)
+  if (mk) return sr && sr !== upstreamAllKeysDisabled ? `${sr}；${mk}` : mk
+  return sr
+}
+
 /** 推送尚未落定的行（页面对这些行开轮询；全部落定即停）。 */
 export function isPushing(row: Pick<ChannelItem, 'push_state'>): boolean {
   return row.push_state === 'pending' || row.push_state === 'pushing' || row.push_state === 'partial'
+}
+
+// ---- 远端上架状态（供应商版站点回填 other_info.supplier_publication）----
+// 同步链路把远端整行 JSON（含 other_info）缓存进 placement 并随列表 API 透传，
+// 这里只做解析与视图映射；state 语义来自远端 fork（config_invalid 等）。
+
+/** 远端上架管线的回填结构（供应商版 new-api fork 私有格式）。 */
+export interface SupplierPublication {
+  state: string
+  note_code?: string
+  /** 远端已翻译的人类可读原因（如「HTTP 400：API Key 长度不能小于 20」）。 */
+  customer_message?: string
+  duplicate_of?: number
+  customer_channels?: Array<unknown> | null
+}
+
+/** 上架状态小标签的视图。 */
+export interface PublicationView {
+  labelKey: string
+  tag: StatusView['tag']
+}
+
+/** 解析渠道行的远端上架状态：缺字段/非法 JSON/空 state 得 null。 */
+export function publicationOf(row: { other_info?: string }): SupplierPublication | null {
+  try {
+    const pub = JSON.parse(row.other_info || '{}')?.supplier_publication
+    if (pub && typeof pub.state === 'string' && pub.state.trim()) return pub as SupplierPublication
+  } catch { /* other_info 非法 JSON 时视为无上架状态 */ }
+  return null
+}
+
+const publicationViews: Record<string, PublicationView> = {
+  config_invalid: { labelKey: 'nasub.channels.publicationInvalid', tag: 'warning' },
+  publication_failed: { labelKey: 'nasub.channels.publicationFailed', tag: 'danger' },
+  publication_duplicate: { labelKey: 'nasub.channels.publicationDuplicate', tag: 'danger' },
+  publication_processing: { labelKey: 'nasub.channels.publicationProcessing', tag: 'info' }
+}
+
+/** state → 标签视图：published = 上架成功不打扰；未知 state 走兜底（防远端新增状态静默丢失）。 */
+export function publicationView(pub: SupplierPublication): PublicationView | null {
+  if (pub.state === 'published') return null
+  return publicationViews[pub.state] ?? { labelKey: 'nasub.channels.publicationFallback', tag: 'warning' }
+}
+
+type Translate = (key: string, params?: Record<string, unknown>) => string
+
+const publicationNoteKeys: Record<string, string> = {
+  multi_key_publication_unsupported: 'nasub.channels.publicationNoteMultiKey',
+  duplicate_channel: 'nasub.channels.publicationNoteDuplicate',
+  no_compatible_models: 'nasub.channels.publicationNoteNoModels'
+}
+
+/** 悬浮说明：远端已翻译的 customer_message 优先，其次已知 note_code 文案，兜底拼原始 state/note。 */
+export function publicationHint(pub: SupplierPublication, t: Translate): string {
+  if (pub.customer_message && pub.customer_message.trim()) return pub.customer_message
+  const noteKey = pub.note_code ? publicationNoteKeys[pub.note_code] : undefined
+  // duplicate 文案带 #{id} 占位，缺 duplicate_of 时退回兜底，避免出现空洞
+  if (noteKey && !(pub.note_code === 'duplicate_channel' && !pub.duplicate_of)) {
+    return pub.note_code === 'duplicate_channel' ? t(noteKey, { id: pub.duplicate_of }) : t(noteKey)
+  }
+  return t('nasub.channels.publicationHintFallback', { state: pub.state, note: pub.note_code ?? '' })
+}
+
+// ---- 主表「同步错误」列（SuppliesPanel，批次行的子渠道同步问题汇总）----
+// 后端 supplySyncErrors 按 SupplyRow.sync_errors 下发（每渠道一条，封顶 20），
+// 这里只做文案拼装与标签配色；推送态/上架/自动禁用的文案键全部复用渠道
+// 状态列（channelStatusView / publicationView / publicationHint）的那一套。
+
+const syncPushStateKeys: Record<string, string> = {
+  failed: 'nasub.channels.pushFailed',
+  partial: 'nasub.channels.pushPartial',
+  pushing: 'nasub.channels.pushPushing',
+  pending: 'nasub.channels.pushPending'
+}
+
+/** 问题渠道总数：未封顶计数优先，缺省回退列表长度（旧后端无计数字段）。 */
+export function supplySyncIssueCount(row: Pick<SupplyRow, 'sync_errors' | 'sync_error_count'>): number {
+  return row.sync_error_count ?? row.sync_errors?.length ?? 0
+}
+
+/** 一条问题的行内文案：推送态（+处置提示/站点报错原文）、上架状态说明、自动禁用（+远端原因）。 */
+export function supplySyncIssueText(e: SupplySyncError, t: Translate): string {
+  const parts: string[] = []
+  if (e.push_state) {
+    parts.push(t(syncPushStateKeys[e.push_state] ?? 'nasub.channels.pushState'))
+    // hint 是系统自己的处置提示（创建失败须重新提交密钥），供应商也看得到；
+    // error 是站点报错原话（仅管理员），两者可同时在场。
+    if (e.hint) parts.push(e.hint)
+    if (e.error) parts.push(e.error)
+  }
+  if (e.publication) {
+    const view = publicationView(e.publication)
+    const hint = publicationHint(e.publication, t)
+    // 上架标签 + 具体原因拼一句（如「上架配置不完整：远端站点不支持多密钥渠道上架」）
+    parts.push(view ? `${t(view.labelKey)}：${hint}` : hint)
+  }
+  if (e.auto_disabled) {
+    parts.push(e.reason ? `${t('nasub.channels.autoDisabledBrief')}：${e.reason}` : t('nasub.channels.autoDisabled'))
+  }
+  return parts.join('；')
+}
+
+/** 悬浮逐行文案：渠道名：问题。 */
+export function supplySyncIssueLines(row: Pick<SupplyRow, 'sync_errors'>, t: Translate): string[] {
+  return (row.sync_errors ?? []).map(e => `${e.name || `#${e.channel_id}`}：${supplySyncIssueText(e, t)}`)
+}
+
+/** 标签配色：有处置提示 / 站点报错原文 / 自动禁用 / 上架失败·重复 → danger（红），其余 warning。 */
+export function supplySyncIssueDanger(row: Pick<SupplyRow, 'sync_errors'>): boolean {
+  return (row.sync_errors ?? []).some(
+    e =>
+      !!e.hint ||
+      !!e.error ||
+      !!e.auto_disabled ||
+      e.publication?.state === 'publication_failed' ||
+      e.publication?.state === 'publication_duplicate'
+  )
 }

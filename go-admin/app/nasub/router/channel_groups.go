@@ -14,8 +14,8 @@ func init() {
 }
 
 // registerChannelGroupsRouter 渠道分组（后台，SupplierGuard 保护）：渠道
-// 类型归组共用结算折扣并限定可用模型范围。增删改均需一次性 proof
-//（channelgroups.save）；改折扣/范围只影响下一张账。
+// 类型归组共用结算折扣并限定可用模型范围。增删改是敏感操作、审计留痕；
+// 改折扣/范围只影响下一张账。
 func registerChannelGroupsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.ChannelGroups{}
 	r := v1.Group("/nasub/channel-groups").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).

@@ -121,7 +121,7 @@ func TestOnMySQL(t *testing.T) {
 			t.Fatalf("take: %v", err)
 		}
 	}
-	if n, err := s.Commit(ctx, 7, plan, now, true); err != nil || n != 2 {
+	if n, err := s.Commit(ctx, 7, plan, now, true, false); err != nil || n != 2 {
 		t.Fatalf("commit: n=%d err=%v", n, err)
 	}
 	again := &Syncer{DB: db, Keep: testKeep, Now: func() time.Time { return time.Unix(now, 0) }}
@@ -132,7 +132,7 @@ func TestOnMySQL(t *testing.T) {
 	} {
 		_ = again.Take(ctx, 7, r)
 	}
-	if n, err := again.Commit(ctx, 7, plan2, 0, true); err != nil || n != 0 {
+	if n, err := again.Commit(ctx, 7, plan2, 0, true, false); err != nil || n != 0 {
 		t.Fatalf("re-read on mysql: n=%d err=%v, want the keys to drop the second copy", n, err)
 	}
 	var live int64

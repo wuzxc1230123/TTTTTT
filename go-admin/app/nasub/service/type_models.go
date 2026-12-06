@@ -126,16 +126,17 @@ func validModelName(name string) error {
 }
 
 // checkTypeModels answers whether the models a template claims are within
-// its bound group's scope. 模板绑定渠道分组：启用的绑定分组 → 按分组的
-// Models 校验（分组范围替代类型白名单，范围必选非空）；停用分组视同未
-// 分组 → 落回类型白名单（无行/空行 = 不限制，放行）。两条口径都先把类型
-// 级停用模型摘出去——「可选模型」页只停用不删除，停用即该类型下不可选，
-// 与是否入组无关。越界者点名报错。Insert 与 Update 共用（模板保存时刻约
-// 束，存量行不回溯）。bound 由模板保存时 resolveGroup 解析——一个类型可
-// 挂多个分组，口径跟着绑定走。
-func checkTypeModels(orm *gorm.DB, bound models.ChannelGroup, claimed string) error {
+// its bound groups' scope. 模板绑定渠道分组（可多个）：存在启用的绑定分组 →
+// 声明须落在**每一个**启用分组的 Models 范围内（交集口径——模板在该分组
+// 的提交里匹配，交集保证任一分组下命中模型都不出组范围）；全部停用/未绑
+// 定 → 落回类型白名单（无行/空行 = 不限制，放行）。两条口径都先把类型级
+// 停用模型摘出去——「可选模型」页只停用不删除，停用即该类型下不可选，与
+// 是否入组无关。越界者点名报错。Insert 与 Update 共用（模板保存时刻约束，
+// 存量行不回溯）。bound 由模板保存时 resolveGroups 解析——同类型非空，
+// 一个类型可挂多个分组，口径跟着绑定集合走。
+func checkTypeModels(orm *gorm.DB, bound []models.ChannelGroup, claimed string) error {
 	var row models.TypeModels
-	err := orm.Where("channel_type = ?", bound.ChannelType).First(&row).Error
+	err := orm.Where("channel_type = ?", bound[0].ChannelType).First(&row).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
 	}
@@ -145,13 +146,17 @@ func checkTypeModels(orm *gorm.DB, bound models.ChannelGroup, claimed string) er
 			disabled[m] = true
 		}
 	}
-	var allowed []string
-	source := ""
-	if bound.Enabled {
-		allowed, source = channels.ModelList(bound.Models), "group"
+	// 有非空范围的启用分组才接管校验；启用但范围为空的分组沿用旧规：视同
+	// 该组不设限，全部如此时落回类型白名单。
+	var scoped []models.ChannelGroup
+	for _, g := range bound {
+		if g.Enabled && len(channels.ModelList(g.Models)) > 0 {
+			scoped = append(scoped, g)
+		}
 	}
-	if len(allowed) == 0 {
-		allowed = channels.ModelList(row.Models)
+	source := ""
+	if len(scoped) > 0 {
+		source = "group"
 	}
 	for _, m := range channels.ModelList(claimed) {
 		if disabled[m] {
@@ -160,12 +165,21 @@ func checkTypeModels(orm *gorm.DB, bound models.ChannelGroup, claimed string) er
 			}
 			return ValidationError{fmt.Errorf("模型 %s 已停用（可在「可选模型」页启用）", m)}
 		}
-		// 无行/空行 = 未配置不限制，放行（Save 保证停用 ⊆ 清单，此路停用集为空）
-		if len(allowed) == 0 || slices.Contains(allowed, m) {
+		if source == "group" {
+			for _, g := range scoped {
+				allowed := channels.ModelList(g.Models)
+				// 无行/空行 = 未配置不限制，放行（Save 保证停用 ⊆ 清单，此路停用集为空）
+				if len(allowed) == 0 || slices.Contains(allowed, m) {
+					continue
+				}
+				return ValidationError{fmt.Errorf("模型 %s 不在渠道分组 %s 的可用模型范围内（可在「渠道分组」页调整）", m, g.Name)}
+			}
 			continue
 		}
-		if source == "group" {
-			return ValidationError{fmt.Errorf("模型 %s 不在渠道分组的可用模型范围内（可在「渠道分组」页调整）", m)}
+		allowed := channels.ModelList(row.Models)
+		// 无行/空行 = 未配置不限制，放行
+		if len(allowed) == 0 || slices.Contains(allowed, m) {
+			continue
 		}
 		return ValidationError{fmt.Errorf("模型 %s 不在该供应商类型的可选模型清单中（可在「可选模型」页调整）", m)}
 	}

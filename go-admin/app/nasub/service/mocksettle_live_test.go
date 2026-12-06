@@ -541,7 +541,7 @@ func TestNasubMockSettleLive(t *testing.T) {
 					t.Fatalf("站点 API 读数滞后 %s 渠道 %d：API=%d ≠ 库=%d", day, pl.NewAPIID,
 						c.UsedQuota, cumByDay[i][remoteKey(remoteOf, pl.NewAPIID)])
 				}
-				if err := channels.CacheStates(ctx, orm, pl.PoolID, map[int]*newapi.Channel{pl.NewAPIID: &c}); err != nil {
+				if _, err := channels.CacheStates(ctx, orm, pl.PoolID, map[int]*newapi.Channel{pl.NewAPIID: &c}); err != nil {
 					t.Fatalf("缓存站点渠道 %d 状态：%v", pl.NewAPIID, err)
 				}
 				live[channels.PoolChannel{PoolID: pl.PoolID, NewAPIID: pl.NewAPIID}] = c
@@ -635,7 +635,8 @@ func TestNasubMockSettleLive(t *testing.T) {
 		if errors.Is(err, newapi.ErrExportUnsupported) {
 			t.Fatalf("站点不支持 /api/log/export")
 		}
-		stored, cerr := syncer.Commit(ctx, int64(pool.Id), plan2, stat.Served, err == nil && stat.Complete())
+		stored, cerr := syncer.Commit(ctx, int64(pool.Id), plan2, stat.Served, err == nil && stat.Complete(),
+			err != nil && !errors.Is(err, requestlog.ErrWindowFull))
 		if cerr != nil {
 			t.Fatalf("请求日志窗口提交：%v", cerr)
 		}

@@ -36,7 +36,10 @@ const settings = `settings:
     source: ./e2e.db
   jwt:
     secret: e2e
-    timeout: 3600
+    # dev 模式忽略这两个值（timeout 强制 ~100 年）；写 7200/604800 只为与
+    # settings.yml 的滑动续期取值保持一致
+    timeout: 7200
+    maxrefresh: 604800
   logger:
     path: temp/logs
     stdout: default

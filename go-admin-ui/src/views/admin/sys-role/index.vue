@@ -129,14 +129,29 @@
             >{{ item.label }}</el-radio>
           </el-radio-group>
         </el-form-item>
+        <el-form-item :label="$t('admin.sysRole.dataScope')" prop="dataScope">
+          <el-select
+            v-model="roleForm.model.dataScope"
+            :placeholder="$t('admin.sysRole.dataScopePlaceholder')"
+          >
+            <el-option
+              v-for="item in dataScopeOptions"
+              :key="item.value"
+              :label="item.label"
+              :value="item.value"
+            />
+          </el-select>
+        </el-form-item>
         <el-form-item :label="$t('admin.sysRole.menuPermission')">
           <el-tree
             ref="menuTreeRef"
             :data="menuOptions"
             show-checkbox
+            check-strictly
             node-key="id"
             :empty-text="menuEmptyText"
             class="permission-tree"
+            @check="onMenuCheck"
           />
         </el-form-item>
         <el-form-item :label="$t('admin.sysRole.remark')" prop="remark">
@@ -158,7 +173,7 @@
 <script setup lang="ts">
 import { ref, computed, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessageBox } from 'element-plus'
+import { ElMessageBox, type TreeInstance } from 'element-plus'
 import type { FormRules } from 'element-plus'
 
 import PageContainer from '@/components/PageContainer/index.vue'
@@ -188,7 +203,8 @@ const table = useTable<SysRole, SysRoleQuery>({
 })
 
 // ── Menu tree, shared by create and edit ──────────────────────────
-const menuTreeRef = ref()
+const menuTreeRef = ref<TreeInstance>()
+type TreeNode = ReturnType<TreeInstance['getNode']>
 const menuOptions = ref<Array<Record<string, unknown>>>([])
 /**
  * Whether the role being edited is the super admin, which holds everything
@@ -221,8 +237,20 @@ void loadMenuTree()
 const rules = computed<FormRules>(() => ({
   roleName: [{ required: true, message: t('admin.sysRole.rules.roleName'), trigger: 'blur' }],
   roleKey: [{ required: true, message: t('admin.sysRole.rules.roleKey'), trigger: 'blur' }],
-  roleSort: [{ required: true, message: t('admin.sysRole.rules.roleSort'), trigger: 'blur' }]
+  roleSort: [{ required: true, message: t('admin.sysRole.rules.roleSort'), trigger: 'blur' }],
+  dataScope: [{ required: true, message: t('admin.sysRole.rules.dataScope'), trigger: 'change' }]
 }))
+
+// sys_role.data_scope: 1 reaches every row, 5 only the holder's own. The
+// backend also accepts the three department scopes; nothing here manages
+// departments, so offering them would hand out a scope nobody could set up.
+const DATA_SCOPE_ALL = '1'
+const DATA_SCOPE_SELF = '5'
+
+const dataScopeOptions = computed(() => [
+  { value: DATA_SCOPE_ALL, label: t('admin.sysRole.dataScopes.all') },
+  { value: DATA_SCOPE_SELF, label: t('admin.sysRole.dataScopes.self') }
+])
 
 const roleForm = useForm<SysRole, number>({
   defaultModel: () => ({
@@ -230,6 +258,8 @@ const roleForm = useForm<SysRole, number>({
     roleName: undefined,
     roleKey: undefined,
     roleSort: 0,
+    // A new role starts narrow; widening it is a deliberate choice.
+    dataScope: DATA_SCOPE_SELF,
     status: STATUS_NORMAL,
     menuIds: [],
     remark: undefined
@@ -252,13 +282,53 @@ const roleForm = useForm<SysRole, number>({
 })
 
 /**
- * Ids the menu tree has ticked.
+ * Ids the menu tree has ticked — exactly what it shows, parents and all.
  *
- * Only fully-checked nodes, which is what the previous version submitted -- it
- * read the half-checked set as well but then returned the checked one, so the
- * behaviour is preserved rather than quietly changed here.
+ * Parent and child ticks are independent (check-strictly) so that a role's
+ * menus are shown as stored. The stored sets need that: they hold pages
+ * without their buttons and pages without their directory, and a linked tree
+ * can show neither. It ticked every button under a ticked page, saving read
+ * the ticks back, and opening a role and pressing confirm handed out menus
+ * the role never had — with the APIs bound to them.
  */
-const checkedMenuIds = (): number[] => menuTreeRef.value?.getCheckedKeys() ?? []
+const checkedMenuIds = (): number[] => menuTreeRef.value?.getCheckedKeys().map(Number) ?? []
+
+type MenuNode = Record<string, unknown>
+
+/**
+ * A click still behaves the way a linked tree does going down: ticking a node
+ * ticks its whole subtree, unticking one clears it. Going up nothing is
+ * ticked — the backend adds the folders above a held menu when it builds the
+ * sidebar, so the row keeps saying what is held and nothing more. `check` is
+ * emitted for clicks only, never for setCheckedKeys, so opening a role leaves
+ * its set alone.
+ */
+const onMenuCheck = (data: MenuNode) => {
+  const node = menuTreeRef.value?.getNode(data.id as number)
+  if (!node) return
+  const reach = (n: TreeNode, checked: boolean) => {
+    n.setChecked(checked, false)
+    n.childNodes.forEach(child => reach(child, checked))
+  }
+  reach(node, node.checked)
+  markPartialFolders()
+}
+
+/**
+ * Marks each folder that has a tick below it and none of its own — a linked
+ * tree calls that half-ticked; here it is only a mark, since the tick itself
+ * is what gets saved. Answers whether anything at or below `nodes` is ticked.
+ */
+const markPartialFolders = (nodes: MenuNode[] = menuOptions.value): boolean => {
+  let ticked = false
+  for (const item of nodes) {
+    const node = menuTreeRef.value?.getNode(item.id as number)
+    const below = markPartialFolders((item.children ?? []) as MenuNode[])
+    if (node) node.setChecked(!node.checked && below ? 'half' : node.checked, false)
+    ticked = ticked || below || !!node?.checked
+  }
+  return ticked
+}
 
 const handleAdd = () => {
   roleForm.openCreate()
@@ -275,6 +345,7 @@ const handleEdit = async(row: SysRole) => {
   }
   await nextTick()
   menuTreeRef.value?.setCheckedKeys(roleForm.model.menuIds ?? [])
+  markPartialFolders()
 }
 
 // ── Row actions ───────────────────────────────────────────────────

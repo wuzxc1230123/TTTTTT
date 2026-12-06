@@ -38,7 +38,7 @@ func _1800100000000NasubPortalSubRole(db *gorm.DB, version string) error {
 				return err
 			}
 			role = adminmodels.SysRole{RoleName: "子供应商", RoleKey: roleNasubPortalSub,
-				DataScope: "5", Status: "2", RoleSort: 5,
+				DataScope: "5", Status: "2", RoleSort: 4,
 				Remark: "nasub 初始模板：子供应商（仅添加供货/我的渠道）"}
 			if err := tx.Create(&role).Error; err != nil {
 				return err

@@ -11,11 +11,13 @@ import (
 	common "go-admin/common/models"
 )
 
-// nasub 的菜单与角色种子（设计文档 §4.9）：菜单树二分区——「上号管理」
+// nasub 的菜单与角色种子（设计文档 §4.9）：菜单树二分区——「供货管理」
 // （后台）与「供应商工作台」，渠道/日志/看板为共享组件、两侧各挂一条
-// 菜单（薄包装入口，见设计 §5.2）。三个角色模板只是配置起点：业务代码
+// 菜单（薄包装入口，见设计 §5.2）。供应商角色模板只是配置起点：业务代码
 // 零角色名引用，改名/删除/新建角色不影响任何逻辑，后台硬边界由
-// SupplierGuard 保证而非角色配置。
+// SupplierGuard 保证而非角色配置。后台菜单不在此授角色——admin 按
+// 1800700000000 起的口径从 sys_role_menu 全量固化，历史上的
+// nasub_super/nasub_admin 两个「上号管理员」模板已于 1805000000000 下线。
 //
 // 本迁移先落「上号管理」目录与站点管理页（随 P1 的 pools 接口）；其余
 // 菜单（用户/模板/渠道/日志/看板/结算/令牌/审计与工作台目录）随各自
@@ -30,9 +32,7 @@ const (
 	nasubPoolsMenuId = 9501 // 菜单：站点管理
 	nasubApiBaseId   = 9500 // sys_api 起始 id（9500-9599 为 nasub 段）
 
-	// 三个初始角色模板。role_key 只出现在种子里，代码不引用。
-	roleNasubSuper  = "nasub_super"  // 上号管理员·全部数据
-	roleNasubAdmin  = "nasub_admin"  // 上号管理员·仅名下
+	// 供应商初始角色模板。role_key 只出现在种子里，代码不引用。
 	roleNasubPortal = "nasub_portal" // 供应商
 )
 
@@ -88,15 +88,13 @@ func _1794997549097NasubMenu(db *gorm.DB, version string) error {
 			}
 		}
 
-		// ---- 3. 三个角色模板 ----
+		// ---- 3. 供应商角色模板 ----
 		// 纯配置起点：改 data_scope / 换菜单即改变行为，代码不看名字。
-		// 站点管理只授给「全部数据」模板；供应商模板此阶段无任何 nasub 菜单。
+		// 站点管理等后台菜单不在此授角色，admin 的可见面走 1800700000000
+		// 的 sys_role_menu 固化口径。
 		roles := []adminmodels.SysRole{
-			{RoleName: "上号管理员·全部数据", RoleKey: roleNasubSuper, DataScope: "1", Status: "2", RoleSort: 1, Remark: "nasub 初始模板：可见全部数据，管理站点/模板/设置"},
-			{RoleName: "上号管理员·仅名下", RoleKey: roleNasubAdmin, DataScope: "5", Status: "2", RoleSort: 2, Remark: "nasub 初始模板：仅自己名下的用户与渠道"},
-			{RoleName: "供应商", RoleKey: roleNasubPortal, DataScope: "5", Status: "2", RoleSort: 3, Remark: "nasub 初始模板：供应商工作台"},
+			{RoleName: "供应商", RoleKey: roleNasubPortal, DataScope: "5", Status: "2", RoleSort: 2, Remark: "nasub 初始模板：供应商工作台"},
 		}
-		roleIds := make(map[string]int, len(roles))
 		for i := range roles {
 			var existing adminmodels.SysRole
 			err := tx.Where("role_key = ?", roles[i].RoleKey).First(&existing).Error
@@ -104,30 +102,9 @@ func _1794997549097NasubMenu(db *gorm.DB, version string) error {
 				if err := tx.Create(&roles[i]).Error; err != nil {
 					return err
 				}
-				roleIds[roles[i].RoleKey] = roles[i].RoleId
 				continue
 			}
 			if err != nil {
-				return err
-			}
-			roleIds[existing.RoleKey] = existing.RoleId
-		}
-
-		// ---- 4. 授权与 Casbin（站点 → 全部数据模板）----
-		superId := roleIds[roleNasubSuper]
-		for _, id := range []int{nasubAdminDirId, nasubPoolsMenuId, 9502, 9503, 9504, 9505} {
-			if err := tx.Exec(
-				"INSERT INTO sys_role_menu (role_id, menu_id) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sys_role_menu WHERE role_id = ? AND menu_id = ?)",
-				superId, id, superId, id,
-			).Error; err != nil {
-				return err
-			}
-		}
-		for _, a := range apis {
-			if err := tx.Exec(
-				"INSERT INTO casbin_rule (ptype, v0, v1, v2, v3, v4, v5) SELECT 'p', ?, ?, ?, '', '', '' WHERE NOT EXISTS (SELECT 1 FROM casbin_rule WHERE ptype='p' AND v0=? AND v1=? AND v2=?)",
-				roleNasubSuper, a.Path, a.Action, roleNasubSuper, a.Path, a.Action,
-			).Error; err != nil {
 				return err
 			}
 		}

@@ -226,8 +226,8 @@ func TestChannelAuditEventsReadsTheIdWhereNewApiPutsIt(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.RequestURI()
 		fmt.Fprint(w, auditPage(
-			`{"action":"channel.status_update","created_at":1009,"other":{"op":{"action":"channel.status_update","params":{"id":55,"status":2,"changed":true}}}}`,
-			`{"action":"channel.update","created_at":1008,"other":{"op":{"action":"channel.update","params":{"id":56,"name":"b","changed_fields":["models"]}}}}`,
+			`{"action":"channel.status_update","created_at":1009,"username":"ops-alice","token_ref":"fp1","other":{"op":{"action":"channel.status_update","params":{"id":55,"status":2,"changed":true}}}}`,
+			`{"action":"channel.update","created_at":1008,"username":"svc-connector","other":{"op":{"action":"channel.update","params":{"id":56,"name":"b","changed_fields":["models"]}}}}`,
 			`{"action":"channel.delete","created_at":1007,"other":{"op":{"params":{"id":57,"name":"c"}}}}`,
 			`{"action":"channel.multi_key_manage","created_at":1006,"other":{"op":{"params":{"action":"disable","id":"58"}}}}`, // 引号里的数字也是它
 			`{"action":"channel.upstream_apply","created_at":1005,"other":{"op":{"params":{"id":59}}}}`,
@@ -249,6 +249,20 @@ func TestChannelAuditEventsReadsTheIdWhereNewApiPutsIt(t *testing.T) {
 	}
 	if !slices.Equal(sum.ChannelIDs, []int{55, 56, 57, 58, 59}) || !sum.BulkChange || sum.Newest != 1009 {
 		t.Fatalf("summary = %+v, want channels 55–59 once each, a bulk change, newest 1009", sum)
+	}
+	// 操作者随行携带：55 由 ops-alice 改（token 指纹 fp1），56 由 svc-connector
+	// 改；无 username 的行（旧形状）留空，归属降级由调用方处理。
+	if len(sum.Events) != 5 {
+		t.Fatalf("events = %d 条, want 5（每个渠道一条）", len(sum.Events))
+	}
+	if sum.Events[0].ChannelID != 55 || sum.Events[0].Username != "ops-alice" || sum.Events[0].TokenRef != "fp1" || sum.Events[0].At != 1009 {
+		t.Fatalf("event[0] = %+v, want channel 55 by ops-alice (fp1) at 1009", sum.Events[0])
+	}
+	if sum.Events[1].Username != "svc-connector" {
+		t.Fatalf("event[1].username = %q, want svc-connector", sum.Events[1].Username)
+	}
+	if sum.Events[2].Username != "" {
+		t.Fatalf("无操作者列的行应留空, 得 %q", sum.Events[2].Username)
 	}
 }
 
@@ -306,5 +320,79 @@ func TestChannelAuditEventsRefusals(t *testing.T) {
 	defer srv.Close()
 	if _, err := NewClient(srv.URL, "nap_test").ChannelAuditEvents(context.Background(), 100, 200); err == nil || !strings.Contains(err.Error(), "unexpected data") {
 		t.Fatalf("err = %v, want the malformed page reported", err)
+	}
+}
+
+// FindChannelByName 是推送异常（超时/5xx/断连）后的读回确认：命中即成功、
+// 未命中即确认失败；站点给渠道名加前缀时按包含匹配（与 CreateChannel 的
+// id-less 找回同口径）。
+func TestFindChannelByName(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.RequestURI(), "/api/channel/search") {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"success":true,"data":{"items":[{"id":7,"name":"xiaoqi-16-audit-20260101-1200-x9"},{"id":8,"name":"unrelated"}]}}`)
+	}))
+	defer srv.Close()
+
+	id, found, err := NewClient(srv.URL, "nap_test").FindChannelByName(context.Background(), "audit-20260101-1200-x9")
+	if err != nil || !found || id != 7 {
+		t.Fatalf("FindChannelByName = (%d,%v,%v), want (7,true,nil)", id, found, err)
+	}
+	id, found, err = NewClient(srv.URL, "nap_test").FindChannelByName(context.Background(), "audit-20260101-1200-missing")
+	if err != nil || found || id != 0 {
+		t.Fatalf("miss = (%d,%v,%v), want (0,false,nil)", id, found, err)
+	}
+}
+
+// IsConfirmedRejection：4xx = 站点明确拒绝（结果确定），5xx/超时 = 未知
+// （读回确认才有意义）。
+func TestIsConfirmedRejection(t *testing.T) {
+	if !IsConfirmedRejection(&Rejected{Status: 400, Message: "bad"}) {
+		t.Fatalf("400 应为明确拒绝")
+	}
+	if IsConfirmedRejection(&Rejected{Status: 502, Message: "bad gateway"}) {
+		t.Fatalf("5xx 是未知结果，不是明确拒绝")
+	}
+	if IsConfirmedRejection(context.DeadlineExceeded) {
+		t.Fatalf("超时是未知结果，不是明确拒绝")
+	}
+}
+
+// WhoAmI 解析本系统凭据在站点上的服务身份（失联归因的锚）：取 username
+// 并去掉首尾空白；站点拒绝/形状不对时返回错误，调用方降级来源不明。
+func TestWhoAmI(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() != "/api/user/self" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"success":true,"data":{"username":"  svc-connector ","id":3}}`)
+	}))
+	defer srv.Close()
+
+	who, err := NewClient(srv.URL, "nap_test").WhoAmI(context.Background())
+	if err != nil || who != "svc-connector" {
+		t.Fatalf("WhoAmI = (%q,%v), want (svc-connector,nil)", who, err)
+	}
+
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer bad.Close()
+	if _, err := NewClient(bad.URL, "nap_test").WhoAmI(context.Background()); err == nil {
+		t.Fatalf("拒绝响应应返回错误")
+	}
+}
+
+// IdentityHint：登录模式免一次请求直接给登录名（站点审计将记的正是它）；
+// PAT 模式无 Hint——身份需要 WhoAmI 现读。
+func TestIdentityHint(t *testing.T) {
+	if got := NewClient("http://x", "ops-alice:pw").IdentityHint(); got != "ops-alice" {
+		t.Fatalf("登录模式 Hint = %q, want ops-alice", got)
+	}
+	if got := NewClient("http://x", "nap_test").IdentityHint(); got != "" {
+		t.Fatalf("PAT 模式 Hint = %q, want 空", got)
 	}
 }

@@ -9,6 +9,7 @@
 
 <script>
 import { mapState } from 'pinia'
+import variables from '@/styles/element-variables.module.scss'
 import { useSettingsStore } from '@/stores/settings'
 import { applyThemeColor } from '@/utils/theme-color'
 
@@ -46,9 +47,17 @@ export default {
       immediate: true
     },
     theme(val) {
-      if (typeof val !== 'string' || !val) return
-      applyThemeColor(val)
-      this.$emit('change', val)
+      if (typeof val === 'string' && val) {
+        applyThemeColor(val)
+        this.$emit('change', val)
+        return
+      }
+      // 清空 is the picker's way back to the colour the build ships with. It
+      // used to return here, which left the swatch blank and the page painted
+      // with the colour just picked until the next reload. The store still
+      // holds that colour, so the default is read from the stylesheet; setting
+      // it runs this watcher again with a colour to apply.
+      this.theme = variables.theme
     }
   }
 }

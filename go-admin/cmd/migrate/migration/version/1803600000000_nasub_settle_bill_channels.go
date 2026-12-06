@@ -15,8 +15,9 @@ import (
 // 同一事务里为每张账单冻结逐渠道的期初/期末读数与面额，登记结账弹窗点击
 // 账单日即可展开逐渠道消耗。只建表——明细行由出账写入，不做历史回填
 // （存量账单无逐渠道读数可回填，展开时留空态）。
-// 明细读接口 id 9590（P2 段 9586 之后），授予后台两角色；admin 在
-// AuthCheckRole 里豁免 Enforce，无需 casbin 行。
+// 明细读接口 id 9590（P2 段 9586 之后）登记入库；admin 在 AuthCheckRole
+// 里豁免 Enforce，后台可见面走 admin 的 sys_role_menu 固化口径
+// （1800700000000），无需 casbin 行。
 func init() {
 	_, fileName, _, _ := runtime.Caller(0)
 	migration.Migrate.SetVersion(migration.GetFilename(fileName), _1803600000000NasubSettleBillChannels)
@@ -33,13 +34,6 @@ func _1803600000000NasubSettleBillChannels(db *gorm.DB, version string) error {
 			Type: "SYS", Action: "GET"}
 		if err := upsert(tx, &adminmodels.SysApi{}, "id = ?", row.Id, &row); err != nil {
 			return err
-		}
-		for _, key := range []string{roleNasubSuper, roleNasubAdmin} {
-			if err := tx.Exec(
-				"INSERT INTO casbin_rule (ptype, v0, v1, v2, v3, v4, v5) SELECT 'p', ?, ?, ?, '', '', '' WHERE NOT EXISTS (SELECT 1 FROM casbin_rule WHERE ptype='p' AND v0=? AND v1=? AND v2=?)",
-				key, row.Path, row.Action, key, row.Path, row.Action).Error; err != nil {
-				return err
-			}
 		}
 		return tx.Create(&common.Migration{Version: version}).Error
 	})

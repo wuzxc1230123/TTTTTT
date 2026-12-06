@@ -90,7 +90,7 @@ func LoggerToFile() gin.HandlerFunc {
 		}()
 		if c.Request.Method != "OPTIONS" && config.LoggerConfig.EnabledDB && statusCode != 404 {
 			if sensitiveBodyPath(reqUri) {
-				result = "" // the answer holds the proof token / saved view: out too
+				result = "" // the answer holds secrets in the clear: out too
 			}
 			SetDBOperLog(c, clientIP, statusCode, reqUri, reqMethod, latencyTime, body, result, statusBus)
 		}
@@ -105,15 +105,13 @@ func LoggerToFile() gin.HandlerFunc {
 const operParamLimit = 32 << 10
 
 // sensitiveBodyPath reports whether the request targets an endpoint whose
-// body or answer holds secrets in the clear: nasub's proof (login password),
-// pool save (the pool PAT) and channel submission (supplier keys), and the
-// proof answer itself. Even with logger.enableddb switched back on, none of
-// these may reach the operation log.
+// body or answer holds secrets in the clear: pool save (the pool PAT) and
+// channel submission (supplier keys). Even with logger.enableddb switched
+// back on, none of these may reach the operation log.
 func sensitiveBodyPath(uri string) bool {
 	for _, p := range []string{
-		"/nasub/security/proof", // body: login password
-		"/nasub/pools",          // body: pool PAT on save
-		"/nasub/channels",       // body: supplier keys on submit
+		"/nasub/pools",    // body: pool PAT on save
+		"/nasub/channels", // body: supplier keys on submit
 	} {
 		if strings.Contains(uri, p) {
 			return true

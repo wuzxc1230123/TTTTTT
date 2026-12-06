@@ -162,7 +162,7 @@ func TestRequestLogTickStoresTheOwnedConsumeRows(t *testing.T) {
 	p := logPusher(t, 98, api)
 	seedOwned(t, p, 9201, 98, 55, 3, 9)
 
-	p.RequestLogTick(context.Background())
+	p.RequestLogSitePass(context.Background(), 98)
 
 	// 一次导出盖住「上一轮游标 − 重叠」到「现在 − 结算期」；不碰实时消耗。
 	if len(api.asks) != 1 || api.exportCalls != 0 {
@@ -186,7 +186,7 @@ func TestRequestLogTickStoresTheOwnedConsumeRows(t *testing.T) {
 	}
 
 	// 下一轮（十分钟后）：窗口从上一轮游标回退一个重叠期起，重读的那一行被键挡掉。
-	p.RequestLogTick(context.Background())
+	p.RequestLogSitePass(context.Background(), 98)
 	if len(api.asks) != 2 || api.asks[1][0] != ask[1]-120 {
 		t.Fatalf("second pass asks = %v, want it to start a window − overlap after the last one", api.asks)
 	}
@@ -205,7 +205,7 @@ func TestRequestLogTickCatchesUpInOnePass(t *testing.T) {
 		t.Fatalf("seed cursor: %v", err)
 	}
 
-	p.RequestLogTick(context.Background())
+	p.RequestLogSitePass(context.Background(), 98)
 
 	if len(api.asks) != 3 {
 		t.Fatalf("stream asks = %v, want three windows in one pass", api.asks)
@@ -236,7 +236,7 @@ func TestRequestLogTickBoundsABacklogPerPass(t *testing.T) {
 	if err := p.DB.Create(&models.RequestLogCursor{PoolId: 98, CursorAt: now - 10*day}).Error; err != nil {
 		t.Fatalf("seed cursor: %v", err)
 	}
-	p.RequestLogTick(context.Background())
+	p.RequestLogSitePass(context.Background(), 98)
 	if len(api.asks) != requestLogMaxWindows {
 		t.Fatalf("stream asks = %d, want the pass capped at %d windows", len(api.asks), requestLogMaxWindows)
 	}
@@ -250,7 +250,7 @@ func TestRequestLogTickBoundsABacklogPerPass(t *testing.T) {
 
 	// 追上之前不再重复读已经读过的那段：每个窗口都从上一轮停下的地方接着。
 	before := len(api.asks)
-	p.RequestLogTick(context.Background())
+	p.RequestLogSitePass(context.Background(), 98)
 	if len(api.asks) != before+requestLogMaxWindows || api.asks[before][0] != last[1]-120 {
 		t.Fatalf("the second pass did not resume where the first stopped: %v", api.asks[before])
 	}
@@ -261,11 +261,11 @@ func TestRequestLogTickUnsupportedMarksThePoolForGood(t *testing.T) {
 	api.err = newapi.ErrExportUnsupported
 	p := logPusher(t, 98, api)
 
-	p.RequestLogTick(context.Background())
-	p.RequestLogTick(context.Background())
+	p.RequestLogSitePass(context.Background(), 98)
+	p.RequestLogSitePass(context.Background(), 98)
 
-	if !p.exportDisabled[98] || len(api.asks) != 1 {
-		t.Fatalf("exportDisabled = %v after %d stream asks, want one probe and then no more", p.exportDisabled[98], len(api.asks))
+	if !p.driver.Flag(98, "export") || len(api.asks) != 1 {
+		t.Fatalf("exportDisabled = %v after %d stream asks, want one probe and then no more", p.driver.Flag(98, "export"), len(api.asks))
 	}
 	if c := cursorRow(t, p, 98); !c.Unsupported || c.LastError == "" {
 		t.Fatalf("cursor = %+v, want the pool marked unsupported with the reason", c)
@@ -284,7 +284,7 @@ func TestRequestLogTickKeepsWhatABrokenStreamRead(t *testing.T) {
 	// 流在两行之后断掉（流是从新到旧的：最新的两行读到了，最旧的没有）。
 	// 读到的入库、存档点落在已读到的最旧一行之前，原因记在游标行上。
 	api.breakAt = 2
-	p.RequestLogTick(context.Background())
+	p.RequestLogSitePass(context.Background(), 98)
 	if rows := storedLogs(t, p); len(rows) != 2 || rows[0].LogId != 8 || rows[1].LogId != 9 {
 		t.Fatalf("after the broken stream: %+v, want the two rows it read", rows)
 	}
@@ -294,7 +294,7 @@ func TestRequestLogTickKeepsWhatABrokenStreamRead(t *testing.T) {
 
 	// 站点恢复：下一轮从存档点接着读，三行齐了，错误清掉，游标推到窗口尾。
 	api.breakAt = 0
-	p.RequestLogTick(context.Background())
+	p.RequestLogSitePass(context.Background(), 98)
 	if rows := storedLogs(t, p); len(rows) != 3 || rows[0].LogId != 7 || rows[2].LogId != 9 {
 		t.Fatalf("after the site recovered: %+v, want all 3 rows", rows)
 	}
@@ -304,28 +304,37 @@ func TestRequestLogTickKeepsWhatABrokenStreamRead(t *testing.T) {
 }
 
 func TestRequestLogTickGetsPastARowTheSiteAlwaysBreaksOn(t *testing.T) {
-	// 流总断在同一行：读到的入库、存档点落在已读到的最旧一行之前——再读一遍
-	// 还是这里。第二轮起读到的都在旧游标之前，流却已经走过它们，窗口按读全
-	// 算：游标跟着现在走，不会永远停在这个存档点上；原因一直记在游标行上。
+	// 流总断在同一行：读到的入库、存档点落在已读到的最旧一行之前，断点下
+	// 的行记成欠账——第二轮补读窗在同一行再断，逃逸按读全算把欠账清了；
+	// 第三轮的窗口照常向前：游标跟着现在走，不会永远停在这个存档点上；
+	// 原因一直记在游标行上。
 	now := time.Now().Unix()
 	api := site(now, consume(9, now-40, 55, 500), consume(8, now-60, 55, 5), consume(7, now-100, 55, 5))
 	api.breakAt = 2
 	p := logPusher(t, 98, api)
 	seedOwned(t, p, 9201, 98, 55, 3, 9)
 
-	p.RequestLogTick(context.Background())
+	p.RequestLogSitePass(context.Background(), 98)
 	if c := cursorRow(t, p, 98); c.CursorAt != now-60-1 {
 		t.Fatalf("first pass: cursor = %d, want the checkpoint %d", c.CursorAt, now-61)
 	}
-	p.RequestLogTick(context.Background())
+	p.RequestLogSitePass(context.Background(), 98)
+	if c := cursorRow(t, p, 98); c.CursorAt < now-60 || c.LastError == "" {
+		t.Fatalf("second pass: %+v, want the debt settled and the break still on record", c)
+	}
+	p.RequestLogSitePass(context.Background(), 98)
 	if c := cursorRow(t, p, 98); c.CursorAt < now-30 || c.LastError == "" {
-		t.Fatalf("second pass: %+v, want the cursor past the window with the break still on record", c)
+		t.Fatalf("third pass: %+v, want the cursor past the window with the break still on record", c)
 	}
-	if rows := storedLogs(t, p); len(rows) != 2 {
-		t.Fatalf("stored = %+v, want the two rows before the break, and only those", rows)
+	// 第二轮的补读窗只装得下断点那一行（假站按行数断，不足两行就断不了）：
+	// 它被正常读入——新协议把旧逃逸放弃的行救了回来。
+	if rows := storedLogs(t, p); len(rows) != 3 {
+		t.Fatalf("stored = %+v, want all three rows (the debt replay read around the break)", rows)
 	}
-	if len(api.asks) != 2 {
-		t.Fatalf("stream asks = %v, want one a pass", api.asks)
+	// 四个窗口：第一轮向前（断）→ 第二轮补读窗（读完，欠账清）+ 同轮向前
+	// 再读一窗（又断，逃逸把游标推到当前）→ 第三轮向前（还断，游标不动）。
+	if len(api.asks) != 4 {
+		t.Fatalf("stream asks = %v, want four windows over three passes", api.asks)
 	}
 }
 
@@ -334,7 +343,7 @@ func TestRequestLogTickLeavesPoolsItCannotRead(t *testing.T) {
 	// 客户端不能逐行导出的站点：不问、不算错、不落行。
 	plain := &fastPoolAPI{multiPageAPI: &multiPageAPI{}}
 	p := logPusher(t, 98, plain)
-	p.RequestLogTick(ctx)
+	p.RequestLogSitePass(ctx, 98)
 	if plain.exportCalls != 0 || len(storedLogs(t, p)) != 0 {
 		t.Fatalf("a pool without the stream export was asked: exports %d, rows %+v", plain.exportCalls, storedLogs(t, p))
 	}
@@ -343,8 +352,9 @@ func TestRequestLogTickLeavesPoolsItCannotRead(t *testing.T) {
 	now := time.Now().Unix()
 	api := site(now, consume(9, now-40, 55, 500))
 	p = logPusher(t, 98, api)
-	p.exportDisabled[98] = true
-	p.RequestLogTick(ctx)
+	p.ensureMaps()
+	p.driver.SetFlag(98, "export", true)
+	p.RequestLogSitePass(ctx, 98)
 	if len(api.asks) != 0 {
 		t.Fatalf("an unsupported pool was asked again: %v", api.asks)
 	}
@@ -356,12 +366,12 @@ func TestRequestLogTickLeavesPoolsItCannotRead(t *testing.T) {
 	p = logPusher(t, 98, api)
 	lock := p.poolLock(98)
 	lock.Lock()
-	p.RequestLogTick(ctx)
+	p.RequestLogSitePass(ctx, 98)
 	lock.Unlock()
 	if len(api.asks) != 0 {
 		t.Fatalf("the pass exported a pool the realtime tick held: %v", api.asks)
 	}
-	p.RequestLogTick(ctx)
+	p.RequestLogSitePass(ctx, 98)
 	if len(api.asks) != 1 {
 		t.Fatalf("stream asks = %v, want the pool read once it was free", api.asks)
 	}
@@ -376,7 +386,7 @@ func TestRequestLogTickKeepsAMiscountedStreamsRows(t *testing.T) {
 	p := logPusher(t, 98, api)
 	seedOwned(t, p, 9201, 98, 55, 3, 9)
 
-	p.RequestLogTick(context.Background())
+	p.RequestLogSitePass(context.Background(), 98)
 	if len(api.asks) != 1 {
 		t.Fatalf("stream asks = %v, want one: a stream that got through is not read again at once", api.asks)
 	}
@@ -393,7 +403,7 @@ func TestRequestLogTickKeepsAMiscountedStreamsRows(t *testing.T) {
 	// 下一轮重读，站点还是这么报：读到的都在旧游标之前，流却已经从它们上面
 	// 走过——这个窗口按读全算，游标走到窗口尾，不然会永远停在这个存档点；
 	// 对不上的行数记在游标行上。
-	p.RequestLogTick(context.Background())
+	p.RequestLogSitePass(context.Background(), 98)
 	if c := cursorRow(t, p, 98); c.CursorAt < now-30 || c.LastError == "" {
 		t.Fatalf("cursor = %+v, want it past the window and the miscount on record", c)
 	}

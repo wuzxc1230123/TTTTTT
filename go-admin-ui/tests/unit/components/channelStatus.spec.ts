@@ -1,7 +1,11 @@
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 
-import { channelStatusView, statusReasonOf, isPushing } from '@/constants/channelStatus'
+import {
+  channelStatusView, statusReasonOf, isPushing,
+  autoDisabledReasonOf, multiKeyReasonOf,
+  publicationOf, publicationView, publicationHint
+} from '@/constants/channelStatus'
 import StatusTag from '@/components/nasub/StatusTag.vue'
 import ChannelStatusCell from '@/components/nasub/ChannelStatusCell.vue'
 
@@ -44,12 +48,90 @@ describe('statusReasonOf', () => {
   })
 })
 
+describe('多密钥按 key 报错（autoDisabledReasonOf / multiKeyReasonOf）', () => {
+  const reasons = { '1': 'quota exceeded', '0': 'HTTP 429' }
+  it('按 key 序拼句', () => {
+    expect(multiKeyReasonOf({ channel_info: { multi_key_disabled_reason: reasons }}))
+      .toBe('#1 HTTP 429；#2 quota exceeded')
+  })
+  it('缺渠道信息 / 空 map / 形状不对得空串', () => {
+    expect(multiKeyReasonOf({})).toBe('')
+    expect(multiKeyReasonOf({ channel_info: {}})).toBe('')
+    expect(multiKeyReasonOf({ channel_info: { multi_key_disabled_reason: {}}})).toBe('')
+  })
+  it('按 key 报错优先，占位话术让位；具体 status_reason 前置', () => {
+    expect(autoDisabledReasonOf({
+      other_info: '{"status_reason":"All keys are disabled"}',
+      channel_info: { multi_key_disabled_reason: reasons }
+    })).toBe('#1 HTTP 429；#2 quota exceeded')
+    expect(autoDisabledReasonOf({
+      other_info: '{"status_reason":"上游 5xx"}',
+      channel_info: { multi_key_disabled_reason: { '0': 'HTTP 429' }}
+    })).toBe('上游 5xx；#1 HTTP 429')
+    expect(autoDisabledReasonOf({ other_info: '{"status_reason":"仅 status_reason"}' })).toBe('仅 status_reason')
+  })
+  it('都没有得空串（调用方兜底通用文案）', () => {
+    expect(autoDisabledReasonOf({})).toBe('')
+  })
+})
+
 describe('isPushing', () => {
   it('pending / pushing / partial 为推送中', () => {
     expect(isPushing({ push_state: 'pending' })).toBe(true)
     expect(isPushing({ push_state: 'partial' })).toBe(true)
     expect(isPushing({ push_state: 'done' })).toBe(false)
     expect(isPushing({ push_state: 'failed' })).toBe(false)
+  })
+})
+
+describe('publicationOf', () => {
+  it('解析 other_info 的 supplier_publication', () => {
+    expect(publicationOf({ other_info: '{"supplier_publication":{"state":"config_invalid","note_code":"multi_key_publication_unsupported"}}' }))
+      .toMatchObject({ state: 'config_invalid', note_code: 'multi_key_publication_unsupported' })
+  })
+  it('缺字段 / 非法 JSON / 空 state 得 null', () => {
+    expect(publicationOf({ other_info: '{"status_reason":"x"}' })).toBeNull()
+    expect(publicationOf({ other_info: '{"supplier_publication":{"state":"  "}}' })).toBeNull()
+    expect(publicationOf({ other_info: 'not-json' })).toBeNull()
+    expect(publicationOf({})).toBeNull()
+  })
+})
+
+describe('publicationView 状态映射', () => {
+  it('四种已知状态', () => {
+    expect(publicationView({ state: 'config_invalid' })).toEqual({ labelKey: 'nasub.channels.publicationInvalid', tag: 'warning' })
+    expect(publicationView({ state: 'publication_failed' })).toEqual({ labelKey: 'nasub.channels.publicationFailed', tag: 'danger' })
+    expect(publicationView({ state: 'publication_duplicate' })).toEqual({ labelKey: 'nasub.channels.publicationDuplicate', tag: 'danger' })
+    expect(publicationView({ state: 'publication_processing' })).toEqual({ labelKey: 'nasub.channels.publicationProcessing', tag: 'info' })
+  })
+  it('published（成功）不产生视图', () => {
+    expect(publicationView({ state: 'published' })).toBeNull()
+  })
+  it('未知状态兜底 warning', () => {
+    expect(publicationView({ state: 'something_new' })).toEqual({ labelKey: 'nasub.channels.publicationFallback', tag: 'warning' })
+  })
+})
+
+describe('publicationHint', () => {
+  const t = (key: string, params?: Record<string, unknown>) =>
+    params ? `${key}:${JSON.stringify(params)}` : key
+  it('customer_message（远端已翻译文案）优先透传', () => {
+    expect(publicationHint({ state: 'publication_failed', customer_message: 'HTTP 400：API Key 长度不能小于 20' }, t))
+      .toBe('HTTP 400：API Key 长度不能小于 20')
+  })
+  it('已知 note_code 映射文案键；duplicate 携带 id 参数', () => {
+    expect(publicationHint({ state: 'config_invalid', note_code: 'multi_key_publication_unsupported' }, t))
+      .toBe('nasub.channels.publicationNoteMultiKey')
+    expect(publicationHint({ state: 'publication_duplicate', note_code: 'duplicate_channel', duplicate_of: 15030 }, t))
+      .toBe('nasub.channels.publicationNoteDuplicate:{"id":15030}')
+  })
+  it('duplicate 缺 duplicate_of 退回兜底，避免空洞占位', () => {
+    expect(publicationHint({ state: 'publication_duplicate', note_code: 'duplicate_channel' }, t))
+      .toBe('nasub.channels.publicationHintFallback:{"state":"publication_duplicate","note":"duplicate_channel"}')
+  })
+  it('未知 note_code 兜底拼原始 state/note', () => {
+    expect(publicationHint({ state: 'weird', note_code: 'zzz' }, t))
+      .toBe('nasub.channels.publicationHintFallback:{"state":"weird","note":"zzz"}')
   })
 })
 
@@ -78,5 +160,23 @@ describe('渲染', () => {
     expect(wrapper.text()).toContain('禁用失败')
     // 「!」悬浮内容为远端原因
     expect(wrapper.text()).toContain('!')
+  })
+
+  it('ChannelStatusCell：远端上架状态小标签（多密钥不支持上架）', () => {
+    const partialRow = {
+      push_state: 'done', status: 1, status_pending: false,
+      other_info: '{"supplier_publication":{"state":"config_invalid","note_code":"multi_key_publication_unsupported"}}'
+    } as never
+    const wrapper = mount(ChannelStatusCell, { props: { row: partialRow }})
+    expect(wrapper.text()).toContain('上架配置不完整')
+  })
+
+  it('ChannelStatusCell：published（上架成功）不渲染小标签', () => {
+    const partialRow = {
+      push_state: 'done', status: 1, status_pending: false,
+      other_info: '{"supplier_publication":{"state":"published"}}'
+    } as never
+    const wrapper = mount(ChannelStatusCell, { props: { row: partialRow }})
+    expect(wrapper.text()).not.toContain('上架配置不完整')
   })
 })

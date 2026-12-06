@@ -130,7 +130,7 @@ var _ = strconv.Itoa
 // Status
 //
 //	@Summary      快捷启停模板
-//	@Description  状态开关（参考站点管理），需一次性 proof
+//	@Description  状态开关（参考站点管理），敏感操作、审计留痕
 //	@Tags         nasub-templates
 //	@Param        id    path  int                    true  "模板 id"
 //	@Param        body  body  dto.TemplateStatusReq  true  "enabled"

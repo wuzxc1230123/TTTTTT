@@ -112,7 +112,13 @@ func (*RequestLog) TableName() string { return "nasub_request_log" }
 type RequestLogCursor struct {
 	PoolId   int64 `gorm:"primaryKey;autoIncrement:false"`
 	CursorAt int64 // unix 秒
-	// Unsupported：站点没有 /api/log/export，无从同步。
+	// DebtLo/DebtHi 是欠账段 [DebtLo, DebtHi]（unix 秒，0 = 无欠账）：一个没
+	// 读完的窗口把流截在存档点上，窗口底下的行还欠着。它与游标同事务落库
+	// （commit），重启后由 Plan 读回——欠账只在内存的话，断流和下次补读之间
+	// 一次崩溃就把这段永久跳过（overlap 够不到）。DebtHi 是含在内的顶（存档
+	// 点 + 1，截断的那个整秒都欠），DebtLo 是欠账窗的起点。
+	DebtLo        int64
+	DebtHi        int64
 	Unsupported   bool
 	DiscardedFrom int64
 	DiscardedTo   int64

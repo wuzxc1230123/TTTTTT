@@ -84,9 +84,10 @@
             {{ $t('nasub.channels.testTesting') }}
           </span>
           <span v-else-if="failure(row.model)" class="test-failure">
-            {{ failure(row.model)!.summary }}
+            <span class="test-failure-text">{{ failure(row.model)!.summary }}</span>
             <el-button
               v-if="failure(row.model)!.details"
+              class="test-failure-btn"
               link
               type="primary"
               size="small"
@@ -142,6 +143,7 @@
 
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { Odometer } from '@element-plus/icons-vue'
 
@@ -161,6 +163,8 @@ type Failure = { summary: string; details?: string }
 
 const props = defineProps<{ visible: boolean; channel: ChannelItem | null }>()
 const emit = defineEmits<{ (e: 'update:visible', v: boolean): void }>()
+
+const { t } = useI18n()
 
 const CONCURRENCY = 5
 const SUMMARY_MAX = 96
@@ -285,9 +289,10 @@ const copyDetails = async() => {
   if (!details.value?.details) return
   try {
     await navigator.clipboard.writeText(details.value.details)
-    ElMessage.success('')
+    ElMessage.success(t('nasub.channels.testCopied'))
   } catch {
-    // clipboard denied: nothing to add over the button still being there
+    // clipboard denied: say so — a button that does nothing reads as a hang
+    ElMessage.error(t('nasub.channels.testCopyFailed'))
   }
 }
 </script>
@@ -337,9 +342,21 @@ const copyDetails = async() => {
 .test-muted { font-size: 13px; color: var(--el-text-color-secondary); }
 
 .test-failure {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
   font-size: 12px;
   line-height: 1.5;
+}
+
+/* 结果文字自成一块换行，按钮钉在它右侧：文字再长也不叠上按钮。 */
+.test-failure-text {
+  min-width: 0;
   word-break: break-word;
+}
+
+.test-failure-btn {
+  flex-shrink: 0;
 }
 
 .test-pager {

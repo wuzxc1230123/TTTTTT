@@ -12,6 +12,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sync/atomic"
 	"time"
@@ -61,19 +62,25 @@ type Tunables struct {
 	RequestLog         bool
 	RequestLogKeep     time.Duration
 	RequestLogBackfill time.Duration
+	// 请求日志落库的同步节奏（extend.nasub.requestlogevery；零值 = 默认
+	// 2 分钟——worker 的常量兜底与这里一致）。
+	RequestLogEvery time.Duration
 }
 
 // Tune answers the current tunables with per-field defaults filled in.
 func Tune() Tunables {
 	t := the.tune
 	if t.ChannelEvery <= 0 {
-		t.ChannelEvery = 5 * time.Minute
+		// 与 config/extend.go Resolve 的默认(60s)一致。这里只是 Setup 没跑
+		// 时(测试)的兜底——曾经的 5min 与真实默认打架,调参排障必被误导。
+		t.ChannelEvery = time.Minute
 	}
 	if t.SiteEvery <= 0 {
 		t.SiteEvery = 5 * time.Minute
 	}
 	if t.BoardEvery <= 0 {
-		t.BoardEvery = time.Minute
+		// 与 config/extend.go Resolve 的默认（180s）一致。
+		t.BoardEvery = 3 * time.Minute
 	}
 	if t.AuditKeep <= 0 {
 		t.AuditKeep = 90 * 24 * time.Hour
@@ -89,6 +96,9 @@ func Tune() Tunables {
 	}
 	if t.RequestLogKeep <= 0 {
 		t.RequestLogKeep = ext.DefaultRequestLogKeepDays * 24 * time.Hour
+	}
+	if t.RequestLogEvery <= 0 {
+		t.RequestLogEvery = 2 * time.Minute
 	}
 	return t
 }
@@ -111,37 +121,38 @@ func Setup(ctx context.Context) error {
 		return err
 	}
 	the.box = box
-		the.tune = Tunables{
-			ChannelEvery: time.Duration(cfg.ChannelEvery) * time.Second,
-			SiteEvery:    time.Duration(cfg.SiteEvery) * time.Second,
-			BoardEvery:   time.Duration(cfg.BoardEvery) * time.Second,
-			AuditKeep:    time.Duration(cfg.AuditKeepDays) * 24 * time.Hour,
-			StateCalls:   cfg.StateCalls,
-			SyncProxies:  cfg.SyncProxies,
-			ProxyEvery:   time.Duration(cfg.ProxyEvery) * time.Second,
-			ProxyProbeURL: cfg.ProxyProbeURL,
-			ProxyAllowPrivate: cfg.ProxyAllowPrivate,
-			RequestLog:         cfg.RequestLog,
-			RequestLogKeep:     time.Duration(cfg.RequestLogKeepDays) * 24 * time.Hour,
-			RequestLogBackfill: time.Duration(cfg.RequestLogBackfillDays) * 24 * time.Hour,
-		}
-		if q, qerr := syncinfra.OpenQueue(ctx, syncinfra.RedisConfig{
-			Addr:     cfg.RedisAddr,
-			Password: cfg.RedisPassword,
-			DB:       cfg.RedisDB,
-		}); qerr != nil {
-			log.Printf("nasub: Redis 调度队列不可用，退回进程内限流与本地调度：%v", qerr)
-		} else if q != nil {
-			the.queue = q
-			log.Printf("nasub: 已启用 Redis + Asynq + redis_rate 同步调度 (%s)", cfg.RedisAddr)
-		}
-		the.budget = syncinfra.NewBudget(the.queue.Redis(), cfg.StateCalls, syncinfra.DefaultWindow)
-		the.egress = syncinfra.NewEgressPool(cfg.SyncProxies)
+	the.tune = Tunables{
+		ChannelEvery:       time.Duration(cfg.ChannelEvery) * time.Second,
+		SiteEvery:          time.Duration(cfg.SiteEvery) * time.Second,
+		BoardEvery:         time.Duration(cfg.BoardEvery) * time.Second,
+		AuditKeep:          time.Duration(cfg.AuditKeepDays) * 24 * time.Hour,
+		StateCalls:         cfg.StateCalls,
+		SyncProxies:        cfg.SyncProxies,
+		ProxyEvery:         time.Duration(cfg.ProxyEvery) * time.Second,
+		ProxyProbeURL:      cfg.ProxyProbeURL,
+		ProxyAllowPrivate:  cfg.ProxyAllowPrivate,
+		RequestLog:         cfg.RequestLog,
+		RequestLogKeep:     time.Duration(cfg.RequestLogKeepDays) * 24 * time.Hour,
+		RequestLogBackfill: time.Duration(cfg.RequestLogBackfillDays) * 24 * time.Hour,
+		RequestLogEvery:    time.Duration(cfg.RequestLogEvery) * time.Second,
+	}
+	if q, qerr := syncinfra.OpenQueue(ctx, syncinfra.RedisConfig{
+		Addr:     cfg.RedisAddr,
+		Password: cfg.RedisPassword,
+		DB:       cfg.RedisDB,
+	}); qerr != nil {
+		log.Printf("nasub: Redis 调度队列不可用，退回进程内限流与本地调度：%v", qerr)
+	} else if q != nil {
+		the.queue = q
+		log.Printf("nasub: 已启用 Redis + Asynq + redis_rate 同步调度 (%s)", cfg.RedisAddr)
+	}
+	the.budget = syncinfra.NewBudget(the.queue.Redis(), cfg.StateCalls, syncinfra.DefaultWindow)
+	the.egress = syncinfra.NewEgressPool(cfg.SyncProxies)
 
 	orm := sdk.Runtime.GetDbByTenant("*")
 	pools, err := connection.Load(ctx, orm, box)
 	if err != nil {
-		if err == connection.ErrUnavailable {
+		if errors.Is(err, connection.ErrUnavailable) {
 			log.Print("nasub: 尚未配置站点，先在后台添加")
 		} else {
 			log.Printf("nasub: 打开站点失败：%v", err)
@@ -163,7 +174,7 @@ func Reload(ctx context.Context) {
 	}
 	pools, err := connection.Load(ctx, Orm(), the.box)
 	if err != nil {
-		if err != connection.ErrUnavailable {
+		if !errors.Is(err, connection.ErrUnavailable) {
 			log.Printf("nasub: 重载站点失败：%v", err)
 			return
 		}
@@ -174,6 +185,17 @@ func Reload(ctx context.Context) {
 
 // Pools is the current set, nil before anything is stored.
 func Pools() *connection.Pools { return the.pools.Load() }
+
+// FillIfEmpty swaps p in only while the set is still empty. The worker's
+// retry pass brings back a set that could not be read at startup with it; a
+// Reload that ran meanwhile owns a newer set and is left alone.
+func FillIfEmpty(p *connection.Pools) bool { return the.pools.CompareAndSwap(nil, p) }
+
+// SwapPools installs p as the live set and answers the set it replaced (nil
+// when there was none). Reload's store step on its own: for a caller that
+// already holds the set it wants seen — a test standing in for the stored
+// pools, which puts the previous set back when it is done.
+func SwapPools(p *connection.Pools) *connection.Pools { return the.pools.Swap(p) }
 
 // Box is the master-key box, nil before Setup.
 func Box() *secret.Box { return the.box }

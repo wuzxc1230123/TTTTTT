@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"net/http"
 	"os"
 	"strings"
@@ -106,42 +105,59 @@ func (e File) handleMultipleFiles(c *gin.Context, urlPrefix string) {
 }
 
 func (e File) handleBase64File(c *gin.Context, urlPrefix string) {
-	fileResponse := e.baseImg(c, FileResponse{}, urlPrefix)
+	fileResponse, done := e.baseImg(c, FileResponse{}, urlPrefix)
+	if done {
+		return // baseImg 已写过错误响应，不能再叠一个 OK 包（此前是双 JSON）
+	}
 	e.OK(fileResponse, "上传成功")
 }
 
-func (e File) baseImg(c *gin.Context, fileResponse FileResponse, urlPrefix string) FileResponse {
+func (e File) baseImg(c *gin.Context, fileResponse FileResponse, urlPrefix string) (FileResponse, bool) {
 	files, _ := c.GetPostForm("file")
-	file2list := strings.Split(files, ",")
-	decodedData, _ := base64.StdEncoding.DecodeString(file2list[1])
+	prefix, encoded, found := strings.Cut(files, ",")
+	if !found {
+		e.Error(200, errors.New("payload 须为 data:image/...;base64,<data> 形式"), "缺少 base64 数据")
+		return fileResponse, true
+	}
+	decodedData, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		e.Error(200, err, "base64 解码失败")
+		return fileResponse, true
+	}
+	// 内容先验后写：对解码字节直接嗅探 MIME（与 ensureImage 同一把尺子），
+	// 非法载荷不落盘——此前是先写 0666 再嗅探删除，失败上传会在磁盘上
+	// 短暂留一份任意内容。
+	if n := len(decodedData); n == 0 || !allowedUploadTypes[http.DetectContentType(decodedData[:min(n, 512)])] {
+		e.Error(200, errors.New("仅支持上传图片(JPEG/PNG/GIF/WebP)"), "仅支持上传图片(JPEG/PNG/GIF/WebP)")
+		return fileResponse, true
+	}
 	fileName := uuid.New().String() + ".jpg"
 
 	if err := utils.IsNotExistMkDir(path); err != nil {
 		e.Error(500, errors.New(""), "初始化文件路径失败")
-		return fileResponse
+		return fileResponse, true
 	}
 
 	base64File := path + fileName
-	_ = ioutil.WriteFile(base64File, decodedData, 0666)
-	if err := ensureImage(base64File); err != nil {
-		e.Error(200, err, err.Error())
-		return fileResponse
+	if err := os.WriteFile(base64File, decodedData, 0644); err != nil {
+		e.Error(500, errors.New(""), "文件保存失败")
+		return fileResponse, true
 	}
-	typeStr := strings.Replace(strings.Replace(file2list[0], "data:", "", -1), ";base64", "", -1)
+	typeStr := strings.Replace(strings.Replace(prefix, "data:", "", -1), ";base64", "", -1)
 
 	fileResponse = e.buildFileResponse(base64File, urlPrefix, "", typeStr)
 	source, _ := c.GetPostForm("source")
 
 	if err := thirdUpload(source, fileName, base64File); err != nil {
 		e.Error(200, err, "上传第三方失败")
-		return fileResponse
+		return fileResponse, true
 	}
 
 	if source != "1" {
 		fileResponse.Path = "/static/uploadfile/" + fileName
 		fileResponse.FullPath = "/static/uploadfile/" + fileName
 	}
-	return fileResponse
+	return fileResponse, false
 }
 
 func (e File) multipleFile(c *gin.Context, urlPrefix string) []FileResponse {

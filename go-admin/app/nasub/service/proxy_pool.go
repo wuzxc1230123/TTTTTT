@@ -221,7 +221,9 @@ func AliveProxyURLs(ctx context.Context, orm *gorm.DB) []string {
 //     行（格式不同）不碰；
 //   - 单次扫描：所有死代理的 host 用 OR 并进一个 WHERE，一轮查询拿全命中
 //     行——代价与死代理个数无关（死得多也不再 N 次全表扫）；
-//   - 幂等：迁移过的渠道 spec 不再含死代理 URL，第二轮不再命中。
+//   - 幂等：迁移过的渠道 spec 不再含死代理 URL，第二轮不再命中；
+//   - 负载计数跟着渠道走（countMoved）：迁走的引用从死代理减、接手的
+//     引用给替补加。
 func ReplaceProxyRefs(ctx context.Context, orm *gorm.DB, dead []models.ProxyPoolItem, alive []string) (int, error) {
 	if len(dead) == 0 || len(alive) == 0 {
 		return 0, nil
@@ -231,6 +233,8 @@ func ReplaceProxyRefs(ctx context.Context, orm *gorm.DB, dead []models.ProxyPool
 		return 0, err
 	}
 	moved := 0
+	left := map[int]int{}     // 死代理 id → 被迁走的引用数
+	given := map[string]int{} // 替补 host → 接手的引用数
 	for _, r := range refs {
 		var spec channels.Spec
 		if json.Unmarshal(r.Spec, &spec) != nil {
@@ -255,8 +259,56 @@ func ReplaceProxyRefs(ctx context.Context, orm *gorm.DB, dead []models.ProxyPool
 			continue
 		}
 		moved++
+		for old, newURL := range swap {
+			for _, d := range dead {
+				if d.URL() == old {
+					left[d.Id]++
+					break
+				}
+			}
+			given[proxyHost(newURL)]++
+		}
 	}
+	countMoved(ctx, orm, left, given)
 	return moved, nil
+}
+
+// countMoved keeps assigned_count saying what it says — how many channels
+// each proxy was handed. A channel moved off a dead proxy is no longer that
+// proxy's load and is now its stand-in's. Left as they were, the
+// least-assigned-first picker (channels.assignPoolProxy) keeps favouring
+// the stand-ins, which already carry the moved channels, and shies away
+// from the dead proxy for good once it is back. A dead proxy never has
+// fewer than 0: channels older than the counter can leave it more refs
+// than it was ever counted. The dead row may already be gone (Remove
+// deletes first): then only the stand-ins are counted.
+func countMoved(ctx context.Context, orm *gorm.DB, left map[int]int, given map[string]int) {
+	for id, n := range left {
+		if err := orm.WithContext(ctx).Model(&models.ProxyPoolItem{}).Where("id = ?", id).
+			UpdateColumn("assigned_count", gorm.Expr(
+				"CASE WHEN assigned_count >= ? THEN assigned_count - ? ELSE 0 END", n, n)).Error; err != nil {
+			log.Printf("proxy replace: recount dead proxy %d: %v", id, err)
+		}
+	}
+	for host, n := range given {
+		if host == "" {
+			continue
+		}
+		if err := orm.WithContext(ctx).Model(&models.ProxyPoolItem{}).Where("host = ?", host).
+			UpdateColumn("assigned_count", gorm.Expr("assigned_count + ?", n)).Error; err != nil {
+			log.Printf("proxy replace: recount stand-in %s: %v", host, err)
+		}
+	}
+}
+
+// proxyHost is the pool's dedupe key of a proxy URL ("" when it does not
+// parse — nothing is counted then).
+func proxyHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Host
 }
 
 // ClearProxyRefs 把引用 dead（spec 的 setting 里 proxy 恰为该行完整 URL）

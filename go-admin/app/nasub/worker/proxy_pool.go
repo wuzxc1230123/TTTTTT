@@ -107,43 +107,54 @@ func probeOne(ctx context.Context, orm *gorm.DB, client *http.Client, it models.
 	defer cancel()
 	pctx, err := newapi.WithProxy(pctx, it.URL())
 	if err != nil {
-		// 入库已校验格式，这里只是兜底：脏行标死并留原因。
-		writeProbeResult(ctx, orm, it, 0, err)
+		// 入库已校验格式，这里只是兜底：脏行当场标死并留原因（它不会自愈）。
+		writeProbeResult(ctx, orm, it, 0, err, true)
 		return
 	}
 	req, err := http.NewRequestWithContext(pctx, http.MethodGet, probeURL, nil)
 	if err != nil {
-		writeProbeResult(ctx, orm, it, 0, err)
+		writeProbeResult(ctx, orm, it, 0, err, true)
 		return
 	}
 	started := time.Now()
 	resp, err := client.Do(req)
 	latency := int(time.Since(started).Milliseconds())
 	if err != nil {
-		writeProbeResult(ctx, orm, it, latency, err)
+		writeProbeResult(ctx, orm, it, latency, err, false)
 		return
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	if resp.StatusCode >= 400 {
-		writeProbeResult(ctx, orm, it, latency, fmt.Errorf("HTTP %d", resp.StatusCode))
+		writeProbeResult(ctx, orm, it, latency, fmt.Errorf("HTTP %d", resp.StatusCode), false)
 		return
 	}
-	writeProbeResult(ctx, orm, it, latency, nil)
+	writeProbeResult(ctx, orm, it, latency, nil, false)
 }
 
-// writeProbeResult 落一次探测结果：成功清 FailCount/LastError，失败累加并
-// 截断原因（列宽 255）。
-func writeProbeResult(ctx context.Context, orm *gorm.DB, it models.ProxyPoolItem, latency int, err error) {
+// proxyDeadFailures is how many probes in a row a proxy fails before it is
+// declared dead. One dropped probe used to do it — and the same heartbeat
+// then moved every channel on the proxy to another one, each move a channel
+// edit pushed to the site. A proxy that answers again on a later round
+// clears the count and stays where it was.
+const proxyDeadFailures = 2
+
+// writeProbeResult 落一次探测结果：成功清 FailCount/LastError 并回可用；
+// 失败累加 FailCount、截断留原因（列宽 255）。判死要连续 proxyDeadFailures
+// 次——一次超时只是这一轮没探到，不到次数状态保持原样。unusable 是这一行
+// 本身拨不出去（脏数据）：等不来好转，当场判死。
+func writeProbeResult(ctx context.Context, orm *gorm.DB, it models.ProxyPoolItem, latency int, err error, unusable bool) {
 	updates := map[string]any{"last_check_at": time.Now().Unix(), "latency_ms": latency}
 	if err == nil {
 		updates["status"] = 1
 		updates["fail_count"] = 0
 		updates["last_error"] = ""
 	} else {
-		updates["status"] = 2
 		updates["fail_count"] = it.FailCount + 1
 		updates["last_error"] = oneLineErr(err)
+		if unusable || it.FailCount+1 >= proxyDeadFailures {
+			updates["status"] = 2
+		}
 		if ctx.Err() == nil {
 			log.Printf("proxy heartbeat: %s: %v", it.Host, err)
 		}

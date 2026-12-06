@@ -72,11 +72,11 @@ INSERT INTO sys_api VALUES
 INSERT INTO sys_api VALUES 
 (151, 'go-admin/app/admin/apis.SysUser.Update-fm', '管理员编辑', '/api/v1/sys-user', 'BUS', 'PUT', '2021-06-13 19:25:00.986', '2021-06-17 20:31:14.318', NULL, 0, 0);
 INSERT INTO sys_api VALUES 
-(153, 'go-admin/app/admin/apis.SysRole.Update2Status-fm', '', '/api/v1/role-status', '', 'PUT', '2021-06-13 19:25:01.446', '2021-06-13 20:53:51.636', NULL, 0, 0);
+(153, 'go-admin/app/admin/apis.SysRole.Update2Status-fm', '角色状态变更', '/api/v1/role-status', 'BUS', 'PUT', '2021-06-13 19:25:01.446', '2021-06-13 20:53:51.636', NULL, 0, 0);
 INSERT INTO sys_api VALUES 
-(154, 'go-admin/app/admin/apis.SysUser.ResetPwd-fm', '', '/api/v1/user/pwd/reset', '', 'PUT', '2021-06-13 19:25:01.601', '2021-06-13 20:53:51.764', NULL, 0, 0);
+(154, 'go-admin/app/admin/apis.SysUser.ResetPwd-fm', '用户密码重置', '/api/v1/user/pwd/reset', 'BUS', 'PUT', '2021-06-13 19:25:01.601', '2021-06-13 20:53:51.764', NULL, 0, 0);
 INSERT INTO sys_api VALUES 
-(155, 'go-admin/app/admin/apis.SysUser.UpdateStatus-fm', '', '/api/v1/user/status', '', 'PUT', '2021-06-13 19:25:01.671', '2021-06-13 20:53:51.806', NULL, 0, 0);
+(155, 'go-admin/app/admin/apis.SysUser.UpdateStatus-fm', '用户状态变更', '/api/v1/user/status', 'BUS', 'PUT', '2021-06-13 19:25:01.671', '2021-06-13 20:53:51.806', NULL, 0, 0);
 INSERT INTO sys_api VALUES 
 (156, 'go-admin/app/admin/apis.SysUser.Delete-fm', '管理员删除', '/api/v1/sys-user', 'BUS', 'DELETE', '2021-06-13 19:25:02.043', '2021-06-17 20:31:14.318', NULL, 0, 0);
 INSERT INTO sys_api VALUES 

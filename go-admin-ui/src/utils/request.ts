@@ -93,6 +93,17 @@ service.interceptors.response.use(
   (response: AxiosResponse<ApiResponse>) => {
     const { code, msg } = response.data
 
+    // 滑动续期：token 过半衰期时后端在响应头下发重签的新 token（go-admin
+    // common/middleware/sliding_token.go），在此静默换新，活跃用户不会撞上
+    // 6401。无状态 JWT：并发请求各自带回的新 token 均独立有效，覆盖写
+    // （last-write-wins）无竞态；本拦截器是唯一能见到原始 AxiosResponse 的
+    // 地方，调用方只拿 body。后端仅在认证通过后才下发，与下面的 401/6401
+    // 分支互斥。
+    const newToken = response.headers?.['new-token']
+    if (typeof newToken === 'string' && newToken) {
+      useUserStore().updateToken(newToken)
+    }
+
     if (code === 401) {
       if (location.href.indexOf('login') !== -1) {
         useUserStore().resetToken()

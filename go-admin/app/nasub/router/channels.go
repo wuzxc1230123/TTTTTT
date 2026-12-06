@@ -16,7 +16,7 @@ func init() {
 
 // registerChannelsRouter 渠道（上号）路由：门户与后台共用（设计文档 §4.3）。
 // 供应商能到达哪些由 Casbin 白名单决定（种子只授工作台 API）。上号与启停
-// 是敏感操作，先过 proof（channel.save）。
+// 是敏感操作，审计中间件留痕。
 func registerChannelsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.Channels{}
 	r := v1.Group("/nasub").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
@@ -32,17 +32,19 @@ func registerChannelsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddl
 		// 上传主表（批次）列表：管理端「上号」页的主表视图；子表渠道明细经
 		// /channels?supply_id= 取（同一可见范围语义，随 Caller 划定）
 		r.GET("/supplies", api.Supplies)
-		// 批次启停：主表意图先行（同事务级联子表），敏感操作随启停同一道 proof
+		// 批次启停：主表意图先行（同事务级联子表），敏感操作、审计留痕
 		r.POST("/supplies/:id/status", api.SetSupplyStatus)
-		// 上号：供应商（工作台自己的账号）免 proof——会话已验过同一密码；
-		// 管理员保留二次验证
+		// 上号：供应商（工作台自己的账号）与管理员同一入口
 		r.POST("/channels", api.InsertChannel)
 		r.POST("/channels/:id/test", api.TestChannel)
 		// 直接测官方（不经 New API，本地实现；经渠道出口代理验证密钥本身）
 		r.POST("/channels/:id/test-direct", api.TestChannelDirect)
 		// 启停：后台侧的开关（工作台只读）；供应商有 casbin 权限，随上号一并豁免
 		r.POST("/channels/:id/status", api.SetChannelStatus)
-		// 修改渠道密钥：敏感操作，与上号/启停同一道 proof（供应商随上号一并豁免）
+		// 失联渠道页的裁决动作：采纳站点现状 / 以本系统为准（重申意图）
+		r.POST("/channels/:id/adopt-remote", api.AdoptRemote)
+		r.POST("/channels/:id/reassert", api.ReassertStatus)
+		// 修改渠道密钥：敏感操作、审计留痕
 		r.PUT("/channels/:id/key", api.SetChannelKey)
 		r.POST("/channels/:id/placements/:pool_id/retry", api.RetryPlacement)
 		r.GET("/channel-types", api.ChannelTypes)

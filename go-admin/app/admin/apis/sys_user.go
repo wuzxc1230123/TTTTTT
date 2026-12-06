@@ -476,7 +476,10 @@ func (e SysUser) GetInfo(c *gin.Context) {
 		return
 	}
 	mp["introduction"] = " am a super administrator"
-	mp["avatar"] = "https://wpimg.wallstcn.com/f778738c-e4f8-4870-b634-56703b4acafe.gif"
+	// 头像默认留空（前端 UserAvatar 回落到姓名首字母）：框架演示值是第三方
+	// 外链（wallstcn），会让每个登录者的浏览器都去请求外部主机——泄漏访问
+	// 者 IP 与 Referer，也使登录页多一个外部依赖。
+	mp["avatar"] = ""
 	if sysUser.Avatar != "" {
 		mp["avatar"] = sysUser.Avatar
 	}

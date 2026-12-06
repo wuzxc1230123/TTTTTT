@@ -7,11 +7,11 @@ import (
 	"github.com/go-admin-team/go-admin-core/v2/sdk/config"
 )
 
-// 弱密钥（默认值/空/过短）在 release 模式必须拒绝启动；dev 模式放行但
-// （由调用方记录）告警。强密钥两种模式都放行。
+// 弱密钥（默认值/仓库占位值/空/过短）在 release 模式必须拒绝启动；dev
+// 模式放行但（由调用方记录）告警。强密钥两种模式都放行。
 func TestGuardJwtSecret(t *testing.T) {
 	strong := strings.Repeat("a", 64)
-	weak := []string{"", "go-admin", "short-secret-1234567890123456"}
+	weak := []string{"", "go-admin", deployJwtPlaceholder, "short-secret-1234567890123456"}
 
 	old := config.ApplicationConfig.Mode
 	defer func() { config.ApplicationConfig.Mode = old }()

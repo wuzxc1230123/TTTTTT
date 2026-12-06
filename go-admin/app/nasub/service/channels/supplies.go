@@ -56,14 +56,63 @@ type SupplyRow struct {
 	RpmLimit       int             `json:"rpm_limit"`
 	RpmRampMinutes int             `json:"rpm_ramp_minutes"`
 	Extra          json.RawMessage `json:"extra,omitempty"`
-	Status         int             `json:"status"` // 批次意向状态：1 启用 / 2 停用（主表先改，子表级联）
+	Status         int             `json:"status"` // 批次状态：1 启用 / 2 停用（人工开关是 want 级联入口；同步链路按子渠道实况自动校准）
 	KeyCount       int             `json:"key_count"`
 	Channels       int64           `json:"channels"`
-	Used           float64         `json:"used"`
-	Settled        float64         `json:"settlement"`
-	Pending        float64         `json:"pending"`
-	CreatedAt      int64           `json:"created_time"`
-	Owner          *OwnerView      `json:"owner,omitempty"`
+	// StatusCounts 是子表渠道按状态的计数（不含软删——状态只对在册渠道有
+	// 意义，明细弹窗的行也不含软删）：键为渠道状态 1 启用 / 2 停用 /
+	// 3 自动禁用，明细弹窗汇总条的「状态统计」读它。汇总失败时留 nil，
+	// 前端退化不显示（列表不能因一个统计列挂掉）。
+	StatusCounts map[int]int64 `json:"status_counts,omitempty"`
+	Used         float64       `json:"used"`
+	Settled      float64       `json:"settlement"`
+	Pending      float64       `json:"pending"`
+	// SyncErrors 是子表渠道的同步问题汇总（见 SupplySyncError）：每渠道一条，
+	// 按 supplySyncErrorCap 封顶，SyncErrorCount 是未封顶总数（前端标签计数
+	// 读它）。汇总失败留 nil——列表不能因一个统计列挂掉（与 StatusCounts 同
+	// 哲学）。
+	SyncErrors     []SupplySyncError `json:"sync_errors,omitempty"`
+	SyncErrorCount int               `json:"sync_error_count,omitempty"`
+	CreatedAt      int64             `json:"created_time"`
+	Owner          *OwnerView        `json:"owner,omitempty"`
+}
+
+// supplySyncErrorCap 是一批次 sync_errors 列表的条数封顶：大事故（整批密钥
+// 全失败）不该把一个主表行打成巨型 JSON；超出部分只进计数。
+const supplySyncErrorCap = 20
+
+// ResubmitKeyHint 是创建失败投放的处置提示（系统自己的文案，不是站点原话）：
+// 方案 B 不存密钥，创建类投放 worker 接手时无钥可用，只能以本提示收场——
+// 该做什么（重新提交密钥）与谁能做（供应商）是同一批人，所以它不受站点原话
+// 的供应商防线限制，sync_errors 对供应商下发。pusher 的创建失败路径写投放
+// last_error 时引用同一常量，两处文案不漂移。
+const ResubmitKeyHint = "系统不保存密钥，该渠道当时未能推送到站点；请删除后重新上号，或在「修改渠道」重新提交密钥保存"
+
+// SupplySyncError 是一条子表渠道的同步问题（主表「同步错误」列的数据源），
+// 与同步链路直接关联：推送状态机未收敛（push_state/error，投放行的
+// state/last_error/脏标志）、同步缓存回填的上架状态（publication = 远端
+// supplier_publication 原样）与自动禁用（auto_disabled/reason = 快照状态 3
+// 与远端 status_reason）。一渠道一条，三项全无问题的渠道不产出条目。
+type SupplySyncError struct {
+	ChannelID int    `json:"channel_id"`
+	Name      string `json:"name"`
+	// PushState 是投放状态机的粗粒度态（pushStateOfPlacements 口径，只会是
+	// failed/pushing/partial）：done（全站点已建）与 gone（无投放行）不算问题。
+	PushState string `json:"push_state,omitempty"`
+	// Error 是投放的最后失败报错（站点原话）。供应商不下发——与
+	// placementsView 的 Error 同一条防线。
+	Error string `json:"error,omitempty"`
+	// Hint 是我们自己的处置提示（创建失败 = 密钥未落库，须重新提交）：见
+	// ResubmitKeyHint。供应商可见——防线只拦站点原话，不拦我们教人怎么做。
+	Hint string `json:"hint,omitempty"`
+	// Publication 是远端上架状态原样（supplier_publication 的值，state ≠
+	// published 才带）：config_invalid（上架配置不完整）等的文案映射在
+	// 前端渠道状态列已有，这里原样透传复用。
+	Publication json.RawMessage `json:"publication,omitempty"`
+	// AutoDisabled 标记站点自动禁用（快照状态 3）；Reason 是远端回填的
+	// status_reason（上游报错原话，已可读）。
+	AutoDisabled bool   `json:"auto_disabled,omitempty"`
+	Reason       string `json:"reason,omitempty"`
 }
 
 // ListSupplies answers one page of the caller's 上传主表 rows with their
@@ -149,6 +198,14 @@ func (s Service) ListSupplies(ctx context.Context, c Caller, q SuppliesQuery) ([
 		// 与 usage summary 的 stale 同一哲学。
 		logf("supply aggregates: %v", err)
 	}
+	statusCounts, err := supplyStatusCounts(ctx, orm, ids)
+	if err != nil {
+		logf("supply status counts: %v", err)
+	}
+	syncErrors, syncErrCounts, err := supplySyncErrors(ctx, orm, ids, c.Supplier)
+	if err != nil {
+		logf("supply sync errors: %v", err)
+	}
 	// 子表渠道实际名称（站点回传的推送名）：主表「渠道名称」列的数据源。
 	var nameRows []struct {
 		SupplyID int
@@ -179,7 +236,9 @@ func (s Service) ListSupplies(ctx context.Context, c Caller, q SuppliesQuery) ([
 			RpmLimit: sp.RpmLimit, RpmRampMinutes: sp.RpmRampMinutes,
 			Extra:  supplyExtraFor(c.Supplier, sp.Extra),
 			Status: sp.Status, KeyCount: sp.KeyCount, Channels: counts[sp.Id],
-			Used: usedUsd, Settled: settled[sp.Id], Pending: pending,
+			StatusCounts: statusCounts[sp.Id],
+			SyncErrors:   syncErrors[sp.Id], SyncErrorCount: syncErrCounts[sp.Id],
+			Used:         usedUsd, Settled: settled[sp.Id], Pending: pending,
 			CreatedAt: sp.CreatedAt.Unix(),
 			Owner: &OwnerView{UserID: int64(sp.OwnerUserId), Username: names[sp.OwnerUserId],
 				AdminID: int64(sp.AdminId), AdminUsername: names[sp.AdminId]}}
@@ -218,10 +277,211 @@ func supplyOwnerNames(ctx context.Context, orm *gorm.DB, ids map[int]struct{}) m
 	return out
 }
 
-// SetSupplyStatus 批次级启停：主表意图先行（CommitSupplyStatus 同事务级联
-// 子表 want_status 与投放脏标志），推送随后由 worker 收敛——批次含几十条
-// 渠道时逐个内联推送会把请求拖成串行站点 IO，异步收敛才是 CAP 的正确用法
-// （单渠道 SetStatus 保留 fast path，是它的规模不同）。返回受影响渠道数。
+// supplyStatusCounts answers each supply's 子表渠道按状态计数（不含软删，
+// 与明细弹窗的行同一口径——状态只对在册渠道有意义），one grouped read.
+// 渠道没有裸 status 列：按实际展示状态数（快照优先，意向兜底）——
+// cached_status 是 worker 刷盘的合并快照（1 启用 / 2 停用 / 3 自动禁用，
+// 至多落后一个刷新轮，与金额列的 cached_used_quota 同口径），从未被读过
+// （NULL/0）的渠道退回 want_status 意图。
+func supplyStatusCounts(ctx context.Context, orm *gorm.DB, supplyIDs []int) (map[int]map[int]int64, error) {
+	out := map[int]map[int]int64{}
+	var rows []struct {
+		SupplyID int
+		Status   int
+		N        int64
+	}
+	if err := orm.WithContext(ctx).Model(&models.Channel{}).
+		Select("supply_id, COALESCE(NULLIF(cached_status, 0), want_status) AS status, COUNT(*) AS n").
+		Where("supply_id IN ? AND deleted_at = 0", supplyIDs).
+		Group("supply_id, status").Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		if out[r.SupplyID] == nil {
+			out[r.SupplyID] = map[int]int64{}
+		}
+		out[r.SupplyID][r.Status] = r.N
+	}
+	return out, nil
+}
+
+// supplySyncErrors answers each supply's 子表渠道同步问题（不含软删渠道与
+// 软删投放），one lean join read over channels×placements——不放 state_json
+//（远端整行太肥），自动禁用的原因再对命中渠道补一笔定点读。问题判据与
+// 失联页同一套同步链路数据：投放状态机非 done/gone（pushStateOfPlacements）、
+// 远端上架状态非 published（cached_publication 原样留存，lead 站点优先，与
+// merged 的注入同规则）、快照状态 3（站点自动禁用）。supplier=true 时剥掉
+// 投放报错原文——与 placementsView 的 Error 同一条防线。返回每批次的条目
+// 列表（封顶 supplySyncErrorCap）与未封顶总数。
+func supplySyncErrors(ctx context.Context, orm *gorm.DB, supplyIDs []int, supplier bool) (map[int][]SupplySyncError, map[int]int, error) {
+	out := map[int][]SupplySyncError{}
+	counts := map[int]int{}
+	if len(supplyIDs) == 0 {
+		return out, counts, nil
+	}
+	var rows []struct {
+		SupplyID     int
+		ChannelID    int
+		Name         string
+		WantStatus   int
+		CachedStatus *int
+		PoolID       int64
+		State        string
+		LastError    string
+		StatusDirty  bool
+		ConfigDirty  bool
+		KeysDirty    bool
+		Publication  string // p.cached_publication：{"supplier_publication":…}
+	}
+	if err := orm.WithContext(ctx).Table("nasub_channel c").
+		Select("c.supply_id AS supply_id, c.id AS channel_id, c.name AS name, c.want_status AS want_status, "+
+			"c.cached_status AS cached_status, p.pool_id AS pool_id, p.state AS state, p.last_error AS last_error, "+
+			"p.status_dirty AS status_dirty, p.config_dirty AS config_dirty, p.keys_dirty AS keys_dirty, "+
+			"p.cached_publication AS publication").
+		Joins("LEFT JOIN nasub_channel_placement p ON p.channel_id = c.id AND p.deleted_at = 0").
+		Where("c.supply_id IN ? AND c.deleted_at = 0", supplyIDs).
+		Order("c.supply_id, c.id, p.seq, p.pool_id").Scan(&rows).Error; err != nil {
+		return nil, nil, err
+	}
+	// 逐渠道折叠：投放行拼成最小 placements（pushStateOfPlacements 只读这几列），
+	// 上架状态取第一个非空（查询按 seq,pool_id 序 = lead 站点优先）。
+	type fold struct {
+		name        string
+		effStatus   int // 快照优先、意图兜底的展示状态（supplyStatusCounts 同口径）
+		placements  []models.ChannelPlacement
+		publication string
+	}
+	bySupply := map[int]map[int]*fold{}
+	for _, r := range rows {
+		byCh := bySupply[r.SupplyID]
+		if byCh == nil {
+			byCh = map[int]*fold{}
+			bySupply[r.SupplyID] = byCh
+		}
+		f := byCh[r.ChannelID]
+		if f == nil {
+			eff := r.WantStatus
+			if r.CachedStatus != nil && *r.CachedStatus != 0 {
+				eff = *r.CachedStatus
+			}
+			f = &fold{name: r.Name, effStatus: eff}
+			byCh[r.ChannelID] = f
+		}
+		if r.State != "" || r.PoolID != 0 { // LEFT JOIN 未命中行：渠道仍在，无投放
+			f.placements = append(f.placements, models.ChannelPlacement{State: r.State,
+				StatusDirty: r.StatusDirty, ConfigDirty: r.ConfigDirty, KeysDirty: r.KeysDirty,
+				LastError: r.LastError})
+		}
+		if f.publication == "" && r.Publication != "" {
+			f.publication = r.Publication
+		}
+	}
+	// 自动禁用渠道先收集，state_json 的定点读一笔完成，再逐渠道装配条目。
+	reasonOf := map[int]string{}
+	var autoIDs []int
+	for _, byCh := range bySupply {
+		for chID, f := range byCh {
+			if f.effStatus == 3 {
+				autoIDs = append(autoIDs, chID)
+			}
+		}
+	}
+	if len(autoIDs) > 0 {
+		var srows []struct {
+			ChannelID int
+			StateJson string // string 直扫：RawMessage 在 jsonv2 下不接 TEXT 列
+		}
+		if err := orm.WithContext(ctx).Model(&models.ChannelPlacement{}).
+			Select("channel_id, state_json").Where("channel_id IN ? AND deleted_at = 0", autoIDs).
+			Order("channel_id, seq, pool_id").Scan(&srows).Error; err != nil {
+			return nil, nil, err
+		}
+		for _, sr := range srows { // 多站点缓存任取第一份能解析出原因的
+			if reasonOf[sr.ChannelID] != "" {
+				continue
+			}
+			var row struct {
+				OtherInfo string `json:"other_info"`
+			}
+			if json.Unmarshal([]byte(sr.StateJson), &row) != nil {
+				continue
+			}
+			var oi struct {
+				StatusReason string `json:"status_reason"`
+			}
+			if json.Unmarshal([]byte(row.OtherInfo), &oi) != nil {
+				continue
+			}
+			reasonOf[sr.ChannelID] = oi.StatusReason
+		}
+	}
+	for supplyID, byCh := range bySupply {
+		chIDs := make([]int, 0, len(byCh))
+		for chID := range byCh {
+			chIDs = append(chIDs, chID)
+		}
+		slices.Sort(chIDs)
+		var issues []SupplySyncError
+		for _, chID := range chIDs {
+			f := byCh[chID]
+			issue := SupplySyncError{ChannelID: chID, Name: f.name}
+			if push := pushStateOfPlacements(f.placements); push != "done" && push != "gone" {
+				issue.PushState = push
+				if slices.ContainsFunc(f.placements, func(p models.ChannelPlacement) bool { return p.State == "failed" }) {
+					// 创建失败（state=failed 的投放推不到站点、密钥没落库）：
+					// 处置提示是我们自己的文案，对供应商照发——重新提交密钥
+					// 恰恰是供应商要做的事；Error（站点原话）仍只给管理员。
+					issue.Hint = ResubmitKeyHint
+				}
+				if !supplier { // 站点报错原文不下发供应商
+					for _, p := range f.placements {
+						if p.LastError != "" {
+							issue.Error = p.LastError
+							break
+						}
+					}
+				}
+			}
+			if f.publication != "" {
+				var wrap struct {
+					Publication json.RawMessage `json:"supplier_publication"`
+				}
+				if json.Unmarshal([]byte(f.publication), &wrap) == nil && len(wrap.Publication) > 0 {
+					var peek struct {
+						State string `json:"state"`
+					}
+					if json.Unmarshal(wrap.Publication, &peek) == nil && peek.State != "" && peek.State != "published" {
+						issue.Publication = wrap.Publication
+					}
+				}
+			}
+			if f.effStatus == 3 {
+				issue.AutoDisabled = true
+				issue.Reason = reasonOf[chID]
+			}
+			if issue.PushState == "" && len(issue.Publication) == 0 && !issue.AutoDisabled {
+				continue // 三项全无问题：不产出条目
+			}
+			issues = append(issues, issue)
+		}
+		if len(issues) == 0 {
+			continue
+		}
+		counts[supplyID] = len(issues)
+		if len(issues) > supplySyncErrorCap {
+			issues = issues[:supplySyncErrorCap]
+		}
+		out[supplyID] = issues
+	}
+	return out, counts, nil
+}
+
+// SetSupplyStatus 批次级启停（人工意图入口）：主表先行（CommitSupplyStatus
+// 同事务级联子表 want_status 与投放脏标志），推送随后由 worker 收敛——批次
+// 含几十条渠道时逐个内联推送会把请求拖成串行站点 IO，异步收敛才是 CAP 的
+// 正确用法（单渠道 SetStatus 保留 fast path，是它的规模不同）。批次行随后
+// 也会被同步链路按子渠道实况自动校准（SyncSupplyStatuses：全关→2、有一条
+// want=1 的启用→1），人工开关仍以 want 级联表达意图。返回受影响渠道数。
 func (s Service) SetSupplyStatus(ctx context.Context, c Caller, supplyID, status int, by int, byName string) (int, error) {
 	if status != 1 && status != 2 {
 		return 0, errf(http.StatusBadRequest, "status 只能为 1 或 2")
@@ -253,6 +513,123 @@ func (s Service) SetSupplyStatus(ctx context.Context, c Caller, supplyID, status
 	return n, nil
 }
 
+// SyncSupplyStatuses 按子渠道实况自动回写批次主表状态——同步链路的派生步，
+// 与 SetSupplyStatus 的人工意图互补：站点自动禁用（快照 3）、带外改动、采纳
+// 站点这类「实况赢了」的变化落进快照后，批次行在这里跟上。它只覆盖同步链路
+// 读到的渠道；已定型（快照超 BillWatchWindow）不再补读的停用/消失渠道由
+// SyncAllSupplyStatuses 的周期兜底接手。判定基准与渠道列表同口径
+// （remoteStatusExpr：快照优先、意图兜底，2/3 都算「关」），两个方向非对称，
+// 各有一把护栏：
+//   - 全关（批次下有渠道且合并状态全为关）→ 批次 2，但**投递未收口不判**：
+//     批次下任一渠道还有未送达/在途/失败的推送（placement 脏标志或非 created
+//     态，与失联页第三判据同尺）时，旧快照的「关」可能是人工启用收敛在途的
+//     残影——此刻翻转会把人工启用打回去（站点宕机时永远翻不回来）。护栏让
+//     停用方向也和启用方向一样「意图先行、实况收口后才认」：站点自动禁用/
+//     带外改动发生在上次投递之后（投放干净），护栏不挡。
+//   - 有一条「启用」且 want=1 → 批次 1。want=1 是人工停批次的护栏——收敛
+//     完成前未刷新渠道的旧快照仍是「启用」，没有这把尺子过渡窗内会把人工
+//     停用翻回去；而自动禁用的恢复路径（站点重开、单渠道重开）want 从未
+//     变过，护栏不挡。「启用」全来自 want=2 渠道的带外改动时不回写：那是
+//     失联页该裁决的冲突，不是状态派生的输入。
+//
+// 只改主表行本身——CommitSupplyStatus 的 want 级联绝不走，否则会把带外实况
+// 反向放大成全量补推。WHERE 带状态比较让同值重复执行成为 no-op，影响行数
+// 1 才写审计（并发轮由此天然去重），操作人记 system（audit 包的 worker 约定）。
+// 空批次（无未删渠道）不判：没有渠道就没有「实况」。best-effort：失败只记
+// 日志，下一轮刷新自然重试。
+func SyncSupplyStatuses(ctx context.Context, orm *gorm.DB, supplyIDs []int) {
+	if orm == nil || len(supplyIDs) == 0 {
+		return
+	}
+	ids := make([]int, 0, len(supplyIDs))
+	for _, id := range supplyIDs {
+		if id > 0 && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	syncSupplyStatusRollup(ctx, orm, ` AND s.id IN (?)`, []any{ids})
+}
+
+// SyncAllSupplyStatuses 是批次状态派生的周期兜底：与 SyncSupplyStatuses 同一
+// 套派生规则，但不挑批次——全量对一遍。必须有它，因为派生的常规入口
+// （applyRows）只覆盖同步链路**读到**的渠道，而已定型的停用/消失渠道被
+// StaleDisabledIDs 刻意挡在补读之外（快照落地满 BillWatchWindow 即不再重读，
+// 免得对死渠道空转）：这类批次——子渠道全关正是一例——若只靠链路派生，
+// 批次行会永远停在旧状态。查询只碰本库两张表，无站点 IO；幂等（同值
+// no-op），best-effort，失败等下一轮。worker 的兜底轮按分钟级调用。
+func SyncAllSupplyStatuses(ctx context.Context, orm *gorm.DB) {
+	if orm == nil {
+		return
+	}
+	syncSupplyStatusRollup(ctx, orm, ``, nil)
+}
+
+// syncSupplyStatusRollup 跑派生 SQL 并落地翻转；extra 是追加在批次过滤后的
+// WHERE 片段（IN 命中或空=全量），args 是它的绑定参数。两处调用共用同一份
+// 判定与审计，规则漂移只可能发生在这一处。
+func syncSupplyStatusRollup(ctx context.Context, orm *gorm.DB, extra string, args []any) {
+	var rows []struct {
+		SupplyID  int
+		CurStatus int
+		Total     int64
+		OnCnt     int64
+		OnIntent  int64
+		Inflight  int64
+	}
+	// LEFT JOIN 让无渠道的批次也回行（total=0 跳过）；GROUP BY 带上 s.status
+	// 过 ONLY_FULL_GROUP_BY。合并状态沿用 remoteStatusExpr（别名同为 c）；
+	// inflight 是投递收口判据，与 lostChannelCond 的第三判据同尺，EXISTS 走
+	// placement 的 channel_id 主键前缀索引。
+	q := `SELECT s.id AS supply_id, s.status AS cur_status,
+		COUNT(c.id) AS total,
+		COALESCE(SUM(CASE WHEN (` + remoteStatusExpr + `) = 1 THEN 1 ELSE 0 END), 0) AS on_cnt,
+		COALESCE(SUM(CASE WHEN (` + remoteStatusExpr + `) = 1 AND c.want_status = 1 THEN 1 ELSE 0 END), 0) AS on_intent,
+		COALESCE(MAX(CASE WHEN EXISTS (SELECT 1 FROM nasub_channel_placement p
+			WHERE p.channel_id = c.id AND p.deleted_at = 0
+			  AND (p.status_dirty = 1 OR p.state IN ('pending', 'pushing', 'failed')))
+			THEN 1 ELSE 0 END), 0) AS inflight
+		FROM nasub_supply s
+		LEFT JOIN nasub_channel c ON c.supply_id = s.id AND c.deleted_at = 0
+		WHERE s.deleted_at = 0` + extra + `
+		GROUP BY s.id, s.status`
+	if err := orm.WithContext(ctx).Raw(q, args...).Scan(&rows).Error; err != nil {
+		logf("supply auto status: read rollup: %v", err)
+		return
+	}
+	for _, r := range rows {
+		if r.Total == 0 || (r.OnCnt > 0 && r.OnIntent == 0) {
+			continue
+		}
+		target := 2
+		if r.OnIntent > 0 {
+			target = 1
+		}
+		if target == r.CurStatus {
+			continue
+		}
+		if target == 2 && r.Inflight > 0 {
+			continue // 投递未收口：旧快照的「关」可能是人工启用在途的残影
+		}
+		db := orm.WithContext(ctx).Exec(`UPDATE nasub_supply SET status = ?, updated_at = CURRENT_TIMESTAMP
+			WHERE id = ? AND status <> ?`, target, r.SupplyID, target)
+		if db.Error != nil {
+			logf("supply auto status: write %d: %v", r.SupplyID, db.Error)
+			continue
+		}
+		if db.RowsAffected == 0 {
+			continue // 输给了并发的人工/自动写入：同值 no-op，不重复归因
+		}
+		if err := audit.Write(ctx, orm, audit.Record{ActorName: "system", Action: "supply.auto_status",
+			Target: "channel", TargetID: itoa(r.SupplyID), Success: true,
+			Detail: audit.Detail{"from": r.CurStatus, "to": target, "on": r.OnCnt, "total": r.Total}}); err != nil {
+			logf("supply auto status: audit %d: %v", r.SupplyID, err)
+		}
+	}
+}
+
 // LostChannel is one 渠道 whose 批次意图与子表/远端状态未收敛：主表 status、
 // 渠道 want_status、远端实际（快照）三者任两者不一致，或推送尚未送达
 // （脏标志/在途/失败）。「失联渠道」页的数据源。
@@ -270,6 +647,14 @@ type LostChannel struct {
 	Attempts     int    `json:"attempts"`
 	LastError    string `json:"last_error"`
 	UpdatedTime  int64  `json:"updated_time"` // Unix 秒：datetime 不能直扫 int64，SQL 里 UNIX_TIMESTAMP 转换
+	// 失联来源（来源列）：push_pending=我方推送未送达；external=站点带外
+	// 改动（附操作人/动作/时间）；auto_disabled=站点自动禁用（上游测试
+	// 失败）；batch_diverged=批次与渠道意图分歧（如单渠道启停）；unknown=
+	// 无审计归因的站点或翻回等。
+	LostSource   string `json:"lost_source"`
+	ExternalBy   string `json:"external_by,omitempty"`
+	ExternalWhat string `json:"external_what,omitempty"`
+	ExternalAt   int64  `json:"external_at,omitempty"`
 }
 
 // remoteStatusExpr 把远端快照状态归一到意图的语义（1 启用 / 2 停用）：
@@ -286,12 +671,16 @@ const remoteStatusExpr = `CASE
 // 别名 s）传 "s.status"；批次过滤（ListSupplies 的 EXISTS，外层表不带
 // 别名）传 "nasub_supply.status"。逐渠道用（LostChannels 的 JOIN）与
 // 批次 EXISTS（ListSupplies.LostOnly）共用同一把尺子。
-const lostChannelCond = `%s <> c.want_status
+//
+// 整体必须带括号：EXISTS 里它与 `c.supply_id = … AND c.deleted_at = 0` 用
+// AND 相连，裸的 OR 优先级低于 AND，分支会逃出渠道关联行——库内任何一处
+// 漂移都会把所有批次判成失联（ListSupplies.LostOnly 曾经的真 bug）。
+const lostChannelCond = `(%s <> c.want_status
 	OR (` + remoteStatusExpr + `) <> c.want_status
 	OR EXISTS (SELECT 1 FROM nasub_channel_placement p
 		WHERE p.channel_id = c.id AND p.deleted_at = 0
 		  AND (p.status_dirty = 1 OR p.config_dirty = 1 OR p.keys_dirty = 1
-		    OR p.state IN ('pending', 'pushing', 'failed')))`
+		    OR p.state IN ('pending', 'pushing', 'failed'))))`
 
 // LostChannels answers the 渠道 in the caller's scope whose 批次意图、渠道
 // 意图与远端实际没有对齐：批次 status ≠ 渠道 want、远端快照 ≠ 渠道 want、
@@ -322,6 +711,7 @@ func (s Service) LostChannels(ctx context.Context, c Caller, limit int) (list []
 		Label        string
 		WantStatus   int
 		RemoteStatus int
+		CachedStatus *int // 原始快照：3 = 站点自动禁用（来源列要区分于人工停用）
 		UpdatedAt    time.Time
 		SupplyID     int
 		SupplyLabel  string
@@ -330,7 +720,7 @@ func (s Service) LostChannels(ctx context.Context, c Caller, limit int) (list []
 	var rawRows []lostRow
 	if err := base.
 		Select(`c.id AS channel_id, c.name AS name, c.label AS label, c.want_status AS want_status,
-			` + remoteStatusExpr + ` AS remote_status,
+			` + remoteStatusExpr + ` AS remote_status, c.cached_status AS cached_status,
 			c.updated_at AS updated_time,
 			s.id AS supply_id, s.label AS supply_label, s.status AS supply_status`).
 		Joins("JOIN nasub_channel c ON c.supply_id = s.id AND c.deleted_at = 0").
@@ -344,11 +734,13 @@ func (s Service) LostChannels(ctx context.Context, c Caller, limit int) (list []
 		rawRows = rawRows[:limit]
 	}
 	rows := make([]LostChannel, len(rawRows))
+	cachedOf := make([]*int, len(rawRows)) // 原始快照随行携带，来源推导在投放明细循环里做
 	for i, r := range rawRows {
 		rows[i] = LostChannel{ChannelID: r.ChannelID, Name: r.Name, Label: r.Label,
 			WantStatus: r.WantStatus, RemoteStatus: r.RemoteStatus,
 			SupplyID: r.SupplyID, SupplyLabel: r.SupplyLabel, SupplyStatus: r.SupplyStatus,
 			UpdatedTime: r.UpdatedAt.Unix()}
+		cachedOf[i] = r.CachedStatus
 	}
 	if len(rows) == 0 {
 		return []LostChannel{}, false, nil
@@ -374,6 +766,8 @@ func (s Service) LostChannels(ctx context.Context, c Caller, limit int) (list []
 	for i := range rows {
 		pl := byCh[rows[i].ChannelID]
 		rows[i].PushState = pushStateOfPlacements(pl)
+		rows[i].LostSource, rows[i].ExternalBy, rows[i].ExternalWhat, rows[i].ExternalAt =
+			lostSourceOf(pl, cachedOf[i], rows[i].SupplyStatus, rows[i].WantStatus)
 		names := make([]string, 0, len(pl))
 		for _, p := range pl {
 			if pools != nil {
@@ -415,6 +809,122 @@ func pushStateOfPlacements(ps []models.ChannelPlacement) string {
 		return "partial"
 	}
 	return "done"
+}
+
+// lostSourceOf 推导一条失联行的「来源」列，判据按优先级取第一个命中：
+// 我方推送未送达（推送态非 done）→ 站点带外改动（投放上有外部归因）→
+// 站点自动禁用（原始快照 = 3）→ 批次意图分歧（主表 ≠ 渠道 want，如单渠道
+// 启停的合法分叉）→ 来源不明（无审计归因的站点、翻回等）。返回操作人/
+// 动作/时间供来源列展示。
+func lostSourceOf(ps []models.ChannelPlacement, cachedRaw *int, supplyStatus, wantStatus int) (source, by, what string, at int64) {
+	switch pushStateOfPlacements(ps) {
+	case "failed", "pushing", "partial":
+		return "push_pending", "", "", 0
+	}
+	// "gone"（无投放行）不是推送问题，继续走归因判据。
+	var newest models.ChannelPlacement
+	for _, p := range ps {
+		if p.ExternalNote == "" {
+			continue
+		}
+		if newest.ExternalNote == "" || externalNoteAt(p.ExternalNote) > externalNoteAt(newest.ExternalNote) {
+			newest = p
+		}
+	}
+	if newest.ExternalNote != "" {
+		actor, action, ts := parseExternalNote(newest.ExternalNote)
+		if actor != "" {
+			return "external", actor, action, ts
+		}
+	}
+	if cachedRaw != nil && *cachedRaw == 3 {
+		return "auto_disabled", "", "", 0
+	}
+	if supplyStatus != wantStatus {
+		return "batch_diverged", "", "", 0
+	}
+	return "unknown", "", "", 0
+}
+
+// parseExternalNote/externalNoteAt read the attribution JSON the audit poll
+// wrote ({"actor","action","at"}); a malformed note reads as empty — a lost
+// attribution degrades the row to 来源不明, never an error.
+func parseExternalNote(note string) (actor, action string, at int64) {
+	var m struct {
+		Actor  string `json:"actor"`
+		Action string `json:"action"`
+		At     int64  `json:"at"`
+	}
+	if err := json.Unmarshal([]byte(note), &m); err != nil {
+		return "", "", 0
+	}
+	return m.Actor, m.Action, m.At
+}
+
+func externalNoteAt(note string) int64 {
+	_, _, at := parseExternalNote(note)
+	return at
+}
+
+// adoptTarget 把快照实值归一成可落库的 want（1/2）：3（站点自动禁用）就是
+// 站点在说「关」，落成 2。快照缺失（nil 或 0=未探测）不可采纳——没有事实
+// 可采纳，宁可拒绝也不猜。
+func adoptTarget(cached *int) (int, bool) {
+	if cached == nil {
+		return 0, false
+	}
+	switch *cached {
+	case 1, 2:
+		return *cached, true
+	case 3:
+		return 2, true
+	}
+	return 0, false
+}
+
+// AdoptRemote 采纳站点现状（失联渠道页「以站点为准」）：渠道 want_status
+// 改为远端快照的实际状态，状态旗与外部归因一并撤下——站点现状成为新意图，
+// worker 不会再把它改回去。快照不可读（从未探测）时拒绝：没有事实可采纳。
+// 快照 3（站点自动禁用）归一化为 2：want 的语义只有 1/2，自动禁用就是站点
+// 在说「关」——不归一化的话自动禁用的渠道永远无法被采纳，只能 reassert
+// （把站点刚判死的渠道重新推开，回头又被禁）。采纳后按子渠道实况校准批次
+// 主表（SyncSupplyStatuses）：逐渠道采纳到与批次意图一致时，batch_diverged
+// 的失联行随之消掉，对账页回到「一切正常应为空」。
+func (s Service) AdoptRemote(ctx context.Context, c Caller, channelID int, by int, byName string) error {
+	orm := runtime.Orm()
+	t, err := s.operable(ctx, orm, c, channelID)
+	if err != nil {
+		return err
+	}
+	var row models.Channel
+	if err := orm.WithContext(ctx).Select("id", "cached_status").First(&row, "id = ?", t.m.ChannelID).Error; err != nil {
+		return err
+	}
+	target, ok := adoptTarget(row.CachedStatus)
+	if !ok {
+		return errf(http.StatusConflict, "站点状态尚不可读（无快照），无法采纳")
+	}
+	if err := AdoptRemoteStatus(withoutCancel(ctx), orm, t.m.ChannelID, target); err != nil {
+		return err
+	}
+	SyncSupplyStatuses(withoutCancel(ctx), orm, []int{t.m.SupplyID})
+	s.audit(ctx, by, byName, "channel.adopt_remote", t.m.ChannelID, audit.Detail{"to": target})
+	return nil
+}
+
+// ReassertStatus 以本系统为准（失联渠道页）：want 不动，把已建投放重新置
+// 脏并立即唤醒，worker 把站点拉回意图。
+func (s Service) ReassertStatus(ctx context.Context, c Caller, channelID int, by int, byName string) error {
+	orm := runtime.Orm()
+	t, err := s.operable(ctx, orm, c, channelID)
+	if err != nil {
+		return err
+	}
+	if err := ReassertWantStatus(withoutCancel(ctx), orm, t.m.ChannelID); err != nil {
+		return err
+	}
+	s.audit(ctx, by, byName, "channel.reassert", t.m.ChannelID, audit.Detail{})
+	return nil
 }
 
 // supplyExtraFor 是主表 extra 的下发口径：供应商剥掉 base_url（上游地址与

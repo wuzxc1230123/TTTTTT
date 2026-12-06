@@ -139,7 +139,12 @@ func cutoverToSupplyBills(tx *gorm.DB) (*cutoverReport, error) {
 // settle rate follows the batch's group now, and a batch left at no group
 // would silently read the face rate. The soft-delete columns are nullable:
 // a row some import left at NULL is not deleted (NULL = 0 would drop it).
+// 模板的分组绑定后来改为多选（group_ids 接管，group_id 列删除）：全新库
+// 本就没有该列、无存量数据可回填——跳过（回填数记 0）。
 func backfillSupplyGroups(tx *gorm.DB, r *cutoverReport) error {
+	if !tx.Migrator().HasColumn("nasub_template", "group_id") {
+		return nil
+	}
 	q := tx.Exec(`UPDATE nasub_supply SET group_id = (
 			SELECT t.group_id FROM nasub_channel c
 			JOIN nasub_template t ON t.id = c.template_id AND COALESCE(t.deleted_at, 0) = 0

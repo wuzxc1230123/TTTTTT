@@ -107,12 +107,13 @@
  * （24 小时/7 天/29 天）；小时档可选 24/36/48 小时（裁到后端序列窗口），
  * 天/周档预设 7/14/29 天。
  */
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   Ticket, Coin, Histogram, Odometer, Lightning, Avatar, Refresh
 } from '@element-plus/icons-vue'
 import { getBoard, type BoardModelHour, type BoardPackage, type BoardSite } from '@/api/nasub'
+import { useVisiblePolling } from '@/composables/useVisiblePolling'
 import { formatCompact, formatCount, formatUsd } from './format'
 import {
   DAY_RANGE_PRESETS, DEFAULT_RANGE, HOUR_RANGE_PRESETS, clipHours, filterDays,
@@ -124,10 +125,12 @@ defineOptions({ name: 'BoardPanel' })
 
 const { t } = useI18n()
 
-// 后端 boardevery 默认 60s；前端取同一节奏轮询。写入侧是否存活由服务端
+// 首页与站点同步统一 3 分钟一轮：后端 boardevery 默认 180s，前端取同一
+// 节奏轮询。轮询带 version 短路，内容未变即 {unchanged:true} 空响应；
+// 页面隐藏即暂停，回来后的下一跳自动补。写入侧是否存活由服务端
 // worker_stale 判断（按缓存行心跳，时钟以服务端为准）；内容版本只在数据
-// 变化时移动，轮询多为 {unchanged:true} 的空响应。
-const POLL_MS = 60_000
+// 变化时移动。
+const POLL_MS = 180_000
 
 const pkg = ref<BoardPackage | null>(null)
 const version = ref(0)
@@ -141,7 +144,6 @@ const granularity = ref<TimeGranularity>('hour')
 // 范围值的单位随粒度：小时档是小时（24/36/48），天/周档是天（7/14/29）。
 // 初值取自初始粒度——联动 watch 只在切换时触发，首帧不算。
 const range = ref<number>(DEFAULT_RANGE[granularity.value])
-let timer: ReturnType<typeof setInterval> | null = null
 
 /** 切粒度联动默认范围（new-api 的 TIME_RANGE_BY_GRANULARITY 口径）。 */
 watch(granularity, g => {
@@ -262,45 +264,18 @@ async function load(force = false) {
   }
 }
 
-function tick() {
-  // 页面隐藏不轮询，回来后的下一跳自动补
-  if (document.hidden) return
-  load(false)
-}
+const poll = () => load(false)
+// 首次进入、以及从 keep-alive 缓存回到首页，都整包重取（force）并带 loading：
+// 离开了多久没数，带 version 短路的轻量轮询留给定时节拍。
+const reload = () => load(true)
 
-// 首页在 keep-alive 缓存里：离开页面组件只是 deactivated 不 unmount，
-// 定时器必须跟着 activated/deactivated 走，否则每次回到首页都叠一个新的
-// setInterval（真机实测轮询请求随切换次数成倍增长，供应商角色还会因此
-// 收到一串无意义的错误提示）。
-//
-// 首次挂载必须走 onMounted：keep-alive 的 activated 钩子在首挂只惠及直接
-// 子层，而这里隔了懒加载的路由组件（Dashboard 是 async wrapper），本组件
-// 作为孙子层首挂收不到 activated（Vue 3.5 实测；只有离开再回来才触发）——
-// 只挂 onActivated 会让首次进入首页不发请求、不启轮询，点了刷新按钮才出
-// 数据。mounted 与 activated 天然互补：首挂走前者，缓存后的再进入走后者；
-// timer 幂等保护兜住两者都触发的场景。
-function activate() {
-  if (!timer) {
-    timer = setInterval(tick, POLL_MS)
-    document.addEventListener('visibilitychange', tick)
-  }
-  load(true)
-}
-
-onMounted(activate)
-onActivated(activate)
-
-onDeactivated(() => {
-  if (timer) clearInterval(timer)
-  timer = null
-  document.removeEventListener('visibilitychange', tick)
-})
-
-onBeforeUnmount(() => {
-  if (timer) clearInterval(timer)
-  timer = null
-  document.removeEventListener('visibilitychange', tick)
-})
+// 轮询只在页面看得见时进行：页面隐藏跳过节拍、回到可见即补；首页在
+// keep-alive 缓存里，离开时停，回来时重启一个定时器并重取一次。首挂为什么
+// 走 mounted、缓存后的再进入为什么走 activated，写在 useVisiblePolling 里
+// （真机实测：只挂 activated，首次进入首页不发请求；定时器不随 deactivated
+// 停，每次回到首页叠一个，轮询请求随切换次数成倍增长）。
+useVisiblePolling(POLL_MS, poll, reload)
+onMounted(reload)
 </script>
 
 <style lang="scss" scoped>
@@ -316,7 +291,9 @@ onBeforeUnmount(() => {
     }
 
     .sync {
-      color: #909399;
+      // 设计令牌而非硬编码灰：暗色方案下 #606266/#909399 会跌破 4.5:1
+      // （dark-mode-audit 实测 2.70:1），token 两套主题都过审计。
+      color: var(--ga-text-3);
       font-size: 13px;
 
       &.stale {
@@ -382,7 +359,7 @@ onBeforeUnmount(() => {
     }
 
     .stat-name {
-      color: #606266;
+      color: var(--ga-text-2);
       font-size: 14px;
     }
 
@@ -395,7 +372,7 @@ onBeforeUnmount(() => {
 
     .stat-sub {
       margin-top: 6px;
-      color: #909399;
+      color: var(--ga-text-3);
       font-size: 12px;
     }
   }
@@ -430,7 +407,7 @@ onBeforeUnmount(() => {
       }
 
       .chart-total {
-        color: #909399;
+        color: var(--ga-text-3);
         font-size: 13px;
         margin-left: 8px;
       }

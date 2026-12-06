@@ -40,10 +40,17 @@ type Supply struct {
 	// 事务推进——主表即水位，账单链（每条期初 = 上一条期末）由这一对列保证。
 	BilledQuota float64 `gorm:"type:decimal(18,6);not null;default:0"`
 	BilledAt    int64   `gorm:"not null;default:0"`
-	// Status 是批次的意向状态（1 启用 / 2 停用）：主表先改（CAP 意图先行，
-	// SetSupplyStatus 同事务级联子表），子表渠道随后收敛到它——不一致的
-	// 渠道即「失联渠道」页的口径。
+	// Status 是批次状态（1 启用 / 2 停用）。人工开关（SetSupplyStatus）是
+	// 意图入口：主表先改（CAP 意图先行，同事务级联子表 want_status），子表
+	// 渠道随后收敛到它。同步链路（worker 刷快照、采纳站点）随后按子渠道
+	// 实况自动回写本行——SyncSupplyStatuses 的派生规则：全关→2（投递未
+	// 收口不判，人工启用的在途残影不翻）、有一条 want=1 的启用→1（仅主
+	// 表，不再级联）。与子表渠道不一致的即「失联渠道」页的口径。
 	Status int `gorm:"default:1"`
+	// RequestId 是提交幂等键（客户端生成的 UUID，可空）：重复提交命中
+	// 唯一键即返回原批次，不再建出第二份渠道。指针形让老行保持 NULL，
+	// 唯一索引不与空串互斥。
+	RequestId *string `gorm:"size:64;uniqueIndex"`
 	models.ControlBy
 	models.ModelTime
 }

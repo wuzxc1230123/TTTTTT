@@ -31,11 +31,11 @@ func TestMaskKeysHidesQuotedUpstreamKeys(t *testing.T) {
 	}
 }
 
-// TestMaskJSONKeepsNonStringTokens is the reason maskJSON walks the strings
+// TestMaskKeepsNonStringTokens is the reason maskJSON walks the strings
 // only: an integer beyond float64 must come back exactly as written.
-func TestMaskJSONKeepsNonStringTokens(t *testing.T) {
+func TestMaskKeepsNonStringTokens(t *testing.T) {
 	in := `{"quota":9007199254740993,"note":"sk-abcdefgh1234567890"}` // 2^53+1, not a float64
-	got := MaskJSON(in)
+	got := maskJSON(in, MaskKeys)
 	if !strings.Contains(got, `"quota":9007199254740993`) {
 		t.Errorf("integer changed: %s", got)
 	}

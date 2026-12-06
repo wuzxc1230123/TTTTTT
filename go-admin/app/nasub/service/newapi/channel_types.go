@@ -2,8 +2,6 @@ package newapi
 
 import (
 	"encoding/json"
-	"slices"
-	"strings"
 )
 
 // Channel has the JSON shape of new-api's channel list, minus the key, remark
@@ -42,15 +40,23 @@ func (c Channel) MultiKeySize() int {
 	return info.MultiKeySize
 }
 
-// listChannelInfo is channel_info as new-api's channel list returns it: an
-// object without the per-key disabled reasons and times, which can quote
-// upstream errors. Anything unreadable becomes an empty object.
+// reasonClipRunes caps one per-key disable reason: the upstream error text can
+// quote whole response bodies, and a 50-key channel must not blow up the
+// cached row.
+const reasonClipRunes = 200
+
+// listChannelInfo is channel_info as new-api's channel list returns it. The
+// per-key disable reasons are KEPT, each clipped — they are the child
+// channel's errors and must ride the sync into the status tooltip (只删时间，
+// 报错原因不能丢)。Anything unreadable becomes an empty object.
 func listChannelInfo(raw string) json.RawMessage {
 	var m map[string]json.RawMessage
 	if json.Unmarshal([]byte(raw), &m) != nil || m == nil {
 		return json.RawMessage("{}")
 	}
-	delete(m, "multi_key_disabled_reason")
+	if reasons, ok := m["multi_key_disabled_reason"]; ok {
+		m["multi_key_disabled_reason"] = clipKeyReasons(reasons)
+	}
 	delete(m, "multi_key_disabled_time")
 	b, err := json.Marshal(m)
 	if err != nil {
@@ -59,16 +65,24 @@ func listChannelInfo(raw string) json.RawMessage {
 	return b
 }
 
-// Groups is the sorted set of the groups in channels' comma-separated lists.
-func Groups(lists ...string) []string {
-	out := []string{}
-	for _, l := range lists {
-		for g := range strings.SplitSeq(l, ",") {
-			if g = strings.TrimSpace(g); g != "" {
-				out = append(out, g)
-			}
-		}
+// clipKeyReasons clips every per-key reason to reasonClipRunes runes. A shape
+// the decoder doesn't recognise is returned unchanged — never destructive on
+// unknown data.
+func clipKeyReasons(raw json.RawMessage) json.RawMessage {
+	var reasons map[string]string
+	if json.Unmarshal(raw, &reasons) != nil {
+		return raw
 	}
-	slices.Sort(out)
-	return slices.Compact(out)
+	clipped := make(map[string]string, len(reasons))
+	for k, v := range reasons {
+		if runes := []rune(v); len(runes) > reasonClipRunes {
+			v = string(runes[:reasonClipRunes])
+		}
+		clipped[k] = v
+	}
+	out, err := json.Marshal(clipped)
+	if err != nil {
+		return raw
+	}
+	return out
 }

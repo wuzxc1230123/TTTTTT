@@ -178,18 +178,80 @@ const (
 )
 
 // ExportStat is what a finished export says about itself. Lines is how many
-// log lines were read; Reported is the count the final envelope claims, -1
-// when the envelope carried none (a fork that does not say). Served is the
-// site's own clock at the start of the response (its Date header), 0 absent.
+// log lines were read and Skipped how many were too long to take (dropped, a
+// row each); Reported is the count the final envelope claims, -1 when the
+// envelope carried none (a fork that does not say). Served is the site's own
+// clock at the start of the response (its Date header), 0 absent.
 type ExportStat struct {
 	Lines    int
+	Skipped  int
 	Reported int
 	Served   int64
 }
 
 // Complete reports whether the stream was read whole. An export that reports
-// no count cannot contradict the lines read, so it counts as complete.
-func (s ExportStat) Complete() bool { return s.Reported < 0 || s.Reported == s.Lines }
+// no count cannot contradict the lines read, so it counts as complete. A line
+// skipped for its length was seen: the site counted it, and the sync decided
+// not to take it — that is a whole read missing one row by choice, not a
+// window the site still owes.
+func (s ExportStat) Complete() bool { return s.Reported < 0 || s.Reported == s.Lines+s.Skipped }
+
+// maxLine is the longest log line the export reader takes. new-api keeps the
+// prompt itself out of its logs; a line beyond this is one row's oversized
+// metadata.
+const maxLine = 1024 * 1024
+
+// nextLine reads one line off the stream without its newline. A line longer
+// than maxLine is read to its end and answered as tooLong: the row it carries
+// is dropped and the stream goes on. It used to end the export — the scanner
+// refused the token — and a site with one such row broke every read of the
+// window holding it, at any window size: the request-log sync stood still on
+// that window for good.
+func nextLine(br *bufio.Reader) (line []byte, tooLong bool, err error) {
+	chunk, rerr := br.ReadSlice('\n')
+	if rerr == nil {
+		return trimEOL(chunk), false, nil // the whole line, still in the reader's buffer
+	}
+	if errors.Is(rerr, io.EOF) {
+		if len(chunk) == 0 {
+			return nil, false, io.EOF
+		}
+		return trimEOL(chunk), false, nil // the last line, written without a newline
+	}
+	if !errors.Is(rerr, bufio.ErrBufferFull) {
+		return nil, false, rerr // the stream itself failed
+	}
+	// The line outgrew the reader's buffer: copy what is there and read on.
+	// Up to maxLine+2 bytes are held (the line's ending is two at most); at
+	// the line's end the content itself is measured.
+	buf := append([]byte(nil), chunk...)
+	for {
+		chunk, rerr = br.ReadSlice('\n')
+		if tooLong || len(buf) > maxLine+2 {
+			tooLong = true
+			buf = buf[:0] // nothing more of this line is kept; it is read out all the same
+		} else {
+			buf = append(buf, chunk...)
+		}
+		switch {
+		case errors.Is(rerr, bufio.ErrBufferFull):
+			continue
+		case rerr == nil, errors.Is(rerr, io.EOF):
+			line = trimEOL(buf)
+			if len(line) > maxLine {
+				return nil, true, nil
+			}
+			return line, tooLong, nil // EOF: the stream ends on this line
+		default:
+			return nil, false, rerr
+		}
+	}
+}
+
+// trimEOL strips a line's ending.
+func trimEOL(line []byte) []byte {
+	return bytes.TrimRight(line, "\r\n")
+}
 
 // DeltaAgg folds consume rows into per-channel deltas: the aggregation of
 // ExportConsumeLogs, on its own so the worker can fold the same stream it
@@ -317,12 +379,22 @@ func (c *Client) streamOnce(ctx context.Context, start, end int64, typ int, fn f
 		return stat, fmt.Errorf("new-api GET %s: HTTP %d: %s", path, resp.StatusCode, MaskKeys(strings.TrimSpace(string(raw))))
 	}
 
-	// Stream NDJSON line by line (1MB max line buffer). The final line is an
-	// envelope {"success":true,"data":{"count":N}} or {"success":false,"message":...}.
-	sc := bufio.NewScanner(resp.Body)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
+	// Stream NDJSON line by line. The final line is an envelope
+	// {"success":true,"data":{"count":N}} or {"success":false,"message":...}.
+	br := bufio.NewReaderSize(resp.Body, 64*1024)
+	for {
+		line, tooLong, rerr := nextLine(br)
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return stat, fmt.Errorf("new-api GET %s: stream: %w", path, rerr)
+		}
+		if tooLong {
+			stat.Skipped++ // one row dropped for its size; the count says so
+			continue
+		}
+		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
 			continue
 		}
@@ -355,9 +427,6 @@ func (c *Client) streamOnce(ctx context.Context, start, end int64, typ int, fn f
 			return stat, err
 		}
 	}
-	if err := sc.Err(); err != nil {
-		return stat, fmt.Errorf("new-api GET %s: stream: %w", path, err)
-	}
 	return stat, nil
 }
 
@@ -365,11 +434,26 @@ func (c *Client) streamOnce(ctx context.Context, start, end int64, typ int, fn f
 // /api/audit or denies the current role access to it.
 var ErrAuditUnsupported = errors.New("new-api audit unsupported")
 
+// ChannelAuditEvent is one single-channel audit entry with its actor. The
+// actor fields attribute a remote change to its origin: rows whose Username
+// matches the pool's service identity are echoes of our own pushes, anything
+// else changed the channel out of band.
+type ChannelAuditEvent struct {
+	ChannelID int
+	Action    string
+	Username  string // site actor (empty on legacy shapes that carry none)
+	TokenRef  string // token fingerprint of the credential that made the call
+	At        int64  // event time, unix seconds
+}
+
 // ChannelAuditSummary summarizes channel management audit events returned by
 // GET /api/audit?category=operation&success=true in [start, end].
 type ChannelAuditSummary struct {
-	ChannelIDs []int // specific channel ids touched by single-channel events
-	BulkChange bool  // true if a batch/tag channel mutation occurred
+	Events []ChannelAuditEvent // one per distinct touched channel (first action wins)
+	// ChannelIDs is derived from Events — the touched ids in order — kept so
+	// existing consumers keep working; new attribution code reads Events.
+	ChannelIDs []int
+	BulkChange bool
 	Newest     int64
 }
 
@@ -423,32 +507,54 @@ func opAction(other auditOther) string {
 	return ""
 }
 
-// ChannelAuditEvents reads successful operation audit entries in [start, end]
-// to detect manual channel edits, enables/disables, or deletes within seconds
-// (closing probe's equal-count swap and metadata-edit blind spots).
+// auditPageSize is how many audit entries one page of the feed carries.
+const auditPageSize = 100
+
+// ChannelAuditEvents reads the first page of successful operation audit
+// entries in [start, end] to detect manual channel edits, enables/disables, or
+// deletes within seconds (closing probe's equal-count swap and metadata-edit
+// blind spots). A window that may hold more than a page is read with
+// ChannelAuditEventsPage.
 //
 // A site without /api/audit — every new-api before 2026-09 — answers
 // ErrAuditUnsupported, and the regular refresh is what notices those edits.
 func (c *Client) ChannelAuditEvents(ctx context.Context, start, end int64) (ChannelAuditSummary, error) {
-	path := fmt.Sprintf("/api/audit?category=operation&success=true&start_timestamp=%d&end_timestamp=%d&p=1&page_size=100", start, end)
+	sum, _, err := c.ChannelAuditEventsPage(ctx, start, end, 1)
+	return sum, err
+}
+
+// ChannelAuditEventsPage reads page (from 1) of the successful operation audit
+// entries in [start, end] and answers whether the window has more pages. A
+// ten-second window holds more than one page whenever many channels change
+// at once — this system's own bulk push above all, whose entries come back
+// here as echoes — so a reader that stops at the first page misses a hand
+// edit that lands behind them, and the window is never read again.
+func (c *Client) ChannelAuditEventsPage(ctx context.Context, start, end int64, page int) (ChannelAuditSummary, bool, error) {
+	if page < 1 {
+		page = 1
+	}
+	path := fmt.Sprintf("/api/audit?category=operation&success=true&start_timestamp=%d&end_timestamp=%d&p=%d&page_size=%d", start, end, page, auditPageSize)
 	env, err := c.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		var rej *Rejected
 		if (errors.As(err, &rej) && (rej.Status == http.StatusForbidden || rej.Status == http.StatusNotFound || rej.Status == http.StatusMethodNotAllowed)) ||
 			strings.Contains(err.Error(), "HTTP 403") || strings.Contains(err.Error(), "HTTP 404") || strings.Contains(err.Error(), "HTTP 405") {
-			return ChannelAuditSummary{}, ErrAuditUnsupported
+			return ChannelAuditSummary{}, false, ErrAuditUnsupported
 		}
-		return ChannelAuditSummary{}, err
+		return ChannelAuditSummary{}, false, err
 	}
 	var data struct {
 		Items []struct {
 			Action    string     `json:"action"`
 			CreatedAt int64      `json:"created_at"`
+			Username  string     `json:"username"`
+			TokenRef  string     `json:"token_ref"`
 			Other     auditOther `json:"other"`
 		} `json:"items"`
+		Total int `json:"total"`
 	}
 	if err := json.Unmarshal(env.Data, &data); err != nil {
-		return ChannelAuditSummary{}, fmt.Errorf("new-api GET /api/audit: unexpected data: %w", err)
+		return ChannelAuditSummary{}, false, fmt.Errorf("new-api GET /api/audit: unexpected data: %w", err)
 	}
 	seen := map[int]bool{}
 	var out ChannelAuditSummary
@@ -462,12 +568,15 @@ func (c *Client) ChannelAuditEvents(ctx context.Context, start, end int64) (Chan
 		}
 		switch action {
 		case "channel.status_update", "channel.update", "channel.delete", "channel.multi_key_manage", "channel.upstream_apply":
-			// One channel changed by hand on the site: its id, to read it now.
-			// (channel.create names no channel — only a count — and the channel
-			// it makes is not one of ours; channel.key_view changes nothing.)
+			// One channel changed by hand on the site: its id, to read it now,
+			// together with who made the change (attribution). (channel.create
+			// names no channel — only a count — and the channel it makes is not
+			// one of ours; channel.key_view changes nothing.)
 			if rawID, ok := opParam(it.Other, "id"); ok {
 				if id := anyToInt(rawID); id > 0 && !seen[id] {
 					seen[id] = true
+					out.Events = append(out.Events, ChannelAuditEvent{ChannelID: id, Action: action,
+						Username: it.Username, TokenRef: it.TokenRef, At: it.CreatedAt})
 					out.ChannelIDs = append(out.ChannelIDs, id)
 				}
 			}
@@ -477,7 +586,13 @@ func (c *Client) ChannelAuditEvents(ctx context.Context, start, end int64) (Chan
 			out.BulkChange = true
 		}
 	}
-	return out, nil
+	// The site counts the window's entries; a build that does not is read
+	// until a page comes back short.
+	more := len(data.Items) == auditPageSize
+	if data.Total > 0 {
+		more = page*auditPageSize < data.Total
+	}
+	return out, more, nil
 }
 
 func anyToInt(v any) int {

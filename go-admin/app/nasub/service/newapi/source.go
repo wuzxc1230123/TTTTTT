@@ -3,6 +3,3 @@
 // the masking of what text from new-api may quote of secrets.
 package newapi
 
-// MaskJSON hides the keys quoted in the strings of a JSON text, as text from
-// a pool leaves this package.
-func MaskJSON(s string) string { return maskJSON(s, MaskKeys) }

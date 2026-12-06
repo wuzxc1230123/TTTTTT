@@ -29,3 +29,13 @@ type SuppliesGetPageReq struct {
 	UserID         int64  `form:"user_id"` // 归属供应商（管理员任意，总代含名下家族）
 	Lost           bool   `form:"lost"`    // 只看「失联批次」：存在主表/子表/远端状态未收敛的渠道
 }
+
+// AnomaliesGetPageReq 同步异常台账搜索：一行 = 一个问题实例（指纹去重），
+// 供货管理「同步异常」页的主视图。
+type AnomaliesGetPageReq struct {
+	dto.Pagination `search:"-"`
+	Kind           string `form:"kind"`    // 异常类型：quota_drop / models_mismatch；空 = 全部
+	PoolID         int64  `form:"pool_id"` // 发现时所在站点
+	Label          string `form:"label"`   // 批次标识模糊匹配
+	UserID         int64  `form:"user_id"` // 归属供应商（管理员任意，总代含名下家族）
+}

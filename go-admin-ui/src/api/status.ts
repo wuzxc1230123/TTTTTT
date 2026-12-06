@@ -16,8 +16,3 @@
 /** The dictionaries' 正常/启用 value, and what a new record starts as. */
 export const STATUS_NORMAL = '2'
 
-/** Form value -> wire value. */
-export const statusToWire = (status: unknown): number => Number(status)
-
-/** Wire value -> form value. */
-export const statusToForm = (status: unknown): string => String(status ?? STATUS_NORMAL)

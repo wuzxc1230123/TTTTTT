@@ -2,6 +2,7 @@ package version
 
 import (
 	"encoding/json"
+	"strconv"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -87,8 +88,12 @@ func TestSupplyBillsCutover(t *testing.T) {
 	must(db.Create(&models.PortalProfile{UserId: 5}).Error)
 	g := models.ChannelGroup{Name: "cutover-g", ChannelType: 1, SettleRate: 0.5, Enabled: true}
 	must(db.Create(&g).Error)
-	tpl := models.Template{Name: "cutover-tpl", ChannelType: 1, GroupId: g.Id}
+	tpl := models.Template{Name: "cutover-tpl", ChannelType: 1, GroupIds: strconv.Itoa(g.Id)}
 	must(db.Create(&tpl).Error)
+	// 模板分组绑定的旧单选列：本迁移的批次回填按它反查（多选 group_ids 是
+	// 后来 1804800000000 的事），这里补上列铺出存量库布局。
+	must(db.Exec("ALTER TABLE nasub_template ADD COLUMN group_id bigint").Error)
+	must(db.Exec("UPDATE nasub_template SET group_id = ?", g.Id).Error)
 	must(db.Create(&models.Settlement{Model: common.Model{Id: 1}, UserId: 5, AmountUsd: 10}).Error)
 	must(db.Create(&models.Settlement{Model: common.Model{Id: 2}, UserId: 5, AmountUsd: 20}).Error)
 	// 批次 A/B/D 归属供应商 5，C 归属 7；存量库的批次都没有分组列。

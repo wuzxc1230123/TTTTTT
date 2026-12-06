@@ -35,23 +35,9 @@ func _1798700000000NasubAuditlogsMenu(db *gorm.DB, version string) error {
 		if err := upsert(tx, &adminmodels.SysMenu{}, "menu_id = ?", menu.MenuId, &menu); err != nil {
 			return err
 		}
-		// 接口只授后台两角色；菜单同授。工作台角色不授（Casbin 白名单 + 硬边界）。
-		for _, key := range []string{roleNasubSuper, roleNasubAdmin} {
-			if err := tx.Exec(
-				"INSERT INTO casbin_rule (ptype, v0, v1, v2, v3, v4, v5) SELECT 'p', ?, ?, ?, '', '', '' WHERE NOT EXISTS (SELECT 1 FROM casbin_rule WHERE ptype='p' AND v0=? AND v1=? AND v2=?)",
-				key, api.Path, api.Action, key, api.Path, api.Action).Error; err != nil {
-				return err
-			}
-			var r adminmodels.SysRole
-			if err := tx.Where("role_key = ?", key).First(&r).Error; err != nil {
-				continue // 角色模板被删：菜单授予跳过，代码不依赖角色
-			}
-			if err := tx.Exec(
-				"INSERT INTO sys_role_menu (role_id, menu_id) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sys_role_menu WHERE role_id = ? AND menu_id = ?)",
-				r.RoleId, menu.MenuId, r.RoleId, menu.MenuId).Error; err != nil {
-				return err
-			}
-		}
+		// 后台接口/菜单不再单独授角色模板：admin 的可见面走 sys_role_menu
+		// 固化口径（1800700000000，AuthCheckRole 豁免 Enforce）。
+		// 工作台角色不授（Casbin 白名单 + 硬边界）。
 		return tx.Create(&common.Migration{Version: version}).Error
 	})
 }

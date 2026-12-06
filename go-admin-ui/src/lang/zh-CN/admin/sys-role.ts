@@ -22,6 +22,13 @@ export default {
   addTitle: '添加角色',
   editTitle: '修改角色',
   roleSort: '角色顺序',
+  dataScope: '数据权限',
+  dataScopePlaceholder: '请选择数据权限',
+  /** The two scopes this product draws: every row, or only the holder's own. */
+  dataScopes: {
+    all: '全部数据',
+    self: '仅本人数据'
+  },
   menuPermission: '菜单权限',
   remark: '备注',
   remarkPlaceholder: '请输入内容',
@@ -52,6 +59,7 @@ export default {
   rules: {
     roleName: '角色名称不能为空',
     roleKey: '权限字符不能为空',
-    roleSort: '角色顺序不能为空'
+    roleSort: '角色顺序不能为空',
+    dataScope: '请选择数据权限'
   }
 }

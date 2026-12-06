@@ -7,10 +7,11 @@ import TemplatesPanel from '@/components/nasub/TemplatesPanel.vue'
 
 /**
  * 渠道模板表单（添加 = 修改同一弹窗）的 Tab 分区与 JSON 配置走一遍真实
- * 渲染（真 ElementPlus，只有 ProTable / API 打桩）：四个 Tab
- * 的归属、JSON 字段全部为代码编辑器（无可视化）、测试模型与标签确实下线、
- * 编辑器的非法 JSON 防线（不合法不回传）——这几处是重构后最容易接错线的
- * 地方。
+ * 渲染（真 ElementPlus，只有 ProTable / API 打桩）：四个 Tab 的归属、
+ * 公共字段（名称/站点/渠道分组/渠道类型）收进基础配置且标签列定宽（切
+ * 分区不跳动）、JSON 字段全部为双模式编辑器且默认可视化、测试模型与标签
+ * 确实下线、编辑器的非法 JSON 防线（不合法不回传）——这几处是重构后最
+ * 容易接错线的地方。
  */
 
 const mocks = vi.hoisted(() => ({
@@ -68,9 +69,15 @@ async function openDialog() {
         ProTable: { template: '<div class="protable-stub"><slot name="search" /><slot name="toolbar" /></div>' },
         // 真 el-select 在 jsdom 里递归更新到爆栈（导航/尺寸观察链），这里
         // 只需要「有下拉、占位符对得上、change 能触发」——行为替身即可，
-        // 其余组件全用真的
+        // 其余组件全用真的。multiple 口径发数组（数值选项还原成数字，对齐
+        // 渠道分组绑定的 number[]；其余保持字符串）；布尔 prop 用类型声明
+        // （数组式声明下裸属性是 ""，falsy，多选分支走不进）
         'el-select': {
-          props: ['modelValue', 'placeholder', 'clearable', 'filterable', 'multiple', 'disabled', 'loading'],
+          props: {
+            modelValue: null, placeholder: String,
+            clearable: Boolean, filterable: Boolean,
+            multiple: Boolean, disabled: Boolean, loading: Boolean
+          },
           emits: ['update:modelValue', 'change'],
           template: `<div class="select-stub">
             <input class="select-stub-input" :value="modelValue" :placeholder="placeholder"
@@ -79,8 +86,16 @@ async function openDialog() {
           </div>`,
           methods: {
             onInput(e: Event) {
-              this.$emit('update:modelValue', (e.target as HTMLInputElement).value)
-              this.$emit('change', (e.target as HTMLInputElement).value)
+              const raw = (e.target as HTMLInputElement).value
+              if (this.multiple) {
+                const arr = raw.split(',').map(s => s.trim()).filter(Boolean)
+                  .map(v => (/^\d+$/.test(v) ? Number(v) : v))
+                this.$emit('update:modelValue', arr)
+                this.$emit('change', arr)
+              } else {
+                this.$emit('update:modelValue', raw)
+                this.$emit('change', raw)
+              }
             }
           }
         },
@@ -120,24 +135,30 @@ describe('TemplatesPanel 表单的 Tab 分区（直接 JSON 配置）', () => {
   it('弹窗按 new-api 格式分四个 Tab：基础配置 / 路由与映射 / 请求与响应 / 测试与运维', async() => {
     const wrapper = await openDialog()
     expect(wrapper.findAll('.el-tabs__item').map(x => x.text())).toEqual(TAB_KEYS.map(k => t(k)))
-    // 基础配置默认激活：分组 / 地址 / 模型 / 折扣都在，JSON 文本框不在
+    // 基础配置默认激活：公共字段（名称）+ 分组 / 地址 / 模型都在，JSON 文本框不在
     expect(activeTabText(wrapper)).toBe(t('nasub.templates.tabBasic'))
     expect(wrapper.find('.el-dialog input[placeholder="https://api.example.com"]').exists()).toBe(true)
+    expect(wrapper.findAll('.el-dialog input[maxlength="128"]').filter(inActivePane)).toHaveLength(1)
     expect(wrapper.findAll('.mono-input').filter(inActivePane)).toHaveLength(0)
+    // 标签列定宽：切分区不按 label 实测宽左右跳动
+    expect(wrapper.get('.el-dialog .el-form-item__label').attributes('style')).toContain('width: 150px')
     wrapper.unmount()
   })
 
-  it('路由与映射 = 模型重定向（JSON 代码）；请求与响应 = 状态码映射 + 参数/请求头（全代码编辑器，无可视化）', async() => {
+  it('路由与映射 = 模型重定向（双模式编辑器）；请求与响应 = 状态码映射 + 参数/请求头（同款，可视化默认）', async() => {
     const wrapper = await openDialog()
     // el-tab-pane 不懒加载：所有编辑器都挂载着，看的只是当前分区里的
     await clickTab(wrapper, 1)
-    // 路由与映射：模型重定向是代码编辑器（默认类型非 Vertex，无区域字段），无双模式编辑器
-    expect(wrapper.findAll('.kv-editor').filter(inActivePane)).toHaveLength(0)
+    // 公共字段只住在基础配置：名称不在路由与映射分区里
+    expect(wrapper.findAll('.el-dialog input[maxlength="128"]').filter(inActivePane)).toHaveLength(0)
+    // 路由与映射：模型重定向是双模式编辑器，默认可视化（键值行；默认类型
+    // 非 Vertex，无区域字段）
     expect(wrapper.findAll('.code-json').filter(inActivePane)).toHaveLength(1)
+    expect(wrapper.findAll('.code-json .kv-table').filter(inActivePane)).toHaveLength(1)
     await clickTab(wrapper, 2)
-    // 请求与响应：状态码映射 + 参数覆盖 / 请求头覆盖，三处都是代码编辑器
-    expect(wrapper.findAll('.kv-editor').filter(inActivePane)).toHaveLength(0)
+    // 请求与响应：状态码映射 + 参数覆盖 / 请求头覆盖，三处同款
     expect(wrapper.findAll('.code-json').filter(inActivePane)).toHaveLength(3)
+    expect(wrapper.findAll('.code-json .kv-table').filter(inActivePane)).toHaveLength(3)
     wrapper.unmount()
   })
 
@@ -166,6 +187,43 @@ describe('TemplatesPanel 表单的 Tab 分区（直接 JSON 配置）', () => {
     wrapper.unmount()
   })
 
+  it('渠道分组多选：同类型集合内增删不清已填内容；换类型重置基线并按新集合的交集带出模型', async() => {
+    mocks.listChannelGroups.mockResolvedValueOnce({ code: 200, data: [
+      { id: 7, name: 'A', channelType: 1, settleRate: 1, models: 'gpt-4o,gpt-4o-mini', enabled: true },
+      { id: 9, name: 'B', channelType: 1, settleRate: 0.8, models: 'gpt-4o,o3', enabled: true },
+      { id: 11, name: 'C', channelType: 3, settleRate: 1, models: '', enabled: true }
+    ] })
+    const wrapper = await openDialog()
+    const groupInput = () => wrapper.findAll('.el-dialog .select-stub-input')[1]
+    const modelsSelect = () => wrapper.findAll('.el-dialog .select-stub-input')[3]
+    // 新建默认绑 A：模型整单带出
+    expect((groupInput().element as HTMLInputElement).value).toBe('7')
+    expect((modelsSelect().element as HTMLInputElement).value).toBe('gpt-4o,gpt-4o-mini')
+    // 同类型增删（A+B）：类型不变，已填内容不动（模型不重置）
+    await groupInput().setValue('7,9')
+    expect((groupInput().element as HTMLInputElement).value).toBe('7,9')
+    expect((modelsSelect().element as HTMLInputElement).value).toBe('gpt-4o,gpt-4o-mini')
+    // 换到另一类型（C，Azure、无范围）：基线重置，范围空走自由填写
+    await groupInput().setValue('11')
+    expect(wrapper.findAll('.el-dialog .select-stub-input')).toHaveLength(3)
+    expect(wrapper.find('.el-dialog textarea[placeholder="gpt-4o,gpt-4o-mini"]').exists()).toBe(true)
+    // 回到同类型的 A+B：模型按两分组范围的交集带出
+    await groupInput().setValue('7,9')
+    expect((modelsSelect().element as HTMLInputElement).value).toBe('gpt-4o')
+    wrapper.unmount()
+  })
+
+  it('远端分组多选：勾选集合以逗号串提交口径（多选框数组 ↔ 表单逗号串）', async() => {
+    mocks.listPoolGroups.mockResolvedValueOnce({ code: 200, data: ['default', 'vip'] })
+    const wrapper = await openDialog()
+    const remoteInput = () => wrapper.findAll('.el-dialog .select-stub-input')[2]
+    // 新建默认第一个；多选值回填（数组 toString 即逗号串）
+    expect((remoteInput().element as HTMLInputElement).value).toBe('default')
+    await remoteInput().setValue('default,vip')
+    expect((remoteInput().element as HTMLInputElement).value).toBe('default,vip')
+    wrapper.unmount()
+  })
+
   it('模型必选：分组范围空时自由填写，留空拦住保存，填上即放行', async() => {
     // 只有「范围空 = 不限」的分组：模型走自由填写分支，但同样不允许为空
     mocks.listChannelGroups.mockResolvedValueOnce({ code: 200, data: [
@@ -189,22 +247,22 @@ describe('TemplatesPanel 表单的 Tab 分区（直接 JSON 配置）', () => {
     wrapper.unmount()
   })
 
-  it('编辑器一键示例：点「填入示例模板」即填入 JSON 代码，「清空」一键还原为空', async() => {
+  it('编辑器一键示例：可视化态点「填入示例模板」即成键值行，「清空」一键还原为空', async() => {
     const wrapper = await openDialog()
     await clickTab(wrapper, 1)
     // 编辑器子树在重渲染时可能整棵重建，每步都从活树重新解析
     const editor = () => wrapper.findAll('.code-json').filter(inActivePane)[0]
-    // 工具栏的示例按钮：点了即填入 JSON 代码
+    // 工具栏的示例按钮：点了即解析成可视化键值行
     const fill = editor().findAll('button').find(b => b.text() === t('nasub.templates.jsonTemplate'))
     await fill!.trigger('click')
     await nextTick()
-    expect((editor().get('.code-area textarea').element as HTMLTextAreaElement).value)
-      .toBe('{"gpt-4o":"gpt-4o-2024-08-06"}')
-    // 一键清空
+    expect((editor().get('.kv-row .kv-key input').element as HTMLInputElement).value).toBe('gpt-4o')
+    expect((editor().get('.kv-row .kv-value input').element as HTMLInputElement).value).toBe('gpt-4o-2024-08-06')
+    // 一键清空：行没了、值回空串
     const clear = editor().findAll('button').find(b => b.text() === t('nasub.editors.clear'))
     await clear!.trigger('click')
     await nextTick()
-    expect((editor().get('.code-area textarea').element as HTMLTextAreaElement).value).toBe('')
+    expect(editor().findAll('.kv-row')).toHaveLength(0)
     wrapper.unmount()
   })
 
@@ -213,6 +271,10 @@ describe('TemplatesPanel 表单的 Tab 分区（直接 JSON 配置）', () => {
     await clickTab(wrapper, 1)
     // 编辑器子树在重渲染时可能整棵重建，每步都从活树重新解析
     const editor = () => wrapper.findAll('.code-json').filter(inActivePane)[0]
+    // 坏值防线在 JSON 代码形态里走：先把编辑器切到代码态
+    const codeBtn = editor().findAll('button').find(b => b.text() === t('nasub.editors.code'))
+    await codeBtn!.trigger('click')
+    await nextTick()
     const area = () => editor().get('.code-area textarea')
     // 合法值正常回传
     await area().setValue('{"gpt-4o":"gpt-4o-2024-08-06"}')
@@ -225,6 +287,50 @@ describe('TemplatesPanel 表单的 Tab 分区（直接 JSON 配置）', () => {
     await area().setValue('{"gpt-4o": "gpt-4o-2024-08-06"}')
     await nextTick()
     expect(editor().find('.code-error').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+/** 列表渲染形态：ProTable 的 default 槽包进真 el-table（列定义靠它注入
+ *  表格上下文，行渲染也要它）——站点状态标记列的用例走这里。 */
+async function mountList() {
+  const wrapper = mount(TemplatesPanel, {
+    global: {
+      plugins: [ElementPlus],
+      stubs: {
+        teleport: true,
+        ProTable: {
+          props: ['table'],
+          template: '<div class="protable-stub"><el-table :data="table.rows"><slot /></el-table></div>'
+        }
+      }
+    }
+  })
+  await flushPromises()
+  await nextTick()
+  return wrapper
+}
+
+describe('TemplatesPanel 模板列表的站点状态标记', () => {
+  // 绑定站点停收（accept_new=false）/连接不可用（poolReason）：行仍列出
+  // （管理面看得见受影响面），但带红标记——模板已不可被上号选中
+  it('停收/失联站点的模板行带标记，健康站点无标记', async() => {
+    const row = (over: Record<string, unknown>) => ({
+      id: 0, name: '', groupIds: [7], channelGroupNames: ['官方直连'], channelType: 1,
+      baseUrl: '', models: 'gpt-4o', groupName: 'default', poolId: 1, poolName: 'p1',
+      priority: 0, weight: 0, enabled: true, ...over
+    })
+    mocks.listTemplates.mockResolvedValueOnce({ code: 200, data: { list: [
+      row({ id: 1, name: 'ok-tpl', poolAcceptNew: true, poolReason: '' }),
+      row({ id: 2, name: 'stopped-tpl', poolId: 2, poolName: 'p2', poolAcceptNew: false, poolReason: '' }),
+      row({ id: 3, name: 'down-tpl', poolId: 2, poolName: 'p2', poolAcceptNew: true, poolReason: 'ping refused' })
+    ] as never, count: 3 }})
+    const wrapper = await mountList()
+    const rows = wrapper.findAll('.el-table__row')
+    expect(rows).toHaveLength(3)
+    expect(rows[0].find('.pool-state-tag').exists()).toBe(false)
+    expect(rows[1].find('.pool-state-tag').text()).toBe(t('nasub.templates.poolStopped'))
+    expect(rows[2].find('.pool-state-tag').text()).toBe(t('nasub.templates.poolDisabled'))
     wrapper.unmount()
   })
 })

@@ -161,6 +161,35 @@ describe('ProxyPoolPanel 代理池', () => {
     wrapper.unmount()
   })
 
+  // 轮询只在页面看得见时进行：后台标签页里一整夜不问一次，回来立即补上。
+  // 只接管 interval（flushPromises 靠 setTimeout/setImmediate，保持真表）。
+  it('30s 轮询：页面可见时按拍请求，隐藏时不请求，回到可见立即补一次', async() => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      Object.defineProperty(document, 'hidden', { value: false, configurable: true })
+      const wrapper = await mountPanel()
+      const firstLoad = mocks.listProxyPool.mock.calls.length
+
+      vi.advanceTimersByTime(30_000)
+      await flushPromises()
+      expect(mocks.listProxyPool.mock.calls.length).toBe(firstLoad + 1)
+
+      Object.defineProperty(document, 'hidden', { value: true, configurable: true })
+      vi.advanceTimersByTime(30_000 * 600)
+      await flushPromises()
+      expect(mocks.listProxyPool.mock.calls.length).toBe(firstLoad + 1)
+
+      Object.defineProperty(document, 'hidden', { value: false, configurable: true })
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushPromises()
+      expect(mocks.listProxyPool.mock.calls.length).toBe(firstLoad + 2)
+      wrapper.unmount()
+    } finally {
+      Object.defineProperty(document, 'hidden', { value: false, configurable: true })
+      vi.useRealTimers()
+    }
+  })
+
   // 删除提示按响应分支：迁移 / 清空（无可用替补，代理重置为空改为直连）/
   // 两者都有 / 都没有。行删除按钮由 ProTable 桩的 actions 插槽渲染。
   const removeRow = async(wrapper: Awaited<ReturnType<typeof mountPanel>>) => {

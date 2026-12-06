@@ -15,13 +15,13 @@ type PoolAPI interface {
 	Status(ctx context.Context) (float64, error)
 	Groups(ctx context.Context) ([]string, error)
 
-		RecentChannels(ctx context.Context, page int) ([]ListedChannel, int, error)
-		// RecentEnabled is the rotation set of the refresh loop: the enabled
-		// channels only (the list endpoint's own status filter). See client.go.
-		RecentEnabled(ctx context.Context, page int) ([]ListedChannel, int, error)
-		// RecentDisabled pages the disabled channels (status=0) for adaptive
-		// bulk absence detection when mass disables occur. See client.go.
-		RecentDisabled(ctx context.Context, page int) ([]ListedChannel, int, error)
+	RecentChannels(ctx context.Context, page int) ([]ListedChannel, int, error)
+	// RecentEnabled is the rotation set of the refresh loop: the enabled
+	// channels only (the list endpoint's own status filter). See client.go.
+	RecentEnabled(ctx context.Context, page int) ([]ListedChannel, int, error)
+	// RecentDisabled pages the disabled channels (status=0) for adaptive
+	// bulk absence detection when mass disables occur. See client.go.
+	RecentDisabled(ctx context.Context, page int) ([]ListedChannel, int, error)
 	// ChannelProbe / LogTailPage feed the worker's event-driven refresh: the
 	// cheapest change fingerprint the list answers, and the consume-log tail
 	// that names the channels that spent since a cursor. See client.go and
@@ -93,6 +93,12 @@ type AuditEventsAPI interface {
 	ChannelAuditEvents(ctx context.Context, start, end int64) (ChannelAuditSummary, error)
 }
 
+// AuditPagesAPI reads the same feed page by page: the worker hands each page
+// its own read token and stops when the window runs out of pages.
+type AuditPagesAPI interface {
+	ChannelAuditEventsPage(ctx context.Context, start, end int64, page int) (ChannelAuditSummary, bool, error)
+}
+
 // compile-time proof the new-api client implements the core and fast interfaces.
 var (
 	_ PoolAPI        = (*Client)(nil)
@@ -101,4 +107,5 @@ var (
 	_ LogStreamAPI   = (*Client)(nil)
 	_ BatchStatusAPI = (*Client)(nil)
 	_ AuditEventsAPI = (*Client)(nil)
+	_ AuditPagesAPI  = (*Client)(nil)
 )

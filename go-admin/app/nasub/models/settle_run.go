@@ -8,11 +8,12 @@ import (
 // worker's round for bill day X runs at most once to completion — the row
 // is claimed when the round starts, its CursorId/counts move with every
 // committed chunk, and it closes done or failed. HeartbeatAt moves with
-// every committed step: a running row whose heartbeat went silent for a
-// while is a dead writer's, and the next round resumes from its cursor
-// instead of starting over. Rows are never deleted: the history of which
-// day's billing ran, how many bills it froze and why it failed is what an
-// operator reads when a day's bills are missing.
+// every committed step; the writer lease is the liveness proof (a new
+// writer only holds it after the previous one's TTL ran out), so a running
+// row always belongs to a dead writer and the next round takes it over and
+// resumes from its cursor at once. Rows are never deleted: the history of
+// which day's billing ran, how many bills it froze and why it failed is
+// what an operator reads when a day's bills are missing.
 type SettleRun struct {
 	models.Model
 	BillDate string `gorm:"size:10;uniqueIndex"` // 账单日（UTC 日期），一天一轮

@@ -1,6 +1,6 @@
 // Package middleware holds the module's own gin middlewares: the hard
-// boundary between the supplier workspace and the backend, and the proof of a
-// sensitive action.
+// boundary between the supplier workspace and the backend, and the audit
+// trail of sensitive actions.
 package middleware
 
 import (

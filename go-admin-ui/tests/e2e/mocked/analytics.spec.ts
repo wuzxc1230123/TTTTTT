@@ -126,8 +126,9 @@ test.describe('analytics', () => {
     // vue-router answers a navigation to the current route with a duplicated
     // navigation failure. Nothing moves on screen, so nothing was visited --
     // but this is an easy click to make repeatedly, and counted it would put
-    // whichever page a user sits on at the top of every report.
-    await page.locator('.el-menu-item', { hasText: 'Product' }).click()
+    // whichever page a user sits on at the top of every report. Clicking the
+    // CURRENT page's own menu entry (Role = /admin/sys-role) is that click.
+    await page.locator('.el-menu-item', { hasText: 'Role' }).click()
     await page.waitForTimeout(500)
 
     expect(await pageViews()).toHaveLength(1)

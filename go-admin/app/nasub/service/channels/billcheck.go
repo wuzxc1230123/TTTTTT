@@ -109,11 +109,67 @@ func RegisterBillCheck(ctx context.Context, orm *gorm.DB, poolID int64, newapiID
 	}
 }
 
-// DueBillChecks answers the open watch rows whose read is due (oldest due
-// first). limit caps the pass — the caller passes what the round's budget
-// still allows, so the checks yield to the rotation.
-func DueBillChecks(ctx context.Context, orm *gorm.DB, now int64, limit int) []models.BillCheck {
-	return DueBillChecksForPool(ctx, orm, 0, now, limit)
+// backfillPage is one page of the backfill query; backfillPages caps a pass.
+// In a healthy deployment the gap is the one or two rows of the crash
+// instant, so the caps are purely defensive — a stuck database cannot spend
+// the round's whole budget here.
+const (
+	backfillPage  = 200
+	backfillPages = 20
+)
+
+// BackfillDisabledBillChecks registers the watch row of every channel that
+// sits disabled with no bill_check row at all. applyStatus recaches the
+// disabled status before registering (service.go), so a crash in between
+// leaves a channel that reads disabled but is not watched; past the watch
+// window StaleDisabledIDs suppresses its re-reads and nothing would ever
+// notice — the late final charge never reaches the snapshot columns and the
+// freeze under-bills silently. Only the completely-missing rows are filled:
+// an open row is already watched and a closed row went through the normal
+// pipeline, so neither is touched — a normally closed row is never reopened
+// and the pass cannot churn. The window matches the bill sweep's (48h):
+// older residuals belong to the daily full pass, not to a watch row. DB-only
+// (no site IO); the daily round runs it once before the sweep, paging by
+// channel id until empty — a registered row drops out of the anti-join, so
+// the pagination converges on its own.
+func BackfillDisabledBillChecks(ctx context.Context, orm *gorm.DB, window time.Duration) (int, error) {
+	if orm == nil || window <= 0 {
+		return 0, nil
+	}
+	since := time.Now().Add(-window).Unix()
+	total, lastID := 0, 0
+	for page := 0; page < backfillPages; page++ {
+		var rows []struct {
+			ChannelID int
+			Name      string
+			PoolID    int64
+			NewApiID  int
+		}
+		err := orm.WithContext(ctx).Raw(`SELECT c.id AS channel_id, c.name AS name,
+			p.pool_id AS pool_id, p.newapi_channel_id AS new_api_id
+			FROM nasub_channel c
+			JOIN nasub_channel_placement p ON p.channel_id = c.id AND p.deleted_at = 0
+			WHERE c.id > ? AND c.deleted_at = 0
+				AND c.cached_status IN (2, 3)
+				AND c.cached_updated_at IS NOT NULL AND c.cached_updated_at > ?
+				AND NOT EXISTS (SELECT 1 FROM nasub_bill_check bc WHERE bc.channel_id = c.id)
+			ORDER BY c.id, p.seq, p.pool_id
+			LIMIT ?`, lastID, since, backfillPage).Scan(&rows).Error
+		if err != nil {
+			return total, err
+		}
+		if len(rows) == 0 {
+			break
+		}
+		for i, r := range rows {
+			RegisterBillCheck(ctx, orm, r.PoolID, r.NewApiID, r.ChannelID, "disabled", r.Name)
+			if i == 0 || r.ChannelID != rows[i-1].ChannelID {
+				total++ // one channel may hold several placements; the first row wins
+			}
+		}
+		lastID = rows[len(rows)-1].ChannelID
+	}
+	return total, nil
 }
 
 // DueBillChecksForPool answers due open watch rows scoped to poolID (when
@@ -256,4 +312,42 @@ func WriteWatchedBill(ctx context.Context, orm *gorm.DB, pools *connection.Pools
 	}
 	WriteSnapshot(ctx, orm, channelID, Snapshot{UsedQuota: used})
 	return true
+}
+
+// SweepableBillChecks answers up to limit closed watch rows closed inside
+// the window (updated_at >= sinceUnix) and not swept since sweptBefore —
+// least recently swept first. The daily sweep re-reads them so a charge that
+// landed after the 20-minute watch still reaches the snapshot before the
+// daily freeze folds it into a bill.
+//
+// A closed row's due_at is its last sweep (MarkBillChecksSwept): nothing
+// schedules a closed row, so the column is free to say when the sweep last
+// looked at it. Reading from the newest closed rows down, as this used to,
+// fed the sweep the same rows every day whenever the window held more than
+// one run's time box could read — the rows behind them left the 48 hours
+// never re-read, and a late charge among them never reached a bill. Oldest
+// sweep first, each run takes the rows that have waited longest.
+func SweepableBillChecks(ctx context.Context, orm *gorm.DB, sinceUnix int64, sweptBefore time.Time, limit int) []models.BillCheck {
+	if orm == nil || limit <= 0 {
+		return nil
+	}
+	var rows []models.BillCheck
+	if err := orm.WithContext(ctx).
+		Where("done = ? AND updated_at >= ? AND due_at <= ?", true, time.Unix(sinceUnix, 0), sweptBefore.Unix()).
+		Order("due_at ASC, id ASC").Limit(limit).Find(&rows).Error; err != nil {
+		return nil
+	}
+	return rows
+}
+
+// MarkBillChecksSwept stamps the rows as swept at unix-seconds `at`: they
+// are due for the next sweep BillCheckEvery after it, behind every row not
+// swept this run. updated_at is left alone — it is the row's place in the
+// sweep window.
+func MarkBillChecksSwept(ctx context.Context, orm *gorm.DB, ids []int, at int64) error {
+	if orm == nil || len(ids) == 0 {
+		return nil
+	}
+	return orm.WithContext(ctx).Model(&models.BillCheck{}).Where("id IN ?", ids).
+		UpdateColumn("due_at", at).Error
 }

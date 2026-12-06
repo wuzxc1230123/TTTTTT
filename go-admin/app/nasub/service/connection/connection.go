@@ -125,12 +125,13 @@ func (c ConnConfig) DialectName() string {
 // why it cannot be used, and then only the fields up to QuotaPerUnit (as last
 // stored, 0 if never read) are set.
 type Pool struct {
-	ID           int64
-	Name         string
-	AcceptNew    bool
-	QuotaPerUnit float64
-	Reason       string
-	API          newapi.PoolAPI
+	ID              int64
+	Name            string
+	AcceptNew       bool
+	QuotaPerUnit    float64
+	ServiceIdentity string // 本系统在该站点的服务身份（用户名）：审计归因「我方 vs 带外」的锚
+	Reason          string
+	API             newapi.PoolAPI
 }
 
 // slot holds a pool as it is now: Retry replaces an unavailable one in place.
@@ -205,21 +206,26 @@ func (p *Pools) RefreshQuotaPerUnit(id int64, qpu float64) {
 	}
 }
 
-// openPool opens row; how new-api's side fails is the pool's Reason. The
-// error is the app database.
-func openPool(ctx context.Context, orm *gorm.DB, box *secret.Box, row models.Pool) (*Pool, error) {
-	p := &Pool{ID: int64(row.Id), Name: row.Name, AcceptNew: row.AcceptNew, QuotaPerUnit: row.QuotaPerUnit}
+// openPool opens row; how new-api's side fails is the pool's Reason. What it
+// writes back to the app database (the quota unit, the service identity) is
+// a cache for the pages and the next open: a failed write is logged and the
+// pool opens all the same — the unit in memory is the one the site just
+// answered. Failing the open on it used to cost the whole set (Load) for one
+// unwritable row, and nothing reopened a set that never came up.
+func openPool(ctx context.Context, orm *gorm.DB, box *secret.Box, row models.Pool) *Pool {
+	p := &Pool{ID: int64(row.Id), Name: row.Name, AcceptNew: row.AcceptNew, QuotaPerUnit: row.QuotaPerUnit,
+		ServiceIdentity: row.ServiceIdentity}
 	c, err := Decrypt(box, row)
 	if err != nil {
 		p.Reason = reasonDecrypt
-		return p, nil
+		return p
 	}
 	ctx, cancel := context.WithTimeout(ctx, openTimeout)
 	defer cancel()
 	api, err := buildPoolAPI(c.BaseURL, c.PAT, c)
 	if err != nil {
 		p.Reason = reason(err)
-		return p, nil
+		return p
 	}
 	// 登录模式的站点:连接器的登录会话持久化到站点行(login_session 列,
 	// 与凭据同一把 NewAPI 子密钥密封)——进程重启/重建容器后经刷新链接续
@@ -230,19 +236,42 @@ func openPool(ctx context.Context, orm *gorm.DB, box *secret.Box, row models.Poo
 	}
 	if err := api.Ping(ctx); err != nil {
 		p.Reason = reason(err)
-		return p, nil
+		return p
 	}
 	qpu, err := api.Status(ctx)
 	if err != nil {
 		p.Reason = reason(err)
-		return p, nil
+		return p
 	}
 	p.QuotaPerUnit = qpu
 	p.API = api
-	if err := orm.Model(&models.Pool{}).Where("id = ?", row.Id).Update("quota_per_unit", qpu).Error; err != nil {
-		return nil, err
+	if werr := orm.Model(&models.Pool{}).Where("id = ?", row.Id).Update("quota_per_unit", qpu).Error; werr != nil {
+		log.Printf("new-api pool %d: the site's quota unit could not be stored", row.Id)
 	}
-	return p, nil
+	// 服务身份锚（失联归因）：站点审计行的操作者与它相等 = 我方推送的回声，
+	// 不等 = 站点带外改动。登录模式自带登录名；PAT 模式经 /api/user/self
+	// 现读一次并回写站点行，之后的开池不再请求。发现失败不挡开池——归因
+	// 降级为「来源不明」。
+	if client, ok := api.(*newapi.Client); ok {
+		identity := p.ServiceIdentity
+		if identity == "" {
+			identity = client.IdentityHint()
+		}
+		if identity == "" {
+			wctx, wcancel := context.WithTimeout(context.Background(), openTimeout)
+			who, werr := client.WhoAmI(wctx)
+			wcancel()
+			if werr == nil && who != "" {
+				identity = who
+			}
+		}
+		p.ServiceIdentity = identity
+		if identity != "" && identity != row.ServiceIdentity {
+			_ = orm.Model(&models.Pool{}).Where("id = ?", row.Id).
+				Update("service_identity", identity).Error
+		}
+	}
+	return p
 }
 
 // poolSessionStore is the site row's login-session persistence: the blob is
@@ -275,8 +304,9 @@ func poolSessionStore(orm *gorm.DB, box *secret.Box, id int64) newapi.SessionSto
 }
 
 // Load opens every stored pool at once: one that fails only has its Reason.
-// Without pools it is ErrUnavailable; any other error is the app database.
-// The set it returns is what Reload swaps out, whole.
+// Without pools it is ErrUnavailable; any other error is the app database
+// (the stored rows could not be read — nothing is there to open). The set it
+// returns is what Reload swaps out, whole.
 func Load(ctx context.Context, orm *gorm.DB, box *secret.Box) (*Pools, error) {
 	if orm == nil {
 		// GetDbByTenant hands back nil until the database is wired — an
@@ -293,24 +323,15 @@ func Load(ctx context.Context, orm *gorm.DB, box *secret.Box) (*Pools, error) {
 		return nil, unavailable("尚未配置")
 	}
 	pools := &Pools{slots: make([]*slot, len(rows))}
-	errs := make([]error, len(rows))
 	var wg sync.WaitGroup
 	for i, row := range rows {
 		s := &slot{id: int64(row.Id), version: int64(row.Version)}
 		pools.slots[i] = s
 		wg.Go(func() {
-			p, err := openPool(ctx, orm, box, row)
-			if err != nil {
-				p = &Pool{ID: int64(row.Id)}
-			}
-			s.p.Store(p)
-			errs[i] = err
+			s.p.Store(openPool(ctx, orm, box, row))
 		})
 	}
 	wg.Wait()
-	if err := errors.Join(errs...); err != nil {
-		return nil, err
-	}
 	return pools, nil
 }
 
@@ -669,8 +690,9 @@ func reason(err error) string {
 
 // RetryOnce opens again each pool that is unavailable, and puts it in place
 // once it opens. Only the row Load read: a changed one belongs to the next
-// Reload. The runtime calls this on its own ticker (the worker owns that
-// schedule from P2 on).
+// Reload. A pool still down takes the reason of this attempt — the pages
+// show why it cannot be used now, not why it could not an hour ago. The
+// worker owns this schedule.
 func (p *Pools) RetryOnce(ctx context.Context, orm *gorm.DB, box *secret.Box) {
 	for _, s := range p.slots {
 		if s.p.Load().Reason == "" {
@@ -680,17 +702,14 @@ func (p *Pools) RetryOnce(ctx context.Context, orm *gorm.DB, box *secret.Box) {
 		if err := orm.WithContext(ctx).First(&row, "id = ?", s.id).Error; err != nil || int64(row.Version) != s.version {
 			continue
 		}
-		next, err := openPool(ctx, orm, box, row)
-		if err != nil {
-			if ctx.Err() == nil {
-				log.Printf("reopen new-api pool %d: %v", s.id, err)
-			}
-			continue
+		if ctx.Err() != nil {
+			return // stopping: a cancelled probe says nothing about the site
 		}
+		next := openPool(ctx, orm, box, row)
 		if next.Reason == "" {
-			s.p.Store(next)
 			log.Printf("new-api pool %d is back", s.id)
 		}
+		s.p.Store(next)
 	}
 }
 

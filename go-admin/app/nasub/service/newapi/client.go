@@ -122,6 +122,34 @@ func NewClient(baseURL, pat string) *Client {
 	return c
 }
 
+// WhoAmI resolves the username our credential acts as on the site — the
+// service identity the audit rows carry for our own pushes (失联归因的锚).
+// Best-effort by contract: a site that refuses or answers oddly returns an
+// error and the caller degrades to unknown attribution.
+func (c *Client) WhoAmI(ctx context.Context) (string, error) {
+	env, err := c.do(ctx, http.MethodGet, "/api/user/self", nil)
+	if err != nil {
+		return "", err
+	}
+	var u struct {
+		Username string `json:"username"`
+	}
+	if err := json.Unmarshal(env.Data, &u); err != nil {
+		return "", fmt.Errorf("new-api GET /api/user/self: unexpected data: %w", err)
+	}
+	return strings.TrimSpace(u.Username), nil
+}
+
+// IdentityHint answers the login-mode username without a round trip: the
+// dashboard credential's user part is exactly who the site's audit rows name
+// for our pushes. PAT mode answers "" — there the identity needs WhoAmI.
+func (c *Client) IdentityHint() string {
+	if c.loginMode {
+		return c.loginUser
+	}
+	return ""
+}
+
 // ChannelInput is the channel object of POST /api/channel/.
 type ChannelInput struct {
 	Type     int    `json:"type"`
@@ -417,7 +445,24 @@ func (c *Client) refreshSession(ctx context.Context) error {
 // may contain channel keys) are never included in errors. In login mode the
 // dashboard JWT is attached, and a 401 forces one re-login + retry (the JWT
 // is short-lived and may have been revoked mid-flight).
+//
+// The whole call runs under the pool's circuit breaker: a site failing
+// systematically (down, sustained 429s, timeouts) opens the breaker and calls
+// stop leaving the process until a half-open probe proves recovery.
 func (c *Client) call(ctx context.Context, timeout time.Duration, method, path string, body any) (envelope, error) {
+	entry, blkErr := c.breakerEnter()
+	if blkErr != nil {
+		return envelope{}, blkErr
+	}
+	env, err := c.callInner(ctx, timeout, method, path, body)
+	if entry != nil {
+		breakerTrace(entry, err)
+		entry.Exit()
+	}
+	return env, err
+}
+
+func (c *Client) callInner(ctx context.Context, timeout time.Duration, method, path string, body any) (envelope, error) {
 	env, err := c.callOnce(ctx, timeout, method, path, body)
 	if err != nil && c.loginMode && strings.Contains(err.Error(), "HTTP 401") {
 		c.loginMu.Lock()
@@ -641,6 +686,43 @@ func (c *Client) CreateChannel(ctx context.Context, req CreateRequest) ([]int, e
 	return data.IDs, nil
 }
 
+// FindChannelByName finds a channel by its (unique) push name — the read-back
+// that turns an ambiguous push (timeout / 5xx / dropped connection) into
+// either a success or a confirmed failure. Sites may prefix channel names
+// with their own tag（真机 18.139: "xiaoqi-16-"）, so the match is containment
+// on the unique timestamp+random segment, same as CreateChannel's id-less
+// recovery.
+func (c *Client) FindChannelByName(ctx context.Context, name string) (int, bool, error) {
+	rows, err := c.searchChannelsByKeyword(ctx, name)
+	if err != nil {
+		return 0, false, err
+	}
+	for i := range rows {
+		if strings.Contains(rows[i].Name, name) {
+			return rows[i].ID, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+// NameLookupAPI is answered by pool clients that can point-lookup a channel
+// by its push name — the optional capability create's read-back path uses.
+type NameLookupAPI interface {
+	FindChannelByName(ctx context.Context, name string) (id int, found bool, err error)
+}
+
+// IsConfirmedRejection reports whether err is the site refusing the request
+// outright (HTTP 4xx): whatever it was for cannot have taken effect, so no
+// read-back is needed. A timeout, a 5xx or a dropped connection is an UNKNOWN
+// outcome — the work may have been done.
+func IsConfirmedRejection(err error) bool {
+	var rej *Rejected
+	if errors.As(err, &rej) && rej.Status >= 400 && rej.Status < 500 {
+		return true
+	}
+	return false
+}
+
 // searchChannelsByKeyword asks the pool's channel search endpoint for every
 // channel matching keyword (id, name, key or base_url LIKE). It is the
 // back-compat path of CreateChannel: old deployments answer a create with no
@@ -741,8 +823,13 @@ func (c *Client) SetStatus(ctx context.Context, id, status int) (changed bool, e
 
 // BatchSetStatus updates up to ~100 channels' status in one upstream call via
 // POST /api/channel/status/batch, triggering only a single InitChannelCache()
-// on new-api instead of one per channel. Returns the number of channels whose
-// status actually changed.
+// on new-api instead of one per channel.
+//
+// The site applies the batch id by id and answers only how many it changed —
+// an id it did nothing for (a channel its memory cache has not learned yet
+// answers success and stays as it was) is not an error. The answer is that
+// count, or -1 when the site's build does not say: the caller tells a fully
+// applied batch from one that may have skipped ids (drainStatusBatch).
 func (c *Client) BatchSetStatus(ctx context.Context, ids []int, status int) (int, error) {
 	if len(ids) == 0 {
 		return 0, nil
@@ -754,17 +841,43 @@ func (c *Client) BatchSetStatus(ctx context.Context, ids []int, status int) (int
 	if err != nil {
 		return 0, err
 	}
-	var data struct {
-		Changed int `json:"changed"`
-		Count   int `json:"count"`
+	changed, err := batchChanged(env.Data)
+	if err != nil {
+		return 0, fmt.Errorf("new-api POST /api/channel/status/batch: unexpected data: %w", err)
 	}
-	if err := json.Unmarshal(env.Data, &data); err == nil {
-		if data.Changed > 0 {
-			return data.Changed, nil
+	return changed, nil
+}
+
+// batchChanged reads the status batch's answer: how many channels the site
+// changed. new-api answers a bare number; a build that wraps it in an object
+// answers {changed} — or {count} when it only counts what it touched; a build
+// that says nothing answers -1.
+func batchChanged(raw json.RawMessage) (int, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return -1, nil
+	}
+	if raw[0] == '{' {
+		var data struct {
+			Changed *int `json:"changed"`
+			Count   *int `json:"count"`
 		}
-		return data.Count, nil
+		if err := json.Unmarshal(raw, &data); err != nil {
+			return 0, err
+		}
+		switch {
+		case data.Changed != nil:
+			return *data.Changed, nil
+		case data.Count != nil:
+			return *data.Count, nil
+		}
+		return -1, nil
 	}
-	return len(ids), nil
+	var n int
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // TestOptions are the optional parameters of a channel test.

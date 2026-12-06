@@ -20,9 +20,17 @@ settings:
     level: info
     enableddb: false
   jwt:
-    # NASUB_JWT_SECRET 环境变量优先于本值
+    # NASUB_JWT_SECRET 环境变量优先于本值。本占位值在仓库里公开可见，
+    # 启动守卫（common/middleware guardJwtSecret）已将其识别为弱密钥：
+    # 漏配环境变量时非 dev 模式直接拒绝启动，不会带着它上线。
     secret: please-override-via-NASUB_JWT_SECRET-env-0123456789abcdef
-    timeout: 3600
+    # 空闲时效 2h：最后一次请求 2 小时后过期。活跃用户由滑动重签自动续期
+    # （过半衰期时响应头下发 New-Token，前端 request.ts 拦截器换新，
+    # 见 common/middleware/sliding_token.go）
+    timeout: 7200
+    # 滑动续期绝对上限 7d：自首次签发起算，超过后不再续期、必须重登，
+    # 防被盗 token 无限续命；token 最长寿命 = timeout + maxrefresh
+    maxrefresh: 604800
   database:
     driver: mysql
     source: root:3d3bcb16d492ec3f1588632782a7435d@tcp(mysql:3306)/goadmin?charset=utf8mb4&parseTime=True&loc=Local&timeout=5000ms
@@ -35,6 +43,17 @@ settings:
   extend:
     # nasub.masterKey 只走 NASUB_MASTER_KEY 环境变量,不落盘
     # 请求日志落库:留空 = 开启、保留 15 天
+    nasub:
+      # 平台看板数据包同步间隔(秒):站点同步与首页刷新统一 3 分钟一轮
+      # (首页轮询读缓存包,不触碰站点;内容未变时轮询由版本短路兜成空响应)。
+      boardevery: 180
+    # 其余同步节奏(留空 = 默认):
+    #   channelevery: 60       # 渠道快照同步间隔(秒),界 60–3600,默认 60
+    #   siteevery: 300         # 站点巡检间隔(秒),界 60–3600,默认 300
+    #   requestlogevery: 120   # 请求日志落库间隔(秒),界 60–3600,默认 120
+    #   statecalls: 240        # 每站点每 180s 读调用预算
+    #   redisaddr: ""          # 留空退回进程内限流与本地调度
+    #   breaker: NASUB_BREAKER=off 可关上游熔断(默认开)
     rateLimit:
       inboundQPS: 200
     shutdown:

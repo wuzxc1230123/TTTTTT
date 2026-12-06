@@ -59,7 +59,7 @@ func (e Suppliers) ListSuppliers(c *gin.Context) {
 // CreateSupplier
 //
 //	@Summary      直接创建供应商账号
-//	@Description  建 sys_user（工作台角色）+ 供应商档案，一步完成；免 proof（不触碰既有账号）
+//	@Description  建 sys_user（工作台角色）+ 供应商档案，一步完成（不触碰既有账号，审计留痕）
 //	@Tags         nasub-users
 //	@Accept       json
 //	@Param        body  body  dto.SupplierCreateReq  true  "用户名/密码/昵称"
@@ -182,7 +182,7 @@ func (e Suppliers) UnmakeSupplier(c *gin.Context) {
 // RecordSettlement
 //
 //	@Summary      登记一笔结账
-//	@Description  只追加；金额 0-10^12，备注 ≤200 字
+//	@Description  只追加；金额 0-10^12，备注 ≤200 字。id 为子供应商时结账流水记在其总代名下（家族同一本账）
 //	@Tags         nasub-users
 //	@Accept       json
 //	@Param        id    path  int                   true  "sys_user id"
@@ -363,6 +363,7 @@ func (e Suppliers) GetSettleBillChannels(c *gin.Context) {
 // ListSettlements
 //
 //	@Summary      供应商的结账记录（分页）
+//	@Description  id 为子供应商时读其总代名下的家族流水（结账行记在总代账上）
 //	@Param        id         path  int     false  "sys_user id"
 //	@Param        start      query int     false  "起始 Unix 秒（含）"
 //	@Param        end        query int     false  "截止 Unix 秒（不含）"
@@ -398,7 +399,7 @@ func (e Suppliers) ListSettlements(c *gin.Context) {
 // ListSubSuppliers
 //
 //	@Summary      子供应商列表（总代工作台，分页）
-//	@Description  仅供应商总代可访问：名下（create_by 链）level=3 的子供应商，
+//	@Description  仅总供应商可访问：名下（create_by 链）level=3 的子供应商，
 //	@Description  带名下渠道（主表批次数）/已用/已结/待结（水位按总代的结账行，与结算弹窗同口径）
 //	@Tags         nasub-subs
 //	@Param        username   query  string  false  "账号模糊匹配"
@@ -428,7 +429,7 @@ func (e Suppliers) ListSubSuppliers(c *gin.Context) {
 //
 //	@Summary      总代创建子供应商
 //	@Description  建 sys_user（工作台角色，create_by=总代）+ level=3 档案，一步完成；
-//	@Description  仅供应商总代可调用（服务内校验，防角色配置漂移直调）
+//	@Description  仅总供应商可调用（服务内校验，防角色配置漂移直调）
 //	@Tags         nasub-subs
 //	@Accept       json
 //	@Param        body  body  dto.SubCreateReq  true  "用户名/密码/昵称"

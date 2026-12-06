@@ -15,8 +15,9 @@ import (
 //   - GET /nasub/supplies（批次列表）与 POST /nasub/supplies/:id/status（批次
 //     启停）此前只授后台两角色（1802400000000），工作台三角色一律 403；
 //   - PUT /nasub/supplies/:id（批次修改，改主表 + 重跑匹配 + 子表三态同步）
-//     此前从未登记 sys_api，后台两角色也只有平台 admin 账号经 Casbin 豁免
-//     用得上，这里一并登记并授予后台两角色。
+//     此前从未登记 sys_api，只有平台 admin 账号经 Casbin 豁免用得上，
+//     这里一并登记。后台可见面走 admin 的 sys_role_menu 固化口径
+//     （1800700000000），不再单独授后台角色模板。
 //
 // 可见范围仍由服务端 Caller.Scope 划定（供应商=自己/家族，越界拒绝），授
 // 白名单不放大数据面。幂等：upsert + NOT EXISTS。
@@ -43,7 +44,6 @@ func _1803100000000NasubPortalSuppliesApi(db *gorm.DB, version string) error {
 		}
 		for _, key := range []string{
 			roleNasubPortal, roleNasubPortalMaster, roleNasubPortalSub,
-			roleNasubSuper, roleNasubAdmin,
 		} {
 			for k, method := range paths {
 				if err := tx.Exec(

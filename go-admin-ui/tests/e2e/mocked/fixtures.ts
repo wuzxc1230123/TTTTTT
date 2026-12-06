@@ -124,6 +124,30 @@ export const menuTree = {
           children: null
         }
       ]
+    },
+    {
+      // 失联渠道页（真实部署挂在 /nasub 目录下，菜单 9536
+      // NaSubAdminLostChannels）。这里给 e2e 一个独立根，避免与既有菜单
+      // 断言耦合；lost-channels.spec 用它驱动动态路由。
+      path: '/nasub',
+      component: 'Layout',
+      visible: '0',
+      menuName: 'NasubAdminRoot',
+      title: 'NaSub',
+      icon: 'star',
+      noCache: false,
+      children: [
+        {
+          path: 'admin/lost-channels',
+          component: '/nasub/admin/lost-channels/index',
+          visible: '0',
+          menuName: 'NaSubAdminLostChannels',
+          title: '失联渠道',
+          icon: 'link',
+          noCache: false,
+          children: null
+        }
+      ]
     }
   ]
 }

@@ -22,8 +22,16 @@
             </el-table-column>
             <el-table-column :label="$t('nasub.channelGroups.groupCol')" width="120" align="center">
               <template #default="{ row }">
-                <el-tag v-if="row.groupCount > 0" type="success" disable-transitions>
-                  {{ t('nasub.channelGroups.groupCount', { n: row.groupCount }) }}
+                <!-- 有停用分组时显示「启用/总数」（模型配置页同款口径）：
+                     停用的分组视同未分组，不能全数计入「N 个分组」 -->
+                <el-tag
+                  v-if="row.groupCount > 0"
+                  :type="row.groupEnabled > 0 ? 'success' : 'info'"
+                  disable-transitions
+                >
+                  {{ row.groupEnabled < row.groupCount
+                    ? `${row.groupEnabled}/${row.groupCount}`
+                    : t('nasub.channelGroups.groupCount', { n: row.groupCount }) }}
                 </el-tag>
                 <el-tag v-else type="warning" disable-transitions>{{ $t('nasub.channelGroups.ungrouped') }}</el-tag>
               </template>
@@ -127,10 +135,13 @@
         : $t('nasub.channelGroups.addTitle', { type: typeName(form.channelType ?? 0) })"
       width="560px"
       :close-on-click-modal="false"
+      :close-on-press-escape="false"
     >
       <el-form :model="form" label-width="auto">
         <el-form-item :label="$t('nasub.channelGroups.name')" required>
-          <el-input v-model="form.name" maxlength="40" />
+          <!-- show-word-limit 把 40 上限写在框上；maxlength 由浏览器管，
+               超限提交兜底在 save()（个别输入通道不触发原生截断） -->
+          <el-input v-model="form.name" maxlength="40" show-word-limit />
         </el-form-item>
         <el-form-item :label="$t('nasub.channelGroups.rate')" required>
           <el-input-number v-model="form.settleRate" :min="0.0001" :max="1000" :precision="4" :step="0.1" />
@@ -163,7 +174,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
@@ -238,9 +249,14 @@ const groupsOfType = computed(() => {
 
 const typeRows = computed(() =>
   PROVIDER_CATEGORY_ORDER.flatMap(category =>
-    CHANNEL_TYPE_CATALOG.filter(ty => ty.category === category).map(ty => ({
-      id: ty.id, name: ty.name, category, groupCount: groupsOfType.value.get(ty.id)?.length ?? 0
-    }))
+    CHANNEL_TYPE_CATALOG.filter(ty => ty.category === category).map(ty => {
+      const list = groupsOfType.value.get(ty.id) ?? []
+      return {
+        id: ty.id, name: ty.name, category,
+        groupCount: list.length,
+        groupEnabled: list.filter(g => g.enabled).length
+      }
+    })
   )
 )
 
@@ -269,6 +285,10 @@ const linkedRowClass = ({ row }: { row: ChannelGroupItem }) =>
 // 渠道类型随左侧选中自动带入（参考模型配置），弹窗内不再手选；编辑时即
 // 该分组绑定的类型，换类型 = 删组重建
 const form = reactive({ visible: false, id: 0, name: '', channelType: null as number | null, settleRate: 1, models: [] as string[] })
+
+// 打开编辑时的分组折扣原值：改价即重置（作废该组全部特殊折扣），保存前
+// 据此判断要不要弹确认
+let editRate = 1
 
 // 模型范围可选项 = 所选类型的白名单（「可选模型」页配置），随类型联动
 const modelOptions = computed(() => (form.channelType != null ? typeModels.value.get(form.channelType) : null) ?? [])
@@ -299,6 +319,7 @@ const openEdit = (row: ChannelGroupItem) => {
   form.channelType = row.channelType
   form.settleRate = row.settleRate
   form.models = row.models ? row.models.split(',').map(s => s.trim()).filter(Boolean) : []
+  editRate = row.settleRate
   form.visible = true
 }
 
@@ -309,10 +330,18 @@ const save = () => {
     ElMessage.error(t('nasub.channelGroups.nameRequired'))
     return
   }
+  // 与后端口径一致（channel_groups.go 分组名 ≤40）：maxlength 个别输入
+  // 通道不截断，这里再拦一次，别让用户等到提交才见后端报错
+  if (form.name.trim().length > 40) {
+    ElMessage.error(t('nasub.channelGroups.nameTooLong'))
+    return
+  }
   if (form.channelType == null) {
     ElMessage.error(t('nasub.channelGroups.typeRequired'))
     return
   }
+  // 收窄过 null 的类型值提到闭包外（form 是响应式对象，闭包内窄化失效）
+  const channelType = form.channelType
   if (form.settleRate == null || form.settleRate <= 0) {
     ElMessage.error(t('nasub.channelGroups.rateInvalid'))
     return
@@ -322,22 +351,35 @@ const save = () => {
     ElMessage.error(t('nasub.channelGroups.modelsRequired'))
     return
   }
-  const body = { name: form.name, channelType: form.channelType, settleRate: form.settleRate, models: form.models.join(',') }
-  void (async() => {
-    saving.value = true
-    try {
-      if (form.id) {
-        await updateChannelGroup(form.id, body)
-      } else {
-        await createChannelGroup(body)
+  // 改价即重置：后端会在同事务里作废该分组全部已通过的特殊折扣申请（全员
+  // 回落新分组价）——动的是所有用户的现价，确认框明示后果再放行。
+  const rateChanged = form.id > 0 && form.settleRate !== editRate
+  const body = { name: form.name, channelType, settleRate: form.settleRate, models: form.models.join(',') }
+  const run = () => {
+    void (async() => {
+      saving.value = true
+      try {
+        if (form.id) {
+          await updateChannelGroup(form.id, body)
+        } else {
+          await createChannelGroup(body)
+        }
+        ElMessage.success(t('nasub.channelGroups.saveOk'))
+        form.visible = false
+        await table.getList()
+      } finally {
+        saving.value = false
       }
-      ElMessage.success(t('nasub.channelGroups.saveOk'))
-      form.visible = false
-      await table.getList()
-    } finally {
-      saving.value = false
-    }
-  })()
+    })()
+  }
+  if (rateChanged) {
+    void ElMessageBox.confirm(t('nasub.channelGroups.rateChangeWarn'), t('nasub.channelGroups.rateChangeTitle'), {
+      type: 'warning',
+      confirmButtonClass: 'el-button--danger'
+    }).then(run).catch(() => undefined)
+    return
+  }
+  run()
 }
 
 // ── 批量启停（勾选行；已在目标态的行跳过） ─────────────────────────

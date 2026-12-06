@@ -8,19 +8,21 @@ import (
 	"go-admin/app/nasub/models"
 )
 
-// 折扣解析。折扣不落在渠道上：模板绑定「渠道分组」（nasub_channel_group），
-// 结算价随绑定走——一个渠道类型可挂多个分组（多套口径），折扣按各自绑定
-// 计；未绑定分组（存量行）或绑定了停用分组 = 面额 1。生效价 = 该渠道
-// owner 对其绑定分组的最新一条「已通过」特殊折扣申请（nasub_rate_apply，
-// 供应商发起、管理员审批，按分组）> 其总代（create_by）的同分组申请
-//（总代的折扣覆盖家族——子代理无需重复申请）> 绑定分组折扣 > 1。每日账单
-// 在记账时点冻结生效价（worker/daily.go），结算的一切数字都来自冻结值，
-// 这里只服务列表展示与记账两处。
+// 折扣解析。折扣不落在渠道上：模板绑定「渠道分组」（nasub_channel_group，
+// 可多个、同类型），结算价随**渠道的批次分组**走——提交时选定一个分组，
+// 只在该分组的绑定模板里匹配，折扣与模型范围按该分组计；模板多绑定时渠
+// 道折扣也跟提交所选分组，与账单口径一致。批次分组停用/悬空（分组已删）
+// 或未绑定 = 面额 1。生效价 = 该渠道 owner 对其分组的最新一条「已通过」
+// 特殊折扣申请（nasub_rate_apply，供应商发起、管理员审批，按分组）> 其
+// 总代（create_by）的同分组申请（总代的折扣覆盖家族——子代理无需重复申
+// 请）> 分组折扣 > 1。每日账单在记账时点冻结生效价（worker/daily.go），
+// 结算的一切数字都来自冻结值，这里只服务列表展示与记账两处。
 
 // GroupRateByTemplate answers each template's settle rate via its bound
-// group（渠道分组）。键 = 模板 id；未绑定分组、绑定了停用分组或绑定悬空
-// （分组已删）的模板缺席 = 面额 1，由调用方兜底。停用的分组视同未分组，
-// 与 checkTypeModels / 工作台折扣信息同规则。
+// groups（渠道分组）。键 = 模板 id，值 = 绑定集合中首个**启用**分组的折扣
+// （列表展示的默认口径；渠道实际生效价按其批次分组解析，见 EffectiveRates）。
+// 未绑定、绑定全部停用或悬空（分组已删）的模板缺席 = 面额 1，由调用方兜
+// 底。停用的分组视同未分组，与 checkTypeModels / 工作台折扣信息同规则。
 func GroupRateByTemplate(ctx context.Context, orm *gorm.DB) (map[int64]float64, error) {
 	var groups []models.ChannelGroup
 	if err := orm.WithContext(ctx).Where("enabled = ?", true).Find(&groups).Error; err != nil {
@@ -31,14 +33,15 @@ func GroupRateByTemplate(ctx context.Context, orm *gorm.DB) (map[int64]float64, 
 		rate[g.Id] = g.SettleRate
 	}
 	var tpls []models.Template
-	if err := orm.WithContext(ctx).Select("id", "group_id").Find(&tpls).Error; err != nil {
+	if err := orm.WithContext(ctx).Select("id", "group_ids").Find(&tpls).Error; err != nil {
 		return nil, err
 	}
 	out := make(map[int64]float64, len(tpls))
 	for _, t := range tpls {
-		if t.GroupId > 0 {
-			if r, ok := rate[t.GroupId]; ok {
+		for _, gid := range GroupIdList(t.GroupIds) { // rate 只装启用分组：首个命中即首个启用绑定
+			if r, ok := rate[gid]; ok {
 				out[int64(t.Id)] = r
+				break
 			}
 		}
 	}
@@ -104,21 +107,47 @@ func (x *RateIndex) Of(owner, admin, groupID int) (rate float64, name string) {
 }
 
 // EffectiveRates answers each mapping's channel's effective settle rate.
-// One read of the templates (bound group), the enabled groups' rates and the
-// approved applications covers the whole set; rows come back in id order so
-// the last write per (owner, channel group) pair is the latest approved
-// application — the one that wins.
+// One read of the supply batches (the group each submission matched under),
+// the templates (binding sets), the enabled groups' rates and the approved
+// applications covers the whole set; rows come back in id order so the last
+// write per (owner, channel group) pair is the latest approved application —
+// the one that wins.
 func EffectiveRates(ctx context.Context, orm *gorm.DB, ms []Mapping) map[int]float64 {
 	out := make(map[int]float64, len(ms))
 	if len(ms) == 0 {
 		return out
 	}
-	tplGroup := map[int64]int{}
+	// 渠道折扣按其批次的分组计（提交时选定，多绑定模板下与账单同口径）；
+	// 无批次的存量行落回模板绑定集合的首个启用分组。
+	tplGroups := map[int64][]int{}
 	if ts, err := ListTemplates(ctx, orm, false); err != nil {
 		logf("effective rates templates: %v", err)
 	} else {
 		for _, t := range ts {
-			tplGroup[t.ID] = t.GroupID
+			tplGroups[t.ID] = t.GroupIDs
+		}
+	}
+	supplyGroup := map[int]int{}
+	supplyIDs := make([]int, 0, len(ms))
+	seenSupply := map[int]bool{}
+	for _, m := range ms {
+		if m.SupplyID > 0 && !seenSupply[m.SupplyID] {
+			seenSupply[m.SupplyID] = true
+			supplyIDs = append(supplyIDs, m.SupplyID)
+		}
+	}
+	if len(supplyIDs) > 0 {
+		var srows []struct {
+			ID    int
+			Group int `gorm:"column:group_id"`
+		}
+		if err := orm.WithContext(ctx).Model(&models.Supply{}).Select("id", "group_id").
+			Where("id IN ?", supplyIDs).Scan(&srows).Error; err != nil {
+			logf("effective rates supply groups: %v", err)
+		} else {
+			for _, r := range srows {
+				supplyGroup[r.ID] = r.Group
+			}
 		}
 	}
 	// 启用分组的折扣：停用组视同未分组——整组（含其上的特殊折扣申请）
@@ -166,18 +195,28 @@ func EffectiveRates(ctx context.Context, orm *gorm.DB, ms []Mapping) map[int]flo
 	}
 	for _, m := range ms {
 		rate := 1.0
-		if m.TemplateID != nil {
+		gid := 0
+		if m.SupplyID > 0 {
+			gid = supplyGroup[m.SupplyID]
+		}
+		if gid <= 0 && m.TemplateID != nil {
+			for _, id := range tplGroups[*m.TemplateID] { // groupRate 只装启用分组：首个命中即首个启用绑定
+				if _, ok := groupRate[id]; ok {
+					gid = id
+					break
+				}
+			}
+		}
+		if gid > 0 {
 			// 分组停用/绑定悬空 = 未分组：面价 1，其上的申请折扣一并失效
-			if gid := tplGroup[*m.TemplateID]; gid > 0 {
-				if r, ok := groupRate[gid]; ok {
-					rate = r
-					// 子代理自己的申请优先（更贴近自己的渠道），否则总代的家族折扣。
-					if v, ok := approved[ownerGroup{int(m.OwnerUserID), gid}]; ok && v > 0 {
+			if r, ok := groupRate[gid]; ok {
+				rate = r
+				// 子代理自己的申请优先（更贴近自己的渠道），否则总代的家族折扣。
+				if v, ok := approved[ownerGroup{int(m.OwnerUserID), gid}]; ok && v > 0 {
+					rate = v
+				} else if m.AdminID > 0 && m.AdminID != m.OwnerUserID {
+					if v, ok := approved[ownerGroup{int(m.AdminID), gid}]; ok && v > 0 {
 						rate = v
-					} else if m.AdminID > 0 && m.AdminID != m.OwnerUserID {
-						if v, ok := approved[ownerGroup{int(m.AdminID), gid}]; ok && v > 0 {
-							rate = v
-						}
 					}
 				}
 			}

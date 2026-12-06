@@ -77,6 +77,18 @@ describe('stores/user', () => {
     })
   })
 
+  describe('updateToken', () => {
+    // 滑动续期入口:后端响应头 New-Token → request.ts 拦截器 → 此处。
+    // 与 login 相同的写入对:state 供内存读,cookie 供路由守卫与整页刷新。
+    it('stores the re-signed token in both state and the cookie', () => {
+      store.updateToken('tok-2')
+
+      expect(store.token).toBe('tok-2')
+      expect(auth.setToken).toHaveBeenCalledWith('tok-2')
+      expect(api.logout).not.toHaveBeenCalled()
+    })
+  })
+
   describe('getInfo', () => {
     it('populates profile, roles and permissions', async() => {
       api.getInfo.mockResolvedValue({ data: profile() })

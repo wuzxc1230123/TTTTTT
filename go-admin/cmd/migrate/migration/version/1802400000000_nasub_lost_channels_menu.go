@@ -13,10 +13,10 @@ import (
 
 // 「失联渠道」独立页（/nasub/admin/lost-channels，菜单 id 9536）：批次
 // （主表）status、渠道 want_status 与远端实际（快照）未收敛的渠道对账页。
-// 同批登记三条新 API（sys_api 9512+49/50/51）并把 casbin 白名单授后台两
-// 角色——GET /nasub/supplies 上一批（1800900000000 前后）已上线但漏了
-// casbin 登记，这里一并补上。admin 角色不在此授予（1800700000000 起在
-// 「角色管理」里配）。幂等：upsert + NOT EXISTS。
+// 同批登记三条新 API（sys_api 9512+49/50/51）——GET /nasub/supplies 上一批
+// （1800900000000 前后）已上线但漏了 casbin 登记，这里一并补上。后台可见
+// 面走 admin 的 sys_role_menu 固化口径（1800700000000 起在「角色管理」里
+// 配，AuthCheckRole 豁免 Enforce），不再单独授角色模板。幂等：upsert。
 func init() {
 	_, fileName, _, _ := runtime.Caller(0)
 	migration.Migrate.SetVersion(migration.GetFilename(fileName), _1802400000000NasubLostChannelsMenu)
@@ -43,40 +43,6 @@ func _1802400000000NasubLostChannelsMenu(db *gorm.DB, version string) error {
 			}
 		}
 
-		roleID := func(key string) int {
-			var r adminmodels.SysRole
-			if err := tx.Where("role_key = ?", key).First(&r).Error; err != nil {
-				return 0
-			}
-			return r.RoleId
-		}
-		paths := map[string]string{
-			"/api/v1/nasub/supplies":            "GET",
-			"/api/v1/nasub/supplies/:id/status": "POST",
-			"/api/v1/nasub/channels/lost-sync":  "GET",
-		}
-		for _, role := range []struct {
-			key string
-			id  int
-		}{
-			{roleNasubSuper, roleID(roleNasubSuper)}, {roleNasubAdmin, roleID(roleNasubAdmin)},
-		} {
-			if role.id == 0 {
-				continue
-			}
-			if err := tx.Exec(
-				"INSERT INTO sys_role_menu (role_id, menu_id) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sys_role_menu WHERE role_id = ? AND menu_id = ?)",
-				role.id, page.MenuId, role.id, page.MenuId).Error; err != nil {
-				return err
-			}
-			for k, method := range paths {
-				if err := tx.Exec(
-					"INSERT INTO casbin_rule (ptype, v0, v1, v2, v3, v4, v5) SELECT 'p', ?, ?, ?, '', '', '' WHERE NOT EXISTS (SELECT 1 FROM casbin_rule WHERE ptype='p' AND v0=? AND v1=? AND v2=?)",
-					role.key, k, method, role.key, k, method).Error; err != nil {
-					return err
-				}
-			}
-		}
 		return tx.Create(&common.Migration{Version: version}).Error
 	})
 }

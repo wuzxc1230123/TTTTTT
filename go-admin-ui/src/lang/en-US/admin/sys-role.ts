@@ -15,6 +15,13 @@ export default {
   addTitle: 'Add Role',
   editTitle: 'Edit Role',
   roleSort: 'Display Order',
+  dataScope: 'Data Scope',
+  dataScopePlaceholder: 'Select a data scope',
+  /** The two scopes this product draws: every row, or only the holder's own. */
+  dataScopes: {
+    all: 'All data',
+    self: 'Own records only'
+  },
   menuPermission: 'Menu Permissions',
   remark: 'Remark',
   remarkPlaceholder: 'Enter content',
@@ -39,6 +46,7 @@ export default {
   rules: {
     roleName: 'Role name is required',
     roleKey: 'Role key is required',
-    roleSort: 'Display order is required'
+    roleSort: 'Display order is required',
+    dataScope: 'Data scope is required'
   }
 }

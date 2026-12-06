@@ -53,6 +53,11 @@ func InitMiddleware(r *gin.Engine) {
 		// A process with no JWT middleware must not start serving requests.
 		log.Fatalf("JWT Init Error, %s", err.Error())
 	}
+	// Sliding renewal rides globally (see SlidingToken's doc): registered here
+	// it wraps every group's own JWT middleware and hands the SPA a re-signed
+	// token via the New-Token response header once the current one passes its
+	// half-life.
+	r.Use(SlidingToken(authMiddleware))
 	sdk.Runtime.SetMiddleware(JwtTokenCheck, authMiddleware.MiddlewareFunc())
 	sdk.Runtime.SetMiddleware(RoleCheck, AuthCheckRole())
 	sdk.Runtime.SetMiddleware(PermissionCheck, actions.PermissionAction())

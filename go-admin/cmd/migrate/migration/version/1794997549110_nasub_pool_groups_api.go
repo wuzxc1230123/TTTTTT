@@ -11,7 +11,8 @@ import (
 )
 
 // 模板表单的分组下拉数据源：GET /nasub/pools/:id/groups 读所选站点远端
-// new-api 的分组列表。只给「全部数据」的上号管理员（模板页的使用者）。
+// new-api 的分组列表。使用方是模板页，可见面走 admin 的 sys_role_menu
+// 固化口径（1800700000000），admin 账号豁免 Enforce。
 func init() {
 	_, fileName, _, _ := runtime.Caller(0)
 	migration.Migrate.SetVersion(migration.GetFilename(fileName), _1794997549110NasubPoolGroupsApi)
@@ -24,13 +25,6 @@ func _1794997549110NasubPoolGroupsApi(db *gorm.DB, version string) error {
 		}
 		for i := range apis {
 			if err := upsert(tx, &adminmodels.SysApi{}, "id = ?", apis[i].Id, &apis[i]); err != nil {
-				return err
-			}
-		}
-		for _, a := range apis {
-			if err := tx.Exec(
-				"INSERT INTO casbin_rule (ptype, v0, v1, v2, v3, v4, v5) SELECT 'p', ?, ?, ?, '', '', '' WHERE NOT EXISTS (SELECT 1 FROM casbin_rule WHERE ptype='p' AND v0=? AND v1=? AND v2=?)",
-				roleNasubSuper, a.Path, a.Action, roleNasubSuper, a.Path, a.Action).Error; err != nil {
 				return err
 			}
 		}

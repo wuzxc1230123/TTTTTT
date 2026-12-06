@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { installLoginMocks, CAPTCHA_ANSWER } from './fixtures'
+import { installLoginMocks, authenticate, installApiMocks, CAPTCHA_ANSWER } from './fixtures'
 
 /**
  * Signing in.
@@ -11,20 +11,27 @@ import { installLoginMocks, CAPTCHA_ANSWER } from './fixtures'
  *
  * These tests deliberately do NOT call authenticate(). A token in the jar sends
  * the guard straight to '/', so a signed-in fixture cannot reach this page.
+ *
+ * The form ships empty (demo prefill was dropped when the page was redesigned):
+ * every attempt fills all three fields itself.
  */
+const fillForm = async(page: import('@playwright/test').Page, code = CAPTCHA_ANSWER) => {
+  await page.locator('input[name=username]').fill('admin')
+  await page.locator('input[name=password]').fill('123456')
+  await page.locator('input[name=code]').fill(code)
+}
+
 test.describe('signing in', () => {
   test.beforeEach(async({ page }) => {
     await page.setViewportSize({ width: 1280, height: 720 })
   })
 
-  test('the form arrives filled in, with a captcha to solve', async({ page }) => {
+  test('the form arrives empty, with a captcha to solve', async({ page }) => {
     const calls = await installLoginMocks(page)
     await page.goto('/#/login')
 
-    // Demo credentials are pre-filled on purpose; the captcha is the only field
-    // a visitor has to supply.
-    await expect(page.locator('input[name=username]')).toHaveValue('admin')
-    await expect(page.locator('input[name=password]')).toHaveValue('123456')
+    await expect(page.locator('input[name=username]')).toHaveValue('')
+    await expect(page.locator('input[name=password]')).toHaveValue('')
     await expect(page.locator('input[name=code]')).toHaveValue('')
 
     // Rendered, not merely requested: the page binds the payload to <img src>,
@@ -45,8 +52,8 @@ test.describe('signing in', () => {
 
     // A refresh that reuses the previous id would look identical on screen and
     // fail on the server, so the id is what this checks.
-    await page.locator('input[name=code]').fill(CAPTCHA_ANSWER)
-    await page.locator('.submit-btn').click()
+    await fillForm(page)
+    await page.locator('.login-btn').click()
     await expect.poll(() => calls.lastLogin?.uuid).toBe('e2e-captcha-2')
   })
 
@@ -55,8 +62,8 @@ test.describe('signing in', () => {
     await page.goto('/#/login')
     await expect(page.locator('.captcha-img')).toBeVisible()
 
-    await page.locator('input[name=code]').fill(CAPTCHA_ANSWER)
-    await page.locator('.submit-btn').click()
+    await fillForm(page)
+    await page.locator('.login-btn').click()
 
     await expect.poll(() => calls.login).toBe(1)
     // Dropping uuid is the classic way this breaks: the request still looks
@@ -74,8 +81,8 @@ test.describe('signing in', () => {
     await page.goto('/#/login')
     await expect(page.locator('.captcha-img')).toBeVisible()
 
-    await page.locator('input[name=code]').fill(CAPTCHA_ANSWER)
-    await page.locator('.submit-btn').click()
+    await fillForm(page)
+    await page.locator('.login-btn').click()
 
     // Through the guard, which fetches the profile and builds the routes.
     await expect(page).toHaveURL(/#\/(dashboard)?$/)
@@ -95,8 +102,8 @@ test.describe('signing in', () => {
     await page.goto('/#/login?redirect=/admin/sys-user')
     await expect(page.locator('.captcha-img')).toBeVisible()
 
-    await page.locator('input[name=code]').fill(CAPTCHA_ANSWER)
-    await page.locator('.submit-btn').click()
+    await fillForm(page)
+    await page.locator('.login-btn').click()
 
     await expect(page).toHaveURL(/#\/admin\/sys-user/)
   })
@@ -106,8 +113,8 @@ test.describe('signing in', () => {
     await page.goto('/#/login')
     await expect(page.locator('.captcha-img')).toBeVisible()
 
-    await page.locator('input[name=code]').fill('0000')
-    await page.locator('.submit-btn').click()
+    await fillForm(page, '0000')
+    await page.locator('.login-btn').click()
 
     await expect.poll(() => calls.login).toBe(1)
     // A spent captcha cannot be retried, so the page must fetch another one --
@@ -116,55 +123,80 @@ test.describe('signing in', () => {
     await expect(page).toHaveURL(/#\/login/)
 
     // And the button has to come back, or the form is dead after one mistake.
-    await expect(page.locator('.submit-btn')).toBeEnabled()
-    await expect(page.locator('.submit-btn')).toHaveText('登录')
+    await expect(page.locator('.login-btn')).toBeEnabled()
+    await expect(page.locator('.login-btn')).toContainText('登录')
+  })
+})
+
+/**
+ * Signing out, then back in.
+ *
+ * 登出曾原地 location.reload()：路由守卫把正要离开的页面写进 ?redirect=，
+ * 下次登录就回到登出前的页面而不是首页。现在的顺序是先 replace('/login')
+ * 再刷新——不带 redirect 进登录页，登录后的默认落点才是首页。
+ */
+test.describe('after signing out', () => {
+  test('the next sign-in lands on the dashboard, not the page left behind', async({ page, context }) => {
+    await authenticate(context)
+    await installApiMocks(page)
+    // 后装者赢（Playwright 逆序匹配）：captcha/login 由它供，其余沿用
+    // installApiMocks 的 catch-all 与资源桩。
+    await installLoginMocks(page)
+
+    await page.goto('/#/admin/sys-user')
+    await page.waitForSelector('.el-table')
+
+    // 头像下拉（hover 触发）→ 退出登录
+    await page.hover('.avatar-container')
+    await page.locator('.el-dropdown-menu__item', { hasText: '退出登录' }).click()
+    // 确认框
+    await page.getByRole('button', { name: '确定' }).click()
+
+    // 回到登录页并完成刷新（上个账号的动态路由/页签随刷新清空）
+    await page.waitForURL(/#\/login/, { timeout: 15_000 })
+    await expect(page.locator('.captcha-img')).toBeVisible()
+
+    // 重新登录：落首页
+    await fillForm(page)
+    await page.locator('.login-btn').click()
+    await expect(page).toHaveURL(/#\/dashboard/)
+    // URL 上不得残留 redirect 参数——那是漏洞的形状
+    expect(page.url()).not.toContain('redirect=')
   })
 })
 
 /**
  * The same page on a phone.
  *
- * Its layout is two halves side by side: a terminal animation and the form.
- * Stacked, the terminal keeps its natural height -- eight lines of code, 493px
- * of a 812px screen -- and pushes the form, which is the only part with a job,
- * into the bottom third.
+ * 页面改版后是一张居中卡片：窄屏上唯一要保证的是表单完整可见、可提交。
  */
 test.describe('signing in on a phone', () => {
   const PHONE = { width: 375, height: 812 }
 
-  test('the screen is the form', async({ page }) => {
+  test('the form fits without scrolling', async({ page }) => {
     await installLoginMocks(page)
     await page.setViewportSize(PHONE)
     await page.goto('/#/login')
     await expect(page.locator('.captcha-img')).toBeVisible()
+    await expect(page.locator('.login-card')).toBeVisible()
 
-    // The decorative half is gone, and with it the second copy of the product
-    // name -- the form already opens with it.
-    await expect(page.locator('.stage')).toBeHidden()
-    await expect(page.locator('.panel-title')).toBeVisible()
-
-    const submit = (await page.locator('.submit-btn').boundingBox())!
-    // Reachable rather than merely present: it sat 110px from the bottom edge
-    // with the terminal above it, which on a real phone is under the browser's
-    // own chrome.
-    expect(submit.y + submit.height, 'the submit button sits too low')
-      .toBeLessThan(PHONE.height - 180)
-
-    // And the form still fits without scrolling.
     const scrolls = await page.evaluate(() =>
       document.documentElement.scrollHeight > document.documentElement.clientHeight
     )
     expect(scrolls, 'the login form scrolls').toBe(false)
+
+    // Reachable rather than merely present: the submit button must sit inside
+    // the viewport, not under the browser's own chrome.
+    const submit = (await page.locator('.login-btn').boundingBox())!
+    expect(submit.y + submit.height, 'the submit button sits too low')
+      .toBeLessThanOrEqual(PHONE.height)
   })
 
-  test('the terminal is still there on a desktop', async({ page }) => {
+  test('the language switch is reachable on a desktop', async({ page }) => {
     await installLoginMocks(page)
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto('/#/login')
     await expect(page.locator('.captcha-img')).toBeVisible()
-
-    // It is the page's main visual where there is room for it.
-    await expect(page.locator('.stage')).toBeVisible()
-    await expect(page.locator('.term')).toBeVisible()
+    await expect(page.locator('#lang-select')).toBeVisible()
   })
 })

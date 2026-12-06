@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -12,6 +13,8 @@ import (
 	"github.com/glebarez/sqlite"
 	"go.yaml.in/yaml/v3"
 	gormmysql "gorm.io/driver/mysql"
+
+	"go-admin/app/nasub/service/newapi"
 	"gorm.io/gorm"
 
 	"go-admin/app/nasub/models"
@@ -38,6 +41,7 @@ func seed() {
 		base   = flag.String("base-url", "http://"+defaultAddr, "mock 站点地址")
 		token  = flag.String("token", defaultToken, "mock 站点的 PAT（须与 serve 的 -token 一致）")
 		owner  = flag.Int("owner-id", 1, "批次归属 sys_user id（管理员后台全量可见，通常 1 即可）")
+		lost   = flag.Bool("lost", false, "播种离线渠道（失联）演示数据：五类失联来源各一条 + 收敛对照行")
 	)
 	flag.Parse()
 
@@ -64,7 +68,7 @@ func seed() {
 		log.Fatalf("open db: %v", err)
 	}
 	for _, m := range []any{&models.Pool{}, &models.Supply{}, &models.Channel{}, &models.ChannelPlacement{},
-		&models.SettleBill{}, &models.Settlement{}} {
+		&models.BillCheck{}, &models.SettleBill{}, &models.Settlement{}} {
 		if err := orm.AutoMigrate(m); err != nil {
 			log.Fatalf("migrate %T: %v", m, err)
 		}
@@ -85,6 +89,15 @@ func seed() {
 	}
 	if err := orm.Model(&pool).Update("pat", box.NewAPI.Seal(fmt.Sprintf("pool:%d:pat", pool.Id), []byte(*token))).Error; err != nil {
 		log.Fatalf("seal pat: %v", err)
+	}
+
+	// 离线渠道（失联）演示数据：五类失联来源 + 收敛对照，直接落在本地
+	// 快照列/投放状态/外部归因——失联渠道页是纯读路径，打开即有完整数据。
+	if *lost {
+		if err := seedLostBatch(orm, *owner, pool); err != nil {
+			log.Fatalf("seed lost batch: %v", err)
+		}
+		return
 	}
 
 	// 清掉上一轮的 mock 批次（硬删：软删行会占住已用汇总，结算口径含软删）
@@ -213,5 +226,130 @@ func intPtr(i int) *int { return &i }
 
 // seedNote marks the mock settlement row so a re-seed can drop it.
 const seedNote = "mocknewapi seed"
+
+// lostSeedPrefix 是离线渠道演示批次的标签前缀：重复 seed 先清这一批，与
+// 常规 MOCK- 前缀互不干扰（两条演示面可以共存）。
+const lostSeedPrefix = "MOCK-LOST-"
+
+// seedLostBatch 播种离线渠道（失联）演示数据：一个批次六条渠道，失联来源
+// 判定（lostSourceOf）的五类各一条——推送未送达 / 站点改动（带 ops-alice
+// 归因）/ 自动禁用 / 批次分歧 / 来源不明——外加一条完全收敛的对照行（不
+// 出现在失联页）。数据直接落在 cached_status、投放脏标志与外部归因列：
+// 失联渠道页是纯读路径（不碰站点），打开页面立即有完整数据；裁决动作
+// （采纳/重申）也只写本地。后台同步照常会把 cached 拉向站点实值，与预置
+// 漂移的走向一致（演示站点上这几条渠道本就处于停用/异常态）。
+func seedLostBatch(orm *gorm.DB, owner int, pool models.Pool) error {
+	var olds []models.Supply
+	if err := orm.Unscoped().Where("label LIKE ?", lostSeedPrefix+"%").Find(&olds).Error; err != nil {
+		return err
+	}
+	oldIDs := make([]int, len(olds))
+	for i, s := range olds {
+		oldIDs[i] = s.Id
+	}
+	if len(oldIDs) > 0 {
+		if err := orm.Unscoped().Where("channel_id IN (SELECT id FROM nasub_channel WHERE supply_id IN ?)", oldIDs).
+			Delete(&models.ChannelPlacement{}).Error; err != nil {
+			return err
+		}
+		if err := orm.Unscoped().Where("channel_id IN (SELECT id FROM nasub_channel WHERE supply_id IN ?)", oldIDs).
+			Delete(&models.BillCheck{}).Error; err != nil {
+			return err
+		}
+		if err := orm.Unscoped().Where("supply_id IN ?", oldIDs).Delete(&models.Channel{}).Error; err != nil {
+			return err
+		}
+		if err := orm.Unscoped().Where("id IN ?", oldIDs).Delete(&models.Supply{}).Error; err != nil {
+			return err
+		}
+	}
+
+	now := time.Now()
+	nowUnix := now.Unix()
+	supply := models.Supply{OwnerUserId: owner, AdminId: owner,
+		Label: lostSeedPrefix + "离线批次", Type: 1, Models: "gpt-4o,gpt-4o-mini",
+		Mode: "single", KeyCount: 6, Status: 1}
+	supply.CreateBy, supply.UpdateBy = owner, owner
+	if err := orm.Create(&supply).Error; err != nil {
+		return err
+	}
+
+	// 六个场景：意图/快照/投放状态/外部归因，逐条对应失联来源列的判定。
+	ts := now.Format("20060102150405")
+	type scenario struct {
+		name     string
+		want     int
+		cached   int   // cached_status
+		used     int64 // 站点原单位读数（QPU 500000 → $0.25 = 125000）
+		dirty    bool
+		attempts int
+		lastErr  string
+		note     map[string]any // external_note；nil = 无
+	}
+	scenarios := []scenario{
+		{name: "推送未送达", want: 1, cached: 2, used: 125000, dirty: true, attempts: 2, lastErr: "HTTP 429: rate limited"},
+		{name: "站点改动", want: 1, cached: 2, used: 210000, note: map[string]any{"actor": "ops-alice", "action": "channel.status_update", "at": nowUnix - 600}},
+		{name: "自动禁用", want: 1, cached: 3, used: 87000},
+		{name: "批次分歧", want: 2, cached: 2, used: 64000},
+		{name: "来源不明", want: 1, cached: 2, used: 158000},
+		{name: "收敛对照", want: 1, cached: 1, used: 45000},
+	}
+	for i, sc := range scenarios {
+		id := 910101 + i
+		name := fmt.Sprintf("%s离线批次-%s-%02d", lostSeedPrefix, ts, i+1)
+		cachedStatus := sc.cached
+		cachedQuota := float64(sc.used)
+		cachedAt := nowUnix
+		ch := models.Channel{
+			Model: common.Model{Id: id}, OwnerUserId: owner, AdminId: owner, SupplyId: &supply.Id,
+			Label: supply.Label, Name: name, Spec: []byte(`{"mode":"single"}`),
+			WantStatus: sc.want, CachedStatus: &cachedStatus,
+			CachedUsedQuota: &cachedQuota, CachedUpdatedAt: &cachedAt,
+		}
+		ch.CreateBy, ch.UpdateBy = owner, owner
+		if err := orm.Create(&ch).Error; err != nil {
+			return fmt.Errorf("channel %d: %w", id, err)
+		}
+		remote := newapi.Channel{ID: seedLostFirstID + i, Name: name, Status: sc.cached, UsedQuota: sc.used}
+		stateJSON, _ := json.Marshal(remote)
+		pl := models.ChannelPlacement{ChannelId: int(ch.Id), PoolId: int64(pool.Id),
+			State: models.PlacementCreated, NewapiChannelId: intPtr(seedLostFirstID + i),
+			Remark: fmt.Sprintf("portal:u%d:lost%03d", owner, i+1),
+			Attempts: sc.attempts, LastError: sc.lastErr, StatusDirty: sc.dirty,
+			StateJson: stateJSON, StateAt: nowUnix, CreateBy: owner}
+		if sc.dirty {
+			pl.NextAttemptAt = nowUnix + 120 // 退避中的补推：两分钟后才轮到
+		} else {
+			pl.NextAttemptAt = nowUnix
+		}
+		if sc.note != nil {
+			n, _ := json.Marshal(sc.note)
+			pl.ExternalNote = string(n)
+		}
+		pl.CreateBy = owner
+		if err := orm.Create(&pl).Error; err != nil {
+			return fmt.Errorf("placement %d: %w", id, err)
+		}
+	}
+
+	// 一条已关闭的账单核对（站点改动行）：每日兜底 sweep 的现成候选。
+	bc := models.BillCheck{ChannelId: 910102, PoolId: int64(pool.Id), NewApiId: seedLostFirstID + 1,
+		Done: true, FirstSeen: nowUnix - 1800, Until: nowUnix - 600, LastQuota: 210000,
+		StableRead: 2, Reason: "disabled", TargetName: "ch602"}
+	if err := orm.Create(&bc).Error; err != nil {
+		return err
+	}
+
+	fmt.Printf(`
+离线渠道演示数据已写入：
+  批次 MOCK-LOST-离线批次 id=%d（池 mock-site id=%d，6 渠道）
+    ch601 推送未送达（脏标志+退避）   ch602 站点改动（ops-alice 归因+账单核对）
+    ch603 自动禁用(cached=3)          ch604 批次分歧(want=2)
+    ch605 来源不明                    ch606 收敛对照（不出现在失联页）
+打开 /#/nasub/admin/lost-channels 即见「来源」列与裁决动作（以站点为准/
+以本系统为准）；全部数据只写本地，裁决也只写本地。
+`, supply.Id, pool.Id)
+	return nil
+}
 
 var _ = sql.Open // keep database/sql imported for driver documentation parity

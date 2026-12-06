@@ -106,6 +106,14 @@
     margin-top: 6vh;
   }
 
+  // 全站弹窗统一放大：各处 el-dialog 的 width 属性（440–1020px 不等）在此
+  // 统一覆盖为响应式大窗——宽屏一律 1200px，窄屏收到 92vw。EP 会把 width
+  // prop 写成行内样式，这里必须 !important 才能压过它，做到一处统一、后续
+  // 新弹窗不用再挑宽度。全屏弹窗不受影响。
+  &:not(.is-fullscreen) {
+    width: min(1200px, 92vw) !important;
+  }
+
   .el-dialog__header {
     padding: 15px 20px;
     margin-right: 0;

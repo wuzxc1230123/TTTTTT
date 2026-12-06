@@ -25,8 +25,8 @@ func _1794997549101NasubReadApi(db *gorm.DB, version string) error {
 				return err
 			}
 		}
-		// 白名单：三个模板角色共用读侧；brand 免鉴权无需策略
-		for _, role := range []string{roleNasubSuper, roleNasubAdmin, roleNasubPortal} {
+		// 白名单：供应商角色共用读侧；brand 免鉴权无需策略
+		for _, role := range []string{roleNasubPortal} {
 			for _, a := range apis {
 				if err := tx.Exec(
 					"INSERT INTO casbin_rule (ptype, v0, v1, v2, v3, v4, v5) SELECT 'p', ?, ?, ?, '', '', '' WHERE NOT EXISTS (SELECT 1 FROM casbin_rule WHERE ptype='p' AND v0=? AND v1=? AND v2=?)",

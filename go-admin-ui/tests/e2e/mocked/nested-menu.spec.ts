@@ -98,14 +98,14 @@ test.describe('a menu nested two levels deep', () => {
     await serveNestedMenu(page)
 
     await page.goto('/#/admin/sys-api')
-    await expect(columnHeaders(page)).toContainText(['地址'])
+    await expect(columnHeaders(page)).toContainText(['接口'])
 
     await page.goto('/#/admin/sys-role')
     await expect(columnHeaders(page)).toContainText(['权限字符'])
     await expect.poll(() => calls.role.list).toBe(1)
 
     await page.goto('/#/admin/sys-api')
-    await expect(columnHeaders(page)).toContainText(['地址'])
+    await expect(columnHeaders(page)).toContainText(['接口'])
   })
 
   /**
@@ -119,14 +119,14 @@ test.describe('a menu nested two levels deep', () => {
     await serveNestedMenu(page)
 
     await page.goto('/#/admin/sys-api')
-    await expect(columnHeaders(page)).toContainText(['地址'])
+    await expect(columnHeaders(page)).toContainText(['接口'])
     expect(calls.sysApi.list).toBe(1)
 
     await page.goto('/#/admin/sys-role')
     await expect(columnHeaders(page)).toContainText(['权限字符'])
 
     await page.goto('/#/admin/sys-api')
-    await expect(columnHeaders(page)).toContainText(['地址'])
+    await expect(columnHeaders(page)).toContainText(['接口'])
     expect(calls.sysApi.list).toBe(1)
   })
 
@@ -145,12 +145,12 @@ test.describe('a menu nested two levels deep', () => {
     await serveNestedMenu(page)
 
     await page.goto('/#/admin/sys-api')
-    await expect(columnHeaders(page)).toContainText(['地址'])
+    await expect(columnHeaders(page)).toContainText(['接口'])
 
     await page.goto('/#/admin/sys-user')
     await expect(columnHeaders(page)).toContainText(['登录名'])
     await expect(page.locator('.app-main .el-table')).toHaveCount(1)
-    await expect(columnHeaders(page)).not.toContainText(['地址'])
+    await expect(columnHeaders(page)).not.toContainText(['接口'])
 
     // And it keeps working: back in, and out again.
     await page.goto('/#/admin/sys-role')
@@ -166,7 +166,7 @@ test.describe('a menu nested two levels deep', () => {
     await serveNestedMenu(page)
 
     await page.goto('/#/admin/sys-api')
-    await expect(columnHeaders(page)).toContainText(['地址'])
+    await expect(columnHeaders(page)).toContainText(['接口'])
 
     await page.locator('.sidebar-container').getByText('用户管理', { exact: true }).click()
     await expect(page).toHaveURL(/#\/admin\/sys-user/)
@@ -184,7 +184,7 @@ test.describe('a menu nested two levels deep', () => {
     await serveNestedMenu(page)
 
     await page.goto('/#/admin/sys-api')
-    await expect(columnHeaders(page)).toContainText(['地址'])
+    await expect(columnHeaders(page)).toContainText(['接口'])
     await expect(page.locator('.app-breadcrumb .el-breadcrumb__item')).toContainText(['系统管理', '维护目录', '接口管理'])
   })
 
@@ -196,8 +196,12 @@ test.describe('a menu nested two levels deep', () => {
     await page.goto('/#/admin/sys-user')
     await expect(columnHeaders(page)).toContainText(['登录名'])
 
+    // sys-user 页面挂载时会拉一次全量角色（表格的角色名映射），所以计数
+    // 从它之上起算；这里关心的是 sys-role 自己恰好取数一次，不多取。
+    const roleListBefore = calls.role.list
+
     await page.goto('/#/admin/sys-role')
     await expect(columnHeaders(page)).toContainText(['权限字符'])
-    await expect.poll(() => calls.role.list).toBe(1)
+    await expect.poll(() => calls.role.list).toBe(roleListBefore + 1)
   })
 })

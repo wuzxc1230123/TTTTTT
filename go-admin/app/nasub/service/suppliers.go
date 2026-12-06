@@ -186,13 +186,19 @@ func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.Suppliers
 		for i, r := range *list {
 			ids[i] = r.UserId
 		}
-		counts := batchCountsOf(ctx, e.Orm, ids)
-		for parent, children := range familyChildrenOf(ctx, e.Orm, ids) {
-			for _, cid := range children {
-				for i := range *list {
-					if (*list)[i].UserId != parent {
-						continue
-					}
+		// 计数要连子供应商一起查：本页账号自己的批次数里取不到子供应商的数。
+		children := familyChildrenOf(ctx, e.Orm, ids)
+		counted := append([]int(nil), ids...)
+		for _, kids := range children {
+			counted = append(counted, kids...)
+		}
+		counts := batchCountsOf(ctx, e.Orm, counted)
+		for parent, kids := range children {
+			for i := range *list {
+				if (*list)[i].UserId != parent {
+					continue
+				}
+				for _, cid := range kids {
 					(*list)[i].Channels += counts[cid]
 				}
 			}
@@ -207,7 +213,7 @@ func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.Suppliers
 // master's settle dialog, whose bills agree by construction).
 func (e *Suppliers) ListSubSuppliers(ctx context.Context, caller int64, q dto.SubSuppliersGetPageReq, list *[]dto.SupplierView, count *int64) error {
 	if profileLevelOf(ctx, e.Orm, caller) != models.LevelMaster {
-		return ValidationError{errors.New("仅供应商总代可以管理子供应商")}
+		return ValidationError{errors.New("仅总供应商可以管理子供应商")}
 	}
 	base := func() *gorm.DB {
 		db := e.Orm.Table("sys_user u").
@@ -326,11 +332,18 @@ func settledOf(ctx context.Context, orm *gorm.DB, ownerIDs []int64) (usd float64
 // account must be a supplier, and a non-allData caller may only read the ones
 // they created.
 func (e *Suppliers) gateSupplier(ctx context.Context, c channels.Caller, userID int) error {
+	return gateSupplierAt(ctx, e.Orm, c, userID)
+}
+
+// gateSupplierAt 是 gateSupplier 的包级形态：折扣直调（rateapplies 的
+// Grant / Revoke / UserGroups）与供应商读共用同一条可达性规则——目标是
+// 供应商，非 allData 调用者只能动自己创建的账号。
+func gateSupplierAt(ctx context.Context, orm *gorm.DB, c channels.Caller, userID int) error {
 	var target struct {
 		Profile  int64
 		CreateBy int
 	}
-	if err := e.Orm.WithContext(ctx).Raw(`SELECT
+	if err := orm.WithContext(ctx).Raw(`SELECT
 		(SELECT COUNT(*) FROM nasub_portal_profile p WHERE p.user_id = ?) AS profile,
 		u.create_by FROM sys_user u WHERE u.user_id = ?`, userID, userID).Scan(&target).Error; err != nil {
 		return err
@@ -701,7 +714,7 @@ func (e *Suppliers) CreateSupplier(ctx context.Context, req dto.SupplierCreateRe
 	switch level {
 	case models.LevelSupplier, models.LevelMaster:
 	default:
-		return 0, ValidationError{errors.New("类型只能是供应商或供应商总代（子供应商由总代创建）")}
+		return 0, ValidationError{errors.New("类型只能是供应商或总供应商（子供应商由总供应商创建）")}
 	}
 	username := strings.TrimSpace(req.Username)
 	nickName := strings.TrimSpace(req.NickName)
@@ -747,7 +760,7 @@ func (e *Suppliers) CreateSupplier(ctx context.Context, req dto.SupplierCreateRe
 // same text (nothing about the caller's reach is confirmed).
 func (e *Suppliers) CreateSubSupplier(ctx context.Context, caller int64, req dto.SubCreateReq, byName string) (int, error) {
 	if profileLevelOf(ctx, e.Orm, caller) != models.LevelMaster {
-		return 0, ValidationError{errors.New("仅供应商总代可以创建子供应商")}
+		return 0, ValidationError{errors.New("仅总供应商可以创建子供应商")}
 	}
 	username := strings.TrimSpace(req.Username)
 	nickName := strings.TrimSpace(req.NickName)
@@ -790,7 +803,7 @@ func (e *Suppliers) CreateSubSupplier(ctx context.Context, caller int64, req dto
 // change a tier. Same caller gate as CreateSubSupplier.
 func (e *Suppliers) UpdateSubSupplier(ctx context.Context, caller int64, req dto.SubUpdateReq, byName string) error {
 	if profileLevelOf(ctx, e.Orm, caller) != models.LevelMaster {
-		return ValidationError{errors.New("仅供应商总代可以修改子供应商")}
+		return ValidationError{errors.New("仅总供应商可以修改子供应商")}
 	}
 	nickName := strings.TrimSpace(req.NickName)
 	if nickName == "" || len([]rune(nickName)) > 128 {
@@ -899,7 +912,7 @@ func (e *Suppliers) UpdateSupplier(ctx context.Context, req dto.SupplierUpdateRe
 			}
 			roleID, level = id, req.Level
 		default:
-			return ValidationError{errors.New("类型只能是供应商或供应商总代（子供应商由总代创建）")}
+			return ValidationError{errors.New("类型只能是供应商或总供应商（子供应商由总供应商创建）")}
 		}
 	}
 
@@ -1024,11 +1037,15 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 	if target.Profile == 0 {
 		return ValidationError{errors.New("所选用户不是供应商")}
 	}
-	if target.Level == models.LevelSub {
-		return ValidationError{errors.New("子供应商由其总代统一结算，不能单独登记")}
-	}
 	if !c.AllData && int64(target.CreateBy) != c.UserID {
 		return errors.New("用户不存在") // 404-shaped: nothing about scope is confirmed
+	}
+	// 结账行记在总代名下：从子供应商的行发起也一样——流水落到其总代账上，
+	// 勾选的账单仍按家族校验（子行自己的弹窗只列自己名下的账单，总代行的
+	// 弹窗列整个家族的，两处登记进的是同一本账）。
+	settleUserId := int64(req.Id)
+	if target.Level == models.LevelSub {
+		settleUserId = settleOwnerOf(ctx, e.Orm, settleUserId)
 	}
 	// 冲销：目标是同供应商的普通行，且已冲销额 + 本次不得超过原额
 	if req.ReversesId > 0 {
@@ -1039,7 +1056,7 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 		if err := e.Orm.WithContext(ctx).First(&orig, "id = ?", req.ReversesId).Error; err != nil {
 			return ValidationError{errors.New("被冲销的记录不存在")}
 		}
-		if orig.UserId != req.Id {
+		if orig.UserId != int(settleUserId) {
 			return ValidationError{errors.New("被冲销的记录不属于该供应商")}
 		}
 		if orig.ReversesId != 0 {
@@ -1065,7 +1082,7 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 		// 单写连接天然串行。
 		if tx.Dialector.Name() != "sqlite" {
 			var locked int
-			if rerr := tx.Raw("SELECT user_id FROM sys_user WHERE user_id = ? FOR UPDATE", req.Id).Scan(&locked).Error; rerr != nil {
+			if rerr := tx.Raw("SELECT user_id FROM sys_user WHERE user_id = ? FOR UPDATE", settleUserId).Scan(&locked).Error; rerr != nil {
 				return rerr
 			}
 		}
@@ -1078,7 +1095,7 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 				return ValidationError{errors.New("冲销不能同时勾选账单")}
 			}
 			billIds := uniqueIDs(req.BillIds)
-			family := familyUserIDs(ctx, tx, int64(req.Id))
+			family := familyUserIDs(ctx, tx, settleUserId)
 			var sums struct {
 				N       int64
 				Face    float64
@@ -1099,7 +1116,7 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 		} else {
 			req.BillIds = nil
 		}
-		row = models.Settlement{UserId: req.Id, AmountUsd: req.AmountUsd,
+		row = models.Settlement{UserId: int(settleUserId), AmountUsd: req.AmountUsd,
 			UsedUsd: used, SettleUsd: face, ExchangeRate: req.ExchangeRate,
 			Note: strings.TrimSpace(req.Note), PaidAt: paidAt, ReversesId: req.ReversesId}
 		row.CreateBy = by
@@ -1126,7 +1143,7 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 	}
 	_ = audit.Write(ctx, e.Orm, audit.Record{ActorID: by, ActorName: byName, Action: "settlement.create",
 		Target: "settlement", TargetID: fmt.Sprint(row.Id), Success: true,
-		Detail: audit.Detail{"user_id": req.Id, "amount_usd": req.AmountUsd, "paid_at": req.PaidAt,
+		Detail: audit.Detail{"user_id": req.Id, "settle_user_id": settleUserId, "amount_usd": req.AmountUsd, "paid_at": req.PaidAt,
 			"reverses_id": req.ReversesId, "bills": req.BillIds}})
 	return nil
 }
@@ -1195,10 +1212,13 @@ func (e *Suppliers) ListSettlements(ctx context.Context, c channels.Caller, user
 	var target struct {
 		Profile  int64
 		CreateBy int
+		Level    int
 	}
 	if err := e.Orm.Raw(`SELECT
 		(SELECT COUNT(*) FROM nasub_portal_profile p WHERE p.user_id = ?) AS profile,
-		u.create_by FROM sys_user u WHERE u.user_id = ?`, userID, userID).Scan(&target).Error; err != nil {
+		u.create_by, COALESCE(p2.level, 1) AS level
+		FROM sys_user u LEFT JOIN nasub_portal_profile p2 ON p2.user_id = u.user_id
+		WHERE u.user_id = ?`, userID, userID).Scan(&target).Error; err != nil {
 		return 0, err
 	}
 	if target.Profile == 0 {
@@ -1207,8 +1227,14 @@ func (e *Suppliers) ListSettlements(ctx context.Context, c channels.Caller, user
 	if !c.AllData && int64(target.CreateBy) != c.UserID {
 		return 0, errors.New("用户不存在")
 	}
+	// 子供应商的结账记录读的是同一本家族账：结算行记在总代名下，从子行
+	// 打开的记录与登记走同一条河（读其总代的流水），口径与登记结账一致。
+	readUserId := int64(userID)
+	if target.Level == models.LevelSub {
+		readUserId = settleOwnerOf(ctx, e.Orm, readUserId)
+	}
 	base := func() *gorm.DB {
-		db := e.Orm.WithContext(ctx).Where("user_id = ?", userID)
+		db := e.Orm.WithContext(ctx).Where("user_id = ?", readUserId)
 		// 期间过滤读 COALESCE(paid_at, created_at)：补记的款落回它自己的期间
 		if q.Start > 0 {
 			db = db.Where("COALESCE(paid_at, created_at) >= ?", time.Unix(q.Start, 0))
@@ -1233,7 +1259,7 @@ func (e *Suppliers) ListSettlements(ctx context.Context, c channels.Caller, user
 		Find(&rows).Error; err != nil {
 		return 0, err
 	}
-	revs := reversalSums(ctx, e.Orm, int64(userID))
+	revs := reversalSums(ctx, e.Orm, readUserId)
 	items := itemsBySettlement(ctx, e.Orm, settlementIds(rows))
 	*list = make([]dto.SettlementRow, len(rows))
 	for i, p := range rows {

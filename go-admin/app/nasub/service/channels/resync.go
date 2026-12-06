@@ -3,6 +3,7 @@ package channels
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"time"
 
@@ -94,17 +95,38 @@ func ResyncProgress(ctx context.Context, orm *gorm.DB, jobID, pools, pages, done
 		pools, pages, done, failed, skipped, refreshed, time.Now(), jobID).Error
 }
 
-// FinishResyncJob closes the row: done, or failed when nothing applied. Any
-// other still-running row is garbage (Start refuses while one runs; a
-// leftover can only be a lost race or a dead writer) — failed on the spot.
-func FinishResyncJob(ctx context.Context, orm *gorm.DB, jobID int, state, errMsg string) {
+// FinishResyncJob closes the row: done, or failed when nothing applied.
+// orphansJSON 是本轮清点出的站点孤儿明细（[{pool_id,id,name}] 的 JSON，可
+// 空），orphanCount 是未截断总数——明细落独立 TEXT 列，error 只放人类可读
+// 摘要：error 是 512 字符的列，孤儿名单一多写入即溢出（MySQL 严格模式直接
+// 报错，此前调用点把错误吞了，任务行卡 running 到龄才被回收）。写入失败记
+// 日志不静默：失败留在 running 的行有 stale 回收兜底，但看不见的错误没法
+// 排查。Any other still-running row started BEFORE this job is garbage
+// (Start refuses while one runs; an older leftover can only be a lost race
+// or a dead writer) — failed on the spot. 只清更早启动的行：更晚启动的
+// running 行是 StartResyncJob 在本行超龄判死后放行的合法后续任务（本
+// walker 只是收尾慢）——把它标成“被其他复刻任务覆盖”会让管理员的重新
+// 触发无声失败。
+func FinishResyncJob(ctx context.Context, orm *gorm.DB, jobID int, state, errMsg, orphansJSON string, orphanCount int) {
 	if jobID <= 0 {
 		return
 	}
-	_ = orm.WithContext(ctx).Model(&models.ResyncJob{}).Where("id = ?", jobID).
-		Updates(map[string]any{"state": state, "error": errMsg, "finished_at": time.Now().Unix()}).Error
-	_ = orm.WithContext(ctx).Exec(`UPDATE nasub_resync_job SET state = 'failed', error = '被其他复刻任务覆盖',
-		finished_at = ? WHERE state = 'running' AND id <> ?`, time.Now().Unix(), jobID).Error
+	now := time.Now().Unix()
+	if err := orm.WithContext(ctx).Model(&models.ResyncJob{}).Where("id = ?", jobID).
+		Updates(map[string]any{"state": state, "error": errMsg, "orphans": orphansJSON,
+			"orphan_count": orphanCount, "finished_at": now}).Error; err != nil {
+		log.Printf("resync: close job %d: %v", jobID, err)
+		return
+	}
+	var self models.ResyncJob
+	if err := orm.WithContext(ctx).Select("started_at").Where("id = ?", jobID).
+		First(&self).Error; err != nil {
+		return // 本行已不可读：保守起见不清任何其他行
+	}
+	if err := orm.WithContext(ctx).Exec(`UPDATE nasub_resync_job SET state = 'failed', error = '被其他复刻任务覆盖',
+		finished_at = ? WHERE state = 'running' AND id <> ? AND started_at < ?`, now, jobID, self.StartedAt).Error; err != nil {
+		log.Printf("resync: reclaim running jobs before %d: %v", jobID, err)
+	}
 }
 
 // ResyncStart opens a run. Resync is site-wide infrastructure, not a data

@@ -7,6 +7,7 @@ import (
 	"gorm.io/gorm/clause"
 
 	"go-admin/app/nasub/models"
+	"go-admin/app/nasub/service/syncinfra"
 )
 
 // ChannelRef is what a site channel id maps to: the local channel and, copied
@@ -53,12 +54,24 @@ func ChannelLookup(ctx context.Context, orm *gorm.DB, poolID int64, remoteID int
 const insertBatch = 500
 
 // commit stores rows and moves the pool's cursor to cursorAt in one
-// transaction: either both happen or neither. A row the key already has is
-// left exactly as it is — that is a re-read of the overlap — so the answer
-// counts what was new.
-func commit(ctx context.Context, orm *gorm.DB, poolID int64, rows []models.RequestLog, cursorAt int64) (int64, error) {
+// transaction: either both happen or neither. debtLo/debtHi ride along: the
+// window's outstanding debt ([debtLo, debtHi], 0/0 = none) lands in the same
+// transaction as the rows it derives from, so a crash after this commit
+// resumes the debt instead of skipping it. A row the key already has is left
+// exactly as it is — that is a re-read of the overlap — so the answer counts
+// what was new.
+func commit(ctx context.Context, orm *gorm.DB, fence *syncinfra.LeaseGuard, poolID int64, rows []models.RequestLog, cursorAt, debtLo, debtHi int64) (int64, error) {
 	var inserted int64
 	err := orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Fencing: the transaction's first statement renews the writer lease —
+		// on the transaction itself, so the renewal commits (or rolls back)
+		// with the rows and the cursor it gates, and a successor's claim waits
+		// on the lease row until they have. A writer that lost it (stalled
+		// past its lock's death) commits nothing while the successor is
+		// already writing.
+		if fence != nil && !fence.FenceOn(ctx, tx) {
+			return syncinfra.ErrLeaseLost
+		}
 		for len(rows) > 0 {
 			n := min(len(rows), insertBatch)
 			batch := rows[:n]
@@ -74,7 +87,7 @@ func commit(ctx context.Context, orm *gorm.DB, poolID int64, rows []models.Reque
 			return err
 		}
 		return tx.Model(&models.RequestLogCursor{}).Where("pool_id = ?", poolID).
-			Update("cursor_at", cursorAt).Error
+			Updates(map[string]any{"cursor_at": cursorAt, "debt_lo": debtLo, "debt_hi": debtHi}).Error
 	})
 	return inserted, err
 }

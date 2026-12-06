@@ -51,7 +51,7 @@ func TestRoundAggregates(t *testing.T) {
 	})
 	down := pool(3, "停摆站", &fakeAPI{statErr: fmt.Errorf("down"), quotaErr: fmt.Errorf("down")})
 
-	pkg := Round(context.Background(), nil, []*connection.Pool{up, down}, nil)
+	pkg := RoundWith(context.Background(), nil, []*connection.Pool{up, down}, nil, nil)
 	if len(pkg.Sites) != 2 {
 		t.Fatalf("sites = %d, want 2", len(pkg.Sites))
 	}
@@ -82,7 +82,7 @@ func TestRoundAggregates(t *testing.T) {
 
 	// 停摆站下一轮仍无答案：整行保留并标 stale，数值不归零——先给它一份旧值。
 	prev := &Package{Sites: []SiteBoard{{PoolID: 3, Name: "停摆站", Requests: 77, Tokens: 88, QuotaUsd: 9.9}}}
-	pkg = Round(context.Background(), nil, []*connection.Pool{down}, prev)
+	pkg = RoundWith(context.Background(), nil, []*connection.Pool{down}, prev, nil)
 	if len(pkg.Sites) != 1 {
 		t.Fatalf("sites = %d, want 1", len(pkg.Sites))
 	}
@@ -104,7 +104,7 @@ func TestRoundFoldsModelsBeyondTop(t *testing.T) {
 		newapi.QuotaDataRow{CreatedAt: hour, ModelName: "tiny-b", Count: 1, TokenUsed: 1, Quota: 1})
 	site := pool(1, "站", &fakeAPI{rows: rows})
 
-	pkg := Round(context.Background(), nil, []*connection.Pool{site}, nil)
+	pkg := RoundWith(context.Background(), nil, []*connection.Pool{site}, nil, nil)
 	main := findSite(t, pkg, 1)
 	names := map[string]bool{}
 	for _, m := range main.Series {
@@ -124,7 +124,7 @@ func TestRoundStatFallbackKeepsCards(t *testing.T) {
 		stat:     newapi.LogStat{Quota: 2_500_000, Rpm: 10, Tpm: 5_000},
 		quotaErr: fmt.Errorf("404"),
 	})
-	pkg := Round(context.Background(), nil, []*connection.Pool{site}, nil)
+	pkg := RoundWith(context.Background(), nil, []*connection.Pool{site}, nil, nil)
 	main := findSite(t, pkg, 5)
 	if !main.Up || main.Stale {
 		t.Fatalf("up/stale = %v/%v, want true/false", main.Up, main.Stale)
@@ -175,7 +175,7 @@ func TestRoundSlicesHourlyAndDaily(t *testing.T) {
 		{CreatedAt: oldDay.Add(6 * time.Hour).Unix(), ModelName: "gpt-5.1", Count: 20, TokenUsed: 200, Quota: 200_000},
 	}})
 
-	pkg := Round(context.Background(), nil, []*connection.Pool{site}, nil)
+	pkg := RoundWith(context.Background(), nil, []*connection.Pool{site}, nil, nil)
 	main := findSite(t, pkg, 7)
 
 	// 卡片：只有近 24 小时桶计入（10+5+1 次，500000+250000+100 quota）
@@ -221,7 +221,7 @@ func TestRoundSlicesHourlyAndDaily(t *testing.T) {
 	// 停摆站整行续传时天序列也一并保留
 	prev := &Package{Sites: []SiteBoard{{PoolID: 3, Name: "停摆站", Daily: []ModelHour{{Hour: wantOld, Model: "gpt-5.1", QuotaUsd: 2}}}}}
 	down := pool(3, "停摆站", &fakeAPI{statErr: fmt.Errorf("down"), quotaErr: fmt.Errorf("down")})
-	pkg = Round(context.Background(), nil, []*connection.Pool{down}, prev)
+	pkg = RoundWith(context.Background(), nil, []*connection.Pool{down}, prev, nil)
 	if len(pkg.Sites[0].Daily) != 1 || pkg.Sites[0].Daily[0].QuotaUsd != 2 {
 		t.Fatalf("stale carry lost daily: %+v", pkg.Sites[0].Daily)
 	}
@@ -238,7 +238,7 @@ func TestRoundHourlySeriesReaches48h(t *testing.T) {
 		{CreatedAt: oldHour.Unix(), ModelName: "gpt-5.1", Count: 9, TokenUsed: 90, Quota: 450_000},
 	}})
 
-	pkg := Round(context.Background(), nil, []*connection.Pool{site}, nil)
+	pkg := RoundWith(context.Background(), nil, []*connection.Pool{site}, nil, nil)
 	main := findSite(t, pkg, 8)
 
 	// 卡片：近 24 小时切片，只有当前桶
@@ -274,7 +274,7 @@ func TestRoundKeepsSubCentAmounts(t *testing.T) {
 		{CreatedAt: hour, ModelName: "gpt-test", Count: 3, TokenUsed: 9, Quota: 150},
 	}})
 
-	pkg := Round(context.Background(), nil, []*connection.Pool{site}, nil)
+	pkg := RoundWith(context.Background(), nil, []*connection.Pool{site}, nil, nil)
 	main := findSite(t, pkg, 9)
 	if main.QuotaUsd != 0.0003 {
 		t.Fatalf("quota_usd = %v, want 0.0003", main.QuotaUsd)

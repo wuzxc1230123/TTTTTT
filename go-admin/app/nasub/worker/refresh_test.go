@@ -305,44 +305,52 @@ func TestPassBacklogClearsDeletedChannelCache(t *testing.T) {
 	}
 }
 
+// diffCacheCall is the production sequence (plan the diff, commit the hashes)
+// the deleted compat wrapper used to fold into one call.
+func (p *Pusher) diffCacheCall(poolID int64, rows map[int]*newapi.Channel) map[int]*newapi.Channel {
+	out, updates := p.planDiffCache(poolID, rows)
+	p.commitDiffCache(poolID, updates)
+	return out
+}
+
 func TestDiffCacheHashesMergeAcrossRounds(t *testing.T) {
 	p := &Pusher{}
 	poolID := int64(1)
 	r1 := map[int]*newapi.Channel{11: {ID: 11, Status: 1, UsedQuota: 5}}
 	r2 := map[int]*newapi.Channel{12: {ID: 12, Status: 1, UsedQuota: 9}}
 
-	if changed := p.diffCache(poolID, r1); len(changed) != 1 {
+	if changed := p.diffCacheCall(poolID, r1); len(changed) != 1 {
 		t.Fatalf("first read: %d changed, want 1", len(changed))
 	}
-	if changed := p.diffCache(poolID, r1); len(changed) != 0 {
+	if changed := p.diffCacheCall(poolID, r1); len(changed) != 0 {
 		t.Fatalf("identical read: %d changed, want 0", len(changed))
 	}
 	// A multi-round pass reads a different slice each round: round two's
 	// slice must not drop round one's hashes, or round three would rewrite
 	// round one's rows for no reason.
-	if changed := p.diffCache(poolID, r2); len(changed) != 1 || changed[12] == nil {
+	if changed := p.diffCacheCall(poolID, r2); len(changed) != 1 || changed[12] == nil {
 		t.Fatalf("second slice: changed = %v, want only 12", changed)
 	}
-	if changed := p.diffCache(poolID, r1); len(changed) != 0 {
+	if changed := p.diffCacheCall(poolID, r1); len(changed) != 0 {
 		t.Fatalf("first slice again: %d changed, want 0 (its hash survived)", len(changed))
 	}
 	// A moved value is a change, and a nil row after it clears — the case
 	// the old JSON-keyed guard silently dropped.
 	moved := map[int]*newapi.Channel{11: {ID: 11, Status: 2, UsedQuota: 5}}
-	if changed := p.diffCache(poolID, moved); len(changed) != 1 {
+	if changed := p.diffCacheCall(poolID, moved); len(changed) != 1 {
 		t.Fatalf("moved value: %d changed, want 1", len(changed))
 	}
-	if changed := p.diffCache(poolID, map[int]*newapi.Channel{11: nil}); len(changed) != 1 || changed[11] != nil {
+	if changed := p.diffCacheCall(poolID, map[int]*newapi.Channel{11: nil}); len(changed) != 1 || changed[11] != nil {
 		t.Fatalf("gone after present: changed = %v, want a nil clear", changed)
 	}
-	if changed := p.diffCache(poolID, map[int]*newapi.Channel{11: nil}); len(changed) != 0 {
+	if changed := p.diffCacheCall(poolID, map[int]*newapi.Channel{11: nil}); len(changed) != 0 {
 		t.Fatalf("gone again: %d changed, want 0", len(changed))
 	}
 	// A first sight of nil (a restart, the cached row still holding the
 	// channel) clears too — a fingerprint that never re-reads it must not
 	// leave the stale row forever.
 	fresh := &Pusher{}
-	if changed := fresh.diffCache(2, map[int]*newapi.Channel{7: nil}); len(changed) != 1 {
+	if changed := fresh.diffCacheCall(2, map[int]*newapi.Channel{7: nil}); len(changed) != 1 {
 		t.Fatalf("first sight of gone: %d changed, want 1", len(changed))
 	}
 }

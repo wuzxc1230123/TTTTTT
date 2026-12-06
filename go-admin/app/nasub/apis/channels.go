@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
+	jwt "github.com/go-admin-team/go-admin-core/v2/jwtauth"
 	"github.com/go-admin-team/go-admin-core/v2/jwtauth/user"
 	"github.com/go-admin-team/go-admin-core/v2/sdk/api"
 
@@ -32,19 +33,30 @@ type Channels struct {
 // 供应商调用者再补两笔小查询取层级与家族——总代的渠道视野覆盖名下子供应商。
 func nasubCaller(c *gin.Context) channels.Caller {
 	id := int64(user.GetUserId(c))
-	ds, _ := c.Get("datascope")
-	dsStr, _ := ds.(string)
 	supplier := false
 	if runtime.Orm() != nil {
 		supplier, _ = middleware.IsSupplier(c, int(id))
 	}
-	cl := channels.Caller{UserID: id, Username: user.GetUserName(c), AllData: dsStr == "1", Supplier: supplier}
+	cl := channels.Caller{UserID: id, Username: user.GetUserName(c), AllData: dataScopeOf(c) == "1", Supplier: supplier}
 	if supplier && runtime.Orm() != nil {
 		ctx := c.Request.Context()
 		cl.Level = service.ProfileLevel(ctx, runtime.Orm(), id)
 		cl.FamilyUserIDs = service.FamilyOf(ctx, runtime.Orm(), id)
 	}
 	return cl
+}
+
+// dataScopeOf answers the caller's reach as the token carries it
+// (sys_role.data_scope, 1 = 全部数据). It lives in the JWT payload: the gin
+// context holds no "datascope" key of its own — nothing here or in the core
+// sets one — so a context read came back empty on every request and a
+// full-data admin was scoped down to their own rows. A token without the
+// claim reads as the narrowest scope; a role whose scope changed keeps the
+// old one until its holders sign in again, as the core's own permission
+// middleware does.
+func dataScopeOf(c *gin.Context) string {
+	ds, _ := user.ExtractClaims(c)[jwt.DataScopeKey].(string)
+	return ds
 }
 
 // clientErr answers a connection.Error with its own status and text, and
@@ -290,6 +302,62 @@ func (e Channels) TestChannelDirect(c *gin.Context) {
 	e.OK(gin.H{"results": results}, "ok")
 }
 
+// AdoptRemote
+//
+//	@Summary      采纳站点现状（失联渠道页「以站点为准」）
+//	@Description  渠道 want_status 改为远端快照的实际状态，状态旗与外部归因一并撤下；快照不可读时 409
+//	@Tags         nasub-channels
+//	@Param        id    path  int  true  "渠道本地 id"
+//	@Security    Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/channels/{id}/adopt-remote [post]
+func (e Channels) AdoptRemote(c *gin.Context) {
+	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	id, err := pathID(c)
+	if err != nil || id <= 0 {
+		e.Error(404, nil, "渠道不存在")
+		return
+	}
+	cl := nasubCaller(c)
+	svc := channels.Service{}
+	if err := svc.AdoptRemote(c.Request.Context(), cl, id, int(cl.UserID), cl.Username); err != nil {
+		clientErr(&e.Api, err, "采纳站点现状失败")
+		return
+	}
+	e.OK(nil, "已采纳站点现状为渠道意图")
+}
+
+// ReassertStatus
+//
+//	@Summary      以本系统为准（失联渠道页）
+//	@Description  渠道 want 不动，已建投放重新置脏并立即唤醒，worker 把站点拉回意图
+//	@Tags         nasub-channels
+//	@Param        id    path  int  true  "渠道本地 id"
+//	@Security    Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/channels/{id}/reassert [post]
+func (e Channels) ReassertStatus(c *gin.Context) {
+	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	id, err := pathID(c)
+	if err != nil || id <= 0 {
+		e.Error(404, nil, "渠道不存在")
+		return
+	}
+	cl := nasubCaller(c)
+	svc := channels.Service{}
+	if err := svc.ReassertStatus(c.Request.Context(), cl, id, int(cl.UserID), cl.Username); err != nil {
+		clientErr(&e.Api, err, "重申渠道意图失败")
+		return
+	}
+	e.OK(nil, "已重申渠道意图，站点由推送服务收敛")
+}
+
 // SetChannelStatus
 //
 //	@Summary      启用/禁用渠道
@@ -439,7 +507,7 @@ func (e Channels) PoolNames(c *gin.Context) {
 // Supplies
 //
 //	@Summary      上传主表（批次）列表（分页）
-//	@Description  一次上号提交一行：配置 + 子表渠道汇总（渠道数与已用/已结/待结）；点标识按 supply_id 取子表渠道明细
+//	@Description  一次上号提交一行：配置 + 子表渠道汇总（渠道数与已用/已结/待结）；sync_errors 为子渠道同步问题汇总（推送未收敛/上架配置不完整/自动禁用，每渠道一条，封顶 20 条，sync_error_count 为总数）；点标识按 supply_id 取子表渠道明细
 //	@Tags         nasub-channels
 //	@Param        label      query  string  false  "标识模糊匹配"
 //	@Param        type       query  int     false  "渠道分类"

@@ -92,7 +92,12 @@ export default {
         type: 'warning'
       }).then(() => {
         useUserStore().LogOut().then(() => {
-          location.reload()
+          // 先回登录页，再整页刷新。原地刷新时路由守卫会把正要离开的页面写成
+          // ?redirect=，下次登录就回到登出前的页面而不是首页；不带 redirect
+          // 进登录页，登录后的默认落点才是首页。刷新照旧负责清掉上个账号留在
+          // 内存里的动态路由、页签与 keep-alive 缓存。
+          const reload = () => location.reload()
+          this.$router.replace('/login').then(reload, reload)
         })
       })
     }

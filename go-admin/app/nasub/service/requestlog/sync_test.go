@@ -97,7 +97,7 @@ func TestPlanFirstWindowAndSteadyState(t *testing.T) {
 		t.Fatalf("first window = %+v, want [%d, %d) steady", p, now-settle-overlap, now-settle)
 	}
 	// 一个没读全也不该动的空窗口：读全了才把游标推到窗口尾
-	if n, err := s.Commit(ctx, 7, p, 0, true); err != nil || n != 0 {
+	if n, err := s.Commit(ctx, 7, p, 0, true, false); err != nil || n != 0 {
 		t.Fatalf("commit empty window: n=%d err=%v", n, err)
 	}
 	if c := cursorOf(t, db, 7); c.CursorAt != now-settle {
@@ -173,7 +173,7 @@ func TestPlanDropsWhatFellBeyondTheRetention(t *testing.T) {
 	if p.Lo != now-settle-testKeepSec || p.Hi-p.Lo > maxWindow && !p.CatchUp {
 		t.Fatalf("window = %+v, want it to start at the retention's start %d and catch up", p, now-settle-testKeepSec)
 	}
-	if _, err := s.Commit(ctx, 7, p, 0, true); err != nil {
+	if _, err := s.Commit(ctx, 7, p, 0, true, false); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
 	c := cursorOf(t, db, 7)
@@ -206,7 +206,7 @@ func TestTakeKeepsOnlyTheOwnedConsumeRows(t *testing.T) {
 			t.Fatalf("take %d: %v", r.ID, err)
 		}
 	}
-	n, err := s.Commit(ctx, 7, p, 0, true)
+	n, err := s.Commit(ctx, 7, p, 0, true, false)
 	if err != nil {
 		t.Fatalf("commit: %v", err)
 	}
@@ -239,7 +239,7 @@ func TestTakeKeepsOnlyTheOwnedConsumeRows(t *testing.T) {
 			t.Fatalf("take %d: %v", r.ID, err)
 		}
 	}
-	n, err = s.Commit(ctx, 7, p, 0, true)
+	n, err = s.Commit(ctx, 7, p, 0, true, false)
 	if err != nil || n != 0 {
 		t.Fatalf("re-read commit: n=%d err=%v, want nothing new", n, err)
 	}
@@ -261,7 +261,7 @@ func TestCommitCheckpointAndSiteClock(t *testing.T) {
 			t.Fatalf("take: %v", err)
 		}
 	}
-	if _, err := s.Commit(ctx, 7, p, 0, false); err != nil {
+	if _, err := s.Commit(ctx, 7, p, 0, false, false); err != nil {
 		t.Fatalf("commit partial: %v", err)
 	}
 	if c := cursorOf(t, db, 7); c.CursorAt != now-140-1 {
@@ -281,7 +281,7 @@ func TestCommitCheckpointAndSiteClock(t *testing.T) {
 	if err := s.Take(ctx, 7, consume(9, now+100)); err != nil {
 		t.Fatalf("take: %v", err)
 	}
-	if _, err := s.Commit(ctx, 7, p, now, true); err != nil { // 站点说现在是 now
+	if _, err := s.Commit(ctx, 7, p, now, true, false); err != nil { // 站点说现在是 now
 		t.Fatalf("commit: %v", err)
 	}
 	if c := cursorOf(t, db, 7); c.CursorAt != now-settle {
@@ -297,7 +297,7 @@ func TestCommitMovesPastAWindowTheSiteCannotGetThrough(t *testing.T) {
 
 	// 第一轮读全：游标落在窗口尾。
 	p, _ := s.Plan(ctx, 7, now)
-	if _, err := s.Commit(ctx, 7, p, 0, true); err != nil {
+	if _, err := s.Commit(ctx, 7, p, 0, true, false); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
 	c := cursorOf(t, db, 7).CursorAt
@@ -313,7 +313,7 @@ func TestCommitMovesPastAWindowTheSiteCannotGetThrough(t *testing.T) {
 	}
 	// 流是从新到旧的，走到了游标下面：游标之后的行已经全部读到，按读全算。
 	// 站点时钟的上限照旧（站点说现在是 now + 300）。
-	if _, err := s.Commit(ctx, 7, p, now+300, false); err != nil {
+	if _, err := s.Commit(ctx, 7, p, now+300, false, false); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
 	if got := cursorOf(t, db, 7).CursorAt; got != now+300-settle {
@@ -329,7 +329,7 @@ func TestCommitMovesPastAWindowTheSiteCannotGetThrough(t *testing.T) {
 			t.Fatalf("take: %v", err)
 		}
 	}
-	if _, err := s.Commit(ctx, 7, p, 0, false); err != nil {
+	if _, err := s.Commit(ctx, 7, p, 0, false, false); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
 	if got := cursorOf(t, db, 7).CursorAt; got != now+900-1 || got <= c {
@@ -348,7 +348,7 @@ func TestCommitClearsAnUnsupportedMark(t *testing.T) {
 	// 不再对一个正常同步的站点说「不支持」。
 	s := newSyncer(db, now, 0)
 	p, _ := s.Plan(ctx, 7, now)
-	if _, err := s.Commit(ctx, 7, p, 0, true); err != nil {
+	if _, err := s.Commit(ctx, 7, p, 0, true, false); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
 	if c := cursorOf(t, db, 7); c.Unsupported || c.LastError != "" || c.CursorAt != now-settle {
@@ -370,7 +370,7 @@ func TestSiteWithoutLogIdsGetsSyntheticKeys(t *testing.T) {
 			t.Fatalf("take: %v", err)
 		}
 	}
-	if _, err := s.Commit(ctx, 7, p, 0, true); err != nil {
+	if _, err := s.Commit(ctx, 7, p, 0, true, false); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
 	var got []models.RequestLog
@@ -404,7 +404,7 @@ func TestFailHalvesTheWindowAndNotesTheReason(t *testing.T) {
 		t.Fatalf("a failure must keep the cursor and record why: %+v", c)
 	}
 	// 成功一轮后窗口放回一档，错误清掉。
-	if _, err := s.Commit(ctx, 7, p, 0, true); err != nil {
+	if _, err := s.Commit(ctx, 7, p, 0, true, false); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
 	p, _ = s.Plan(ctx, 7, now)

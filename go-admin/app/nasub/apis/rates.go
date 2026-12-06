@@ -46,14 +46,14 @@ func (e RateApplies) ListRateApplies(c *gin.Context) {
 // ReviewRateApply
 //
 //	@Summary      审批折扣申请（通过/驳回）
-//	@Description  仅待审批的可处理；通过后自下一张每日账单起按该折扣计价。需 proof（rate.review）
+//	@Description  仅待审批的可处理；驳回可附理由（落 review_note，申请人「我的申请」可见）；通过后自下一张每日账单起按该折扣计价（动现价，审计留痕）
 //	@Tags         nasub-rates
 //	@Accept       json
 //	@Param        id    path  int  true  "申请 id"
-//	@Param        body  body  dto.RateApplyReviewReq  true  "{\"action\":\"approve\"|\"reject\"}"
+//	@Param        body  body  dto.RateApplyReviewReq  true  "{\"action\":\"approve\"|\"reject\",\"note\":\"驳回理由\"}"
 //	@Security    Bearer
 //	@Success     200  {object} response.Response
-//	@Router       /api/v1/nasub/rate-applies/{id}/review [post]
+//	@Router      /api/v1/nasub/rate-applies/{id}/review [post]
 func (e RateApplies) ReviewRateApply(c *gin.Context) {
 	s := service.RateApplies{}
 	uri := dto.MakeSupplierReq{}
@@ -76,7 +76,7 @@ func (e RateApplies) ReviewRateApply(c *gin.Context) {
 		e.Error(400, nil, "action 须为 approve 或 reject")
 		return
 	}
-	if err := s.Review(c.Request.Context(), uri.Id, req.Action == "approve",
+	if err := s.Review(c.Request.Context(), uri.Id, req.Action == "approve", req.Note,
 		user.GetUserId(c), user.GetUserName(c)); err != nil {
 		nasubBizErr(&e.Api, err)
 		return

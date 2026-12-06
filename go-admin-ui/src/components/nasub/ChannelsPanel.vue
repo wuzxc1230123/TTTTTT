@@ -269,7 +269,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
@@ -284,6 +284,7 @@ import {
   poolOptionsOf, templateKeptAfterPoolChange, templateOptionsOf
 } from '@/components/nasub/channel-filter-options'
 import { useTable } from '@/composables'
+import { useVisiblePolling } from '@/composables/useVisiblePolling'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
 import {
   listChannels, setChannelStatus, retryPlacement, testChannel,
@@ -361,9 +362,13 @@ function filterBySupply(row: SupplyRollup) {
 // ---- 筛选选项：类型去重；站点与模板联动（channel-filter-options） ----
 const typeOptions = ref<{ value: number; label: string }[]>([])
 
-/** 搜索的站点下拉：全部站点（不限有无模板）；选了模板则只剩其所在站点。 */
+/** 搜索的站点下拉：全部站点（不限有无模板）；选了模板则只剩其所在站点。
+ *  已停收（accept_new=false）的站点名后缀标记——存量渠道仍列出（accept_new
+ *  语义「不收新、管存量」），筛选下拉要能区分站点现状。 */
 const searchPoolOptions = computed(() =>
-  poolOptionsOf([...poolNames.value.entries()].map(([id, p]) => ({ id, name: p.name })), types.value, table.query.templateId))
+  poolOptionsOf([...poolNames.value.entries()].map(([id, p]) => ({
+    id, name: p.accept_new === false ? `${p.name}（${t('nasub.templates.poolStopped')}）` : p.name
+  })), types.value, table.query.templateId))
 
 /** 搜索的模板下拉：启用模板去重，选了站点只显示该站点的模板
  *  （与上号表单同一步调）。 */
@@ -380,19 +385,14 @@ const onPoolFilterChange = () => {
 }
 
 // 定时自动刷新（30s，后台独有）：保持开关/推送/消耗新鲜；任一弹窗打开
-// 或行内/批量操作进行中时跳过
+// 或行内/批量操作进行中时跳过。页面隐藏、或页面在 keep-alive 缓存里时
+// 不轮询，回来先补一拍（见 useVisiblePolling）
 const AUTO_REFRESH_MS = 30000
-let autoTimer: number | undefined
 const anyDialogOpen = () =>
   editVisible.value || [test, detail].some(d => d.visible)
-onMounted(() => {
-  autoTimer = window.setInterval(() => {
-    if (anyDialogOpen() || toggling.value || batchRunning.value || batchStatusRunning.value) return
-    void table.getList()
-  }, AUTO_REFRESH_MS)
-})
-onBeforeUnmount(() => {
-  if (autoTimer !== undefined) window.clearInterval(autoTimer)
+useVisiblePolling(AUTO_REFRESH_MS, () => {
+  if (anyDialogOpen() || toggling.value || batchRunning.value || batchStatusRunning.value) return
+  void table.getList()
 })
 
 function refresh() {

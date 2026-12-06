@@ -5,13 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/glebarez/sqlite"
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/newapi"
+	"gorm.io/gorm"
 )
 
 func TestPickModelsKeepsTheTemplateOrder(t *testing.T) {
@@ -274,5 +278,59 @@ func TestMergeEditExtra(t *testing.T) {
 	legacy := mergeEditExtra(spec, newapi.Extra{}, editExtraKeys(nil))
 	if legacy.ModelMapping != `{"m":"t"}` || legacy.Tag != "vip" {
 		t.Errorf("legacy 全保留: %+v", legacy)
+	}
+}
+
+// 补齐失败命中的守卫路径（在触达任何推送/模板逻辑之前返回）：
+//   - 批次不存在 → 404「要补齐的批次不存在」；
+//   - 批次存在但归属他人且非全数据 → 同样 404（不确认存在性）；
+//   - 提交幂等键命中时，幂等回放优先于补齐查询——重复提交永不 404。
+var retryRun atomic.Int64
+
+func TestCreateRetryOfSupplyRefusals(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:retry-refusal-%d?mode=memory&cache=shared", retryRun.Add(1))), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if err := db.AutoMigrate(&models.Supply{}, &models.Channel{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	// 批次不存在
+	_, err = Create(context.Background(), db, 7, false, CreateRequest{RetryOfSupply: 999, Key: "sk-x"})
+	if err == nil || !strings.Contains(err.Error(), "要补齐的批次不存在") {
+		t.Fatalf("未知批次应 404, 得 %v", err)
+	}
+
+	// 归属他人且非全数据
+	mine := models.Supply{OwnerUserId: 8, Label: "audit-b", Status: 1}
+	if err := db.Create(&mine).Error; err != nil {
+		t.Fatalf("seed supply: %v", err)
+	}
+	_, err = Create(context.Background(), db, 7, false, CreateRequest{RetryOfSupply: int(mine.Id), Key: "sk-x"})
+	if err == nil || !strings.Contains(err.Error(), "要补齐的批次不存在") {
+		t.Fatalf("他人批次对非全数据调用者应 404, 得 %v", err)
+	}
+
+	// 幂等键命中优先：同 request_id 的重放即使带着未知 retry_of_supply 也
+	// 返回原批次（预检在补齐查询之前）。
+	rid := "retry-idem-1"
+	idem := models.Supply{OwnerUserId: 7, Label: "audit-idem", Status: 1, RequestId: &rid}
+	if err := db.Create(&idem).Error; err != nil {
+		t.Fatalf("seed idem supply: %v", err)
+	}
+	if err := db.Create(&models.Channel{Id: 700, OwnerUserId: 7, SupplyId: &[]int{int(idem.Id)}[0]}).Error; err != nil {
+		t.Fatalf("seed channel: %v", err)
+	}
+	if err := db.Exec("UPDATE nasub_channel SET deleted_at = 0 WHERE id = 700").Error; err != nil {
+		t.Fatalf("fix deleted_at: %v", err)
+	}
+	res, err := Create(context.Background(), db, 7, false,
+		CreateRequest{RequestId: rid, RetryOfSupply: 999, Key: "sk-x"})
+	if err != nil {
+		t.Fatalf("幂等回放不应失败, 得 %v", err)
+	}
+	if res.SupplyID != int(idem.Id) || len(res.Channels) != 1 || res.Channels[0].ID != 700 {
+		t.Fatalf("幂等回放应返回原批次, 得 %+v", res)
 	}
 }

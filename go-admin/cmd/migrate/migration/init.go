@@ -101,7 +101,6 @@ const FrameworkAppCode = "core"
 // anywhere, which is the point: an app whose migrations quietly file themselves
 // under the framework is exactly the class of silent failure this work is meant
 // to remove. Framework migrations call Migrate.SetVersion directly.
-func ForApp(code string) *AppRegistrar { return Migrate.ForApp(code) }
 
 // ForApp is the same on an explicit registry, which is what tests use.
 func (e *Migration) ForApp(code string) *AppRegistrar {

@@ -45,6 +45,14 @@
             <el-button link type="primary" @click="openSup(row)">
               {{ $t('nasub.users.channelManage') }}
             </el-button>
+            <!-- 折扣：弹窗看该供应商在全部启用分组上的生效折扣，并可直接设
+                 定/恢复分组价（管理员直调，动的是下一张账的计价） -->
+            <el-button
+              v-permisaction="['nasub:users:rates']"
+              link
+              type="primary"
+              @click="openRates(row)"
+            >{{ $t('nasub.users.rates') }}</el-button>
             <!-- 修改：昵称/密码/类型（含子供应商——其昵称与密码也可在此纠正） -->
             <el-button
               v-permisaction="['nasub:users:update']"
@@ -52,22 +60,21 @@
               type="primary"
               @click="openEdit(row)"
             >{{ $t('common.edit') }}</el-button>
-            <!-- 子供应商的账归结到其总代（结算行记在总代名下）：不给结算入口 -->
-            <template v-if="row.level !== 3">
-              <el-button
-                v-permisaction="['nasub:users:settle']"
-                link
-                type="primary"
-                @click="openSettle(row)"
-              >{{ $t('nasub.users.settle') }}</el-button>
-              <el-button
-                v-permisaction="['nasub:users:settle']"
-                link
-                type="primary"
-                @click="openPayments(row)"
-              >{{ $t('nasub.users.payments') }}</el-button>
-            </template>
-            <span v-else class="sub-hint">{{ $t('nasub.users.settledByMaster') }}</span>
+            <!-- 子供应商同样有登记结账/结账记录：账单勾自己名下的（家族里它
+                 自己的批次），结算行仍记在其总代名下（家族同一本账），后端
+                 负责落到总代 -->
+            <el-button
+              v-permisaction="['nasub:users:settle']"
+              link
+              type="primary"
+              @click="openSettle(row)"
+            >{{ $t('nasub.users.settle') }}</el-button>
+            <el-button
+              v-permisaction="['nasub:users:settle']"
+              link
+              type="primary"
+              @click="openPayments(row)"
+            >{{ $t('nasub.users.payments') }}</el-button>
           </template>
         </ProTable>
       </el-col>
@@ -234,6 +241,8 @@
           {{ settleConfirm.autoAmount.toFixed(5) }}
         </el-descriptions-item>
       </el-descriptions>
+      <!-- 子行发起的登记：流水落在其总代名下，确认时说明去向 -->
+      <div v-if="settle.level === 3" class="form-hint">{{ $t('nasub.users.settledByMasterHint') }}</div>
       <el-form :model="settle.model" label-width="auto">
         <el-form-item :label="$t('nasub.users.exchangeRate')" required>
           <el-input-number
@@ -342,6 +351,9 @@
     <!-- 名下批次弹窗（渠道管理）：与渠道管理页同一个主表面板
          （SuppliesPanel），数据按该供应商 user_id 收窄（总代含家族） -->
     <SupplierSuppliesDialog v-model:visible="sup.visible" :supplier="sup.supplier" />
+
+    <!-- 折扣弹窗：该供应商在全部启用分组上的生效折扣 + 直调（设定/恢复分组价） -->
+    <UserRatesDialog v-model:visible="rates.visible" :user="rates.user" />
   </PageContainer>
 </template>
 
@@ -356,6 +368,7 @@ import Pagination from '@/components/Pagination/index.vue'
 import SupplierSuppliesDialog from '@/components/nasub/SupplierSuppliesDialog.vue'
 import SettlementDetailDialog from '@/components/nasub/SettlementDetailDialog.vue'
 import SettleBillChannelsDialog from '@/components/nasub/SettleBillChannelsDialog.vue'
+import UserRatesDialog, { type UserRatesTarget } from '@/components/nasub/UserRatesDialog.vue'
 import { useTable } from '@/composables'
 import { CHANNEL_TYPE_CATALOG, channelTypeOf } from '@/constants/nasubChannelTypes'
 import {
@@ -457,7 +470,7 @@ const editRun = async() => {
 
 // ── 登记结账（按批次账单勾选；应付 = 出账时冻结的面额 × 折扣） ────────
 const settle = reactive({
-  visible: false, loading: false, userId: 0,
+  visible: false, loading: false, userId: 0, level: 1,
   model: {
     amountUsd: 0, note: '', paidAt: undefined as string | undefined,
     // 美元兑人民币汇率（默认 6.7）：支付金额 = 应付合计 ÷ 汇率
@@ -542,6 +555,7 @@ onMounted(async() => {
 
 const openSettle = async(row: SupplierView) => {
   settle.userId = row.userId
+  settle.level = row.level
   settle.model = { amountUsd: 0, note: '', paidAt: undefined, exchangeRate: 6.7 }
   settle.visible = true
   settleConfirm.visible = false
@@ -670,6 +684,14 @@ const openSup = (row: SupplierView) => {
   sup.visible = true
 }
 
+// ── 折扣弹窗（直调）：该供应商在全部启用分组上的折扣全景 ─────────────
+const rates = reactive<{ visible: boolean; user: UserRatesTarget | null }>({ visible: false, user: null })
+
+const openRates = (row: SupplierView) => {
+  rates.user = { userId: row.userId, username: row.username, nickName: row.nickName }
+  rates.visible = true
+}
+
 // 结账明细的明细表、分页与口径说明都在共享组件 SettlementDetailDialog 里
 const openDetail = (row: SettlementRow) => {
   detail.row = row
@@ -746,8 +768,6 @@ const openDetailItem = (item: SettlementItemRow) => {
 
 // 类型筛选下拉与子供应商行的「由总代代结」提示
 .level-select { width: 140px; }
-
-.sub-hint { color: var(--el-text-color-secondary); font-size: 12px; }
 
 .settle-footer-hint { margin-right: 12px; }
 

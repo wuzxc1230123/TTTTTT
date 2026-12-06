@@ -15,9 +15,13 @@ nasub = **供应商上号 + 结算系统**:管理员在「站点(new-api 实例)
 
 | 角色(role_key) | DataScope | 侧 | 能做什么 |
 |---|---|---|---|
-| `nasub_super` 上号管理员·全部数据 | 1 | 后台 | 全部管理:站点/模板/模型配置/供应商/结算/所有渠道 |
-| `nasub_admin` 上号管理员·仅名下 | 5 | 后台 | 渠道/供应商/结算/预警,数据限名下(**无**站点/模板/模型配置菜单) |
+| `admin` 系统管理员 | 1 | 后台 | 全部管理:站点/模板/模型配置/供应商/结算/所有渠道;账号豁免 Casbin,菜单走 sys_role_menu 固化 |
 | `nasub_portal` 供应商 | 5 | 工作台 | 上号、看/改/测自己的渠道、看自己的结账;后台管理 API 被 SupplierGuard 硬拒 |
+| `nasub_portal_master` 总供应商 | 5 | 工作台 | 同供应商,另可发展子供应商(家族归结结算) |
+| `nasub_portal_sub` 子供应商 | 5 | 工作台 | 仅添加供货/我的渠道 |
+
+> 早期的 `nasub_super`/`nasub_admin` 两个「上号管理员」模板已下线
+> (1805000000000):后台统一由 admin 角色承担,种子与存量库均已清理。
 
 三层防线:**菜单过滤(可配错)→ Casbin(可配错)→ SupplierGuard(代码,
 不可绕过)**(`middleware/supplier_guard.go:26-51`)。路由全部由后端菜单
@@ -25,8 +29,8 @@ nasub = **供应商上号 + 结算系统**:管理员在「站点(new-api 实例)
 存库为中文,英文界面菜单仍显示中文(en-US/menu.ts 无 nasub 条目,有意
 为之)。
 
-**Dashboard 快捷卡**:admin 系角色显示 站点管理/渠道管理/供应商管理/
-结账日志 四卡;供应商显示 我的渠道/结账记录 两卡。
+**Dashboard 快捷卡**:admin 显示 站点管理/渠道管理/供应商管理/
+结账日志 四卡;工作台三角色显示 我的渠道/结账记录 两卡。
 
 ---
 
@@ -34,21 +38,25 @@ nasub = **供应商上号 + 结算系统**:管理员在「站点(new-api 实例)
 
 | MenuId | 菜单 | 路径 | 组件 | 角色 |
 |---|---|---|---|---|
-| 9500 | 上号管理 | /nasub | 目录 | super/admin |
-| 9501 | 站点管理 | /nasub/pools | views/nasub/pools/index.vue | super/admin(按钮权限 super) |
-| 9510 | 渠道管理 | /nasub/admin/channels | → ChannelsPanel(**admin**) | super/admin |
-| 9516 | 供应商管理 | /nasub/users | views/nasub/users/index.vue | super/admin |
-| 9520 | 结账日志 | /nasub/settlement-log | views/nasub/settlement-log/index.vue | super/admin |
-| 9522 | 渠道模板 | /nasub/templates | → TemplatesPanel | super(**菜单已隐藏** 1797500000000,入口=站点行「渠道模板」弹窗;直连路由兜底) |
-| 9526 | 数据预警 | /nasub/alerts | views/nasub/alerts/index.vue | super/admin |
-| 9528 | 模型配置 | /nasub/type-models | views/nasub/type-models/index.vue | super |
-| 9538 | 折扣模板 | /nasub/type-rates | views/nasub/type-rates/index.vue | super |
-| 9540 | 代理池 | /nasub/admin/proxy-pool | → ProxyPoolPanel | super/admin(入库/删除走 proof `proxypool.save`,无按钮位) |
-| 9541 | 请求日志 | /nasub/admin/request-logs | → RequestLogsPanel | super/admin(只读,后台专用) |
-| 9600 | 供应商工作台 | /portal | 目录 | portal |
+| 9500 | 上号管理 | /nasub | 目录 | admin |
+| 9501 | 站点管理 | /nasub/pools | views/nasub/pools/index.vue | admin(按钮权限 admin 通配 `*:*:*`) |
+| 9510 | 渠道管理 | /nasub/admin/channels | → ChannelsPanel(**admin**) | admin |
+| 9516 | 供应商管理 | /nasub/users | views/nasub/users/index.vue | admin |
+| 9520 | 结账日志 | /nasub/settlement-log | views/nasub/settlement-log/index.vue | admin |
+| 9522 | 渠道模板 | /nasub/templates | → TemplatesPanel | admin(**菜单已隐藏** 1797500000000,入口=站点行「渠道模板」弹窗;直连路由兜底) |
+| 9526 | 数据预警 | /nasub/alerts | views/nasub/alerts/index.vue | admin |
+| 9528 | 模型配置 | /nasub/type-models | views/nasub/type-models/index.vue | admin |
+| 9538 | 折扣模板 | /nasub/type-rates | views/nasub/type-rates/index.vue | admin(1801600000000 改名「渠道分组」) |
+| 9540 | 代理池 | /nasub/admin/proxy-pool | → ProxyPoolPanel | admin(入库/删除走 proof `proxypool.save`,无按钮位) |
+| 9541 | 请求日志 | /nasub/admin/request-logs | → RequestLogsPanel | admin(只读,后台专用) |
+| 9600 | 供应商工作台 | /portal | 目录 | portal(总供应商同;子供应商裁剪,见 1800100000000) |
 | 9601 | 我的渠道 | /portal/channels | → ChannelsPanel(非 admin) | portal |
 | 9605 | 结账记录 | /portal/settlements | views/nasub/settlements/index.vue | portal |
 | 9615 | 请求日志 | /nasub/portal/request-logs | → RequestLogsPanel(portal) | portal(只读,仅名下,归属服务端写死) |
+
+> 「角色」列为默认种子的可见面:后台页统一 admin(sys_role_menu 固化,
+> 1800700000000/1805000000000),工作台页授 nasub_portal;`nasub_super`/
+> `nasub_admin` 两个旧「上号管理员」模板已下线,不再出现在任何授权里。
 
 **按钮权限点(F 级,= v-permisaction 值)**:
 `nasub:pools:add/edit/delete/test`(9502-9505)、

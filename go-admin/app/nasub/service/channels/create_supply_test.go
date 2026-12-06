@@ -106,8 +106,8 @@ func TestCreateChannelsRecordsSupplyWithChildren(t *testing.T) {
 	supply := &models.Supply{OwnerUserId: 7, AdminId: 7, Label: "客户A", Type: 14,
 		Models: "claude-3-5-sonnet,claude-3-5-haiku", Mode: "single", KeyCount: 1}
 	chs := []NewChannel{
-		{OwnerUserID: 7, AdminID: 7, TemplateID: 3, Label: "客户A", Name: "客户A-1", Spec: json.RawMessage(`{}`), PoolID: 9, NewAPIID: 501},
-		{OwnerUserID: 7, AdminID: 7, TemplateID: 4, Label: "客户A", Name: "客户A-2", Spec: json.RawMessage(`{}`), PoolID: 9, NewAPIID: 502},
+		{OwnerUserID: 7, AdminID: 7, TemplateID: 3, Label: "客户A", Name: "客户A-1", Spec: json.RawMessage(`{}`), ModelsUpload: "m-sonnet,m-haiku", PoolID: 9, NewAPIID: 501},
+		{OwnerUserID: 7, AdminID: 7, TemplateID: 4, Label: "客户A", Name: "客户A-2", Spec: json.RawMessage(`{}`), ModelsUpload: "m-sonnet", PoolID: 9, NewAPIID: 502},
 	}
 	ids, err := createChannels(ctx, db, chs, supply)
 	if err != nil {
@@ -117,18 +117,22 @@ func TestCreateChannelsRecordsSupplyWithChildren(t *testing.T) {
 		t.Fatalf("ids = %v, supply.Id = %d", ids, supply.Id)
 	}
 	var rows []models.Channel
-	if err := db.Find(&rows).Error; err != nil {
+	if err := db.Order("id").Find(&rows).Error; err != nil {
 		t.Fatal(err)
 	}
 	if len(rows) != 2 {
 		t.Fatalf("channel rows = %d; want 2", len(rows))
 	}
-	for _, r := range rows {
+	for i, r := range rows {
 		if r.SupplyId == nil || *r.SupplyId != int(supply.Id) {
 			t.Errorf("channel %d supply_id = %v; want %d", r.Id, r.SupplyId, supply.Id)
 		}
 		if r.WantStatus != 1 {
 			t.Errorf("channel %d want_status = %d; want 1", r.Id, r.WantStatus)
+		}
+		// 上号冻结的交集落 models_upload：逐渠道各带各的，编辑/同步都不改。
+		if want := []string{"m-sonnet,m-haiku", "m-sonnet"}[i]; r.ModelsUpload != want {
+			t.Errorf("channel %d models_upload = %q; want %q", r.Id, r.ModelsUpload, want)
 		}
 	}
 	var pls []models.ChannelPlacement

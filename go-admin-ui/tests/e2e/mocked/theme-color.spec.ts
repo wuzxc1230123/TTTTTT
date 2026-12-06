@@ -47,9 +47,10 @@ test.describe('the theme colour', () => {
     await expect(button).toHaveCSS('background-color', 'rgb(255, 0, 0)')
     expect(before).not.toBe('rgb(255, 0, 0)')
 
-    // The whole point: no unpkg, no CDN, nothing off-host.
-    expect(external.filter(u => !u.includes('hm.baidu.com')), 'reached for an external host')
-      .toEqual([])
+    // The whole point: no unpkg, no CDN, nothing off-host. The page load is
+    // covered too -- App.vue used to fetch Baidu Analytics on mount, which
+    // this only passed by naming that host as an exception.
+    expect(external, 'reached for an external host').toEqual([])
   })
 
   test('recomputes its tints when the appearance changes', async({ page }) => {
@@ -66,5 +67,27 @@ test.describe('the theme colour', () => {
     await expect.poll(async() => page.evaluate(() =>
       document.documentElement.style.getPropertyValue('--el-color-primary-light-5'))
     ).not.toBe(light)
+  })
+
+  test('clearing the picker brings the shipped colour back', async({ page }) => {
+    const primary = async() => (await page.evaluate(() =>
+      document.documentElement.style.getPropertyValue('--el-color-primary'))).toUpperCase()
+
+    await page.goto('/#/admin/sys-user')
+    await page.locator('#layout-settings').click()
+
+    const picker = page.locator('.theme-picker .el-color-picker__trigger')
+    const panel = page.locator('.theme-picker-dropdown')
+    await picker.click()
+    await panel.locator('.el-color-predefine__color-selector').nth(1).click()
+    await panel.getByRole('button', { name: '确定' }).click()
+    await expect.poll(primary).toBe('#F5222D')
+
+    // 清空 used to blank the swatch and leave the page painted with the colour
+    // just picked, until the next reload.
+    await picker.click()
+    await panel.getByRole('button', { name: '清空' }).click()
+    await expect.poll(primary).toBe('#0D7D9E')
+    await expect(page.locator('.theme-picker .el-color-picker__color')).toBeVisible()
   })
 })

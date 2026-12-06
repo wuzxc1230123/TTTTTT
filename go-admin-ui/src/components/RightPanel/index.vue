@@ -95,7 +95,10 @@ export default {
       )
     },
     closeSidebar(evt) {
-      const parent = evt.target.closest('.rightPanel')
+      // Popups — the colour picker's dropdown, a select's list — are
+      // teleported to <body>, so a click in one is outside the drawer by the
+      // DOM while still being the setting being changed. Those keep it open.
+      const parent = evt.target.closest('.rightPanel, .el-popper')
       if (!parent) {
         this.show = false
         window.removeEventListener('click', this.closeSidebar)

@@ -141,3 +141,60 @@ func TestSupplyRollupsAssembleViews(t *testing.T) {
 		t.Fatalf("无批次时应返回空数组, 得 %#v", got)
 	}
 }
+
+func TestSupplyStatusCounts(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s-%d?mode=memory&cache=shared", t.Name(), rollupDBRun.Add(1))), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if err := db.AutoMigrate(&models.Channel{}, &models.Supply{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	seed := func(id int, supplyID *int, cached *int, want int, deleted int64) {
+		t.Helper()
+		ch := models.Channel{Id: id, OwnerUserId: 1, WantStatus: want}
+		if supplyID != nil {
+			ch.SupplyId = supplyID
+		}
+		if cached != nil {
+			ch.CachedStatus = cached
+		}
+		if err := db.Create(&ch).Error; err != nil {
+			t.Fatalf("seed channel %d: %v", id, err)
+		}
+		if deleted > 0 { // 软删渠道不参与状态计数（明细弹窗的行不含软删）
+			if err := db.Exec("UPDATE nasub_channel SET deleted_at = ? WHERE id = ?", deleted, id).Error; err != nil {
+				t.Fatalf("seed deleted channel %d: %v", id, err)
+			}
+		}
+	}
+	s11, sNone := 31, 0
+	one, two, three, zero := 1, 2, 3, 0
+	// 批次 31：启用 2（含快照 0 的意向兜底）+ 停用 1（软删不计）+ 自动禁用 1
+	seed(301, &s11, &one, 1, 0)
+	seed(302, &s11, nil, 1, 0) // 从未被读（NULL 快照）→ 退回 want_status=1
+	seed(303, &s11, &three, 1, 0)
+	seed(304, &s11, &two, 1, 1700000000000)
+	seed(305, &s11, &zero, 2, 0) // 快照 0 视同未读 → 意向 2
+	seed(306, nil, &one, 1, 0)
+
+	counts, err := supplyStatusCounts(context.Background(), db, []int{s11, sNone})
+	if err != nil {
+		t.Fatalf("supplyStatusCounts: %v", err)
+	}
+	if counts[31][1] != 2 {
+		t.Fatalf("批次 31 启用应 2, 得 %v", counts[31][1])
+	}
+	if counts[31][3] != 1 {
+		t.Fatalf("批次 31 自动禁用应 1, 得 %v", counts[31][3])
+	}
+	if counts[31][2] != 1 { // 305 的快照 0 意向兜底；软删的 304 不计
+		t.Fatalf("批次 31 停用应 1（软删不计）, 得 %v", counts[31][2])
+	}
+	if len(counts[31]) != 3 {
+		t.Fatalf("批次 31 应只有启用/停用/自动禁用三档, 得 %v", counts[31])
+	}
+	if _, ok := counts[sNone]; ok {
+		t.Fatalf("supply_id NULL/0 的渠道不应进任何批次状态计数")
+	}
+}

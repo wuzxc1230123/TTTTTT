@@ -57,6 +57,10 @@ var auditRoutes = map[string]auditRoute{
 	"POST /api/v1/nasub/users/:id/supplier":   {action: "user.supplier", target: "user", idParam: "id", covered: true},
 	"DELETE /api/v1/nasub/users/:id/supplier": {action: "user.unsupplier", target: "user", idParam: "id", covered: true},
 	"POST /api/v1/nasub/users/:id/settlements": {action: "settlement.create", target: "settlement", covered: true},
+	// 折扣直调（供应商管理页折扣弹窗）：设定/恢复都动计价，服务层已记
+	// （rate.grant / rate.revoke，detail 带用户/分组/折扣/作废条数）
+	"PUT /api/v1/nasub/users/:id/rates":              {action: "rate.grant", target: "rate_apply", idParam: "id", covered: true},
+	"DELETE /api/v1/nasub/users/:id/rates/:groupId":  {action: "rate.revoke", target: "rate_apply", idParam: "id", covered: true},
 	// type-models（后台）
 	"PUT /api/v1/nasub/type-models/:channel_type": {action: "type_models.save", target: "type_model", idParam: "channel_type", covered: true},
 	// proxy-pool（后台）：入库/删除服务层已记（proxy_pool.save/delete）

@@ -4,6 +4,9 @@ import request from '@/utils/request'
 import { useUserStore } from '@/stores/user'
 import { getToken } from '@/utils/auth'
 import type { ApiResponse, PageResult } from '@/types/api'
+// 供应商版站点回填的上架状态结构（私有 fork 格式）归 channelStatus.ts 所有；
+// 这里只作类型引用（type-only，无运行时环）。
+import type { SupplierPublication } from '@/constants/channelStatus'
 
 /** nasub（供应商上号）endpoints。信封之外没有第二种响应形态。 */
 
@@ -228,6 +231,10 @@ export interface RateApplyView {
   reason: string
   /** 1 待审批 / 2 已通过 / 3 已驳回 / 4 已作废。 */
   status: number
+  /** 行的来路：1 供应商申请 / 2 管理员直调。 */
+  source?: number
+  /** 审批/作废备注：驳回理由、分组调价作废、管理员撤销。 */
+  reviewNote?: string
   reviewedByName: string
   createdAt: number
   reviewedAt?: number
@@ -306,12 +313,51 @@ export function listRateApplies(params?: {
   return request<ApiResponse<PageResult<RateApplyView>>>({ url: '/api/v1/nasub/rate-applies', method: 'get', params })
 }
 
-/** 审批：action = approve | reject。 */
-export function reviewRateApply(id: number, action: 'approve' | 'reject') {
+/** 审批：action = approve | reject；note 为审批备注（驳回理由）。 */
+export function reviewRateApply(id: number, action: 'approve' | 'reject', note?: string) {
   return request<ApiResponse<unknown>>({
     url: `/api/v1/nasub/rate-applies/${id}/review`, method: 'post',
-    data: { action }
+    data: { action, note: note || undefined }
   })
+}
+
+/** 折扣弹窗的一行（供应商管理页）：一个启用分组在该用户身上的折扣全景。
+ *  rate 是当前实际计价的生效折扣（自己最新通过的申请 > 总代家族折扣 >
+ *  分组折扣 > 1，与账单同规则）；source 标明来路——0 按分组价 / 1 供应
+ *  商申请 / 2 管理员设定 / 3 总代家族（此时「恢复分组价」动不了这条折扣，
+ *  要在总代身上操作）。 */
+export interface UserRateGroupRow {
+  groupId: number
+  groupName: string
+  /** 分组的渠道类型（new-api 渠道号，展示标签用）。 */
+  channelType: number
+  /** 分组折扣（渠道分组页配置）。 */
+  refRate: number
+  /** 当前生效折扣。 */
+  rate: number
+  /** 0 分组价 / 1 供应商申请 / 2 管理员设定 / 3 总代家族。 */
+  source: number
+  pending: boolean
+  /** 该用户待审批申请的折扣（最新一条；pending 时有效）。 */
+  pendingRate?: number
+  /** 最新通过行（自己名下）的说明与时间，给操作者留上下文。 */
+  applyReason?: string
+  applyAt?: number
+}
+
+/** 用户折扣视图：全部启用分组一行一条（管理员按用户查看）。 */
+export function getUserRates(id: number) {
+  return request<ApiResponse<UserRateGroupRow[]>>({ url: `/api/v1/nasub/users/${id}/rates`, method: 'get' })
+}
+
+/** 设定用户折扣（管理员直调）：落一条已通过记录，自下一张账单起生效。 */
+export function setUserRate(id: number, data: { groupId: number; rate: number; note?: string }) {
+  return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/users/${id}/rates`, method: 'put', data })
+}
+
+/** 恢复用户分组价：作废该 (用户,分组) 全部已通过记录，回落分组折扣。 */
+export function resetUserRate(id: number, groupId: number) {
+  return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/users/${id}/rates/${groupId}`, method: 'delete' })
 }
 
 /** 折扣信息的一行（工作台）：名下启用中渠道（经模板绑定）挂着的启用分组。
@@ -384,7 +430,7 @@ export interface ChannelItem {
   priority?: number
   weight?: number
   test_time?: number
-  /** 远端回填的杂项 JSON（status_reason 状态原因在其中）。 */
+  /** 远端回填的杂项 JSON（status_reason 状态原因、supplier_publication 上架状态在其中）。 */
   other_info?: string
   response_time: number
   created_time: number
@@ -421,6 +467,12 @@ export interface ChannelItem {
   edit_setting?: { proxy?: string; rpm_limit?: number; rpm_ramp_minutes?: number }
   /** 所属上传主表行 id（0/缺省 = 老路径无批次）。 */
   supply_id?: number
+  /** 上号冻结的模型清单（请求模型 ∩ 命中模板模型的交集）：写入一次，
+   *  编辑/同步都不改——「上传了哪些模型」的权威口径。存量行可能为空
+   *  （后端已回退 spec.models）。 */
+  uploaded_models?: string
+  /** 最近一次同步落库的模型现值（merged 口径，spec 优先）；空 = 从未同步。 */
+  synced_models?: string
   /** 批次主表的修改弹窗回填配置（提交表单原样：模型清单/模型映射/出口
    *  代理/RPM；密钥不落库所以没有密钥）。模型映射 · RPM · 代理 的预填
    *  优先取它，spec 冻结值兜底。 */
@@ -435,7 +487,8 @@ export interface ChannelItem {
   settings?: string
   openai_organization?: string
   base_url?: string
-  channel_info?: { multi_key_size?: number }
+  /** 多密钥渠道的按 key 禁用原因（key 索引 → 报错，远端同步而来）。 */
+  channel_info?: { multi_key_size?: number; multi_key_disabled_reason?: Record<string, string> }
 }
 
 export interface ChannelTypeView {
@@ -501,6 +554,24 @@ export interface ChannelsPage {
   supplies?: SupplyRollup[]
 }
 
+/** 一条子表渠道的同步问题（主表「同步错误」列，后端每渠道一条，封顶
+ *  20 条，总数在 sync_error_count）。与同步链路同源：推送未收敛
+ *  （push_state/error）、远端上架状态非 published（publication =
+ *  supplier_publication 原样，config_invalid 等的文案复用渠道状态列那套）、
+ *  站点自动禁用（auto_disabled + reason）。error 对供应商不下发。 */
+export interface SupplySyncError {
+  channel_id: number
+  name: string
+  push_state?: 'failed' | 'partial' | 'pushing'
+  error?: string
+  /** 系统自己的处置提示（创建失败 = 密钥未落库须重新提交）：供应商可见，
+   *  与 error（站点原话，仅管理员）不同一条防线。 */
+  hint?: string
+  publication?: SupplierPublication
+  auto_disabled?: boolean
+  reason?: string
+}
+
 /** 上传主表（批次）行：一次上号提交的配置 + 子表渠道汇总（金额口径同
  *  SupplyRollup），管理端「渠道管理」页的主表视图。status 是批次意向
  *  状态（1 启用 / 2 停用）：先改主表，子表渠道由推送服务级联收敛。
@@ -517,6 +588,15 @@ export interface SupplyRow extends SupplyRollup {
   rpm_ramp_minutes?: number
   extra?: Record<string, unknown>
   status: number
+  /** 子表渠道按状态计数（不含软删；键为状态号 1 启用 / 2 停用 / 3 自动禁用，
+   *  JSON 里是字符串键）：明细弹窗汇总条的「状态统计」读它；后端汇总失败时
+   *  缺省——不显示该项而非显示 0。 */
+  status_counts?: Record<string, number>
+  /** 子表渠道的同步问题汇总（同步错误列）：有问题的渠道每渠道一条，
+   *  后端封顶 20 条；无问题批次缺省（显示 —）。 */
+  sync_errors?: SupplySyncError[]
+  /** 未封顶的问题渠道总数：标签计数读它，缺省回退 sync_errors.length。 */
+  sync_error_count?: number
   created_time: number
   owner?: { user_id: number; username: string; admin_id: number; admin_username: string }
 }
@@ -526,6 +606,34 @@ export interface SupplyRow extends SupplyRollup {
 export function listSupplies(params?: Record<string, unknown>) {
   return request<ApiResponse<{ list: SupplyRow[]; count: number; pageIndex?: number; pageSize?: number }>>({
     url: '/api/v1/nasub/supplies', method: 'get', params
+  })
+}
+
+/** 同步异常台账一行：一个问题实例（指纹去重，复现只涨次数）。快照列
+ *  （渠道/标识/分组/站点/归属人）在发现时刻定格；detail 是证据 JSON
+ *  （quota_drop: old/new；models_mismatch: configured/actual/extra）。 */
+export interface ChannelAnomalyRow {
+  id: number
+  channel_id: number
+  pool_id: number
+  pool_name: string
+  /** quota_drop（消耗变少）/ models_mismatch（站点模型超出配置）。 */
+  kind: string
+  channel_name: string
+  channel_label: string
+  group_name: string
+  owner_user_id: number
+  owner_name: string
+  detail?: string
+  occurrences: number
+  first_seen_at: number
+  last_seen_at: number
+}
+
+/** 同步异常台账（服务端分页）：同步轮检测出的「不能对」的问题清单。 */
+export function listChannelAnomalies(params?: Record<string, unknown>) {
+  return request<ApiResponse<{ list: ChannelAnomalyRow[]; count: number; pageIndex?: number; pageSize?: number }>>({
+    url: '/api/v1/nasub/channel-anomalies', method: 'get', params
   })
 }
 
@@ -554,11 +662,30 @@ export interface LostChannel {
   attempts: number
   last_error: string
   updated_time: number
+  /** 失联来源：push_pending / external / auto_disabled / batch_diverged / unknown */
+  lost_source: string
+  external_by?: string
+  external_what?: string
+  external_at?: number
 }
 
 export function listLostSync() {
   return request<ApiResponse<{ list: LostChannel[]; count: number; truncated?: boolean }>>({
     url: '/api/v1/nasub/channels/lost-sync', method: 'get'
+  })
+}
+
+/** 采纳站点现状（失联渠道页「以站点为准」）：want 改为远端快照实值，状态旗与外部归因清空。 */
+export function adoptRemoteChannel(id: number) {
+  return request<ApiResponse<null>>({
+    url: `/api/v1/nasub/channels/${id}/adopt-remote`, method: 'post'
+  })
+}
+
+/** 以本系统为准（失联渠道页）：want 不动，投放重新置脏，worker 把站点拉回意图。 */
+export function reassertChannelStatus(id: number) {
+  return request<ApiResponse<null>>({
+    url: `/api/v1/nasub/channels/${id}/reassert`, method: 'post'
   })
 }
 
@@ -573,6 +700,9 @@ export interface ResyncJob {
   skipped_pages: number
   refreshed: number
   error: string
+  /** 本轮清点出的站点孤儿明细（[{pool_id,id,name}] 的 JSON 串，空 = 无）。 */
+  orphans?: string
+  orphan_count?: number
   requested_by_name: string
   started_at: number
   finished_at: number
@@ -866,17 +996,23 @@ export interface TemplateExtra {
 export interface TemplateItem {
   id: number
   name: string
-  /** 绑定的渠道分组 id（0 = 未绑定的存量行，编辑时补选一次）。 */
-  groupId: number
-  /** 所绑渠道分组名（分组已删为空串）。 */
-  channelGroupName: string
-  /** 渠道类型 = 所绑分组的类型（落库的派生快照，仅展示）。 */
+  /** 绑定的渠道分组 id 集合（可多个、同类型；空数组 = 未绑定的存量行）。 */
+  groupIds: number[]
+  /** 所绑渠道分组名（按 groupIds 顺序一一对应；分组已删为空串）。 */
+  channelGroupNames: string[]
+  /** 渠道类型 = 绑定集合的公共类型（落库的派生快照，仅展示）。 */
   channelType: number
   baseUrl: string
   models: string
+  /** 远端 new-api 分组（可多个，逗号分隔，随渠道推送）。 */
   groupName: string
   poolId: number
   poolName: string
+  /** 绑定站点的启停现状（accept_new）：false = 站点已停收新渠道——模板
+   *  仍列出（管理面看得见受影响面）但已不可被上号选中，列表据此标记。 */
+  poolAcceptNew?: boolean
+  /** 绑定站点的连接故障原因（空 = 可用；非空即站点连接不可用）。 */
+  poolReason?: string
   priority: number
   weight: number
   enabled: boolean
@@ -887,10 +1023,11 @@ export interface TemplateItem {
 
 export interface TemplateControl {
   name: string
-  /** 绑定的渠道分组：模型范围与渠道类型都随分组；绑定创建后锁定不可换。 */
-  groupId: number
+  /** 绑定的渠道分组集合（可多个、同类型）：模型范围与渠道类型都随绑定，编辑可增删。 */
+  groupIds: number[]
   baseUrl: string
   models: string
+  /** 远端 new-api 分组（可多个，逗号分隔提交）。 */
   groupName: string
   poolId: number
   priority: number

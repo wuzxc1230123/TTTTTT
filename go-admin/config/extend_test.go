@@ -211,9 +211,22 @@ func TestNaSubTunablesDefaultsAndBounds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("zero tunables: %v", err)
 	}
-	if got.ChannelEvery != 300 || got.SiteEvery != 300 || got.AuditKeepDays != 90 {
-		t.Errorf("zero tunables = %d/%d/%d, want defaults 300/300/90",
+	if got.ChannelEvery != 60 || got.SiteEvery != 300 || got.AuditKeepDays != 90 {
+		t.Errorf("zero tunables = %d/%d/%d, want defaults 60/300/90",
 			got.ChannelEvery, got.SiteEvery, got.AuditKeepDays)
+	}
+	if got.RequestLogEvery != 120 {
+		t.Errorf("zero requestlogevery = %d, want default 120", got.RequestLogEvery)
+	}
+	got, err = base(func(n *NaSub) { n.RequestLogEvery = 60 }).Resolve()
+	if err != nil {
+		t.Fatalf("explicit requestlogevery: %v", err)
+	}
+	if got.RequestLogEvery != 60 {
+		t.Errorf("explicit requestlogevery = %d, want 60", got.RequestLogEvery)
+	}
+	if _, err = base(func(n *NaSub) { n.RequestLogEvery = 30 }).Resolve(); err == nil {
+		t.Errorf("requestlogevery below the 60s floor must be refused")
 	}
 
 	got, err = base(func(n *NaSub) { n.ChannelEvery, n.SiteEvery, n.AuditKeepDays = 120, 600, 30 }).Resolve()

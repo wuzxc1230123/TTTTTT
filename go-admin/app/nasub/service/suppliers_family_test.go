@@ -10,6 +10,7 @@ import (
 
 	adminmodels "go-admin/app/admin/models"
 	"go-admin/app/nasub/models"
+	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/dto"
 )
 
@@ -371,4 +372,182 @@ func roleIDOf(t *testing.T, db *gorm.DB, key string) int {
 		t.Fatalf("read role %s: %v", key, err)
 	}
 	return id
+}
+
+// 子供应商的登记结账/结账记录：入口在子行，账落在总代——从子行勾选的账单
+// 结清后流水记在其总代名下（家族同一本账，勾选按家族校验），冲销的归属
+// 跟同一口径；子行打开的结账记录读的也是总代的流水。创建链之外的调用者
+// 依旧进不来。
+func TestSettlementFromSubRowLandsOnTheMaster(t *testing.T) {
+	db := familyDB(t)
+	e := &Suppliers{}
+	e.Orm = db
+	ctx := context.Background()
+
+	seedFamilyUser(t, db, 601, "master", 1)
+	seedFamilyProfile(t, db, 601, models.LevelMaster)
+	seedFamilyUser(t, db, 602, "sub", 601)
+	seedFamilyProfile(t, db, 602, models.LevelSub)
+	seedFamilyUser(t, db, 610, "stranger", 1)
+	seedFamilyProfile(t, db, 610, models.LevelSupplier)
+
+	bill := models.SettleBill{OwnerUserId: 602, SupplyId: 7, BillDate: "2026-12-04",
+		Status: models.BillUnsettled, FaceUsd: 10, PayableUsd: 8}
+	if err := db.Create(&bill).Error; err != nil {
+		t.Fatalf("seed bill: %v", err)
+	}
+
+	admin := channels.Caller{UserID: 1, AllData: true, Supplier: true}
+	// 从子行登记（勾该子自己名下的账单）：流水记在其总代 601 名下，
+	// 消耗/面额由服务端从账单冻结值算出。
+	if err := e.RecordSettlement(ctx, admin, dto.SettlementReq{
+		Id: 602, BillIds: []int{int(bill.Id)}, AmountUsd: 8, ExchangeRate: 6.7, Note: "子行代结",
+	}, 1, "admin"); err != nil {
+		t.Fatalf("settle from sub row: %v", err)
+	}
+	var row struct {
+		Id        int
+		UserId    int
+		UsedUsd   float64
+		SettleUsd float64
+	}
+	if err := db.Model(&models.Settlement{}).Select("id, user_id, face_usd AS used_usd, settle_usd").
+		Order("id DESC").Limit(1).Scan(&row).Error; err != nil {
+		t.Fatalf("read settlement: %v", err)
+	}
+	if row.UserId != 601 || row.UsedUsd != 10 || row.SettleUsd != 8 {
+		t.Fatalf("settlement = user %d used %.2f settle %.2f, want user 601 used 10 settle 8",
+			row.UserId, row.UsedUsd, row.SettleUsd)
+	}
+	var bstat struct {
+		Status       int
+		SettlementId int
+	}
+	if err := db.Model(&models.SettleBill{}).Select("status, settlement_id").
+		Where("id = ?", bill.Id).Scan(&bstat).Error; err != nil {
+		t.Fatalf("read bill: %v", err)
+	}
+	if bstat.Status != models.BillSettled || bstat.SettlementId != row.Id {
+		t.Fatalf("bill = status %d settlement %d, want settled under %d", bstat.Status, bstat.SettlementId, row.Id)
+	}
+
+	// 子行打开的结账记录读的是总代的流水：两个入口看到同一行，合计一致。
+	listSub := func(caller channels.Caller, who, wantSum float64) []dto.SettlementRow {
+		t.Helper()
+		var rows []dto.SettlementRow
+		var count int64
+		sum, err := e.ListSettlements(ctx, caller, int(who), dto.SettlementsGetPageReq{}, &rows, &count)
+		if err != nil {
+			t.Fatalf("list settlements for %v: %v", who, err)
+		}
+		if count != int64(len(rows)) {
+			t.Fatalf("count = %d for %d rows", count, len(rows))
+		}
+		if sum != wantSum {
+			t.Fatalf("sumUsd = %.2f, want %.2f", sum, wantSum)
+		}
+		return rows
+	}
+	for _, who := range []float64{601, 602} {
+		rows := listSub(admin, who, 8)
+		if len(rows) != 1 || rows[0].Id != row.Id {
+			t.Fatalf("payments of %v = %+v, want the master's row %d", who, rows, row.Id)
+		}
+	}
+
+	// 冲销从子行发起同样落到总代名下，且归属校验认的是总代的账。
+	if err := e.RecordSettlement(ctx, admin, dto.SettlementReq{
+		Id: 602, ReversesId: row.Id, AmountUsd: -3, Note: "冲一部分",
+	}, 1, "admin"); err != nil {
+		t.Fatalf("reverse from sub row: %v", err)
+	}
+	var revUserId int
+	if err := db.Model(&models.Settlement{}).Select("user_id").Order("id DESC").Limit(1).Scan(&revUserId).Error; err != nil {
+		t.Fatalf("read reversal: %v", err)
+	}
+	if revUserId != 601 {
+		t.Fatalf("reversal user = %d, want 601", revUserId)
+	}
+	// 剩余可冲 5：再冲 6 必须拒。
+	if err := e.RecordSettlement(ctx, admin, dto.SettlementReq{
+		Id: 602, ReversesId: row.Id, AmountUsd: -6,
+	}, 1, "admin"); err == nil {
+		t.Fatal("over-reversal must be rejected")
+	}
+
+	// 创建链之外看不见也动不了：旁人供应商对子行的登记与记录同话术拒绝。
+	if err := e.RecordSettlement(ctx, channels.Caller{UserID: 610, Supplier: true}, dto.SettlementReq{
+		Id: 602, AmountUsd: 1,
+	}, 610, "stranger"); err == nil {
+		t.Fatal("stranger settling the sub must be rejected")
+	}
+	if _, err := e.ListSettlements(ctx, channels.Caller{UserID: 610, Supplier: true}, 602, dto.SettlementsGetPageReq{}, &[]dto.SettlementRow{}, new(int64)); err == nil {
+		t.Fatal("stranger reading the sub's payments must be rejected")
+	}
+	// 子的创建人（总代自己）可以从子行登记与查看。
+	if err := e.RecordSettlement(ctx, channels.Caller{UserID: 601, Supplier: true}, dto.SettlementReq{
+		Id: 602, AmountUsd: 1, Note: "总代手工小额",
+	}, 601, "master"); err != nil {
+		t.Fatalf("master settling from the sub row: %v", err)
+	}
+	_ = listSub(channels.Caller{UserID: 601, Supplier: true}, 602, 6) // 8 - 3 冲销 + 1 手工
+}
+
+// The admin list's 名下渠道 is a family rollup: a master agent's row counts
+// its sub-suppliers' live batches on top of its own, whether or not the
+// sub-supplier is on the page; the sub-supplier's row and a plain supplier's
+// row count their own only.
+func TestSupplierListRollsTheFamilyIntoTheMasterRow(t *testing.T) {
+	db := familyDB(t)
+	seedFamilyUser(t, db, 201, "master", 1)
+	seedFamilyProfile(t, db, 201, models.LevelMaster)
+	seedFamilyUser(t, db, 202, "sub", 201)
+	seedFamilyProfile(t, db, 202, models.LevelSub)
+	seedFamilyUser(t, db, 210, "plain", 1)
+	seedFamilyProfile(t, db, 210, models.LevelSupplier)
+	batch := func(id, owner int) {
+		t.Helper()
+		if err := db.Create(&models.Supply{Id: id, OwnerUserId: owner, Label: fmt.Sprintf("b%d", id)}).Error; err != nil {
+			t.Fatalf("seed supply %d: %v", id, err)
+		}
+	}
+	batch(1, 201)
+	batch(2, 202)
+	batch(3, 202)
+	batch(4, 210)
+	batch(5, 202) // soft-deleted below: off the books on every row
+	if err := db.Delete(&models.Supply{}, 5).Error; err != nil {
+		t.Fatalf("soft delete supply 5: %v", err)
+	}
+
+	e := &Suppliers{}
+	e.Orm = db
+	list := func(c channels.Caller) []dto.SupplierView {
+		t.Helper()
+		var rows []dto.SupplierView
+		var count int64
+		if err := e.List(context.Background(), c, dto.SuppliersGetPageReq{}, &rows, &count); err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		if count != int64(len(rows)) {
+			t.Fatalf("count = %d for %d rows", count, len(rows))
+		}
+		return rows
+	}
+	want := map[int]int64{201: 3, 202: 2, 210: 1}
+	rows := list(channels.Caller{UserID: 1, AllData: true})
+	if len(rows) != len(want) {
+		t.Fatalf("all-data list has %d rows, want %d", len(rows), len(want))
+	}
+	for _, r := range rows {
+		if r.Channels != want[r.UserId] {
+			t.Errorf("user %d 名下渠道 = %d, want %d", r.UserId, r.Channels, want[r.UserId])
+		}
+	}
+	// A scoped admin's page holds only the accounts they created: the master
+	// is on it, the sub-supplier is not — the rollup still has to reach it.
+	rows = list(channels.Caller{UserID: 1})
+	if len(rows) != 2 || rows[0].UserId != 201 || rows[0].Channels != 3 || rows[1].UserId != 210 || rows[1].Channels != 1 {
+		t.Fatalf("scoped list = %+v, want master(3) and plain(1) only", rows)
+	}
 }

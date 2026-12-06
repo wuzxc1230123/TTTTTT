@@ -27,24 +27,28 @@ type TemplateExtra struct {
 }
 
 // Template is what a supplier picks to submit a channel: the bound channel
-// group（渠道分组，nasub_channel_group——分组唯一持有类型，绑分组即定类型）、
-// the model set they may narrow, and the one pool the channel is pushed to.
-// GroupName is the remote group picked from the pool's new-api list
-// (设计 B3：一个模板对应一个站点，分组随站点选择）。
+// groups（渠道分组，nasub_channel_group——分组唯一持有类型，绑定的多个分组
+// 必须同类型，绑分组即定类型）、the model set they may narrow, and the one
+// pool the channel is pushed to. GroupName is the remote new-api group(s)
+// picked from the pool's list，可多选（new-api 渠道的 group 本就是逗号分隔
+// 串）(设计 B3：一个模板对应一个站点，分组随站点选择）。
 type Template struct {
 	models.Model
 	Name string `gorm:"size:128;uniqueIndex"`
-	// GroupId 是绑定的渠道分组（nasub_channel_group.id），0 = 未绑定（存量
-	// 行，迁移只回填类型已有分组的）。绑定创建后锁定不可换（换绑须新建，
-	// 同站点的 B3 口径）；类型与模型口径随分组。
-	GroupId int `gorm:"index"`
-	// ChannelType 是派生快照：保存时取所绑分组的类型写死在此（分组改类型
-	// 时由 service/channel_groups 的 Update 级联刷新，删组解绑不动快照）。
-	// 推送、结算、/nasub/channel-types 都读这列，不必反查分组。
+	// GroupIds 是绑定的渠道分组 id（nasub_channel_group.id，逗号分隔，同
+	// Models 的形状），"" = 未绑定（存量行，迁移按原单值回填）。一个模板可
+	// 绑多个分组（编辑可增删），集合内的分组必须同渠道类型；类型与模型口径
+	// 随集合派生。
+	GroupIds string `gorm:"size:255"`
+	// ChannelType 是派生快照：保存时取所绑分组的公共类型写死在此（分组改
+	// 类型时由 service/channel_groups 的 Update 级联刷新，删组解绑不动快
+	// 照）。推送、结算、/nasub/channel-types 都读这列，不必反查分组。
 	ChannelType int
 	BaseUrl     string `gorm:"size:255"`
 	Models      string `gorm:"type:text"` // new-api's comma-separated model list
-	GroupName   string `gorm:"size:128"`
+	// GroupName 是推送时写进 new-api 渠道 group 的远端分组（逗号分隔多选，
+	// 逐个须在该站点 new-api 的分组列表里）。
+	GroupName string `gorm:"size:255"`
 	PoolId      int64  `gorm:"index"` // 一个模板对应一个站点
 	Priority    int
 	Weight      int

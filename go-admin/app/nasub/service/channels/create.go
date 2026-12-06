@@ -64,10 +64,38 @@ type CreateRequest struct {
 	GroupID int             `json:"group_id"`
 	BaseURL string          `json:"base_url"`
 	Extra   json.RawMessage `json:"extra"`
+	// RetryOfSupply 是「补齐失败命中」模式：传批次 id 时不再新建主表行，
+	// 命中渠道挂到该批次下（沿用原批次的配置，密钥来自本次提交）。归属
+	// 校验不过即 404。密钥不落库（方案 B）是补齐必须重新粘贴密钥的原因。
+	RetryOfSupply int `json:"retry_of_supply"`
+	// RequestId 是提交幂等键（客户端生成的 UUID）：重复提交（双击/重试）
+	// 命中唯一键即返回原批次，不再建出第二份渠道。空 = 不做幂等。
+	RequestId string `json:"request_id"`
 }
 
 func errf(status int, format string, args ...any) error {
 	return &connection.Error{Status: status, Msg: fmt.Sprintf(format, args...)}
+}
+
+// 站点不可推送的两档原因（定型阶段与推送前复核共用同一文案）：down =
+// 瞬态可重试；已禁 = 运营闸门，联系管理员。
+const (
+	poolDownMsg  = "站点暂时不可用，请稍后再试"
+	poolNoNewMsg = "该模板的站点已停止接收新渠道，请联系管理员"
+)
+
+// pushablePool answers the pool a hit may push to right now, or a rejection
+// reason: 推送前的运行时复核（Reload 换整套原子集，拿到的是新鲜指针）——
+// 定型阶段到并行推送之间站点可能已被禁用/失联，不再把渠道推进去。
+func pushablePool(pools *connection.Pools, poolID int64) (*connection.Pool, string) {
+	p := pools.Get(poolID)
+	if p == nil || p.Reason != "" {
+		return nil, poolDownMsg
+	}
+	if !p.AcceptNew {
+		return nil, poolNoNewMsg
+	}
+	return p, ""
 }
 
 // validLabel trims and checks a 标识 (the batch-name seed): required, 1-40
@@ -127,11 +155,12 @@ func checkMode(req CreateRequest, key string) error {
 	return errf(http.StatusBadRequest, "mode 只能为 single、batch 或 multi_to_single")
 }
 
-// templatesOfGroup keeps a type's enabled templates of one 渠道分组 only —
+// templatesOfGroup keeps a type's enabled templates bound to one 渠道分组 —
 // 分组限定匹配：跨组的模板即使模型有交集也不命中（分组是一次提交的分流
-// 边界：结算折扣与模型范围按组计）。
+// 边界：结算折扣与模型范围按组计）。模板可绑多个分组：集合含目标分组即
+// 命中，同一模板参与其每个绑定分组的匹配。
 func templatesOfGroup(tpls []Template, groupID int) []Template {
-	return slices.DeleteFunc(slices.Clone(tpls), func(t Template) bool { return t.GroupID != groupID })
+	return slices.DeleteFunc(slices.Clone(tpls), func(t Template) bool { return !slices.Contains(t.GroupIDs, groupID) })
 }
 
 // assignPoolProxy 提交留空代理时的分配器：按「最少分配优先」（平手随机）
@@ -510,7 +539,7 @@ func shapeMatched(req CreateRequest, tpl Template, reqExtra newapi.Extra, want [
 // under it (子表, nasub_channel.supply_id). One hit failing to shape, reach
 // its pool or push never touches its siblings; the request fails outright
 // only when nothing matched or everything pushed failed.
-func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, key string, owner Owner) (CreateResult, error) {
+func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, key string, owner Owner, attachTo int) (CreateResult, error) {
 	if err := checkMatchMode(req); err != nil {
 		return CreateResult{}, err
 	}
@@ -595,7 +624,7 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 		}
 		pool := pools.Get(tpl.PoolID)
 		if pool == nil || pool.Reason != "" {
-			matches[len(matches)-1].Msg = "站点暂时不可用，请稍后再试"
+			matches[len(matches)-1].Msg = poolDownMsg
 			continue
 		}
 		var takesNew int64
@@ -603,7 +632,7 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 			return CreateResult{}, err
 		}
 		if takesNew == 0 {
-			matches[len(matches)-1].Msg = "该模板的站点已停止接收新渠道，请联系管理员"
+			matches[len(matches)-1].Msg = poolNoNewMsg
 			continue
 		}
 		hits = append(hits, hit{tpl: tpl, ch: ch, policy: policy, pool: pool})
@@ -675,9 +704,11 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 		}
 	}
 	type pushedResult struct {
-		ok       bool
-		newapiID int
-		msg      string
+		ok        bool
+		newapiID  int
+		msg       string
+		recovered bool             // 推送异常后按名读回确认成功——回执要说明这一点
+		pool      *connection.Pool // 实际推送用的站点（推送前复核后可能比定型阶段的新）
 	}
 	results := make([]pushedResult, len(hits))
 	var wg sync.WaitGroup
@@ -685,19 +716,45 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 		wg.Add(1)
 		go func(i int, h hit, p preparedPush) {
 			defer wg.Done()
+			// 推送前复核站点现状（定型阶段到并行推送之间，有界并发会拉开
+			// 数秒）：被禁/失联的命中转失败，文案与定型阶段同款，不推送。
+			pool, blocked := pushablePool(pools, h.tpl.PoolID)
+			if blocked != "" {
+				results[i] = pushedResult{msg: blocked}
+				return
+			}
 			slot := poolSlots[h.pool.ID]
 			slot <- struct{}{}
 			defer func() { <-slot }()
-			newIDs, err := h.pool.API.CreateChannel(p.pctx, newapi.CreateRequest{Mode: p.mode, MultiKeyMode: p.mkm, Channel: p.chIn})
+			newIDs, err := pool.API.CreateChannel(p.pctx, newapi.CreateRequest{Mode: p.mode, MultiKeyMode: p.mkm, Channel: p.chIn})
 			if err != nil {
-				results[i] = pushedResult{msg: UpstreamErr(err).Error()}
+				results[i] = pushedResult{pool: pool, msg: UpstreamErr(err).Error()}
+				// 明确拒绝（4xx）= 渠道不可能已建出，直接失败。其余（超时/
+				// 5xx/断连）是**未知**——渠道可能已在站点建出（否则成无主
+				// 孤儿）：按推送名读回确认，查到 = 按成功处理（取远端 id），
+				// 查不到 = 确认失败，读回失败 = 保持未知，回执提示上站点核对。
+				if newapi.IsConfirmedRejection(err) {
+					return
+				}
+				looker, canLook := pool.API.(newapi.NameLookupAPI)
+				if !canLook {
+					results[i] = pushedResult{msg: results[i].msg + "（结果未知，请上站点按名核对）"}
+					return
+				}
+				rid, found, lerr := looker.FindChannelByName(p.pctx, prepared[i].name)
+				switch {
+				case lerr != nil:
+					results[i] = pushedResult{msg: results[i].msg + "（结果未知，请上站点按名核对）"}
+				case found:
+					results[i] = pushedResult{ok: true, newapiID: rid, recovered: true, pool: pool}
+				}
 				return
 			}
 			if len(newIDs) != 1 {
 				results[i] = pushedResult{msg: "new-api 响应缺少渠道 id，请稍后重试"}
 				return
 			}
-			results[i] = pushedResult{ok: true, newapiID: newIDs[0]}
+			results[i] = pushedResult{ok: true, newapiID: newIDs[0], pool: pool}
 		}(i, h, prepared[i])
 	}
 	wg.Wait()
@@ -710,10 +767,14 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 			continue
 		}
 		m.OK, m.NewAPIID = true, results[i].newapiID
-		done = append(done, pushedOne{pool: h.pool, newapiID: results[i].newapiID, pos: pos[i]})
+		if results[i].recovered {
+			m.Msg = "推送异常（超时/站点错误）后按名读回确认成功"
+		}
+		done = append(done, pushedOne{pool: results[i].pool, newapiID: results[i].newapiID, pos: pos[i]})
 		chs = append(chs, NewChannel{OwnerUserID: owner.UserID, AdminID: owner.AdminID,
 			TemplateID: h.tpl.ID, Label: label, Name: prepared[i].name, Spec: prepared[i].raw,
-			PoolID: h.tpl.PoolID, NewAPIID: results[i].newapiID, Remark: prepared[i].remark})
+			ModelsUpload: h.ch.Models,
+			PoolID:       h.tpl.PoolID, NewAPIID: results[i].newapiID, Remark: prepared[i].remark})
 	}
 	if len(done) == 0 {
 		msgs := make([]string, 0, len(matches))
@@ -739,7 +800,18 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 		RpmLimit: req.RpmLimit, RpmRampMinutes: req.RpmRampMinutes,
 		ModelMapping: mmOf.ModelMapping,
 		Extra:        req.Extra, KeyCount: keyCount, Status: 1}
-	ids, err := createChannels(ctx, orm, chs, &supply)
+	if req.RequestId != "" {
+		rid := req.RequestId
+		supply.RequestId = &rid
+	}
+	ids, err := func() ([]int, error) {
+		if attachTo > 0 {
+			// 补齐失败命中：挂回原批次，不新建主表行；新渠道沿批次意图
+			//（批次停用时新渠道也落停用意图，批次/渠道不分叉）。
+			return attachChannels(ctx, orm, chs, attachTo)
+		}
+		return createChannels(ctx, orm, chs, &supply)
+	}()
 	if err != nil {
 		// 落库失败：站点上的渠道成了无主孤儿，逐一补偿删除。
 		for _, d := range done {
@@ -772,7 +844,11 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 	for i, id := range ids {
 		out[i] = Created{ID: id}
 	}
-	return CreateResult{Channels: out, Label: batchLabel, SupplyID: int(supply.Id), Matches: matches}, nil
+	supplyID := attachTo
+	if supplyID == 0 {
+		supplyID = int(supply.Id)
+	}
+	return CreateResult{Channels: out, Label: batchLabel, SupplyID: supplyID, Matches: matches}, nil
 }
 
 // backfillFreshCache 回填刚推送成功的渠道：按站点最新一页认领远端 id，把
@@ -796,11 +872,12 @@ func backfillFreshCache(ctx context.Context, orm *gorm.DB, pool *connection.Pool
 	for i, newID := range newapiIDs {
 		if row := byID[newID]; row != nil {
 			cache[newID] = row
-			WriteSnapshot(ctx, orm, channelIDs[i], Snapshot{Status: 1})
+			// Models 随首轮回填：上号后 models_synced 与冻结的交集同一起点。
+			WriteSnapshot(ctx, orm, channelIDs[i], Snapshot{Status: 1, Models: row.Models})
 		}
 	}
 	if len(cache) > 0 {
-		if cerr := CacheStates(ctx, orm, pool.ID, cache); cerr != nil {
+		if _, cerr := CacheStates(ctx, orm, pool.ID, cache); cerr != nil {
 			log.Printf("cache freshly pushed channels of pool %d: %v", pool.ID, cerr)
 		}
 	}
@@ -820,9 +897,50 @@ func Create(ctx context.Context, orm *gorm.DB, caller int64, allData bool, req C
 		return CreateResult{}, errf(http.StatusBadRequest,
 			"单模板上号已下线：请不传 template_id，改按渠道分组匹配上号（group_id）")
 	}
-	label, err := validLabel(req.Label)
-	if err != nil {
-		return CreateResult{}, err
+	// 提交幂等：同 request_id 的重复提交（双击/网络重试）返回原批次，
+	// 不再建出第二份渠道。
+	if req.RequestId != "" {
+		if sup := supplyByRequestID(ctx, orm, req.RequestId); sup != nil {
+			return existingBatchResult(ctx, orm, sup)
+		}
+	}
+	// 补齐失败命中：批次配置以主表为准（分类/分组/模型/模式/代理等），
+	// 密钥来自本次提交；命中渠道挂回原批次，不新建主表行。
+	attachTo := 0
+	retryLabel := ""
+	if req.RetryOfSupply > 0 {
+		var sup models.Supply
+		if err := orm.WithContext(ctx).First(&sup, "id = ?", req.RetryOfSupply).Error; err != nil {
+			return CreateResult{}, errf(http.StatusNotFound, "要补齐的批次不存在")
+		}
+		if !allData && sup.OwnerUserId != int(caller) {
+			return CreateResult{}, errf(http.StatusNotFound, "要补齐的批次不存在")
+		}
+		attachTo = int(sup.Id)
+		retryLabel = sup.Label
+		req.Type = sup.Type
+		req.GroupID = sup.GroupID
+		req.Models = sup.Models
+		req.Mode = sup.Mode
+		req.MultiKeyMode = sup.MultiKeyMode
+		req.RpmLimit = sup.RpmLimit
+		req.RpmRampMinutes = sup.RpmRampMinutes
+		req.Proxy = sup.Proxy
+		req.Extra = sup.Extra
+		if req.UserID == 0 {
+			req.UserID = int64(sup.OwnerUserId)
+		}
+	}
+	var label string
+	var err error
+	if attachTo > 0 && strings.TrimSpace(req.Label) == "" {
+		// 补齐不重述标识：挂回原批次名，渠道家族保持一个可查询单元
+		label = retryLabel
+	} else {
+		label, err = validLabel(req.Label)
+		if err != nil {
+			return CreateResult{}, err
+		}
 	}
 	key := CleanKey(req.Key)
 	if key == "" || len(key) > maxKeyBytes {
@@ -835,7 +953,36 @@ func Create(ctx context.Context, orm *gorm.DB, caller int64, allData bool, req C
 	if err != nil {
 		return CreateResult{}, err
 	}
-	return createMatched(ctx, orm, req, label, key, owner)
+	return createMatched(ctx, orm, req, label, key, owner, attachTo)
+}
+
+// supplyByRequestID answers the batch a previous submission with the same
+// idempotency key created, nil when none (or the key is unset).
+func supplyByRequestID(ctx context.Context, orm *gorm.DB, requestID string) *models.Supply {
+	if requestID == "" {
+		return nil
+	}
+	var sup models.Supply
+	if err := orm.WithContext(ctx).First(&sup, "request_id = ?", requestID).Error; err != nil {
+		return nil
+	}
+	return &sup
+}
+
+// existingBatchResult rebuilds a CreateResult for an idempotent replay: the
+// original batch and its channel ids — matches are not reconstructable (the
+// per-template receipts rode the first response only).
+func existingBatchResult(ctx context.Context, orm *gorm.DB, sup *models.Supply) (CreateResult, error) {
+	var ids []int
+	if err := orm.WithContext(ctx).Model(&models.Channel{}).
+		Where("supply_id = ? AND deleted_at = 0", sup.Id).Order("id").Pluck("id", &ids).Error; err != nil {
+		return CreateResult{}, err
+	}
+	out := make([]Created, len(ids))
+	for i, id := range ids {
+		out[i] = Created{ID: id}
+	}
+	return CreateResult{Channels: out, Label: sup.Label, SupplyID: int(sup.Id)}, nil
 }
 
 var _ = gorm.ErrRecordNotFound

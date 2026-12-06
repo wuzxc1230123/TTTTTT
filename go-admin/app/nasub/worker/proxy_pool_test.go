@@ -92,13 +92,103 @@ func TestProxyHeartbeatRound(t *testing.T) {
 		t.Fatalf("revived row = %+v, want status 1 / zeroed", deadRow)
 	}
 
-	// HTTP >= 400 判死：探测端点换成 500，两行都翻不可用并带 HTTP 原因
+	// HTTP >= 400 是失败：第一轮只记账（状态不变——一次没探到不判死，见
+	// proxyDeadFailures），第二轮才翻不可用；都带 HTTP 原因。
+	proxyProbeRound(ctx, db, bad.URL)
+	if err := db.First(&liveRow, live.Id).Error; err != nil {
+		t.Fatalf("reload live after one bad round: %v", err)
+	}
+	if liveRow.Status != 1 || liveRow.FailCount != 1 || liveRow.LastError != "HTTP 500" {
+		t.Fatalf("live row after one bad round = %+v, want still alive with the failure counted", liveRow)
+	}
 	proxyProbeRound(ctx, db, bad.URL)
 	if err := db.First(&liveRow, live.Id).Error; err != nil {
 		t.Fatalf("reload live after bad: %v", err)
 	}
-	if liveRow.Status != 2 || liveRow.LastError != "HTTP 500" {
+	if liveRow.Status != 2 || liveRow.FailCount != 2 || liveRow.LastError != "HTTP 500" {
 		t.Fatalf("live row after 500 = %+v, want dead with HTTP 500", liveRow)
+	}
+}
+
+// 判死要连续失败。此前一次没探到就标死，同一拍的心跳随即把引用它的渠道
+// 全迁走——每一条都是要推到站点的渠道改动；一次网络抖动就是一轮迁移。
+func TestProxyHeartbeatDeclaresDeadOnlyAfterConsecutiveFailures(t *testing.T) {
+	db := proxyHeartbeatDB(t)
+	ctx := context.Background()
+
+	var failing atomic.Bool
+	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failing.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer probe.Close()
+	socks := startSocks5(t)
+
+	rows := map[string]models.ProxyPoolItem{
+		"fresh": {Label: "fresh", Scheme: "socks5", Host: socks, Status: 0}, // 从未探过
+		"known": {Label: "known", Scheme: "socks5", Host: socks, Status: 1}, // 一直可用
+		"bogus": {Label: "bogus", Scheme: "bogus", Host: "proxy.invalid:80", Status: 1},
+	}
+	for name, row := range rows {
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatalf("seed %s: %v", name, err)
+		}
+		rows[name] = row
+	}
+	load := func(name string) models.ProxyPoolItem {
+		t.Helper()
+		var got models.ProxyPoolItem
+		if err := db.First(&got, rows[name].Id).Error; err != nil {
+			t.Fatalf("reload %s: %v", name, err)
+		}
+		return got
+	}
+
+	// 偶发的一次失败：两条真代理只记账，状态保持原样；拨不出去的脏行当场判死。
+	failing.Store(true)
+	proxyProbeRound(ctx, db, probe.URL)
+	if got := load("fresh"); got.Status != 0 || got.FailCount != 1 || got.LastError != "HTTP 500" {
+		t.Fatalf("after one failure fresh = %+v, want still unprobed with the failure counted", got)
+	}
+	if got := load("known"); got.Status != 1 || got.FailCount != 1 || got.LastError != "HTTP 500" {
+		t.Fatalf("after one failure known = %+v, want still alive with the failure counted", got)
+	}
+	if got := load("bogus"); got.Status != 2 || got.FailCount != 1 || got.LastError == "" {
+		t.Fatalf("after one failure bogus = %+v, want dead at once — the row cannot dial at all", got)
+	}
+	var dead int64
+	db.Model(&models.ProxyPoolItem{}).Where("status = 2 AND label <> ?", "bogus").Count(&dead)
+	if dead != 0 {
+		t.Fatalf("%d real proxies declared dead by one dropped probe — the heartbeat would move their channels", dead)
+	}
+
+	// 下一轮探到了：计数清零，谁也没被迁走。
+	failing.Store(false)
+	proxyProbeRound(ctx, db, probe.URL)
+	for _, name := range []string{"fresh", "known"} {
+		if got := load(name); got.Status != 1 || got.FailCount != 0 || got.LastError != "" {
+			t.Fatalf("after the recovery %s = %+v, want alive with the count cleared", name, got)
+		}
+	}
+
+	// 连续两轮失败才判死。
+	failing.Store(true)
+	proxyProbeRound(ctx, db, probe.URL)
+	proxyProbeRound(ctx, db, probe.URL)
+	for _, name := range []string{"fresh", "known"} {
+		if got := load(name); got.Status != 2 || got.FailCount != proxyDeadFailures {
+			t.Fatalf("after two failed rounds %s = %+v, want dead with %d failures", name, got, proxyDeadFailures)
+		}
+	}
+
+	// 死了之后再探到：立刻回可用。
+	failing.Store(false)
+	proxyProbeRound(ctx, db, probe.URL)
+	if got := load("known"); got.Status != 1 || got.FailCount != 0 {
+		t.Fatalf("after the recovery from dead = %+v, want alive again", got)
 	}
 }
 

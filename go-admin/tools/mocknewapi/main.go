@@ -35,6 +35,11 @@ const (
 	seedPrefix   = "MOCK-"
 	seedCount    = 3
 	seedFirstID  = 101 // the mock's channel ids for the seeded placements
+	// seedLostFirstID 是离线渠道演示投放的站点 id 段起点（201 起，与常规
+	// 演示的 101–103 错开）：演示站点并不真正持有这些 id——离线批次的
+	// 数据全部落在本地快照列，站点同步对这些行的点读会 404 并留 last_error，
+	// 不影响失联渠道页的纯读演示。
+	seedLostFirstID = 201
 )
 
 // mockCh is one channel the site knows: the wire shape plus what the site

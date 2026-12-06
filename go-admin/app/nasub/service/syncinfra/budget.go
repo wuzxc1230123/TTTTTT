@@ -234,14 +234,6 @@ func (b *Budget) Remaining(ctx context.Context, poolID int64, egress int) int {
 	return tok
 }
 
-// Limit returns the configured per-window call limit.
-func (b *Budget) Limit() int {
-	if b == nil {
-		return 0
-	}
-	return b.limit
-}
-
 // EgressPool manages the direct route (slot 0) plus any configured SOCKS5
 // egress proxies (slots 1..N).
 type EgressPool struct {
@@ -282,11 +274,6 @@ func (e *EgressPool) attach(ctx context.Context, slot int) context.Context {
 		}
 	}
 	return ctx
-}
-
-// Take acquires 1 call unit immediately on an available egress slot.
-func (e *EgressPool) Take(ctx context.Context, budget *Budget, poolID int64) (context.Context, int, bool) {
-	return e.TakeWait(ctx, budget, poolID, 0)
 }
 
 // TakeWait acquires 1 call unit on an available egress slot, waiting up to

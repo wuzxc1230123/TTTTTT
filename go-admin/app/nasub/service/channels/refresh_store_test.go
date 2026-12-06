@@ -71,7 +71,7 @@ func TestCacheStatesSetsAndClears(t *testing.T) {
 	db := refreshStoreDB(t)
 	seed(t, db, 500, 71, "created", np(11))
 
-	if err := CacheStates(context.Background(), db, 71, map[int]*newapi.Channel{
+	if _, err := CacheStates(context.Background(), db, 71, map[int]*newapi.Channel{
 		11: {ID: 11, Status: 1, UsedQuota: 500},
 	}); err != nil {
 		t.Fatal(err)
@@ -85,7 +85,7 @@ func TestCacheStatesSetsAndClears(t *testing.T) {
 	}
 
 	// A nil row — new-api no longer has the channel — clears it.
-	if err := CacheStates(context.Background(), db, 71, map[int]*newapi.Channel{11: nil}); err != nil {
+	if _, err := CacheStates(context.Background(), db, 71, map[int]*newapi.Channel{11: nil}); err != nil {
 		t.Fatal(err)
 	}
 	pl = models.ChannelPlacement{}
@@ -110,14 +110,20 @@ func TestWriteSnapshotsBatchAndStatusZeroKeepsColumn(t *testing.T) {
 	if err := db.Exec("UPDATE nasub_channel SET cached_status = 1, cached_used_quota = 100").Error; err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Exec("UPDATE nasub_channel SET models_synced = 'keep-me' WHERE id = 1").Error; err != nil {
+		t.Fatal(err)
+	}
 	rows := make([]SnapshotRow, n)
 	for i := range rows {
-		rows[i] = SnapshotRow{ChannelID: i + 1, Snapshot: Snapshot{Status: 2, UsedQuota: int64(7 * (i + 1))}}
+		rows[i] = SnapshotRow{ChannelID: i + 1, Snapshot: Snapshot{Status: 2, UsedQuota: int64(7 * (i + 1)), Models: "m-a,m-b"}}
 	}
 	// Status 0 on the first row: "could not tell" must keep the column's
 	// last known value instead of flipping the channel out of the enabled
-	// filter.
+	// filter. Empty Models there exercises the same keep semantics for
+	// models_synced (a read without models must not clobber the column).
 	rows[0].Snapshot.Status = 0
+	rows[0].Snapshot.Models = ""
+	rows[1].Snapshot.Models = "m-x"
 
 	if err := WriteSnapshots(context.Background(), db, rows); err != nil {
 		t.Fatal(err)
@@ -132,6 +138,9 @@ func TestWriteSnapshotsBatchAndStatusZeroKeepsColumn(t *testing.T) {
 	if ch.CachedUsedQuota == nil || *ch.CachedUsedQuota != 7 {
 		t.Fatalf("channel 1: quota = %v, want 7", ch.CachedUsedQuota)
 	}
+	if ch.ModelsSynced != "keep-me" {
+		t.Fatalf("channel 1: models_synced = %q, want the kept keep-me (empty models is unknown, not clear)", ch.ModelsSynced)
+	}
 	for _, id := range []int{2, 250, 500, 510} {
 		ch = models.Channel{}
 		if err := db.First(&ch, "id = ?", id).Error; err != nil {
@@ -142,6 +151,15 @@ func TestWriteSnapshotsBatchAndStatusZeroKeepsColumn(t *testing.T) {
 		}
 		if ch.CachedUsedQuota == nil || *ch.CachedUsedQuota != float64(7*id) {
 			t.Fatalf("channel %d: quota = %v, want %d", id, ch.CachedUsedQuota, 7*id)
+		}
+		if id == 2 { // the one row that carried its own models this round
+			if ch.ModelsSynced != "m-x" {
+				t.Fatalf("channel 2: models_synced = %q, want m-x", ch.ModelsSynced)
+			}
+			continue
+		}
+		if ch.ModelsSynced != "m-a,m-b" {
+			t.Fatalf("channel %d: models_synced = %q, want m-a,m-b", id, ch.ModelsSynced)
 		}
 		if ch.CachedUpdatedAt == nil || *ch.CachedUpdatedAt == 0 {
 			t.Fatalf("channel %d: updated_at not stamped", id)
@@ -188,7 +206,7 @@ func TestCacheStatesBatchesOver500Rows(t *testing.T) {
 		seed(t, db, 1000+i, 95, "created", np(i))
 		rows[i] = &newapi.Channel{ID: i, Status: 1, UsedQuota: int64(i * 10)}
 	}
-	if err := CacheStates(context.Background(), db, 95, rows); err != nil {
+	if _, err := CacheStates(context.Background(), db, 95, rows); err != nil {
 		t.Fatalf("batched CacheStates: %v", err)
 	}
 	for _, id := range []int{1, 250, 500, 501, 520} {
@@ -200,5 +218,73 @@ func TestCacheStatesBatchesOver500Rows(t *testing.T) {
 		if err != nil || c == nil || c.UsedQuota != int64(id*10) {
 			t.Fatalf("row %d: got %+v err=%v, want UsedQuota=%d", id, c, err, id*10)
 		}
+	}
+}
+
+func TestCacheStatesKeepsPublicationForGoneRows(t *testing.T) {
+	db := refreshStoreDB(t)
+	seed(t, db, 700, 97, "created", np(31))
+	seed(t, db, 701, 97, "created", np(32))
+
+	// 远端行的 other_info.supplier_publication 被摘出来留存；没说上架的行清残留。
+	if _, err := CacheStates(context.Background(), db, 97, map[int]*newapi.Channel{
+		31: {ID: 31, Status: 1, OtherInfo: `{"supplier_publication":{"state":"config_invalid","note_code":"multi_key_publication_unsupported"}}`},
+		32: {ID: 32, Status: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var pl models.ChannelPlacement
+	if err := db.Where("channel_id = ?", 700).First(&pl).Error; err != nil {
+		t.Fatal(err)
+	}
+	if pl.CachedPublication != `{"supplier_publication":{"state":"config_invalid","note_code":"multi_key_publication_unsupported"}}` {
+		t.Fatalf("cached_publication = %s, want the rewrapped payload", pl.CachedPublication)
+	}
+	pl = models.ChannelPlacement{}
+	if err := db.Where("channel_id = ?", 701).First(&pl).Error; err != nil {
+		t.Fatal(err)
+	}
+	if pl.CachedPublication != "" {
+		t.Fatalf("channel 701 cached_publication = %q, want cleared", pl.CachedPublication)
+	}
+
+	// 渠道被站点删除（nil 行）：state_json 清 NULL，上架状态保留——失联页明细靠它。
+	if _, err := CacheStates(context.Background(), db, 97, map[int]*newapi.Channel{31: nil, 32: nil}); err != nil {
+		t.Fatal(err)
+	}
+	pl = models.ChannelPlacement{}
+	if err := db.Where("channel_id = ?", 700).First(&pl).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(pl.StateJson) != 0 {
+		t.Fatalf("gone row: state_json = %d bytes, want cleared", len(pl.StateJson))
+	}
+	if pl.CachedPublication == "" {
+		t.Fatal("gone row: cached_publication cleared, want the kept payload")
+	}
+	pl = models.ChannelPlacement{}
+	if err := db.Where("channel_id = ?", 701).First(&pl).Error; err != nil {
+		t.Fatal(err)
+	}
+	if pl.CachedPublication != "" {
+		t.Fatalf("gone row 701: cached_publication = %q, want still empty", pl.CachedPublication)
+	}
+}
+
+func TestPublicationPayload(t *testing.T) {
+	if got := publicationPayload(nil); got != nil {
+		t.Fatalf("empty raw → %s, want nil", got)
+	}
+	if got := publicationPayload([]byte(`{"other_info":"not-json"}`)); got != nil {
+		t.Fatalf("unreadable other_info → %s, want nil", got)
+	}
+	if got := publicationPayload([]byte(`{"other_info":"{\"supplier_publication\":null}"}`)); got != nil {
+		t.Fatalf("null publication → %s, want nil", got)
+	}
+	if got := publicationPayload([]byte(`{"other_info":"{\"status_reason\":\"x\"}"}`)); got != nil {
+		t.Fatalf("row without publication → %s, want nil", got)
+	}
+	if got := publicationPayload([]byte(`{"other_info":"{\"supplier_publication\":{\"state\":\"published\"}}"}`)); string(got) != `{"supplier_publication":{"state":"published"}}` {
+		t.Fatalf("publication → %s, want the rewrapped payload", got)
 	}
 }

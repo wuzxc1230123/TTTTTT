@@ -57,6 +57,18 @@ export const useUserStore = defineStore('user', {
     },
 
     /**
+     * Swaps in a re-signed token from the sliding-renewal flow: the backend
+     * hands one back in the New-Token response header once the current token
+     * passes its half-life (go-admin common/middleware/sliding_token.go), and
+     * the request interceptor relays it here. Same write pair as login: state
+     * for the in-memory readers, cookie for the guard and full reloads.
+     */
+    updateToken(token: string) {
+      this.token = token
+      setToken(token)
+    },
+
+    /**
      * Returns the profile itself rather than the raw envelope. The Vuex version
      * resolved with the full `{ code, data }` response while the router guard
      * destructured `{ roles }` straight off it, so `roles` was always

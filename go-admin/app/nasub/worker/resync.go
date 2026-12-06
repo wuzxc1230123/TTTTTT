@@ -2,7 +2,10 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,6 +36,9 @@ const (
 	resyncPagesPerPool = 4
 	// 池级并发：多站点同时铺开。
 	resyncPoolsInFlight = 4
+	// 同站点互斥让步：复刻与定期轮共用 poolLock（同站点不并发更新），锁被
+	// 当轮刷新占着时短等重试，而不是阻塞占住 errgroup 槽位。
+	resyncLockRetry = 2 * time.Second
 )
 
 // pageFetcher is one status class's paging read (bulk search or the list
@@ -61,7 +67,7 @@ func resyncLoop(ctx context.Context, orm *gorm.DB, p *Pusher) {
 		}
 		if time.Since(time.Unix(job.StartedAt, 0)) > channels.ResyncStaleAfter {
 			// 无人认领的残行：到龄作废，等下一次触发。
-			channels.FinishResyncJob(ctx, orm, job.Id, "failed", "任务超时未执行，作废（可重新触发）")
+			channels.FinishResyncJob(ctx, orm, job.Id, "failed", "任务超时未执行，作废（可重新触发）", "", 0)
 			continue
 		}
 		p.Resync(ctx, *job)
@@ -78,10 +84,39 @@ type resyncState struct {
 	failed atomic.Int64
 	skips  atomic.Int64
 	hits   atomic.Int64
+	mu     sync.Mutex
+	// orphans 是疑似本系统的站点孤儿：远端渠道在本地无投放归属，但 remark
+	// 带本系统的创建标记（newRemark 的 portal:u…/admin:a… 形状）——推送与
+	// 落库之间进程中断（或超时读回失败）留下的无主渠道。只报告不处置；
+	// 删除/采纳由管理员在站点上人工决定。明细带站点 id：台账 JSON 列
+	// （[{pool_id,id,name}]）供失联渠道页展示，日志只留人读摘要。
+	orphans []resyncOrphan
+}
+
+// resyncOrphan 是一条孤儿清点（台账 JSON 列的元素形状，snake_case 与
+// 前端接口对齐）。
+type resyncOrphan struct {
+	PoolID int64  `json:"pool_id"`
+	ID     int    `json:"id"`
+	Name   string `json:"name"`
+}
+
+func (st *resyncState) noteOrphan(poolID int64, id int, name string) {
+	st.mu.Lock()
+	st.orphans = append(st.orphans, resyncOrphan{PoolID: poolID, ID: id, Name: name})
+	st.mu.Unlock()
+}
+
+// looksOurs reports whether a remote channel's remark marks it as one this
+// system created (newRemark's two shapes).
+func looksOurs(remark string) bool {
+	return strings.HasPrefix(remark, "portal:u") || strings.HasPrefix(remark, "admin:a")
 }
 
 // note accounts one finished page and folds the tallies into the ledger row
-// (best effort: progress is a display, not a fact the pipeline reads).
+// (best effort: progress is a display, not a fact the pipeline reads). The
+// write carries its own short timeout — a hung DB must not stall the walker's
+// page loop on a progress display.
 func (st *resyncState) note(kind string, rows int64) {
 	st.pages.Add(1)
 	switch kind {
@@ -93,7 +128,9 @@ func (st *resyncState) note(kind string, rows int64) {
 	case "skipped":
 		st.skips.Add(1)
 	}
-	channels.ResyncProgress(context.Background(), st.db, st.jobID, st.pools,
+	nctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	channels.ResyncProgress(nctx, st.db, st.jobID, st.pools,
 		int(st.pages.Load()), int(st.done.Load()), int(st.failed.Load()), int(st.skips.Load()), st.hits.Load())
 }
 
@@ -105,7 +142,7 @@ func (p *Pusher) Resync(ctx context.Context, job models.ResyncJob) {
 	p.ensureMaps()
 	pools := p.Pools()
 	if pools == nil {
-		channels.FinishResyncJob(ctx, p.DB, job.Id, "failed", "站点集未就绪")
+		channels.FinishResyncJob(ctx, p.DB, job.Id, "failed", "站点集未就绪", "", 0)
 		return
 	}
 	live := make([]*connection.Pool, 0, 4)
@@ -135,7 +172,26 @@ func (p *Pusher) Resync(ctx context.Context, job models.ResyncJob) {
 			state = "failed"
 		}
 	}
-	channels.FinishResyncJob(ctx, p.DB, job.Id, state, msg)
+	// 孤儿明细走台账的 JSON 列（失联渠道页展示），error 只放短摘要——error
+	// 是 512 字符的列，名单一多写入即溢出。人读全名单保留在日志。
+	orphansJSON, orphanCount := "", len(st.orphans)
+	if orphanCount > 0 {
+		if msg != "" {
+			msg += "；"
+		}
+		msg += fmt.Sprintf("发现疑似本系统的站点孤儿 %d 条（远端有、本地无归属），详见失联渠道页", orphanCount)
+		names := make([]string, 0, orphanCount)
+		for _, o := range st.orphans {
+			names = append(names, fmt.Sprintf("#%d %s", o.ID, o.Name))
+		}
+		log.Printf("resync: job %d orphans: %s", job.Id, strings.Join(names, "、"))
+		if b, err := json.Marshal(st.orphans); err == nil {
+			orphansJSON = string(b)
+		} else {
+			log.Printf("resync: job %d marshal orphans: %v", job.Id, err)
+		}
+	}
+	channels.FinishResyncJob(ctx, p.DB, job.Id, state, msg, orphansJSON, orphanCount)
 	log.Printf("resync: job %d %s: pages=%d done=%d failed=%d skipped=%d refreshed=%d",
 		job.Id, state, st.pages.Load(), st.done.Load(), st.failed.Load(), st.skips.Load(), st.hits.Load())
 }
@@ -144,12 +200,19 @@ func (p *Pusher) Resync(ctx context.Context, job models.ResyncJob) {
 // supports it (2000 rows a call, clamped forks fall back to the list pages),
 // then the disabled class over the status pages. The enabled set is what the
 // workspace reads most, so it goes first.
+//
+// 同站点互斥：与 RefreshOne/realtime/audit 共用 poolLock——同一站点的
+// applyRows（diff 判定→写库→提交哈希的三步非原子）只允许锁持有者执行，
+// 复刻不再与定期轮并发写同一批投放缓存。锁被当轮刷新占着时短等重试。
 func (p *Pusher) resyncPool(ctx context.Context, pool *connection.Pool, st *resyncState) {
+	lk := p.poolLock(pool.ID)
+	if !awaitPoolLock(ctx, lk) {
+		st.skips.Add(1) // 停机让位：本轮复刻不写这个站点
+		return
+	}
+	defer lk.Unlock()
 	if fast, ok := pool.API.(newapi.FastBulkAPI); ok {
-		p.mu.Lock()
-		off := p.bulkDisabled[pool.ID]
-		p.mu.Unlock()
-		if !off {
+		if off := p.driver.Flag(pool.ID, "bulk"); !off {
 			if p.resyncClass(ctx, pool, st, bulkFetcher(fast, 1), bulkSearchPageSize, true) {
 				p.resyncDisabled(ctx, pool, st)
 				return
@@ -163,6 +226,21 @@ func (p *Pusher) resyncPool(ctx context.Context, pool *connection.Pool, st *resy
 
 func (p *Pusher) resyncDisabled(ctx context.Context, pool *connection.Pool, st *resyncState) {
 	p.resyncClass(ctx, pool, st, pool.API.RecentDisabled, newapi.ChannelPageSize, false)
+}
+
+// awaitPoolLock takes the pool's sync mutex, retrying every resyncLockRetry
+// until it is the caller's turn or the context is done.
+func awaitPoolLock(ctx context.Context, lk *sync.Mutex) bool {
+	for {
+		if lk.TryLock() {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(resyncLockRetry):
+		}
+	}
 }
 
 // bulkFetcher pins the status class into the bulk search call.
@@ -182,9 +260,7 @@ func (p *Pusher) resyncClass(ctx context.Context, pool *connection.Pool, st *res
 		return true // a failed first page is the class's end, not a clamp
 	}
 	if clampFallback && total > newapi.ChannelPageSize && len(cs) <= newapi.ChannelPageSize {
-		p.mu.Lock()
-		p.bulkDisabled[pool.ID] = true
-		p.mu.Unlock()
+		p.driver.SetFlag(pool.ID, "bulk", true)
 		return false
 	}
 	pages := (total + pageSize - 1) / pageSize
@@ -265,6 +341,10 @@ func (p *Pusher) resyncPage(ctx context.Context, pool *connection.Pool, st *resy
 		if _, mine := want[cs[i].ID]; mine {
 			row := cs[i].Channel
 			rows[cs[i].ID] = &row
+		} else if looksOurs(cs[i].Remark) {
+			// 站点孤儿清点：远端有、本地无归属，但 remark 是本系统的创建
+			// 标记——推送与落库之间的中断留下的无主渠道。只点名不处置。
+			st.noteOrphan(pool.ID, cs[i].ID, cs[i].Name)
 		}
 	}
 	if len(rows) > 0 {

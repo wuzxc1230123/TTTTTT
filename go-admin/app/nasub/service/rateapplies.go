@@ -181,6 +181,8 @@ func (e *RateApplies) loadRows(ctx context.Context, base func() *gorm.DB, pageIn
 		Rate             float64
 		Reason           string
 		Status           int
+		Source           int
+		ReviewNote       string `gorm:"column:review_note"`
 		ReviewedByName   string `gorm:"column:reviewed_by_name"`
 		CreatedAt        time.Time
 		ReviewedAt       *int64 // Unix 秒列（模型即 *int64），非 datetime
@@ -189,7 +191,7 @@ func (e *RateApplies) loadRows(ctx context.Context, base func() *gorm.DB, pageIn
 		Joins("JOIN sys_user u ON u.user_id = ra.owner_user_id").
 		Joins("LEFT JOIN nasub_channel_group g ON g.id = ra.channel_group_id").
 		Select("ra.id, ra.channel_group_id AS channel_group_id, g.name AS group_name, g.channel_type AS channel_type, " +
-			"ra.owner_user_id AS owner_user_id, ra.rate, ra.reason, ra.status, " +
+			"ra.owner_user_id AS owner_user_id, ra.rate, ra.reason, ra.status, ra.source, ra.review_note AS review_note, " +
 			"u.username, u.nick_name, " +
 			"COALESCE((SELECT su.username FROM sys_user su WHERE su.user_id = ra.reviewed_by), '') AS reviewed_by_name, " +
 			"ra.created_at AS created_at, ra.reviewed_at AS reviewed_at").
@@ -203,7 +205,7 @@ func (e *RateApplies) loadRows(ctx context.Context, base func() *gorm.DB, pageIn
 	for _, r := range rows {
 		v := dto.RateApplyView{Id: r.Id, ChannelGroupId: r.ChannelGroupId, GroupName: r.GroupName,
 			ChannelType: r.ChannelType, OwnerUserId: r.OwnerUserId, Username: r.Username, NickName: r.NickName,
-			Rate: r.Rate, Reason: r.Reason, Status: r.Status,
+			Rate: r.Rate, Reason: r.Reason, Status: r.Status, Source: r.Source, ReviewNote: r.ReviewNote,
 			ReviewedByName: r.ReviewedByName, CreatedAt: r.CreatedAt.Unix()}
 		if r.ReviewedAt != nil {
 			t := *r.ReviewedAt
@@ -346,8 +348,9 @@ func (e *RateApplies) Create(ctx context.Context, caller int64, byName string, r
 
 // Review approves or rejects one pending application. Approving prices the
 // applicant's channels bound to that group from the next daily bill on — it
-// changes no bill already frozen.
-func (e *RateApplies) Review(ctx context.Context, id int, approve bool, by int, byName string) error {
+// changes no bill already frozen. note 是审批备注（驳回理由为主），随状态
+// 落 review_note，「我的申请」与折扣审批列表都会展示。
+func (e *RateApplies) Review(ctx context.Context, id int, approve bool, note string, by int, byName string) error {
 	var row models.RateApply
 	if err := e.Orm.WithContext(ctx).First(&row, "id = ?", id).Error; err != nil {
 		return ValidationError{errors.New("申请不存在")}
@@ -358,15 +361,21 @@ func (e *RateApplies) Review(ctx context.Context, id int, approve bool, by int, 
 	if row.Status != models.RateApplyPending {
 		return ValidationError{errors.New("该申请已审批，不能重复处理")}
 	}
+	if n := len([]rune(strings.TrimSpace(note))); n > 200 {
+		return ValidationError{errors.New("审批备注不超过 200 个字符")}
+	}
 	status := models.RateApplyRejected
 	action := "reject"
 	if approve {
 		status, action = models.RateApplyApproved, "approve"
 	}
-	now := time.Now().Unix()
+	updates := map[string]any{"status": status, "reviewed_by": by, "reviewed_at": time.Now().Unix()}
+	if n := strings.TrimSpace(note); n != "" {
+		updates["review_note"] = n
+	}
 	res := e.Orm.WithContext(ctx).Model(&models.RateApply{}).
 		Where("id = ? AND status = ?", id, models.RateApplyPending).
-		Updates(map[string]any{"status": status, "reviewed_by": by, "reviewed_at": now})
+		Updates(updates)
 	if res.Error != nil {
 		return res.Error
 	}
@@ -376,6 +385,178 @@ func (e *RateApplies) Review(ctx context.Context, id int, approve bool, by int, 
 	_ = audit.Write(ctx, e.Orm, audit.Record{ActorID: by, ActorName: byName, Action: "rate.review",
 		Target: "rate_apply", TargetID: fmt.Sprint(id), Success: true,
 		Detail: audit.Detail{"action": action, "owner": row.OwnerUserId,
-			"channel_group_id": row.ChannelGroupId, "rate": row.Rate}})
+			"channel_group_id": row.ChannelGroupId, "rate": row.Rate, "note": strings.TrimSpace(note)}})
+	return nil
+}
+
+// ── 管理员按用户直调折扣（供应商管理页「折扣」弹窗） ──────────────────
+//
+// 设定 = 落一条管理员已通过记录（source=2），撤销 = 作废该 (用户, 分组)
+// 的全部已通过记录——「清除即回落分组价」：解析链读最新通过的行，整组
+// 清除后自然回落分组折扣，四个读取方（EffectiveRates / LoadRateIndex /
+// applyEffectiveRates / OwnGroups）零改动。改价只影响下一张账。
+
+// UserGroups answers one supplier's discount panorama for the admin dialog:
+// one row per ENABLED channel group（与工作台 OwnGroups 同口径，只是按任
+// 意目标用户解析，且行上带来源与最新通过行的说明/时间）。停用分组不列
+// （视同未分组，面价 1，无处可调）。
+func (e *RateApplies) UserGroups(ctx context.Context, c channels.Caller, ownerUserID int, list *[]dto.UserRateGroupRow) error {
+	if err := gateSupplierAt(ctx, e.Orm, c, ownerUserID); err != nil {
+		return err
+	}
+	var rows []struct {
+		GroupId     int     `gorm:"column:group_id"`
+		GroupName   string  `gorm:"column:group_name"`
+		ChannelType int     `gorm:"column:channel_type"`
+		RefRate     float64 `gorm:"column:ref_rate"`
+	}
+	if err := e.Orm.WithContext(ctx).Raw(`SELECT id AS group_id, name AS group_name,
+			channel_type AS channel_type, settle_rate AS ref_rate
+		FROM nasub_channel_group
+		WHERE deleted_at = 0 AND enabled = 1
+		ORDER BY id`).Scan(&rows).Error; err != nil {
+		return err
+	}
+	// 该用户的通过申请：id 序后写覆盖 = 最新一条生效；行上的来源/说明随时
+	// 间一起被最新行覆盖。
+	type approvedRow struct {
+		rate   float64
+		source int
+		reason string
+		at     int64
+	}
+	own := map[int]approvedRow{}
+	pending, pendingRate := map[int]bool{}, map[int]float64{}
+	var applies []models.RateApply
+	if err := e.Orm.WithContext(ctx).Where("owner_user_id = ?", ownerUserID).Order("id").Find(&applies).Error; err != nil {
+		return err
+	}
+	for _, a := range applies {
+		switch a.Status {
+		case models.RateApplyApproved:
+			own[a.ChannelGroupId] = approvedRow{rate: a.Rate, source: a.Source, reason: a.Reason, at: a.CreatedAt.Unix()}
+		case models.RateApplyPending:
+			pending[a.ChannelGroupId] = true
+			pendingRate[a.ChannelGroupId] = a.Rate
+		}
+	}
+	// 总代家族折扣覆盖（EffectiveRates 同规则）：自己没申请时按 create_by
+	// 的同分组通过申请走。
+	familyRate := map[int]float64{}
+	var master struct{ CreateBy int }
+	if err := e.Orm.WithContext(ctx).Raw(`SELECT COALESCE(create_by, 0) AS create_by
+		FROM sys_user WHERE user_id = ?`, ownerUserID).Scan(&master).Error; err != nil {
+		return err
+	}
+	if master.CreateBy > 0 && master.CreateBy != ownerUserID {
+		var family []models.RateApply
+		if err := e.Orm.WithContext(ctx).Where("owner_user_id = ? AND status = ?", master.CreateBy, models.RateApplyApproved).
+			Order("id").Find(&family).Error; err != nil {
+			return err
+		}
+		for _, a := range family { // id 序：后写覆盖 = 最新通过的申请生效
+			familyRate[a.ChannelGroupId] = a.Rate
+		}
+	}
+	out := make([]dto.UserRateGroupRow, 0, len(rows))
+	for _, r := range rows {
+		row := dto.UserRateGroupRow{GroupId: r.GroupId, GroupName: r.GroupName, ChannelType: r.ChannelType,
+			RefRate: r.RefRate, Source: 0}
+		rate := row.RefRate
+		if rate <= 0 {
+			rate = 1
+		}
+		if v := familyRate[row.GroupId]; v > 0 {
+			rate, row.Source = v, 3
+		}
+		if o, ok := own[row.GroupId]; ok && o.rate > 0 { // 自己的申请更贴近渠道，最后覆盖
+			rate = o.rate
+			row.Source = o.source
+			row.ApplyReason, row.ApplyAt = o.reason, o.at
+		}
+		row.Rate = rate
+		row.Pending = pending[row.GroupId]
+		row.PendingRate = pendingRate[row.GroupId]
+		out = append(out, row)
+	}
+	*list = out
+	return nil
+}
+
+// Grant sets one supplier's discount on one ENABLED group directly: it files
+// an already-approved row（source=2，解析链一视同仁——最新通过的行生效）,
+// and any earlier pending application of the same (owner, group) pair is
+// voided so a later review can't silently overwrite the admin's value.
+// note 是操作备注，存进记录的 Reason（列表与审计可见）。
+func (e *RateApplies) Grant(ctx context.Context, c channels.Caller, ownerUserID int, req dto.UserRateSetReq, by int, byName string) error {
+	if err := gateSupplierAt(ctx, e.Orm, c, ownerUserID); err != nil {
+		return err
+	}
+	if req.Rate <= 0 || req.Rate > 1000 {
+		return ValidationError{errors.New("折扣须在 0 至 1000 之间（1 = 按面额结算）")}
+	}
+	note := strings.TrimSpace(req.Note)
+	if len([]rune(note)) > 200 {
+		return ValidationError{errors.New("备注不超过 200 个字符")}
+	}
+	var group models.ChannelGroup
+	if err := e.Orm.WithContext(ctx).First(&group, "id = ?", req.GroupId).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ValidationError{errors.New("分组不存在")}
+		}
+		return err
+	}
+	if !group.Enabled {
+		return ValidationError{errors.New("分组已停用，无法设定折扣")}
+	}
+	now := time.Now().Unix()
+	row := models.RateApply{ChannelGroupId: req.GroupId, OwnerUserId: ownerUserID,
+		Rate: req.Rate, Reason: note, Status: models.RateApplyApproved, Source: models.RateSourceAdmin,
+		ReviewedBy: by, ReviewedAt: &now}
+	var voided int64
+	if err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&models.RateApply{}).
+			Where("owner_user_id = ? AND channel_group_id = ? AND status = ?", ownerUserID, req.GroupId, models.RateApplyPending).
+			Updates(map[string]any{"status": models.RateApplyVoided, "review_note": "管理员直调覆盖"})
+		if res.Error != nil {
+			return res.Error
+		}
+		voided = res.RowsAffected
+		return tx.Create(&row).Error
+	}); err != nil {
+		return err
+	}
+	detail := audit.Detail{"owner": ownerUserID, "channel_group_id": req.GroupId,
+		"group_name": group.Name, "rate": req.Rate, "note": note}
+	if voided > 0 {
+		detail["voided_pending"] = voided
+	}
+	_ = audit.Write(ctx, e.Orm, audit.Record{ActorID: by, ActorName: byName, Action: "rate.grant",
+		Target: "rate_apply", TargetID: fmt.Sprint(row.Id), Success: true, Detail: detail})
+	return nil
+}
+
+// Revoke resets one supplier's discount on one group back to the group rate:
+// voiding EVERY approved row of the (owner, group) pair — voiding only the
+// latest would let an older approved row resurface（id 序后写覆盖）。行集
+// 为空说明该用户在此分组本就没有自己的特殊折扣（生效值可能来自总代家族，
+// 那要在总代身上操作），报错说明，不静默成功。待审批申请不动（它还不是
+// 折扣，驳回走折扣审批页）。
+func (e *RateApplies) Revoke(ctx context.Context, c channels.Caller, ownerUserID, groupID int, by int, byName string) error {
+	if err := gateSupplierAt(ctx, e.Orm, c, ownerUserID); err != nil {
+		return err
+	}
+	res := e.Orm.WithContext(ctx).Model(&models.RateApply{}).
+		Where("owner_user_id = ? AND channel_group_id = ? AND status = ?", ownerUserID, groupID, models.RateApplyApproved).
+		Updates(map[string]any{"status": models.RateApplyVoided, "review_note": "管理员撤销", "reviewed_by": by, "reviewed_at": time.Now().Unix()})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return ValidationError{errors.New("该用户在此分组没有自己的特殊折扣（生效值可能是总代家族折扣，请在总代处操作）")}
+	}
+	_ = audit.Write(ctx, e.Orm, audit.Record{ActorID: by, ActorName: byName, Action: "rate.revoke",
+		Target: "rate_apply", TargetID: fmt.Sprint(ownerUserID), Success: true,
+		Detail: audit.Detail{"owner": ownerUserID, "channel_group_id": groupID, "voided": res.RowsAffected}})
 	return nil
 }

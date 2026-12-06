@@ -71,14 +71,16 @@
       </el-col>
     </el-row>
 
-    <!-- 表单（新建/修改） -->
+    <!-- 表单（新建/修改）：Escape 不直接关窗（渠道分组/模型配置同款），
+         填到一半误触不丢内容 -->
     <el-dialog
       v-model="form.visible"
       :title="form.id ? $t('nasub.pools.editTitle') : $t('nasub.pools.addTitle')"
       width="560px"
       :close-on-click-modal="false"
+      :close-on-press-escape="false"
     >
-      <el-form :model="form.model" label-width="auto">
+      <el-form ref="formRef" :model="form.model" :rules="rules" label-width="auto">
         <el-form-item :label="$t('nasub.pools.dialect')" required>
           <!-- 仅一种方言时折叠为 tag：当前只有 newapi，选择能力保留、视觉降级 -->
           <el-select v-if="dialects.length > 1" v-model="form.model.dialect" style="width: 100%">
@@ -87,18 +89,20 @@
           <el-tag v-else type="info" disable-transitions>{{ dialectLabel(form.model.dialect) }}</el-tag>
           <div class="form-hint">{{ selectedDialectNote }}</div>
         </el-form-item>
-        <el-form-item :label="$t('nasub.pools.name')" required>
-          <el-input v-model="form.model.name" maxlength="40" />
+        <el-form-item :label="$t('nasub.pools.name')" prop="name">
+          <!-- show-word-limit 把 40 上限写在框上；触发器加 change 让红字
+               随输入即时消长（见 rules 注释） -->
+          <el-input v-model="form.model.name" maxlength="40" show-word-limit />
         </el-form-item>
-        <el-form-item :label="$t('nasub.pools.baseUrl')" required>
+        <el-form-item :label="$t('nasub.pools.baseUrl')" prop="base_url">
           <el-input v-model="form.model.base_url" placeholder="http://newapi:3000" />
           <!-- 改地址改为保存时弹确认（原底部复选框易被忽略），见 save() -->
         </el-form-item>
         <!-- 登录凭据（统一）：所有方言均为 账号密码 登录流 -->
-        <el-form-item :label="$t('nasub.pools.loginUser')" :required="!form.id">
+        <el-form-item :label="$t('nasub.pools.loginUser')" prop="patUser">
           <el-input v-model="form.model.patUser" autocomplete="username" />
         </el-form-item>
-        <el-form-item :label="$t('nasub.pools.loginPass')" :required="!form.id">
+        <el-form-item :label="$t('nasub.pools.loginPass')" prop="patPass">
           <el-input v-model="form.model.patPass" type="password" show-password autocomplete="new-password" :placeholder="$t('nasub.pools.unchanged')" />
         </el-form-item>
       </el-form>
@@ -142,9 +146,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, nextTick, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { CircleCheckFilled, CircleCloseFilled } from '@element-plus/icons-vue'
 
 import PageContainer from '@/components/PageContainer/index.vue'
@@ -192,15 +196,57 @@ const dialectLabel = (id?: string) =>
 
 // ── 表单 ──────────────────────────────────────────────────────────
 const form = reactive({ visible: false, id: 0, model: blank() })
+const formRef = ref<FormInstance>()
+
+/**
+ * The same limits the backend holds a site to, said next to the field. The
+ * form used to send whatever was typed: a blank name on a new site came back
+ * as a toast, and on an existing one was taken as "keep the stored name"
+ * while the dialog said 修改成功.
+ *
+ * Rebuilt whenever the language changes -- this page is kept alive, so
+ * messages resolved once would stay in the language it was opened in.
+ */
+const rules = computed<FormRules>(() => ({
+  // 触发器统一 ['blur', 'change']：el-input 每次键入都会走 change 校验，
+  // 上一轮的红字随修正即时消失，不会残留到提交
+  name: [
+    { required: true, message: t('nasub.pools.rules.nameRequired'), trigger: ['blur', 'change'] },
+    { max: 40, message: t('nasub.pools.rules.nameMax'), trigger: ['blur', 'change'] }
+  ],
+  base_url: [
+    { required: true, message: t('nasub.pools.rules.urlRequired'), trigger: ['blur', 'change'] },
+    { pattern: /^https?:\/\/[^\s/?#]+/i, message: t('nasub.pools.rules.urlShape'), trigger: ['blur', 'change'] }
+  ],
+  patUser: [{ required: form.id === 0, message: t('nasub.pools.rules.credRequired'), trigger: ['blur', 'change'] }],
+  patPass: [
+    { required: form.id === 0, message: t('nasub.pools.rules.credRequired'), trigger: ['blur', 'change'] },
+    {
+      // 凭据不回显（库里是密文），留空 = 保持现有凭据；但只填其一会被静默
+      // 忽略——在这里拦下，避免误以为改成功了
+      validator: (_rule, value: string, callback) => {
+        const half = form.id > 0 && !!value !== !!form.model.patUser
+        callback(half ? new Error(t('nasub.pools.credHalf')) : undefined)
+      },
+      trigger: ['blur', 'change']
+    }
+  ]
+}))
 
 function blank(): PoolControl & { patUser: string; patPass: string } {
   return { name: '', base_url: '', pat: '', dialect: 'newapi', confirm_address_change: false, patUser: '', patPass: '' }
 }
 
+/** The dialog body stays mounted between opens, so last time's messages would still be on it. */
+const showForm = () => {
+  form.visible = true
+  void nextTick(() => formRef.value?.clearValidate())
+}
+
 const openCreate = () => {
   form.id = 0
   form.model = blank()
-  form.visible = true
+  showForm()
 }
 
 const openEdit = async(row: PoolView) => {
@@ -212,7 +258,7 @@ const openEdit = async(row: PoolView) => {
     base_url: res.data.base_url,
     dialect: res.data.dialect || 'newapi'
   }
-  form.visible = true
+  showForm()
 }
 
 const addressChanged = computed(() => {
@@ -221,6 +267,7 @@ const addressChanged = computed(() => {
 })
 
 const save = async() => {
+  if (formRef.value && !(await formRef.value.validate().then(() => true, () => false))) return
   // 改地址先当面确认（原表单底部复选框太容易漏看，保存被拒才知道）：
   // 取消则留在表单，确认后带上 confirm_address_change 再提交
   if (form.id && addressChanged.value) {
@@ -233,12 +280,6 @@ const save = async() => {
     } catch {
       return
     }
-  }
-  // 凭据不回显（库里是密文），留空 = 保持现有凭据；但只填其一会被静默
-  // 忽略——当面拦下，避免误以为改成功了
-  if ((form.model.patUser || form.model.patPass) && !(form.model.patUser && form.model.patPass)) {
-    ElMessage.warning(t('nasub.pools.credHalf'))
-    return
   }
   saving.value = true
   try {

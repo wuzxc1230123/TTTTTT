@@ -16,7 +16,8 @@ settings:
     frontpath: ../go-admin-ui/src
   jwt:
     secret: go-admin
-    timeout: 3600
+    timeout: 7200        # 空闲时效 2h；活跃用户滑动续期（sliding_token.go）
+    maxrefresh: 604800   # 续期绝对上限 7d：自首次签发起算，超时必须重登
   logger:
     # 日志存放路径
     path: temp/logs

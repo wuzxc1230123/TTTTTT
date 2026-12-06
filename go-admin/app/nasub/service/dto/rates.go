@@ -9,20 +9,24 @@ import "go-admin/common/dto"
 // 总代家族折扣 > 分组折扣 > 1，与账单 EffectiveRates 同一条规则）——admin 审批
 // 列表参考现价，portal 列表展示用。
 type RateApplyView struct {
-	Id               int     `json:"id"`
-	ChannelGroupId   int     `json:"channelGroupId"`
-	GroupName        string  `json:"groupName"`   // 分组名（申请时启用；后删组显示「已删分组」）
-	ChannelType      int     `json:"channelType"` // 分组的渠道类型（展示标签用）
-	OwnerUserId      int     `json:"ownerUserId"`
-	Username         string  `json:"username"`
-	NickName         string  `json:"nickName"`
-	Rate             float64 `json:"rate"`
-	EffectiveRate    float64 `json:"effectiveRate"`
-	Reason           string  `json:"reason"`
-	Status           int     `json:"status"` // 1 待审批 / 2 已通过 / 3 已驳回 / 4 已作废
-	ReviewedByName   string  `json:"reviewedByName"`
-	CreatedAt        int64   `json:"createdAt"`
-	ReviewedAt       *int64  `json:"reviewedAt,omitempty"`
+	Id             int     `json:"id"`
+	ChannelGroupId int     `json:"channelGroupId"`
+	GroupName      string  `json:"groupName"`   // 分组名（申请时启用；后删组显示「已删分组」）
+	ChannelType    int     `json:"channelType"` // 分组的渠道类型（展示标签用）
+	OwnerUserId    int     `json:"ownerUserId"`
+	Username       string  `json:"username"`
+	NickName       string  `json:"nickName"`
+	Rate           float64 `json:"rate"`
+	EffectiveRate  float64 `json:"effectiveRate"`
+	Reason         string  `json:"reason"`
+	Status         int     `json:"status"` // 1 待审批 / 2 已通过 / 3 已驳回 / 4 已作废
+	// Source 行的来路（models.RateSource*）：1 供应商申请 / 2 管理员直调。
+	Source int `json:"source"`
+	// ReviewNote 审批/作废备注：驳回理由、分组调价作废、管理员撤销。
+	ReviewNote     string `json:"reviewNote,omitempty"`
+	ReviewedByName string `json:"reviewedByName"`
+	CreatedAt      int64  `json:"createdAt"`
+	ReviewedAt     *int64 `json:"reviewedAt,omitempty"`
 }
 
 // RateAppliesGetPageReq 折扣申请列表搜索（admin 全量）：状态/分组/账号模糊。
@@ -70,7 +74,45 @@ type RateApplyCreateReq struct {
 	Reason         string  `json:"reason"`
 }
 
-// RateApplyReviewReq 审批：action = approve | reject。
+// RateApplyReviewReq 审批：action = approve | reject；note 为审批备注
+// （驳回理由，落 review_note，申请人在「我的申请」里能看到）。
 type RateApplyReviewReq struct {
 	Action string `json:"action"`
+	Note   string `json:"note"`
+}
+
+// ── 管理员按用户直调折扣（供应商管理页「折扣」弹窗） ──────────────
+
+// UserRateGroupRow 折扣弹窗的一行：一个启用中的渠道分组在该用户身上的
+// 折扣全景。RefRate 是分组折扣（渠道分组页配置）；Rate 是当前实际计价的
+// 生效折扣，Source 标明它的来路——0 按分组价 / 1 供应商申请 / 2 管理员
+// 设定 / 3 总代家族（自己没有申请时吃 create_by 的通过申请）。Source=3
+// 时「恢复分组价」动不了这条折扣（作废自己的记录不改变家族来源），前端
+// 据此置灰并提示去总代处操作。Pending/PendingRate 是该用户自己待审批申
+// 请的标记与折扣（通过前账单仍按 Rate 走）。ApplyReason/ApplyAt 是最新
+// 通过行（自己名下）的说明与时间，给操作者留个上下文。
+type UserRateGroupRow struct {
+	GroupId     int     `json:"groupId"`
+	GroupName   string  `json:"groupName"`
+	ChannelType int     `json:"channelType"`
+	RefRate     float64 `json:"refRate"`
+	Rate        float64 `json:"rate"`
+	Source      int     `json:"source"` // 0 分组价 / 1 供应商申请 / 2 管理员设定 / 3 总代家族
+	Pending     bool    `json:"pending"`
+	PendingRate float64 `json:"pendingRate,omitempty"`
+	ApplyReason string  `json:"applyReason,omitempty"`
+	ApplyAt     int64   `json:"applyAt,omitempty"` // 最新通过行的创建时间（Unix 秒；0 = 无）
+}
+
+// UserRateSetReq 设定用户折扣：对启用分组写一条管理员已通过记录（0 < rate
+// <= 1000）；note 是操作备注，存进记录的 Reason（列表与审计可见）。
+type UserRateSetReq struct {
+	GroupId int     `json:"groupId"`
+	Rate    float64 `json:"rate"`
+	Note    string  `json:"note"`
+}
+
+// UserIdReq 折扣直调路由的目标用户（URI :id）。
+type UserIdReq struct {
+	Id int `uri:"id"`
 }

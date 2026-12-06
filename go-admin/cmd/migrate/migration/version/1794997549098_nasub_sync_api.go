@@ -46,15 +46,9 @@ func _1794997549098NasubSyncApi(db *gorm.DB, version string) error {
 			return err
 		}
 
-		// casbin：沿 1794997549097 的口径授给「全部数据」模板
-		for _, a := range apis {
-			if err := tx.Exec(
-				"INSERT INTO casbin_rule (ptype, v0, v1, v2, v3, v4, v5) SELECT 'p', ?, ?, ?, '', '', '' WHERE NOT EXISTS (SELECT 1 FROM casbin_rule WHERE ptype='p' AND v0=? AND v1=? AND v2=?)",
-				roleNasubSuper, a.Path, a.Action, roleNasubSuper, a.Path, a.Action,
-			).Error; err != nil {
-				return err
-			}
-		}
+		// 后台接口的可见面统一走 admin 的 sys_role_menu 固化口径
+		// （1800700000000），admin 账号在 AuthCheckRole 里豁免 Enforce，
+		// 不再单独授角色模板。
 
 		return tx.Create(&common.Migration{Version: version}).Error
 	})

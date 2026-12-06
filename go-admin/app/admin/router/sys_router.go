@@ -55,6 +55,10 @@ func sysCheckRoleRouterInit(r *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddle
 		// 官方前端从未调用该接口（store 中的 refreshToken action 无人 dispatch），
 		// 移除不影响正常使用。若确需无感续期，应在 go-admin-core 中区分
 		// access token 与 refresh token 后重新实现，而非沿用此路由。
+		//
+		// 无感续期后来以滑动重签落地：common/middleware/sliding_token.go 在
+		// token 过半衰期时经响应头 New-Token 下发新 token（带绝对上限
+		// jwt.maxrefresh），前端 request.ts 拦截器自动换新——不要恢复本路由。
 	}
 	registerBaseRouter(v1, authMiddleware)
 }

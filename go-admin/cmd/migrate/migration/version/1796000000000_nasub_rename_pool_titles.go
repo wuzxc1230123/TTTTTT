@@ -44,11 +44,6 @@ func _1796000000000NasubRenamePoolTitles(db *gorm.DB, version string) error {
 				return err
 			}
 		}
-		// 角色模板备注里的旧称（nasub_super）
-		if err := tx.Exec(
-			"UPDATE sys_role SET remark = 'nasub 初始模板：可见全部数据，管理站点/模板/设置' WHERE role_key = 'nasub_super'").Error; err != nil {
-			return err
-		}
 		return tx.Create(&common.Migration{Version: version}).Error
 	})
 }

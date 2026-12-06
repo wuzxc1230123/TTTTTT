@@ -40,11 +40,7 @@ func runAsynq(ctx context.Context, orm *gorm.DB, q *syncinfra.Queue, p *Pusher) 
 		if err != nil {
 			log.Printf("asynq bill check channel %d pool %d: %s", payload.ChannelID, payload.PoolID, logged(err))
 		}
-		if !closed && retryAfter > 0 {
-			if qerr := q.EnqueueBillCheck(tctx, payload, retryAfter); qerr != nil {
-				log.Printf("asynq bill check re-enqueue channel %d: %v", payload.ChannelID, qerr)
-			}
-		}
+		billCheckFollowUp(tctx, q, payload, closed, retryAfter)
 		return nil
 	})
 
@@ -66,6 +62,31 @@ func runAsynq(ctx context.Context, orm *gorm.DB, q *syncinfra.Queue, p *Pusher) 
 	if err := srv.Run(mux); err != nil && ctx.Err() == nil {
 		log.Printf("nasub worker: asynq server exited: %v", err)
 	}
+}
+
+// billCheckFollowUp schedules a bill-check task's own next read when the
+// watch is still open. It goes through RequeueBillCheck, never the task's
+// own id: Asynq holds that id until this handler returns, so a follow-up
+// under it is refused as a duplicate — and that refusal is silent by
+// design. Every chain used to end after its first read, and the reads went
+// on only when a regular round happened to find the row due again (a quiet
+// pool stretches to half an hour between rounds).
+func billCheckFollowUp(ctx context.Context, q *syncinfra.Queue, payload syncinfra.BillCheckPayload, closed bool, retryAfter time.Duration) {
+	if closed || retryAfter <= 0 {
+		return
+	}
+	if qerr := q.RequeueBillCheck(ctx, payload, nextBillCheckFire(time.Now(), retryAfter)); qerr != nil {
+		log.Printf("asynq bill check re-enqueue channel %d: %v", payload.ChannelID, qerr)
+	}
+}
+
+// nextBillCheckFire is when a follow-up asked `after` from now should run.
+// The read's cadence is the watch row's due time; CheckOneBill answers the
+// time left until it, which a few milliseconds later no longer lands on the
+// whole second. Rounded up to it, two paths asking for the same read get
+// the same follow-up id and collapse into one task.
+func nextBillCheckFire(now time.Time, after time.Duration) time.Time {
+	return now.Add(after + 500*time.Millisecond).Truncate(time.Second)
 }
 
 // seedOpenBillChecks re-enqueues unfinished bill-check rows from MySQL into

@@ -21,13 +21,15 @@ type ProxyPoolItem struct {
 	Username string `gorm:"size:128"` // 凭据（可选；不回显）
 	Password string `gorm:"size:255"` // 凭据（可选；不回显）
 	// ---- 心跳维护（worker 写，页面只读）----
-	Status      int    `gorm:"default:0"` // 0 未检测 / 1 可用 / 2 不可用
+	Status      int    `gorm:"default:0"` // 0 未检测 / 1 可用 / 2 不可用（连续两次探测失败才判，一次失败只计 FailCount）
 	LatencyMs   int    // 最近一次探测往返毫秒
 	FailCount   int    // 连续失败次数（成功即清零）
 	LastCheckAt int64  // unix 秒；0 = 从未检测
 	LastError   string `gorm:"size:255"` // 最近失败原因（截断）
-	// AssignedCount 是被渠道分配（留空代理的负载均衡）的累计次数：分配按
-	// 「最少分配优先」挑池子，任何时刻各代理计数差 ≤1——轮转均匀性的保证。
+	// AssignedCount 是分到这台代理的渠道数：提交留空代理时按「最少分配优先」
+	// 挑池子并 +1，任何时刻各代理计数差 ≤1——轮转均匀性的保证。渠道迁移
+	// （死代理的引用迁到替补，service.ReplaceProxyRefs）计数跟着渠道走：
+	// 迁走的从死代理减，接手的给替补加。
 	AssignedCount int64
 	models.ControlBy
 	models.ModelTime

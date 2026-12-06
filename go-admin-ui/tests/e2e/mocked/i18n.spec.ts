@@ -534,10 +534,10 @@ test.describe('the login page', () => {
     // of. Without one here, someone who cannot read Chinese is stopped at the
     // first screen -- there is nothing to click past.
     await page.goto('/#/login')
-    await expect(page.locator('.panel-sub')).toHaveText('使用管理员账号登录控制台')
+    await expect(page.locator('.brand-subtitle')).toHaveText('使用管理员账号登录控制台')
 
     await switchTo(page, 'English')
-    await expect(page.locator('.panel-sub')).toHaveText('Log in to the console with an administrator account')
+    await expect(page.locator('.brand-subtitle')).toHaveText('Log in to the console with an administrator account')
   })
 
   test('keeps the switcher reachable on a phone', async({ page }) => {

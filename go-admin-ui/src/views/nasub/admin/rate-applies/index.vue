@@ -36,7 +36,13 @@
             </template>
           </el-table-column>
           <el-table-column :label="$t('nasub.rates.applyRate')" width="90">
-            <template #default="{ row }">{{ row.rate }}</template>
+            <template #default="{ row }">
+              <span>{{ row.rate }}</span>
+              <!-- 管理员直调行：来源标记（通过记录的来路，供应商没发起过） -->
+              <el-tooltip v-if="row.source === 2" :content="$t('nasub.rates.adminSetTip')" placement="top">
+                <el-tag size="small" type="warning" disable-transitions class="src-tag">{{ $t('nasub.rates.adminSet') }}</el-tag>
+              </el-tooltip>
+            </template>
           </el-table-column>
           <el-table-column :label="$t('nasub.rates.effective')" width="90">
             <template #default="{ row }">{{ row.effectiveRate }}</template>
@@ -46,7 +52,13 @@
               <el-tag :type="statusTag(row.status)" size="small" disable-transitions>{{ statusText(row.status) }}</el-tag>
             </template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.users.note')" prop="reason" min-width="140" show-overflow-tooltip />
+          <el-table-column :label="$t('nasub.users.note')" min-width="150" show-overflow-tooltip>
+            <template #default="{ row }">
+              <div>{{ row.reason || '—' }}</div>
+              <!-- 审批/作废备注：驳回理由、分组调价作废、管理员撤销 -->
+              <div v-if="row.reviewNote" class="review-note">{{ $t('nasub.rates.reviewNotePrefix') }}{{ row.reviewNote }}</div>
+            </template>
+          </el-table-column>
           <el-table-column :label="$t('nasub.users.time')" min-width="140">
             <template #default="{ row }">{{ fmtMinute(row.createdAt * 1000) }}</template>
           </el-table-column>
@@ -79,7 +91,7 @@
 <script setup lang="ts">
 import { computed, onActivated, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
@@ -126,11 +138,24 @@ const statusTag = (status: number) => (
 const review = reactive({ loading: false, id: 0, approve: false })
 
 const reviewRow = async(row: RateApplyView, approve: boolean) => {
+  // 驳回可附理由（落 review_note，申请人「我的申请」可见）；取消即不处理。
+  let note: string | undefined
+  if (!approve) {
+    try {
+      const { value } = await ElMessageBox.prompt(t('nasub.rates.rejectReasonPh'), t('nasub.rates.reject'), {
+        inputPlaceholder: t('nasub.rates.rejectReasonPh'),
+        inputValidator: (v: string) => !v || v.trim().length <= 200 || t('nasub.rates.rejectReasonTooLong')
+      })
+      note = value?.trim() || undefined
+    } catch {
+      return
+    }
+  }
   review.id = row.id
   review.approve = approve
   review.loading = true
   try {
-    await reviewRateApply(row.id, approve ? 'approve' : 'reject')
+    await reviewRateApply(row.id, approve ? 'approve' : 'reject', note)
     ElMessage.success(t(approve ? 'nasub.rates.approveOk' : 'nasub.rates.rejectOk'))
     await table.getList()
   } finally {
@@ -175,4 +200,12 @@ onActivated(loadGroups)
 }
 
 .reviewed-hint { color: var(--el-text-color-secondary); font-size: 12px; }
+
+.src-tag { margin-left: 4px; }
+
+.review-note {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
 </style>

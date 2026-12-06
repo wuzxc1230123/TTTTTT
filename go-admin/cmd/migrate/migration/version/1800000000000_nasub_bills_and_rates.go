@@ -17,7 +17,7 @@ import (
 // 2) 删除 nasub_channel.settle_rate 列——渠道不再保存折扣，生效价 =
 //    最新通过的 (owner, template) 特殊折扣 > 模板价 > 1；
 // 3) 后台菜单 9532「折扣审批」+ 按钮位 9533（nasub:rates:review），
-//    授予两个管理员角色；
+//    后台可见面走 admin 的 sys_role_menu 固化口径（1800700000000）；
 // 4) 工作台菜单 9613「折扣申请」+ 按钮位 9614（nasub:rates:apply），
 //    授予 nasub_portal 与 nasub_portal_master 两个角色（子供应商也在
 //    工作台里，同样可以为自己的模板申请折扣）；
@@ -130,21 +130,8 @@ func _1800000000000NasubBillsAndRates(db *gorm.DB, version string) error {
 			return r.RoleId
 		}
 
-		// 后台两角色：审批页 + 全部四条接口（列表含跨供应商视角）
-		adminAPIs := map[string]bool{
-			"GET /api/v1/nasub/rate-applies":             true,
-			"POST /api/v1/nasub/rate-applies/:id/review": true,
-		}
-		for _, key := range []string{roleNasubSuper, roleNasubAdmin} {
-			if id := roleID(key); id > 0 {
-				if err := grantMenus(id, nasubRateReviewMenu, nasubRateReviewBtn); err != nil {
-					return err
-				}
-				if err := policy(key, adminAPIs); err != nil {
-					return err
-				}
-			}
-		}
+		// 后台：审批页菜单不再授角色模板（admin 口径见上），接口策略只
+		// 落工作台角色；
 		// 工作台两角色：申请页 + portal 两条接口（所有供应商都能申请）
 		portalAPIs := map[string]bool{
 			"GET /api/v1/nasub/portal/rate-applies":  true,

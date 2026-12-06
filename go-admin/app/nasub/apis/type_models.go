@@ -38,7 +38,7 @@ func (e TypeModels) List(c *gin.Context) {
 // Save
 //
 //	@Summary      保存可选模型
-//	@Description  upsert 一个供应商类型的模型清单；models 为空即解除限制（删行）；需 proof
+//	@Description  upsert 一个供应商类型的模型清单；models 为空即解除限制（删行）；敏感操作、审计留痕
 //	@Tags         nasub-type-models
 //	@Accept       json
 //	@Param        channel_type  path  int                        true  "供应商类型（new-api 渠道号）"

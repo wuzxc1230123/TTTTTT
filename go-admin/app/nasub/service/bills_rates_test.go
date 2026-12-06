@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -49,7 +50,7 @@ func seedBillTemplate(t *testing.T, db *gorm.DB, name string, channelType int, r
 	default:
 		t.Fatalf("seed group %d: %v", channelType, err)
 	}
-	tpl := models.Template{Name: name, ChannelType: channelType, GroupId: g.Id}
+	tpl := models.Template{Name: name, ChannelType: channelType, GroupIds: strconv.Itoa(g.Id)}
 	if err := db.Create(&tpl).Error; err != nil {
 		t.Fatalf("seed template %s: %v", name, err)
 	}
@@ -57,14 +58,18 @@ func seedBillTemplate(t *testing.T, db *gorm.DB, name string, channelType int, r
 }
 
 // templateGroupID answers the group a seeded template is bound to（特殊折扣
-// 申请按分组提交，测试据模板反查分组 id）。
+// 申请按分组提交，测试据模板反查分组 id；绑定集合多选，这里取首个）。
 func templateGroupID(t *testing.T, db *gorm.DB, tplID int) int {
 	t.Helper()
-	var gid int
-	if err := db.Raw("SELECT group_id FROM nasub_template WHERE id = ?", tplID).Scan(&gid).Error; err != nil || gid == 0 {
-		t.Fatalf("template %d group: %v (group=%d)", tplID, err, gid)
+	var raw string
+	if err := db.Raw("SELECT group_ids FROM nasub_template WHERE id = ?", tplID).Scan(&raw).Error; err != nil {
+		t.Fatalf("template %d group: %v", tplID, err)
 	}
-	return gid
+	gids := channels.GroupIdList(raw)
+	if len(gids) == 0 {
+		t.Fatalf("template %d has no bound group (group_ids=%q)", tplID, raw)
+	}
+	return gids[0]
 }
 
 // ── 批次种子：出账与结算读的是渠道主表 ────────────────────────────
@@ -199,6 +204,43 @@ func TestFreezeDailyBillsChain(t *testing.T) {
 		t.Fatalf("rerun billed batch 1 again: %d bills", got)
 	}
 
+	// ── 禁用与结算解耦（锁语义）────────────────────────────────
+	// 批次停用（status=2，主表意图停用、子表渠道由 worker 级联收敛）不是
+	// 结算闸门：名下渠道的消耗照常冻结出账，账单照常勾选结账。站点禁用
+	// （accept_new=false）在该链路结构性无关——冻结聚合只按 supply_id 读
+	// 渠道快照（cached_used_quota），没有站点连接；快照与请求日志的采集也
+	// 只跳过连接故障（Reason）的站点，不看 accept_new。
+	day = day.AddDate(0, 0, 1)
+	off := models.Supply{Id: 21, OwnerUserId: 601, AdminId: createByOf(t, db, 601),
+		Label: "off-batch", Type: 1, GroupID: g, Status: 2}
+	if err := db.Create(&off).Error; err != nil {
+		t.Fatalf("seed disabled batch: %v", err)
+	}
+	offQuota := 80.0
+	if err := db.Create(&models.Channel{Id: 30001, OwnerUserId: 601, AdminId: off.AdminId,
+		SupplyId: &off.Id, CachedUsedQuota: &offQuota}).Error; err != nil {
+		t.Fatalf("seed channel of disabled batch: %v", err)
+	}
+	if n, err := FreezeDailyBills(ctx, db); err != nil || n != 1 {
+		t.Fatalf("disabled batch freeze = %d bills err %v, want 1/nil", n, err)
+	}
+	bOff := latestBill(t, db, 21)
+	if bOff.QuotaStart != 0 || bOff.QuotaEnd != 80 || bOff.FaceUsd != 40 || bOff.Rate != 0.5 ||
+		bOff.Status != models.BillUnsettled {
+		t.Fatalf("bill of disabled batch = %+v, want 0→80 face 40 (rate .5) unsettled", bOff)
+	}
+	// 结账动作同样不问批次状态：勾选账单登记流水，账单翻已结算。
+	eOff := &Suppliers{}
+	eOff.Orm = db
+	offCaller := channels.Caller{UserID: 1, Username: "admin", AllData: true}
+	if err := eOff.RecordSettlement(ctx, offCaller, dto.SettlementReq{Id: 601, AmountUsd: 40,
+		BillIds: []int{bOff.Id}}, 1, "admin"); err != nil {
+		t.Fatalf("settle the disabled batch's bill: %v", err)
+	}
+	if got := latestBill(t, db, 21); got.Status != models.BillSettled || got.SettlementId == 0 {
+		t.Fatalf("settled bill of disabled batch = %+v, want settled with settlement link", got)
+	}
+
 	// 增量链（次日）：快照涨到 160 → 新账单 100→160，窗口接上一条的期末。
 	day = day.AddDate(0, 0, 1)
 	setChannelQuota(t, db, cA[0], 160)
@@ -249,19 +291,21 @@ func TestFreezeDailyBillsChain(t *testing.T) {
 		t.Fatalf("ledger = %+v, want done with one batch below its watermark", r)
 	}
 
-	// 三数：已用 = 家族快照合计（50 + 70 + 50）× 单位，还没结算过，待结 = 已用。
+	// 三数：已用 = 家族快照合计（50 + 70 + 50 + 停用批次的 80）× 单位；停用
+	// 批次的账单已结（40），其余待结 = 85——停用不减对账面。
 	var rec dto.OwnSettlements
 	if err := reconciliationOf(ctx, db, 601, &rec); err != nil {
 		t.Fatalf("reconciliation: %v", err)
 	}
-	if rec.UsedUsd != (50+70+50)*0.5 || rec.SettledUsd != 0 || rec.PendingUsd != rec.UsedUsd {
-		t.Fatalf("reconciliation = used %v settled %v pending %v, want 85/0/85", rec.UsedUsd, rec.SettledUsd, rec.PendingUsd)
+	if rec.UsedUsd != (50+70+50+80)*0.5 || rec.SettledUsd != 40 || rec.PendingUsd != 85 {
+		t.Fatalf("reconciliation = used %v settled %v pending %v, want 125/40/85", rec.UsedUsd, rec.SettledUsd, rec.PendingUsd)
 	}
 }
 
 // 出账台账：按账单日唯一，一天一轮。写入者中途死亡的残行从游标续跑（游标
-// 之前的批次不再碰）；刚动过的 running 行有人持有，不抢；失败的台账从断点
-// 重试；主站点单位未知时报错且不建台账。
+// 之前的批次不再碰）；running 行即使心跳还新鲜也立即接管——租约证明旧写
+// 者已死，重启不等到龄；失败的台账从断点重试；主站点单位未知时报错且不建
+// 台账。
 func TestFreezeDailyBillsLedger(t *testing.T) {
 	db := familyDB(t)
 	ctx := context.Background()
@@ -293,29 +337,36 @@ func TestFreezeDailyBillsLedger(t *testing.T) {
 		t.Fatalf("resumed ledger = %+v, want done attempts 2 cursor 3 created 1 scanned 3", r)
 	}
 
-	// 有人在做：刚动过的 running 台账不被抢，这一轮什么都不出。
+	// 有人在做：running 台账即使心跳还新鲜也立即接管（租约证明旧写者已死），
+	// 从游标续跑——已出过账的批次 3 不重出，缺的批次 1、2 补上。
 	day = day.AddDate(0, 0, 1)
 	busy := models.SettleRun{BillDate: yesterdayOf(day), Status: models.RunRunning, Attempts: 1,
 		StartedAt: day.Unix(), HeartbeatAt: day.Unix()}
 	if err := db.Create(&busy).Error; err != nil {
 		t.Fatalf("seed busy ledger: %v", err)
 	}
-	if n, err := FreezeDailyBills(ctx, db); err != nil || n != 0 {
-		t.Fatalf("busy = %d bills err %v, want 0/nil", n, err)
+	if n, err := FreezeDailyBills(ctx, db); err != nil || n != 2 {
+		t.Fatalf("takeover = %d bills err %v, want 2 (batches 1 and 2; batch 3 stays billed)", n, err)
 	}
-	if r := latestRun(t, db, yesterdayOf(day)); r.Status != models.RunRunning || r.Attempts != 1 {
-		t.Fatalf("a live ledger was taken over: %+v", r)
+	if r := latestRun(t, db, yesterdayOf(day)); r.Status != models.RunDone || r.Attempts != 2 ||
+		r.CursorId != 3 || r.Created != 2 {
+		t.Fatalf("taken-over ledger = %+v, want done attempts 2 cursor 3 created 2", r)
+	}
+	if batchOf(t, db, 1).BilledQuota != 10 || batchOf(t, db, 2).BilledQuota != 20 || batchOf(t, db, 3).BilledQuota != 30 {
+		t.Fatalf("watermarks after the takeover = %v/%v/%v, want 10/20/30",
+			batchOf(t, db, 1).BilledQuota, batchOf(t, db, 2).BilledQuota, batchOf(t, db, 3).BilledQuota)
 	}
 
-	// 失败的台账：从断点重试，没出过账的批次 1、2 补上。
+	// 失败的台账：从断点重试。新批次 4 是这台账欠的唯一增量。
 	day = day.AddDate(0, 0, 1)
+	seedBillBatch(t, db, 4, 611, 0, "d", 40)
 	failed := models.SettleRun{BillDate: yesterdayOf(day), Status: models.RunFailed, Attempts: 1,
 		StartedAt: day.Unix(), FinishedAt: day.Unix(), Error: "主站点额度单位未知"}
 	if err := db.Create(&failed).Error; err != nil {
 		t.Fatalf("seed failed ledger: %v", err)
 	}
-	if n, err := FreezeDailyBills(ctx, db); err != nil || n != 2 {
-		t.Fatalf("retry = %d bills err %v, want 2/nil", n, err)
+	if n, err := FreezeDailyBills(ctx, db); err != nil || n != 1 {
+		t.Fatalf("retry = %d bills err %v, want 1/nil", n, err)
 	}
 	if r := latestRun(t, db, yesterdayOf(day)); r.Status != models.RunDone || r.Attempts != 2 || r.Error != "" {
 		t.Fatalf("retried ledger = %+v, want done attempts 2 no error", r)
@@ -440,10 +491,6 @@ func TestBillSettlementFlow(t *testing.T) {
 		t.Fatalf("filter by another group = count %d err %v, want none", out.Count, err)
 	}
 
-	// 闸门：子供应商不能被直接结算。
-	if err := e.RecordSettlement(ctx, allData, dto.SettlementReq{Id: 702, AmountUsd: 1, BillIds: []int{bS}}, 1, "admin"); err == nil {
-		t.Fatal("settling a sub directly must be rejected")
-	}
 	// 全有或全无：混进别家的账单、不存在的 id——整笔拒绝，账单与流水原地不动。
 	var before int64
 	db.Model(&models.Settlement{}).Count(&before)
@@ -530,6 +577,28 @@ func TestBillSettlementFlow(t *testing.T) {
 	if r := stOut.Supplies[0]; r.SupplyId != 1 || r.Label != "m-b" || r.Type != 1 || r.Bills != 2 || r.UsedUsd != 51 {
 		t.Fatalf("statement line = %+v, want batch 1 (m-b) with two bills face 51", r)
 	}
+
+	// 从子供应商行登记（无账单的手工行）：流水落到其总代 701 名下——家族
+	// 同一本账；子行打开的结账记录读的也是这本账（总代的两笔流水）。
+	if err := e.RecordSettlement(ctx, allData, dto.SettlementReq{Id: 702, AmountUsd: 1, Note: "子行手工"}, 1, "admin"); err != nil {
+		t.Fatalf("settling from the sub's row: %v", err)
+	}
+	var subLedger struct {
+		UserId    int
+		AmountUsd float64
+	}
+	db.Model(&models.Settlement{}).Select("user_id, amount_usd").Order("id DESC").Limit(1).Scan(&subLedger)
+	if subLedger.UserId != 701 || subLedger.AmountUsd != 1 {
+		t.Fatalf("sub-row settlement = user %d amount %v, want user 701 amount 1", subLedger.UserId, subLedger.AmountUsd)
+	}
+	var subRows []dto.SettlementRow
+	var subCnt int64
+	if _, err := e.ListSettlements(ctx, allData, 702, dto.SettlementsGetPageReq{}, &subRows, &subCnt); err != nil {
+		t.Fatalf("sub payments: %v", err)
+	}
+	if subCnt != 2 {
+		t.Fatalf("sub payments count = %d, want the master's 2 rows", subCnt)
+	}
 }
 
 func TestRateApplyFlow(t *testing.T) {
@@ -610,11 +679,11 @@ func TestRateApplyFlow(t *testing.T) {
 		t.Fatalf("other group pending apply must not be voided: %d", group3Row.Status)
 	}
 	// 已作废的申请不可审批。
-	if err := s.Review(ctx, idOld1, true, 1, "admin"); err == nil {
+	if err := s.Review(ctx, idOld1, true, "", 1, "admin"); err == nil {
 		t.Fatal("reviewing a voided apply must be rejected")
 	}
 	// 审批最新一条：通过后不可重复处理。
-	if err := s.Review(ctx, id, true, 1, "admin"); err != nil {
+	if err := s.Review(ctx, id, true, "", 1, "admin"); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 	var row models.RateApply
@@ -622,7 +691,7 @@ func TestRateApplyFlow(t *testing.T) {
 	if row.Status != models.RateApplyApproved || row.ReviewedBy != 1 || row.ReviewedAt == nil {
 		t.Fatalf("approved row = %+v", row)
 	}
-	if err := s.Review(ctx, id, false, 1, "admin"); err == nil {
+	if err := s.Review(ctx, id, false, "", 1, "admin"); err == nil {
 		t.Fatal("re-reviewing must be rejected")
 	}
 	// 生效折扣解析：最新通过的申请覆盖旧申请与分组折扣；新申请不作废已通过的历史记录。
@@ -634,7 +703,7 @@ func TestRateApplyFlow(t *testing.T) {
 	if row.Status != models.RateApplyApproved {
 		t.Fatalf("already approved apply must stay approved, got %d", row.Status)
 	}
-	if err := s.Review(ctx, id2, true, 1, "admin"); err != nil {
+	if err := s.Review(ctx, id2, true, "", 1, "admin"); err != nil {
 		t.Fatalf("approve 2nd: %v", err)
 	}
 	ms, err := channels.Mappings(ctx, db, channels.Filter{ChannelID: 31})

@@ -21,7 +21,8 @@ test.describe('sys-user', () => {
 
     await expect(page.locator('.el-table__row')).toHaveCount(2)
     await expect(page.getByRole('cell', { name: 'admin', exact: true })).toBeVisible()
-    await expect(page.getByRole('cell', { name: '研发部' })).toBeVisible()
+    // 部门列已从页面移除；昵称列证明整行数据都渲染了
+    await expect(page.getByRole('cell', { name: '测试员' })).toBeVisible()
   })
 
   // sys-user set `queryParams.page = 1`, a key the backend does not read, so
@@ -113,15 +114,15 @@ test.describe('sys-user', () => {
     const dialog = page.getByRole('dialog').filter({ hasText: '添加用户' })
     await dialog.getByPlaceholder('请输入用户昵称').fill('新同事')
     await dialog.getByPlaceholder('请输入用户名称').fill('newbie')
-    await dialog.getByPlaceholder('请输入手机号码').fill('13800000009')
-    await dialog.getByPlaceholder('请输入邮箱').fill('newbie@example.com')
+    // 手机/邮箱字段已随表单精简移除；密码由初始密码预填（另有用例钉住）
 
     // el-select teleports its dropdown to <body>, so the option is picked from
-    // the popper rather than from inside the dialog.
+    // the popper rather than from inside the dialog. 停用角色按状态禁选
+    // （fixture 里普通角色 status=1），选启用的系统管理员。
     await dialog.locator('.el-form-item').filter({ hasText: '角色' })
       .locator('.el-select__wrapper').click()
     await page.locator('.el-select-dropdown:visible .el-select-dropdown__item')
-      .filter({ hasText: '普通角色' }).click()
+      .filter({ hasText: '系统管理员' }).click()
 
     const confirm = dialog.getByRole('button', { name: '确 定' })
     await confirm.click()
