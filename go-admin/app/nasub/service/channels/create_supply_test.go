@@ -48,7 +48,7 @@ func TestShapeMatched(t *testing.T) {
 	tpl := Template{ID: 3, ChannelType: 1, Models: "gpt-4o,gpt-4o-mini,o3",
 		BaseURL: "https://t.example", Group: "default", Priority: 5, Weight: 2,
 		Extra: &models.TemplateExtra{ModelMapping: `{"gpt-4o":"up"}`, RpmLimit: 120}}
-	ch, policy, err := shapeMatched(CreateRequest{Mode: "single"}, tpl, newapi.Extra{}, []string{"o3", "gpt-4o"})
+	ch, policy, err := shapeMatched(CreateRequest{Mode: "single"}, tpl, newapi.Extra{}, []string{"o3", "gpt-4o"}, tpl.Models)
 	if err != nil {
 		t.Fatalf("shapeMatched: %v", err)
 	}
@@ -66,19 +66,19 @@ func TestShapeMatched(t *testing.T) {
 		t.Errorf("模板 RPM 基线 = %d; want 120", policy.rpmLimit)
 	}
 	// 请求 RPM 覆盖模板基线
-	_, policy, err = shapeMatched(CreateRequest{Mode: "single", RpmLimit: 60}, tpl, newapi.Extra{}, []string{"gpt-4o"})
+	_, policy, err = shapeMatched(CreateRequest{Mode: "single", RpmLimit: 60}, tpl, newapi.Extra{}, []string{"gpt-4o"}, tpl.Models)
 	if err != nil || policy.rpmLimit != 60 {
 		t.Errorf("请求 RPM 应覆盖: %d, %v", policy.rpmLimit, err)
 	}
 	// Vertex api_key + 聚合：这一命中定型失败
 	vtx := Template{ChannelType: typeVertex, Models: "m"}
 	if _, _, err := shapeMatched(CreateRequest{Mode: "multi_to_single", MultiKeyMode: "random"},
-		vtx, newapi.Extra{Settings: `{"vertex_key_type":"api_key"}`}, []string{"m"}); err == nil {
+		vtx, newapi.Extra{Settings: `{"vertex_key_type":"api_key"}`}, []string{"m"}, vtx.Models); err == nil {
 		t.Error("Vertex api_key 聚合应定型失败")
 	}
 	// Azure 缺资源地址：定型失败（base_url 是 channel-level，模板的不算）
 	if _, _, err := shapeMatched(CreateRequest{Mode: "single"},
-		Template{ChannelType: typeAzure, Models: "m", BaseURL: "https://t.example"}, newapi.Extra{}, []string{"m"}); err == nil {
+		Template{ChannelType: typeAzure, Models: "m", BaseURL: "https://t.example"}, newapi.Extra{}, []string{"m"}, "m"); err == nil {
 		t.Error("Azure 缺资源地址应定型失败")
 	}
 }

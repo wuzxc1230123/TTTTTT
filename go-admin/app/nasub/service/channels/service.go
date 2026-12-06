@@ -661,20 +661,36 @@ func templateInfo(ctx context.Context, orm *gorm.DB) (map[int64]string, map[int6
 	return names, rates
 }
 
-// channelGroupNames answers every 渠道分组's id → name（不筛启停：模板绑定
-// 的分组停用后，上传页仍要能显示它的名字并提示不可用）。Types() 用它下发
-// group_name，前端据此把同分类的模板聚成分组选项。
-func channelGroupNames(ctx context.Context, orm *gorm.DB) map[int]string {
+// channelGroupCatalog answers every 渠道分组 as one catalog row set: id →
+// name、停用集合与模型范围。Types() 一次查询全要：名字/启停随模板行下发
+// （查看弹窗等显示侧按 id 解析名字），范围给目录侧行级模型摘除——与匹配
+// 定型（matchClaims）同口径：类型级停用与分组范围外的名字不进上号候选，
+// 所见即所选；行仍按绑定分组全量展开（全量目录是显示侧的解析源）。
+type groupCatalog struct {
+	names    map[int]string
+	disabled map[int]bool
+	scope    map[int][]string
+}
+
+func channelGroupCatalog(ctx context.Context, orm *gorm.DB) groupCatalog {
 	var gs []models.ChannelGroup
-	if err := orm.WithContext(ctx).Select("id", "name").Find(&gs).Error; err != nil {
-		logf("channel group names: %v", err)
-		return map[int]string{}
+	if err := orm.WithContext(ctx).Select("id", "name", "enabled", "models").Find(&gs).Error; err != nil {
+		logf("channel group catalog: %v", err)
+		return groupCatalog{names: map[int]string{}, disabled: map[int]bool{}, scope: map[int][]string{}}
 	}
-	out := make(map[int]string, len(gs))
+	cat := groupCatalog{
+		names:    make(map[int]string, len(gs)),
+		disabled: make(map[int]bool),
+		scope:    make(map[int][]string, len(gs)),
+	}
 	for _, g := range gs {
-		out[g.Id] = g.Name
+		cat.names[g.Id] = g.Name
+		if !g.Enabled {
+			cat.disabled[g.Id] = true
+		}
+		cat.scope[g.Id] = ModelList(g.Models)
 	}
-	return out
+	return cat
 }
 
 // lookup resolves one channel in the caller's scope (ErrNotFound otherwise,
@@ -1131,7 +1147,14 @@ func (s Service) Types(ctx context.Context, c Caller) ([]map[string]any, error) 
 	// createMatched 的 GroupID 过滤）与此处所见一致。模板可绑多个分组（同
 	// 类型集合）：每个绑定分组展开一行，同一模板在其每个分组下都可选、都
 	// 参与 createMatched 的匹配；未绑定的存量行仍发一行 group_id=0。
-	gnames := channelGroupNames(ctx, runtime.Orm())
+	// group_enabled 随行标记分组启停：停用组行照发（查看弹窗按 group_id 解
+	// 析分组名、渠道编辑弹窗按模板找基线，都要全量目录），上传级联按它过
+	// 滤——停用组在上号页不可见亦不可选，提交侧 enabled 校验兜底竞态。
+	// 行级 models 按 matchClaims 同口径摘除（类型级停用 + 该绑定分组的范围
+	// 交集，停用组行不摘也无人可选）——同一模板在不同分组下候选随口径收
+	// 窄，所见即所选；匹配定型侧同口径兜底存量行。
+	cat := channelGroupCatalog(ctx, runtime.Orm())
+	tdisabled := typeDisabledByType(ctx, runtime.Orm())
 	out := make([]map[string]any, 0, len(ts))
 	for _, t := range ts {
 		gids := t.GroupIDs
@@ -1140,8 +1163,10 @@ func (s Service) Types(ctx context.Context, c Caller) ([]map[string]any, error) 
 		}
 		for _, gid := range gids {
 			row := map[string]any{"type": t.ChannelType, "template_id": t.ID, "template_name": t.Name,
-				"models": t.Models, "pool_id": t.PoolID,
-				"group": t.Group, "group_id": gid, "group_name": gnames[gid],
+				"models": matchClaims(t.Models, tdisabled[t.ChannelType], cat.scope[gid]),
+				"pool_id": t.PoolID,
+				"group": t.Group, "group_id": gid, "group_name": cat.names[gid],
+				"group_enabled": !cat.disabled[gid],
 				"priority": t.Priority, "weight": t.Weight}
 			if t.Extra != nil {
 				row["other"] = t.Extra.Other

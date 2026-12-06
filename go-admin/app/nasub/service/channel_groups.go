@@ -226,6 +226,12 @@ func (e *ChannelGroups) validate(req dto.ChannelGroupSaveReq, exclude int) (stri
 		// 分组的范围决定，空范围等于没配置口径
 		return "", nil, ValidationError{errors.New("可用模型范围不能为空：至少选择一个模型")}
 	}
+	// 范围与类型级停用名单对齐：「可选模型」页停用即不可选，范围是口径数据
+	// （模板声明经此校验），入库不得把停用名带进来——存量分组不回溯，下次
+	// 保存即拦。
+	if err := rejectDisabledModels(e.Orm, req.ChannelType, scoped); err != nil {
+		return "", nil, err
+	}
 	if len(scoped) > maxTypeModels {
 		return "", nil, ValidationError{fmt.Errorf("模型数超过上限 %d", maxTypeModels)}
 	}

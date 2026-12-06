@@ -32,6 +32,7 @@ func familyDB(t *testing.T) *gorm.DB {
 		&models.PortalProfile{}, &models.Channel{}, &models.ChannelPlacement{}, &models.Supply{},
 		&models.Template{}, &models.Settlement{}, &models.SettlementItem{},
 		&models.SettleBill{}, &models.SettleBillChannel{}, &models.SettleRun{}, &models.RateApply{}, &models.ChannelGroup{},
+		&models.TypeModels{}, // 分组保存的范围校验（rejectDisabledModels）读停用名单，查无表按错误处理
 		&models.AuditLog{}, // audit.Write 的落点，避免每条建号/结账刷错误日志
 	); err != nil {
 		t.Fatalf("migrate: %v", err)

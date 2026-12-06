@@ -222,6 +222,46 @@ func intersectModels(templateModels string, want []string) string {
 	return strings.Join(kept, ",")
 }
 
+// matchClaims narrows a template's claimed models to what may actually flow
+// at match time: 类型级停用摘除（「可选模型」页只停用不删除，模板保存时刻
+// 的 checkTypeModels 约束不回溯存量行）+ 所选分组范围（非空时）交集（分组
+// 调小不回溯存量模板）。两条都是保存校验的提交侧镜像——摘完与所选模型无
+// 交集的模板自然不命中，而不是带着越界/停用模型建出渠道。
+func matchClaims(tplModels string, disabled map[string]bool, scope []string) string {
+	kept := make([]string, 0, 8)
+	for _, m := range ModelList(tplModels) {
+		if disabled[m] {
+			continue
+		}
+		if len(scope) > 0 && !slices.Contains(scope, m) {
+			continue
+		}
+		kept = append(kept, m)
+	}
+	return strings.Join(kept, ",")
+}
+
+// typeDisabledByType answers 类型级停用模型（「可选模型」页的 Disabled 名单）
+// 按类型号归集：停用即退出该类型的可选范围——目录候选（Types()）与匹配定
+// 型（createMatched）共用同一份，所见即所选。查无行 = 未配置，空表；读失败
+// 同样返回空表（放行，保存校验仍是底线）。
+func typeDisabledByType(ctx context.Context, orm *gorm.DB) map[int]map[string]bool {
+	var rows []models.TypeModels
+	if err := orm.WithContext(ctx).Select("channel_type", "disabled").Find(&rows).Error; err != nil {
+		logf("type disabled models: %v", err)
+		return map[int]map[string]bool{}
+	}
+	out := make(map[int]map[string]bool, len(rows))
+	for _, r := range rows {
+		set := make(map[string]bool)
+		for _, m := range ModelList(r.Disabled) {
+			set[m] = true
+		}
+		out[r.ChannelType] = set
+	}
+	return out
+}
+
 // applyTemplateExtra merges the template's new-api passthrough baseline under
 // the caller's own extra: the caller's value wins, the template fills what
 // the caller left out. The baseline carries no setting/settings/base_url, so
@@ -504,9 +544,10 @@ func checkMatchMode(req CreateRequest) error {
 
 // shapeMatched freezes one hit template's channel shape: the request's extra
 // and relay fields laid over that template's baseline, the intersection as
-// the channel's models. A shape error fails this template only; its
-// siblings go on.
-func shapeMatched(req CreateRequest, tpl Template, reqExtra newapi.Extra, want []string) (newapi.ChannelInput, relayPolicy, error) {
+// the channel's models. claims is the template's model list already narrowed
+// by matchClaims（类型级停用/分组范围外的名字不得借道重算回流）; A shape
+// error fails this template only; its siblings go on.
+func shapeMatched(req CreateRequest, tpl Template, reqExtra newapi.Extra, want []string, claims string) (newapi.ChannelInput, relayPolicy, error) {
 	if tpl.ChannelType == typeVertex && reqExtra.Public().VertexKeyType == "api_key" && req.Mode != "" && req.Mode != "single" {
 		return newapi.ChannelInput{}, relayPolicy{}, errf(http.StatusBadRequest, "Vertex AI API 密钥模式只支持单个上号")
 	}
@@ -521,7 +562,7 @@ func shapeMatched(req CreateRequest, tpl Template, reqExtra newapi.Extra, want [
 	if err != nil {
 		return newapi.ChannelInput{}, policy, err
 	}
-	models := intersectModels(tpl.Models, want)
+	models := intersectModels(claims, want)
 	if models == "" { // unreachable: callers only shape intersection hits
 		return newapi.ChannelInput{}, policy, errf(http.StatusBadRequest, "该模板没有与所选模型相交的模型")
 	}
@@ -571,6 +612,11 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 	if len(enabled) == 0 {
 		return CreateResult{}, errf(http.StatusBadRequest, "渠道分组 %s 下没有启用的模板，请联系管理员", group.Name)
 	}
+	// 模型口径运行时复核：类型级停用摘除 + 分组范围交集——模板/分组保存时刻
+	// 的约束不回溯存量行，这里按当前口径收窄每条命中（所见即所选的兜底：
+	// 目录侧行也按同一口径摘，正常流到不了越界名）。
+	disabled := typeDisabledByType(ctx, orm)[req.Type]
+	groupScope := ModelList(group.Models)
 	reqExtra, err := newapi.ParseExtra(req.Extra)
 	if err != nil {
 		return CreateResult{}, errf(http.StatusBadRequest, "%s", err) // 客户端的 extra 问题，按 400 报
@@ -610,14 +656,15 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 	pos := make([]int, 0, len(enabled)) // hits[i] 的结果写在 matches[pos[i]]
 	matches := make([]MatchOutcome, 0, len(enabled))
 	for _, tpl := range enabled {
-		inter := intersectModels(tpl.Models, want)
+		claims := matchClaims(tpl.Models, disabled, groupScope)
+		inter := intersectModels(claims, want)
 		if inter == "" { // 无交集：既非命中也非失败
 			continue
 		}
 		pos = append(pos, len(matches))
 		matches = append(matches, MatchOutcome{TemplateID: tpl.ID, TemplateName: tpl.Name,
 			PoolID: tpl.PoolID, Models: inter})
-		ch, policy, err := shapeMatched(req, tpl, reqExtra, want)
+		ch, policy, err := shapeMatched(req, tpl, reqExtra, want, claims)
 		if err != nil {
 			matches[len(matches)-1].Msg = err.Error()
 			continue

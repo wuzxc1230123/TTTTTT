@@ -113,6 +113,24 @@ describe('groupOptions', () => {
     // 名字缺失退化为 #id（有模型时）
     expect(groupOptions([{ type: 1, group_id: 33, models: 'm' }], 1)).toEqual([{ id: 33, name: '#33' }])
   })
+
+  it('停用分组（group_enabled=false）不产生选项，缺省视为启用', () => {
+    const rows = [
+      { type: 1, group_id: 11, group_name: 'Test2', group_enabled: true, models: 'gpt-4o' },
+      { type: 1, group_id: 12, group_name: 'Test', group_enabled: false, models: 'gpt-4o' },
+      { type: 1, group_id: 13, group_name: '旧行无标记', models: 'gpt-4o' }
+    ]
+    // 停用组不可见亦不可选（与后端 createMatched 的 enabled 校验同口径）；
+    // 行照发的口径留给显示侧（分组名解析），级联在这里收窄
+    expect(groupOptions(rows, 1)).toEqual([
+      { id: 11, name: 'Test2' },
+      { id: 13, name: '旧行无标记' }
+    ])
+    // 全组停用 = 该分类无可选分组（上传页走「暂无分组」空态提示）
+    expect(groupOptions([
+      { type: 2, group_id: 21, group_name: 'Test', group_enabled: false, models: 'm' }
+    ], 2)).toEqual([])
+  })
 })
 
 describe('modelsOfGroup', () => {

@@ -497,6 +497,9 @@ export interface ChannelTypeView {
   template_name: string
   /** Admin side only: the template's upstream address never reaches suppliers. */
   base_url?: string
+  /** 模板的模型清单：已按「类型级停用名单 + 该绑定分组的范围」摘除（与后
+   *  端匹配定型 matchClaims 同口径）——同一模板在不同分组下行 models 随口
+   *  径收窄，停用/越界模型不再进上号候选。 */
   models: string
   pool_id: number
   group: string
@@ -505,6 +508,11 @@ export interface ChannelTypeView {
    *  0/缺省 = 未绑定分组的存量模板（不出现在分组级联里）。 */
   group_id?: number
   group_name?: string
+  /** 分组启停（nasub_channel_group.enabled）：行按绑定分组全量下发（查看
+   *  弹窗解析分组名等显示侧要用），上传级联按它过滤——停用分组在上号页
+   *  不可见亦不可选（提交侧 createMatched 的 enabled 校验同口径）。缺省
+   *  视为启用。 */
+  group_enabled?: boolean
   /** 模板冻结的调度参数（上号时随模板下发；方案芯片悬浮展示）。 */
   priority?: number
   weight?: number

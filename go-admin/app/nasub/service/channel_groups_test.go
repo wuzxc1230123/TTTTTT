@@ -153,6 +153,37 @@ func channelGroupsSvc(db *gorm.DB) *ChannelGroups {
 	return &ChannelGroups{Service: service.Service{Orm: db}}
 }
 
+// 分组保存与类型级停用名单对齐：范围含「可选模型」页停用中的模型即拒——
+// 范围是口径数据（模板声明经此校验），入库不得把停用名带进来；存量分组不
+// 回溯，下次保存即拦（rejectDisabledModels）。
+func TestChannelGroupsRejectDisabledModels(t *testing.T) {
+	db := familyDB(t)
+	if err := db.AutoMigrate(&models.TypeModels{}); err != nil {
+		t.Fatalf("migrate type models: %v", err)
+	}
+	if err := db.Create(&models.TypeModels{ChannelType: 1, Models: "gpt-4o,m-off", Disabled: "m-off"}).Error; err != nil {
+		t.Fatalf("seed type models: %v", err)
+	}
+	s := channelGroupsSvc(db)
+	ctx := context.Background()
+
+	// 范围含停用名：拒绝且不落库
+	err := s.Create(ctx, dto.ChannelGroupSaveReq{Name: "口径A", ChannelType: 1, SettleRate: 1, Models: "gpt-4o,m-off"}, 1, "ops")
+	if err == nil || !strings.Contains(err.Error(), "m-off") {
+		t.Fatalf("范围含停用模型应点名拒绝, 得 %v", err)
+	}
+	var n int64
+	db.Model(&models.ChannelGroup{}).Count(&n)
+	if n != 0 {
+		t.Fatalf("被拒的分组不得落库, 得 %d 行", n)
+	}
+
+	// 未配置停用名单的类型不受影响；干净范围照常建组
+	if err := s.Create(ctx, dto.ChannelGroupSaveReq{Name: "口径B", ChannelType: 1, SettleRate: 1, Models: "gpt-4o"}, 1, "ops"); err != nil {
+		t.Fatalf("干净范围应通过: %v", err)
+	}
+}
+
 // 分组与模板的绑定联动：分组换类型时，绑定模板的派生快照（channel_type）
 // 级联刷新、未绑定模板不动；删组时该分组从绑定集合中摘除（摘空 = ""）、
 // 快照类型保留（回「未分组」语义）。多绑定模板只摘除被删的那一个。

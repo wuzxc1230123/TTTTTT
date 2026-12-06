@@ -125,6 +125,29 @@ func validModelName(name string) error {
 	return nil
 }
 
+// rejectDisabledModels answers whether any of the names sits on the type's
+// disabled list（「可选模型」页只停用不删除：停用即该类型下不可选）。分组
+// 范围是口径数据，入库时刻就得与停用名单对齐——存量分组不回溯，下次保存
+// 即拦；与 checkTypeModels 的模板声明校验同一停用语义。查无行 = 未配置，
+// 放行。
+func rejectDisabledModels(orm *gorm.DB, channelType int, names []string) error {
+	var row models.TypeModels
+	err := orm.Where("channel_type = ?", channelType).First(&row).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	disabled := channels.ModelList(row.Disabled)
+	for _, m := range names {
+		if slices.Contains(disabled, m) {
+			return ValidationError{fmt.Errorf("模型 %s 已在「可选模型」页停用（如需选用请先到该页启用）", m)}
+		}
+	}
+	return nil
+}
+
 // checkTypeModels answers whether the models a template claims are within
 // its bound groups' scope. 模板绑定渠道分组（可多个）：存在启用的绑定分组 →
 // 声明须落在**每一个**启用分组的 Models 范围内（交集口径——模板在该分组

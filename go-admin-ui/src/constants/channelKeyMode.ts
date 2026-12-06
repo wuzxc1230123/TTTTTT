@@ -116,9 +116,12 @@ export function buildUploadPayload(input: UploadPayloadInput): Record<string, un
 
 /** 渠道分组选项（上传页「分类→分组→模型」级联的第二级）：所选分类下启用
  *  模板按 group_id 去重——后端 Types() 每个启用模板一行，分组字段随行下发
- *  （group_id/group_name）。只有**启用模板带可选模型**的分组才可选：模板
- *  models 为空的组匹配不出任何渠道（后端按模型无交集跳过），不该作为
- *  方案出现——出现就是一个「点进去模型列表为空」的死胡同。 */
+ *  （group_id/group_name/group_enabled）。停用分组不作为方案出现：目录行
+ *  照发（查看弹窗解析分组名等显示侧要用），级联按 group_enabled 过滤——
+ *  上号页不可见亦不可选，与后端 createMatched 的 enabled 校验同口径。只有
+ *  **启用模板带可选模型**的分组才可选：模板 models 为空的组匹配不出任何
+ *  渠道（后端按模型无交集跳过），不该作为方案出现——出现就是一个「点进
+ *  去模型列表为空」的死胡同。 */
 export interface GroupOption {
   id: number
   name: string
@@ -128,6 +131,8 @@ export interface ChannelTypeRowLike {
   type: number
   group_id?: number
   group_name?: string
+  /** 分组启停（nasub_channel_group.enabled）：false = 停用组，不进级联。 */
+  group_enabled?: boolean
   models?: string
 }
 
@@ -136,6 +141,8 @@ export function groupOptions(typeRows: ChannelTypeRowLike[], type: number): Grou
   const withModels = new Set<number>()
   for (const r of typeRows) {
     if (r.type !== type || !r.group_id) continue
+    // 停用分组：不可见亦不可选
+    if (r.group_enabled === false) continue
     if (!names.has(r.group_id)) {
       names.set(r.group_id, r.group_name || `#${r.group_id}`)
     }
@@ -152,7 +159,9 @@ export function groupOptions(typeRows: ChannelTypeRowLike[], type: number): Grou
   return out
 }
 
-/** 所选分组的模型候选：该分组启用模板 models 的并集（去重保序）。 */
+/** 所选分组的模型候选：该分组行 models 的并集（去重保序）——后端目录侧行
+ *  级已按「类型级停用名单 + 分组范围」摘除（matchClaims 同口径），前端只管
+ *  聚合，所见即所选；匹配定型侧同口径兜底。 */
 export function modelsOfGroup(typeRows: ChannelTypeRowLike[], type: number, groupId: number): string[] {
   const out: string[] = []
   for (const r of typeRows) {

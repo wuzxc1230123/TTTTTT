@@ -81,7 +81,8 @@
 
           <!-- 渠道分组 = 方案胶囊（参考 tokenrio 上传页设计）：分类选完自动
                带出，单选一枚；分组是运营定的口径单元（结算折扣/模型范围），
-               提交后只在该分组的启用模板里匹配 -->
+               提交后只在该分组的启用模板里匹配。停用分组不进胶囊（目录行
+               带 group_enabled，groupOptions 过滤；提交侧后端同口径拦截） -->
           <div v-if="pickedType > 0" class="scheme-block">
             <div class="scheme-label">
               {{ $t('nasub.upload.groupPicker') }}

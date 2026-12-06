@@ -24,7 +24,8 @@ type ChannelGroup struct {
 	// 已下线），类型白名单（nasub_type_models）只对未入组类型生效。
 	Models string `gorm:"type:text"`
 	// Enabled=false 时整组停用：视同未分组（折扣面价 1、模板可选模型按
-	// 类型白名单），配置保留、重新启用即恢复。
+	// 类型白名单），配置保留、重新启用即恢复；停用组不再进上号表单的分组
+	// 级联（Types() 行带 group_enabled，前端过滤；提交侧 enabled 校验兜底）。
 	Enabled bool
 	models.ControlBy
 	models.ModelTime
