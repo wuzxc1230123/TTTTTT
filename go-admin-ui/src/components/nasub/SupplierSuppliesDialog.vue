@@ -2,10 +2,11 @@
   <el-dialog
     v-model="visible"
     :title="supplier ? `${$t('nasub.users.channelManage')} · ${supplier.username}` : $t('nasub.users.channelManage')"
-    width="85%"
-    top="5vh"
+    width="960px"
+    top="6vh"
+    append-to-body
     destroy-on-close
-    class="supplier-supplies-dialog"
+    class="ga-dlg supplier-supplies-dialog"
   >
     <!-- 与渠道管理页（/nasub/admin/channels）同一个主表面板：同一套筛选
          与列，只显示批次名称；readonly = 纯读——无测试/修改按钮、批次状态

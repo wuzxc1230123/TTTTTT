@@ -1,30 +1,5 @@
 <template>
   <PageContainer>
-    <!-- 查询条件：状态只作用于申请记录（折扣信息表无筛选——行数 ≤ 启用分组数）。 -->
-    <el-card shadow="never" class="filter-card">
-      <el-form :model="query" inline label-width="auto" class="shared-search" @submit.prevent="searchRun">
-        <el-form-item :label="$t('nasub.rates.status')">
-          <el-select v-model="query.status" clearable class="filter-select" @change="searchRun">
-            <el-option :value="1" :label="$t('nasub.rates.pending')" />
-            <el-option :value="2" :label="$t('nasub.rates.approved')" />
-            <el-option :value="3" :label="$t('nasub.rates.rejected')" />
-            <el-option :value="4" :label="$t('nasub.rates.voided')" />
-          </el-select>
-        </el-form-item>
-        <el-form-item :label="$t('nasub.rates.group')">
-          <el-select v-model="query.groupId" clearable class="filter-select" @change="searchRun">
-            <el-option v-for="g in groupOptions" :key="g.id" :value="g.id" :label="g.name" />
-          </el-select>
-        </el-form-item>
-        <el-form-item class="shared-actions">
-          <el-button @click="resetRun">{{ $t('common.reset') }}</el-button>
-          <el-button type="primary" native-type="submit" :loading="searching">
-            {{ $t('common.search') }}
-          </el-button>
-        </el-form-item>
-      </el-form>
-    </el-card>
-
     <!-- 折扣信息：启用中的渠道分组一行一条（与名下渠道无关）——分组折扣
          是「渠道分组」页配置的口径价，生效折扣是当前实际计价（最新通过的申请；
          没有就按分组折扣，账单同规则） -->
@@ -76,11 +51,28 @@
 
     <el-alert type="info" :closable="false" class="hint">{{ $t('nasub.rates.applyHint') }}</el-alert>
 
-    <!-- 申请记录：待审批/被驳回在这里可见，通过后体现到上表的申请折扣列 -->
+    <!-- 申请记录：待审批/被驳回在这里可见，通过后体现到上表的申请折扣列。
+         状态/分组筛选走 ProTable 的 search 槽（窄屏进抽屉；重置由内置键管），
+         只作用于本表——折扣信息表没有申请状态可筛 -->
     <el-row :gutter="16">
       <el-col :span="24" :xs="24">
         <div class="section-title">{{ $t('nasub.rates.recordsTitle') }}</div>
         <ProTable :table="table" row-key="id">
+          <template #search>
+            <el-form-item :label="$t('nasub.rates.status')">
+              <el-select v-model="table.query.status" clearable @change="refreshBoth">
+                <el-option :value="1" :label="$t('nasub.rates.pending')" />
+                <el-option :value="2" :label="$t('nasub.rates.approved')" />
+                <el-option :value="3" :label="$t('nasub.rates.rejected')" />
+                <el-option :value="4" :label="$t('nasub.rates.voided')" />
+              </el-select>
+            </el-form-item>
+            <el-form-item :label="$t('nasub.rates.group')">
+              <el-select v-model="table.query.groupId" clearable @change="refreshBoth">
+                <el-option v-for="g in groupOptions" :key="g.id" :value="g.id" :label="g.name" />
+              </el-select>
+            </el-form-item>
+          </template>
           <el-table-column label="#" prop="id" width="70" />
           <el-table-column :label="$t('nasub.rates.group')" min-width="130">
             <template #default="{ row }">{{ row.groupName || `#${row.channelGroupId}` }}</template>
@@ -122,7 +114,7 @@
     <!-- 发起申请：对某个启用中的渠道分组申请折扣（无需名下渠道绑定该分组；
          通过后名下绑定该分组的渠道按新折扣计价，现在没有就是暂不生效），
          提交后待管理员审批；通过后自下一张每日账单起按新折扣计价 -->
-    <el-dialog v-model="apply.visible" :title="$t('nasub.rates.applyTitle')" width="440px" :close-on-click-modal="false">
+    <el-dialog v-model="apply.visible" :title="$t('nasub.rates.applyTitle')" width="440px" top="6vh" append-to-body :close-on-click-modal="false" class="ga-dlg">
       <el-form :model="apply.model" label-width="auto" @submit.prevent>
         <el-form-item :label="$t('nasub.rates.group')" required>
           <el-select v-model="apply.model.channelGroupId" filterable class="tpl-select">
@@ -155,7 +147,9 @@ import { ElMessage } from 'element-plus'
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
 import { useTable } from '@/composables'
+import { fmtMinute } from '@/utils/format'
 import { CHANNEL_TYPE_CATALOG, channelTypeOf } from '@/constants/nasubChannelTypes'
+import { rateApplyStatusKey, rateApplyStatusTag } from '@/constants/rateApplyStatus'
 import {
   listOwnRateApplies, listOwnRateGroups, createRateApply,
   type RateApplyView, type RateGroupRow
@@ -164,9 +158,6 @@ import {
 defineOptions({ name: 'NaSubPortalRateApplies' })
 
 const { t } = useI18n()
-
-// ── 公用查询条件（两张表同一份） ──────────────────────────────────
-const query = reactive({ status: undefined as number | undefined, groupId: undefined as number | undefined })
 
 // 类型分类：目录一次映射（未知类型显示 #号）。
 const typeOf = (id: number) => channelTypeOf(id) ?? CHANNEL_TYPE_CATALOG[0]
@@ -190,14 +181,15 @@ const hasAppliedRate = (row: RateGroupRow) => row.rate > 0 && row.rate !== row.r
 /** 折扣展示：decimal(18,6) 读出的浮点截到 4 位，去掉尾零。 */
 const rateText = (v?: number) => (v != null && v > 0 ? String(Math.round(v * 10000) / 10000) : '—')
 
-// ── 我的申请记录（服务端分页） ────────────────────────────────────
-const table = useTable<RateApplyView>({
+// ── 我的申请记录（服务端分页；状态/分组筛选在 search 槽，重置走内置键） ──
+const table = useTable<RateApplyView, { status?: number; groupId?: number }>({
   api: q => listOwnRateApplies({
-    status: query.status || undefined,
-    group_id: query.groupId || undefined,
+    status: q.status || undefined,
+    group_id: q.groupId || undefined,
     pageIndex: q.pageIndex, pageSize: q.pageSize
   }),
-  idKey: 'id'
+  idKey: 'id',
+  defaultQuery: () => ({ status: undefined, groupId: undefined })
 })
 
 // keep-alive 重进（首挂不被缓存时 activated 不触发，首载交 immediate）：
@@ -207,27 +199,14 @@ onActivated(() => {
   void table.getList()
 })
 
-// 一次筛选带动两张表；状态/分组筛不掉折扣信息行（它没有申请状态），只是同一条条件。
-const searching = computed(() => grpTable.loading || table.loading)
-const searchRun = () => Promise.all([grpTable.search(), table.search()])
-const resetRun = async() => {
-  query.status = undefined
-  query.groupId = undefined
-  await searchRun()
+// 筛选下拉变化时折扣视图也补一拍（申请中的分组可能有新通过/作废的折扣）
+const refreshBoth = () => {
+  void grpTable.getList()
+  void table.search()
 }
 
-const statusText = (status: number) => t(
-  status === 2 ? 'nasub.rates.approved'
-    : status === 3 ? 'nasub.rates.rejected'
-      : status === 4 ? 'nasub.rates.voided'
-        : 'nasub.rates.pending'
-)
-const statusTag = (status: number) => (
-  status === 2 ? 'success'
-    : status === 3 ? 'danger'
-      : status === 4 ? 'info'
-        : 'warning'
-)
+const statusText = (status: number) => t(rateApplyStatusKey(status))
+const statusTag = (status: number) => rateApplyStatusTag(status)
 
 // ── 发起申请（分组下拉 = 名下绑定的启用分组全集，打开弹窗时从折扣表取） ──
 const apply = reactive({
@@ -259,35 +238,14 @@ const applyRun = async() => {
   }
 }
 
-/** Timestamp to the minute — applied/reviewed times are minute precision. */
-const fmtMinute = (v: number | string) => {
-  if (!v) return ''
-  const d = new Date(v)
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
-}
 </script>
 
 <style lang="scss" scoped>
-.filter-card {
-  margin-bottom: 12px;
-
-  .shared-search {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px 16px;
-
-    :deep(.el-form-item) { margin: 0; }
-
-    .filter-select { width: 180px; }
-
-    .shared-actions { margin-left: auto; }
-  }
-}
-
+// 两张表的节标题：字号对齐正文层级（.form-header 同规格 14px），加粗即可
 .section-title {
   margin: 4px 0 12px;
-  font-size: 15px;
+  color: var(--ga-text-1);
+  font-size: 14px;
   font-weight: 600;
 }
 

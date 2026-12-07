@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import {
-  scanKeys, autoMode, vertexJsonBadAt, buildUploadPayload,
+  scanKeys, autoMode, vertexJsonBadAt, azureKeyStats, openaiKeyStats, awsClaudeProxyStats, buildUploadPayload,
   buildMatchPayload, groupOptions, modelsOfGroup
 } from '@/constants/channelKeyMode'
 
@@ -73,10 +73,10 @@ describe('buildUploadPayload', () => {
 
     const full = buildUploadPayload({
       templateId: 1, label: '', key: 'k', mode: 'single',
-      models: 'm1,m2', extra: { azureEndpoint: 'https://x' }
+      models: 'm1,m2', extra: { organization: 'org-x' }
     })
     expect(full.models).toBe('m1,m2')
-    expect(full.extra).toEqual({ azureEndpoint: 'https://x' })
+    expect(full.extra).toEqual({ organization: 'org-x' })
   })
 })
 
@@ -171,5 +171,58 @@ describe('buildMatchPayload', () => {
     })
     expect(p.multi_key_mode).toBe('random')
     expect(p.mode).toBe('multi_to_single')
+  })
+})
+
+// Azure 三段式密钥（资源段|密钥|API版本）逐行校验：口径与后端 parseAzureKey
+// 一致——恰好三段且段段非空；完整地址作首段、地区作首段都放行，聚合多行
+// 的一致性由后端把关。统计行（可上传/格式错误/共几行）直接驱动上号页的
+// 实时展示与提交闸门。
+describe('azureKeyStats', () => {
+  it('混合行统计：可上传/格式错误/总行数 + 首个坏行号', () => {
+    const st = azureKeyStats(
+      'resource-a|key1|2025-04-01-preview\nhttps://x.services.ai.azure.com|key2|v\nbad||x\neastus|key4|v'
+    )
+    expect(st).toEqual({ ok: 3, bad: 1, total: 4, firstBad: 3 })
+  })
+
+  it('空文本全零；两段/四段/空段都算格式错误', () => {
+    expect(azureKeyStats('')).toEqual({ ok: 0, bad: 0, total: 0, firstBad: 0 })
+    expect(azureKeyStats('a|b')).toEqual({ ok: 0, bad: 1, total: 1, firstBad: 1 })
+    expect(azureKeyStats('a|b|c|d')).toEqual({ ok: 0, bad: 1, total: 1, firstBad: 1 })
+    expect(azureKeyStats('a||c')).toEqual({ ok: 0, bad: 1, total: 1, firstBad: 1 })
+  })
+})
+
+// OpenAI 密钥只数行不限格式（对齐 tokenrio）：任意非空行都计「可上传」，
+// sk 前缀的深浅校验交给上游探测，客户端不拦。
+describe('openaiKeyStats', () => {
+  it('逐行计数全部可上传，无格式错误', () => {
+    expect(openaiKeyStats('sk-aaa\nsk-bbb')).toEqual({ ok: 2, bad: 0, total: 2, firstBad: 0 })
+    expect(openaiKeyStats('abc')).toEqual({ ok: 1, bad: 0, total: 1, firstBad: 0 })
+    expect(openaiKeyStats('')).toEqual({ ok: 0, bad: 0, total: 0, firstBad: 0 })
+  })
+})
+
+// AWS Claude 代理形态（每行 密钥,BaseURL）逐行校验：逗号或空格分隔恰好两
+// 段，BaseURL 白名单三个 AWS 官方地址（region 非空、scheme 可省）——口径
+// 与后端 parseAwsClaudeProxyKey 一致，并区分「缺 BaseURL」与「不在白名单」。
+describe('awsClaudeProxyStats', () => {
+  it('混合行统计 + 区分坏行原因', () => {
+    const st = awsClaudeProxyStats(
+      'abc\nsk-ant-xxx,https://bedrock-mantle.us-east-1.api.aws\nsk-ant-yyy,https://evil.example'
+    )
+    expect(st).toEqual({ ok: 1, bad: 2, total: 3, firstBad: 1, firstBadKind: 'shape' })
+    const wl = awsClaudeProxyStats('sk-ant-yyy,https://evil.example')
+    expect(wl.firstBadKind).toBe('whitelist')
+  })
+
+  it('合法写法放行：逗号/空格分隔、scheme 可省、region 任意', () => {
+    expect(awsClaudeProxyStats('sk-ant-a,https://bedrock-mantle.us-east-1.api.aws').ok).toBe(1)
+    expect(awsClaudeProxyStats('sk-ant-a bedrock-runtime.us-east-1.amazonaws.com').ok).toBe(1)
+    expect(awsClaudeProxyStats('sk-ant-a,aws-external-anthropic.eu-west-1.api.aws').ok).toBe(1)
+    expect(awsClaudeProxyStats('sk-ant-a,https://bedrock-mantle.api.aws').ok).toBe(0)
+    expect(awsClaudeProxyStats('sk-ant-a,https://evil.example').ok).toBe(0)
+    expect(awsClaudeProxyStats('sk-ant-a').ok).toBe(0)
   })
 })

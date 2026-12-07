@@ -109,6 +109,7 @@ import { ElMessage } from 'element-plus'
 
 import ProTable from '@/components/ProTable/index.vue'
 import { useTable } from '@/composables'
+import { fmtMinute } from '@/utils/format'
 import {
   listRequestLogs, listOwnRequestLogs,
   type RequestLogRow, type RequestLogCursor
@@ -149,7 +150,7 @@ const disabledDate = (d: Date) => d.getTime() < (nowSec() - KEEP_DAYS * day) * 1
 
 const num = (v: unknown) => Number(v ?? 0).toLocaleString()
 const money = (v: unknown) => Number(v ?? 0).toFixed(5)
-const fmtTime = (sec?: number) => (sec ? new Date(sec * 1000).toLocaleString() : '—')
+const fmtTime = (sec?: number) => (sec ? fmtMinute(sec * 1000) : '—')
 
 // ---- 游标状态（api 闭包持有；useTable 只管 loading/rows/并发去序） ----
 const pageSize = ref(20)

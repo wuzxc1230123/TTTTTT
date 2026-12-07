@@ -76,6 +76,10 @@ func (e RateApplies) ReviewRateApply(c *gin.Context) {
 		e.Error(400, nil, "action 须为 approve 或 reject")
 		return
 	}
+	if err := s.Reachable(c.Request.Context(), nasubCaller(c), uri.Id); err != nil {
+		nasubBizErr(&e.Api, err) // 列表按创建链收窄，审批也按同一条链
+		return
+	}
 	if err := s.Review(c.Request.Context(), uri.Id, req.Action == "approve", req.Note,
 		user.GetUserId(c), user.GetUserName(c)); err != nil {
 		nasubBizErr(&e.Api, err)

@@ -37,7 +37,7 @@
               </template>
             </el-table-column>
             <template #empty>
-              <div class="form-hint">{{ $t('nasub.channelGroups.emptyTypeHint') }}</div>
+              <el-empty :description="$t('nasub.channelGroups.emptyTypeHint')" :image-size="60" />
             </template>
           </el-table>
         </el-card>
@@ -119,7 +119,7 @@
           </template>
 
           <template #empty>
-            <div class="form-hint">{{ $t('nasub.channelGroups.emptyHint') }}</div>
+            <el-empty :description="$t('nasub.channelGroups.emptyHint')" />
           </template>
         </ProTable>
       </el-col>
@@ -134,21 +134,23 @@
         ? $t('nasub.channelGroups.editTitle', { name: form.name })
         : $t('nasub.channelGroups.addTitle', { type: typeName(form.channelType ?? 0) })"
       width="560px"
+      top="6vh"
+      append-to-body
       :close-on-click-modal="false"
       :close-on-press-escape="false"
+      class="ga-dlg"
     >
-      <el-form :model="form" label-width="auto">
-        <el-form-item :label="$t('nasub.channelGroups.name')" required>
-          <!-- show-word-limit 把 40 上限写在框上；maxlength 由浏览器管，
-               超限提交兜底在 save()（个别输入通道不触发原生截断） -->
+      <el-form ref="formRef" :model="form" :rules="rules" label-width="auto">
+        <el-form-item :label="$t('nasub.channelGroups.name')" prop="name">
+          <!-- show-word-limit 把 40 上限写在框上；红字随输入即时消长 -->
           <el-input v-model="form.name" maxlength="40" show-word-limit />
         </el-form-item>
-        <el-form-item :label="$t('nasub.channelGroups.rate')" required>
+        <el-form-item :label="$t('nasub.channelGroups.rate')" prop="settleRate">
           <el-input-number v-model="form.settleRate" :min="0.0001" :max="1000" :precision="4" :step="0.1" />
           <div class="form-hint">{{ $t('nasub.channelGroups.rateUnit') }}</div>
         </el-form-item>
         <!-- 渠道类型不在此展示（同模型配置：类型随左侧选中携带，见弹窗标题） -->
-        <el-form-item :label="$t('nasub.channelGroups.models')" required>
+        <el-form-item :label="$t('nasub.channelGroups.models')" prop="models">
           <el-select
             v-model="form.models"
             multiple
@@ -174,7 +176,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
@@ -285,6 +287,31 @@ const linkedRowClass = ({ row }: { row: ChannelGroupItem }) =>
 // 渠道类型随左侧选中自动带入（参考模型配置），弹窗内不再手选；编辑时即
 // 该分组绑定的类型，换类型 = 删组重建
 const form = reactive({ visible: false, id: 0, name: '', channelType: null as number | null, settleRate: 1, models: [] as string[] })
+const formRef = ref<FormInstance>()
+
+/**
+ * 与 pools 页同款的红字校验：触发器统一 ['blur', 'change']，上一轮的红字
+ * 随修正即时消失。原来校验是提交时 toast——错一次只看见一句、改完才知道
+ * 对没对，就地红字对齐全站表单的反馈形态。
+ */
+const rules = computed<FormRules>(() => ({
+  name: [
+    { required: true, message: t('nasub.channelGroups.nameRequired'), trigger: ['blur', 'change'] },
+    { max: 40, message: t('nasub.channelGroups.nameTooLong'), trigger: ['blur', 'change'] }
+  ],
+  settleRate: [
+    {
+      required: true,
+      validator: (_rule, value: number, callback) => {
+        callback(value == null || value <= 0 ? new Error(t('nasub.channelGroups.rateInvalid')) : undefined)
+      },
+      trigger: ['blur', 'change']
+    }
+  ],
+  models: [
+    { required: true, type: 'array', min: 1, message: t('nasub.channelGroups.modelsRequired'), trigger: 'change' }
+  ]
+}))
 
 // 打开编辑时的分组折扣原值：改价即重置（作废该组全部特殊折扣），保存前
 // 据此判断要不要弹确认
@@ -311,6 +338,7 @@ const openCreate = () => {
   form.settleRate = 1
   form.models = []
   form.visible = true
+  void nextTick(() => formRef.value?.clearValidate())
 }
 
 const openEdit = (row: ChannelGroupItem) => {
@@ -321,36 +349,20 @@ const openEdit = (row: ChannelGroupItem) => {
   form.models = row.models ? row.models.split(',').map(s => s.trim()).filter(Boolean) : []
   editRate = row.settleRate
   form.visible = true
+  void nextTick(() => formRef.value?.clearValidate())
 }
 
 const saving = ref(false)
 
-const save = () => {
-  if (!form.name.trim()) {
-    ElMessage.error(t('nasub.channelGroups.nameRequired'))
-    return
-  }
-  // 与后端口径一致（channel_groups.go 分组名 ≤40）：maxlength 个别输入
-  // 通道不截断，这里再拦一次，别让用户等到提交才见后端报错
-  if (form.name.trim().length > 40) {
-    ElMessage.error(t('nasub.channelGroups.nameTooLong'))
-    return
-  }
-  if (form.channelType == null) {
-    ElMessage.error(t('nasub.channelGroups.typeRequired'))
-    return
-  }
-  // 收窄过 null 的类型值提到闭包外（form 是响应式对象，闭包内窄化失效）
+const save = async() => {
+  if (formRef.value && !(await formRef.value.validate().then(() => true, () => false))) return
+  // 显式兜底（与 rules 同口径）：个别环境拿不到表单实例时也别把非法值送出去
+  if (!form.name.trim() || form.name.trim().length > 40 || form.channelType == null ||
+    form.settleRate == null || form.settleRate <= 0 || form.models.length === 0) return
+  // 类型随左侧选中携带（弹窗打开即有值），这里只为收窄 null；
+  // 收窄过的值提到闭包外（form 是响应式对象，闭包内窄化失效）
   const channelType = form.channelType
-  if (form.settleRate == null || form.settleRate <= 0) {
-    ElMessage.error(t('nasub.channelGroups.rateInvalid'))
-    return
-  }
-  // 模型范围必选（「不限制」已下线）：组内类型下模板可选模型完全由分组口径决定
-  if (form.models.length === 0) {
-    ElMessage.error(t('nasub.channelGroups.modelsRequired'))
-    return
-  }
+  if (channelType == null) return
   // 改价即重置：后端会在同事务里作废该分组全部已通过的特殊折扣申请（全员
   // 回落新分组价）——动的是所有用户的现价，确认框明示后果再放行。
   const rateChanged = form.id > 0 && form.settleRate !== editRate

@@ -16,7 +16,7 @@
           <!-- 三列都用 min-width：剩余宽度按比例分摊（165:150:420），
                操作内容不再独占全部弹性空间 -->
           <el-table-column :label="$t('nasub.auditLogs.time')" min-width="165">
-            <template #default="{ row }">{{ fmtMinute(row.created_at) }}</template>
+            <template #default="{ row }">{{ fmtSecond(row.created_at) }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.auditLogs.actor')" min-width="150" show-overflow-tooltip>
             <template #default="{ row }">{{ row.actor_name || ('#' + row.actor_id) }}</template>
@@ -44,7 +44,7 @@
 
     <!-- 详情弹窗：一行的全部已知事实（http_method/route/status/query/ip/
          耗时 + 服务层附加的业务字段）；值原样展示，密文本就不出库 -->
-    <el-dialog v-model="detail.open" width="560px" top="8vh">
+    <el-dialog v-model="detail.open" width="560px" top="6vh" append-to-body class="ga-dlg">
       <template #header>
         <span>{{ $t('nasub.auditLogs.detailTitle') }}</span>
       </template>
@@ -60,15 +60,20 @@
               {{ detail.row.success ? $t('nasub.auditLogs.success') : $t('nasub.auditLogs.failure') }}
             </el-tag>
           </el-descriptions-item>
-          <el-descriptions-item :label="$t('nasub.auditLogs.time')">{{ fmtMinute(detail.row.created_at) }}</el-descriptions-item>
+          <el-descriptions-item :label="$t('nasub.auditLogs.time')">{{ fmtSecond(detail.row.created_at) }}</el-descriptions-item>
           <el-descriptions-item v-for="(v, k) in detail.row.detail" :key="k" :label="detailLabel(String(k))">
-            {{ detailValue(v) }}
+            <!-- 对象值按 JSON 编辑器同款排版读：缩进 2 格 + 语法着色；标量原样 -->
+            <pre v-if="isObject(v)" class="detail-json" v-html="jsonHtml(v)" />
+            <template v-else>{{ detailValue(v) }}</template>
           </el-descriptions-item>
         </el-descriptions>
         <div v-if="!detail.row.detail || Object.keys(detail.row.detail).length === 0" class="form-hint">
           {{ $t('nasub.auditLogs.noDetail') }}
         </div>
       </div>
+      <template #footer>
+        <el-button @click="detail.open = false">{{ $t('common.close') }}</el-button>
+      </template>
     </el-dialog>
   </PageContainer>
 </template>
@@ -80,6 +85,8 @@ import { useI18n } from 'vue-i18n'
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
 import { useTable } from '@/composables'
+import { fmtSecond } from '@/utils/format'
+import { highlightJson } from '@/utils/jsonHighlight'
 import { listAuditLogs, type AuditLogRow } from '@/api/nasub'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
 
@@ -108,6 +115,7 @@ const ACTION_KEYS: Record<string, string> = {
   'template.status': 'templateStatus', 'template.delete': 'templateDelete',
   'user.create_supplier': 'userCreate', 'user.supplier': 'userSupplier',
   'user.unsupplier': 'userUnsupplier', 'user.backend_forbidden': 'userForbidden',
+  'user.workspace_without_profile': 'workspaceNoProfile',
   'settlement.create': 'settlementCreate', 'settlement.statement': 'settlementStatement',
   'type_models.save': 'typeModelsSave', 'auth.proof': 'authProof',
   'channel_groups.save': 'channelGroupsSave', 'channel_groups.status': 'channelGroupsStatus',
@@ -136,6 +144,13 @@ const detailLabel = (k: string) => {
   return key ? t('nasub.auditLogs.detailKeys.' + key) : k
 }
 const detailValue = (v: unknown) => (typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v))
+
+/** 对象值 → 缩进 2 格 + 语法着色（highlightJson 先转义，v-html 安全）；解析失败按原文。 */
+const isObject = (v: unknown) => (typeof v === 'object' && v !== null)
+const jsonHtml = (v: unknown) => {
+  const text = isObject(v) ? JSON.stringify(v, null, 2) : String(v)
+  return highlightJson(text)
+}
 
 const typeName = (v: unknown) => channelTypeOf(Number(v)).name
 
@@ -193,13 +208,6 @@ const rowFacts = (row: AuditLogRow): string[] => {
   return out
 }
 
-const fmtMinute = (v: string) => {
-  if (!v) return ''
-  const d = new Date(v)
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
-}
-
 // ── 列表（服务端分页；start/end 跟时间选择器走；重置由 ProTable 自带） ──
 const table = useTable<AuditLogRow, { actorName?: string }>({
   api: q => listAuditLogs({
@@ -220,8 +228,18 @@ const openDetail = (row: AuditLogRow) => {
 </script>
 
 <style lang="scss" scoped>
-/* 主列：动作对象一行、行内事实另起一行小字，点开详情 */
-.content { cursor: pointer; }
+/* 主列：动作对象一行、行内事实另起一行小字，点开详情。行 hover 反馈：
+   整行可点，光标停上去要有回应，不然看上去只是文字。 */
+.content {
+  padding: 2px 0;
+  cursor: pointer;
+  border-radius: var(--ga-radius-sm);
+  transition: background-color 0.15s ease;
+}
+
+:deep(.el-table__row:hover) .content {
+  background: var(--ga-bg-hover);
+}
 
 .content-head {
   display: flex;
@@ -238,13 +256,35 @@ const openDetail = (row: AuditLogRow) => {
   line-height: 1.5;
 }
 
-// 行距与单元格留白放宽：日志页只读三列，松一点可读性更好
-:deep(.el-table .el-table__cell) { padding: 11px 0; }
+.detail-body { padding: 0 4px; }
 
-:deep(.el-table .cell) {
-  padding: 0 14px;
+/* 对象值（JSON）按编辑器同款排版读；着色语义与 JsonCodeArea 同一套 */
+.detail-json {
+  --dj-str: #16833a;
+  --dj-num: #b35c00;
+  --dj-lit: #953800;
+
+  margin: 0;
+  padding: 6px 8px;
+  background: var(--ga-bg-subtle);
+  border-radius: var(--ga-radius-sm);
+  font-family: var(--ga-font-mono);
+  font-size: 12px;
   line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 
-.detail-body { padding: 0 4px; }
+:global(html.dark) .detail-json {
+  --dj-str: #7ee787;
+  --dj-num: #f2cc60;
+  --dj-lit: #ff7b72;
+}
+
+.detail-json :deep(.tok-key) { color: var(--el-color-primary); }
+.detail-json :deep(.tok-str) { color: var(--dj-str); }
+.detail-json :deep(.tok-num) { color: var(--dj-num); }
+.detail-json :deep(.tok-bool),
+.detail-json :deep(.tok-null) { color: var(--dj-lit); }
+.detail-json :deep(.tok-punct) { color: var(--ga-text-2); }
 </style>

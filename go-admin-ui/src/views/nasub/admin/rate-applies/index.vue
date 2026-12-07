@@ -96,6 +96,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
 import { useTable } from '@/composables'
+import { fmtMinute } from '@/utils/format'
+import { rateApplyStatusKey, rateApplyStatusTag } from '@/constants/rateApplyStatus'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
 import { listRateApplies, reviewRateApply, listChannelGroups, type RateApplyView, type ChannelGroupItem } from '@/api/nasub'
 // Must match the menu_name the backend serves, or keep-alive silently misses
@@ -122,18 +124,8 @@ const table = useTable<RateApplyView, { username?: string; status?: number; grou
   defaultQuery: () => ({ username: undefined, status: 1, groupId: undefined })
 })
 
-const statusText = (status: number) => t(
-  status === 2 ? 'nasub.rates.approved'
-    : status === 3 ? 'nasub.rates.rejected'
-      : status === 4 ? 'nasub.rates.voided'
-        : 'nasub.rates.pending'
-)
-const statusTag = (status: number) => (
-  status === 2 ? 'success'
-    : status === 3 ? 'danger'
-      : status === 4 ? 'info'
-        : 'warning'
-)
+const statusText = (status: number) => t(rateApplyStatusKey(status))
+const statusTag = (status: number) => rateApplyStatusTag(status)
 
 // ── 审批 ──────────────────────────────────────────────────────────
 const review = reactive({ loading: false, id: 0, approve: false })
@@ -162,14 +154,6 @@ const reviewRow = async(row: RateApplyView, approve: boolean) => {
   } finally {
     review.loading = false
   }
-}
-
-/** Timestamp to the minute — applied/reviewed times are minute precision. */
-const fmtMinute = (v: number | string) => {
-  if (!v) return ''
-  const d = new Date(v)
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
 // 分组清单只做筛选选项（行内分组名以后端下发为准，避免删组后的历史行错位）。

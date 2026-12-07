@@ -1,8 +1,10 @@
 <template>
   <el-dialog
     :model-value="visible"
-    width="920px"
-    top="8vh"
+    width="960px"
+    top="6vh"
+    append-to-body
+    class="ga-dlg"
     @update:model-value="emit('update:visible', $event)"
     @open="reset"
     @close="onClosed"
@@ -112,13 +114,13 @@
       </el-table-column>
     </el-table>
 
-    <el-pagination
-      v-model:current-page="page"
-      v-model:page-size="pageSize"
+    <Pagination
+      v-model:page="page"
+      v-model:limit="pageSize"
       :page-sizes="[30, 50, 100]"
       :total="filtered.length"
+      :auto-scroll="false"
       layout="total, sizes, prev, pager, next"
-      class="test-pager"
     />
 
     <template #footer>
@@ -147,6 +149,7 @@ import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { Odometer } from '@element-plus/icons-vue'
 
+import Pagination from '@/components/Pagination/index.vue'
 import { testChannel, type ChannelItem } from '@/api/nasub'
 
 /**
@@ -304,12 +307,6 @@ const copyDetails = async() => {
   white-space: nowrap;
 }
 
-.test-controls {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-}
-
 .test-channel { font-weight: 600; }
 
 .test-hint {
@@ -359,11 +356,6 @@ const copyDetails = async() => {
   flex-shrink: 0;
 }
 
-.test-pager {
-  justify-content: flex-end;
-  margin-top: 10px;
-}
-
 .test-detail-model {
   margin: 0 0 12px;
   font-weight: 600;
@@ -387,8 +379,8 @@ const copyDetails = async() => {
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
-  background: var(--el-fill-color-light);
-  border-radius: 4px;
+  background: var(--ga-bg-subtle);
+  border-radius: var(--ga-radius-sm);
 }
 
 @media (max-width: 767px) {

@@ -2,9 +2,11 @@
   <el-dialog
     v-model="visible"
     :title="supply ? `${$t('nasub.supplies.detailTitle')} · ${supply.label}` : $t('nasub.supplies.detailTitle')"
-    width="1000px"
+    width="960px"
+    top="6vh"
+    append-to-body
     destroy-on-close
-    class="supply-detail-dialog"
+    class="ga-dlg supply-detail-dialog"
   >
     <!-- 主表金额条：已用 = 名下渠道（含软删）消耗实时汇总，已结 = 主表
          落库列（结账回写），待结 = 已用 − 已结；子表渠道行只记消耗。
@@ -110,13 +112,13 @@
     </el-table>
 
     <!-- 服务端分页：明细按 supply_id 取本页渠道 -->
-    <el-pagination
-      v-model:current-page="pageIndex"
-      :page-size="pageSize"
+    <Pagination
+      v-model:page="pageIndex"
+      :limit="pageSize"
       :total="total"
+      :auto-scroll="false"
       layout="total, prev, pager, next"
-      class="detail-pager"
-      @current-change="load"
+      @pagination="load"
     />
 
     <!-- 渠道测试（只读模式不挂） -->
@@ -131,6 +133,8 @@ import { ElMessage } from 'element-plus'
 
 import ChannelStatusCell from '@/components/nasub/ChannelStatusCell.vue'
 import ChannelTestDialog from '@/components/nasub/ChannelTestDialog.vue'
+import Pagination from '@/components/Pagination/index.vue'
+import { fmtMinute } from '@/utils/format'
 import {
   listChannels, setChannelStatus, listLostSync, adoptRemoteChannel, reassertChannelStatus,
   type ChannelItem, type SupplyRow, type LostChannel
@@ -241,7 +245,7 @@ function lostTagType(s: string): 'warning' | 'danger' | 'primary' | 'info' {
 }
 
 function formatAt(ts?: number): string {
-  return ts ? new Date(ts * 1000).toLocaleString() : ''
+  return ts ? fmtMinute(ts * 1000) : ''
 }
 
 async function adopt(row: ChannelItem) {
@@ -292,22 +296,11 @@ function openTest(row: ChannelItem) {
 </script>
 
 <style lang="scss" scoped>
-.sum-line {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 18px;
-  margin-bottom: 14px;
-  padding: 10px 14px;
-  background: var(--el-fill-color-light);
-  border-radius: 6px;
-  font-size: 13px;
-  color: var(--el-text-color-secondary);
-
-  b {
-    color: var(--el-text-color-primary);
-    font-weight: 600;
-    margin-left: 4px;
-  }
+/* 汇总条本体在 admin.scss 的共享 .sum-line；这里只补 b 的强调色 */
+.sum-line b {
+  color: var(--ga-text-1);
+  font-weight: 600;
+  margin-left: 4px;
 }
 
 .remote-id,
@@ -319,11 +312,5 @@ function openTest(row: ChannelItem) {
 .models-line {
   word-break: break-all;
   line-height: 1.5;
-}
-
-.detail-pager {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 12px;
 }
 </style>

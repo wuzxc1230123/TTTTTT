@@ -133,7 +133,7 @@
           <!-- 高级选项：模型映射 + RPM 保护 + 出口代理（匹配口径代理只收
                共用一行——命中数由系统算出，没有可对应的行序）。内容包单一
                根容器：rolldown 会吞平铺的 form-item（同 ProviderFields） -->
-          <el-collapse v-if="pickedType > 0" class="advanced-collapse">
+          <el-collapse v-if="pickedType > 0" v-model="advancedOpen" class="advanced-collapse">
             <el-collapse-item name="advanced">
               <template #title>
                 <span>{{ $t('nasub.upload.advanced') }}</span>
@@ -141,8 +141,14 @@
 
               <div class="adv-stack">
                 <el-form-item :label="$t('nasub.upload.modelMapping')" class="mm-item">
+                  <!-- 键候选 = 所选分组的模型并集：可视化行是组合框，可按规则批量生成映射 -->
                   <CodeJsonEditor
                     v-model="modelMapping"
+                    field="modelMapping"
+                    mapping
+                    :name="$t('nasub.upload.modelMapping')"
+                    :example="MAPPING_EXAMPLE"
+                    :key-options="candidateModels"
                     :rows="4"
                     :templates="mmDefaults"
                   />
@@ -199,8 +205,9 @@
             <div class="alert-body">{{ $t('nasub.upload.typeNoUrlHint') }}</div>
           </el-alert>
 
-          <!-- 类型附加字段：schema 驱动，随密钥走（Azure 地址 / AWS 密钥类型 /
-               Vertex 区域…）；模板基线由后端按命中模板合并，这里只填请求侧 -->
+          <!-- 类型附加字段：schema 驱动，随密钥走（AWS 密钥类型 / Vertex
+               区域…；Azure 的地址与版本编进三段式密钥，无表单字段）；
+               模板基线由后端按命中模板合并，这里只填请求侧 -->
           <div v-if="channelFields.length > 0" class="provider-fields">
             <ProviderFields
               :fields="channelFields"
@@ -213,17 +220,30 @@
           <!-- 密钥在分类与模型之后（先定目标，再贴账号）；批量=多行聚合，单个=单行 -->
           <div class="mode-row">
             <span class="mode-label">{{ activeTab === 'batch' ? $t('nasub.upload.keyListLabel') : $t('nasub.upload.keySingleLabel') }}</span>
+            <!-- 类型格式说明只在上方的类型提示框出现一次（typeHint），
+                 密钥输入不再重复渲染同一段文案。AWS 的形态胶囊（Bedrock
+                 密钥 / Claude 代理 api.aws）切换提示与校验口径 -->
+            <div v-if="activeKeyMode" class="key-mode-pills">
+              <button
+                v-for="m in currentType.keyModes"
+                :key="m.key"
+                type="button"
+                class="key-mode-pill"
+                :class="{ 'is-active': m.key === activeKeyMode.key }"
+                @click="keyMode = m.key"
+              >{{ t(m.labelKey) }}</button>
+            </div>
             <ChannelKeyInput
               v-if="activeTab === 'batch'"
               v-model:content="keyRaw"
-              v-model:multi-key-mode="multiKeyMode"
               mode="multi_to_single"
               batch-only
               :single-only="singleOnly"
               :vertex-json="vertexJsonMode"
-              :key-hint="currentType.keyHintKey ? t(currentType.keyHintKey) : ''"
+              :key-placeholder="activeKeyMode?.placeholderMulti ?? currentType.keyPlaceholderMulti ?? ''"
               :key-upload-accept="currentType.keyUploadAccept ?? ''"
               :single-line-single="singleOnly"
+              :hide-note="!!activeValidator"
             />
             <ChannelKeyInput
               v-else
@@ -232,10 +252,24 @@
               hide-mode
               :single-only="singleOnly"
               :vertex-json="vertexJsonMode"
-              :key-hint="currentType.keyHintKey ? t(currentType.keyHintKey) : ''"
+              :key-placeholder="activeKeyMode?.placeholderSingle ?? currentType.keyPlaceholderSingle ?? ''"
               :key-upload-accept="currentType.keyUploadAccept ?? ''"
               :single-line-single="singleOnly"
+              :hide-note="!!activeValidator"
             />
+            <!-- 类型声明了实时校验器（azure 三段式 / aws claude_proxy /
+                 openai 计行）：统计行 + 首个坏行报错（openai 无格式项），
+                 有坏行时提交闸门拦下 -->
+            <template v-if="keyCheck">
+              <div class="key-stats">
+                <span class="key-stat-ok">{{ t('nasub.upload.azureOk', { n: keyCheck.ok }) }}</span>
+                <span v-if="keyCheckHasFormat" :class="keyCheck.bad > 0 ? 'key-stat-bad' : ''">{{ t('nasub.upload.azureBad', { n: keyCheck.bad }) }}</span>
+                <span class="key-stat-total">{{ t('nasub.upload.azureTotal', { n: keyCheck.total }) }}</span>
+              </div>
+              <p v-if="keyCheck.firstBad > 0" class="key-format-error">
+                {{ keyErrorText }}
+              </p>
+            </template>
           </div>
         </div>
       </div>
@@ -250,29 +284,42 @@
 
     <!-- 提交成功弹窗：不整页跳结果卡，表单保留、密钥已就地清空；只给主表
          信息（批次名称 + 命中/失败数量），不展示子表渠道明细（渠道名称/
-         推送状态不下发给用户）；明细与运维入口在管理端「渠道管理」页 -->
+         推送状态不下发给用户）；明细与运维入口在管理端「渠道管理」页。
+         推送在请求内同步完成，没有「后台推送中」；replayed 是重复提交的
+         回放（原批次原样带回），单独说明 -->
     <el-dialog
       v-model="result.visible"
-      :title="$t('nasub.upload.resultTitle', { count: okCount })"
+      :title="result.replayed ? $t('nasub.upload.replayTitle') : $t('nasub.upload.resultTitle', { count: okCount })"
       width="460px"
+      top="6vh"
+      append-to-body
       :close-on-click-modal="false"
+      class="ga-dlg"
     >
-      <div class="result-batch">
-        {{ $t('nasub.upload.resultBatch', { label: result.label }) }}
-        <template v-if="failedCount > 0">
-          · {{ $t('nasub.upload.resultFailed', { failed: failedCount }) }}
-        </template>
-      </div>
-      <!-- 失败命中逐条列出：模板名 + 拒绝原因（站点停收/失联/定型失败） -->
-      <div v-if="failedCount > 0" class="result-failed">
-        <div class="result-failed-title">{{ $t('nasub.upload.resultFailedList', { failed: failedCount }) }}</div>
-        <div v-for="m in failedMatches" :key="`${m.template_id}-${m.pool_id}`" class="result-failed-row">
-          <span class="result-failed-name">{{ m.template_name || `#${m.template_id}` }}</span>
-          <span class="result-failed-msg">{{ m.msg }}</span>
+      <template v-if="result.replayed">
+        <div class="result-batch">
+          {{ $t('nasub.upload.replayBody', { label: result.label, count: result.replayedCount }) }}
         </div>
-      </div>
-      <div class="result-batch">{{ $t('nasub.upload.resultMainOnly') }}</div>
-      <div class="result-batch">{{ $t('nasub.upload.resultKeyCleared') }}</div>
+        <div class="result-batch">{{ $t('nasub.upload.replayHint') }}</div>
+      </template>
+      <template v-else>
+        <div class="result-batch">
+          {{ $t('nasub.upload.resultBatch', { label: result.label }) }}
+          <template v-if="failedCount > 0">
+            · {{ $t('nasub.upload.resultFailed', { failed: failedCount }) }}
+          </template>
+        </div>
+        <!-- 失败命中逐条列出：模板名 + 拒绝原因（站点停收/失联/定型失败） -->
+        <div v-if="failedCount > 0" class="result-failed">
+          <div class="result-failed-title">{{ $t('nasub.upload.resultFailedList', { failed: failedCount }) }}</div>
+          <div v-for="m in failedMatches" :key="`${m.template_id}-${m.pool_id}`" class="result-failed-row">
+            <span class="result-failed-name">{{ m.template_name || `#${m.template_id}` }}</span>
+            <span class="result-failed-msg">{{ m.msg }}</span>
+          </div>
+        </div>
+        <div class="result-batch">{{ $t('nasub.upload.resultMainOnly') }}</div>
+        <div class="result-batch">{{ $t('nasub.upload.resultKeyCleared') }}</div>
+      </template>
 
       <template #footer>
         <el-button type="primary" @click="result.visible = false">{{ $t('common.dialogConfirm') }}</el-button>
@@ -293,11 +340,13 @@ import ChannelKeyInput from '@/components/nasub/ChannelKeyInput.vue'
 import CodeJsonEditor from '@/components/nasub/CodeJsonEditor.vue'
 import ProviderFields from '@/components/nasub/ProviderFields.vue'
 import {
-  buildMatchPayload, groupOptions, modelsOfGroup, scanKeys, vertexJsonBadAt
+  awsClaudeProxyStats, azureKeyStats, buildMatchPayload, groupOptions, modelsOfGroup, openaiKeyStats, scanKeys, vertexJsonBadAt
 } from '@/constants/channelKeyMode'
 import {
-  blankProviderModel, buildExtra, channelTypeOf, providerFieldsReady
+  blankProviderModel, buildExtra, channelTypeOf, providerFieldsReady, providerJsonFields
 } from '@/constants/nasubChannelTypes'
+import { guardJsonFields, type JsonFieldRef } from '@/composables/jsonFieldGuard'
+import { MAPPING_EXAMPLE } from '@/constants/jsonField'
 import {
   addChannel, listChannelTypes,
   type ChannelMatchOutcome, type ChannelTypeView
@@ -310,8 +359,8 @@ import {
  * 类型卡片）+ 模型多选（该分类启用模板模型的并集）；提交后由后端按「请求
  * 模型 ∩ 启用模板模型」挑模板，每个交集非空的模板落一条渠道：配置存主表
  * （nasub_supply），渠道挂 supply_id 作子表，回执走成功弹窗。治理红线
- * 不变：没有地址输入（Azure 逐资源地址随密钥走）、模型只能选启用模板清单
- * 里出现过的名字、提交体由后端按命中模板合并基线。
+ * 不变：没有地址输入（Azure 的地址与版本编进三段式密钥 资源段|密钥|API版本）、
+ * 模型只能选启用模板清单里出现过的名字、提交体由后端按命中模板合并基线。
  *
  * 两侧入口共用同一份页面（工作台 /portal/upload 直接复用 /nasub/admin/upload
  * 的页面组件）：提交成功的弹窗只给一个确认按钮，收下回执继续下一批；
@@ -367,9 +416,18 @@ const pickedModels = ref<string[]>([])
 const modelsTouched = ref(false)
 const providerModel = reactive<Record<string, unknown>>({})
 
-/** 模式由 Tab 决定：批量 = 多密钥聚合（multi_to_single），单个 = single。 */
+/** Vertex 上号预填的部署地区默认（对齐 tokenrio）：默认 global + 常用模型
+ *  专用区域，供应商可改；清空 = 未设置（提交时模板基线补底）。 */
+const VERTEX_REGION_PREFILL = JSON.stringify({
+  default: 'global',
+  'gemini-1.5-pro-002': 'europe-west2',
+  'gemini-1.5-flash-002': 'europe-west2',
+  'claude-3-5-sonnet-20240620': 'europe-west1'
+})
+
+/** 模式由 Tab 决定：批量 = 多密钥聚合（multi_to_single），单个 = single。
+ *  聚合密钥的分流策略不再暴露选择：固定 random 随请求下发（multi_key_mode）。 */
 const mode = computed(() => (activeTab.value === 'batch' ? 'multi_to_single' : 'single'))
-const multiKeyMode = ref('random')
 
 /** 所选分类下挂启用模板的分组（随分类自动带出）——级联第二级。 */
 const groups = computed(() => groupOptions(types.value, pickedType.value))
@@ -397,11 +455,24 @@ watch(activeTab, () => {
 /** 类型附加字段：随所选分类的 schema；模板基线由后端按命中模板合并。 */
 const channelFields = computed(() => currentType.value.fields)
 
-const typeHint = computed(() =>
-  currentType.value.keyHintKey ? t(currentType.value.keyHintKey) : '')
+const typeHint = computed(() => {
+  const hintKey = activeKeyMode.value?.hintKey ?? currentType.value.keyHintKey
+  return hintKey ? t(hintKey) : ''
+})
 
 // ---- 密钥（无模式切换：模式由 Tab 决定） ----
 const keyRaw = ref('')
+
+/** AWS 的密钥形态（配置区胶囊二选一）：所选形态决定提示/占位/校验；未选
+ *  或类型没有 keyModes 时回退类型顶层字段（OpenAI/Gemini 等单形态类型）。 */
+const keyMode = ref('')
+const activeKeyMode = computed(() => {
+  const modes = currentType.value.keyModes
+  if (!modes?.length) return undefined
+  return modes.find(m => m.key === keyMode.value) ?? modes[0]
+})
+const activeValidator = computed<'azure' | 'openai' | 'awsClaudeProxy' | undefined>(() =>
+  activeKeyMode.value?.validator ?? currentType.value.keyValidator)
 
 const keyCount = computed(() => {
   if (!keyRaw.value.trim()) return 0
@@ -422,10 +493,40 @@ const keyCount = computed(() => {
   return scanKeys(keyRaw.value).count
 })
 
-const keyOk = computed(() => keyCount.value > 0 && (activeTab.value === 'batch' ? keyCount.value <= 50 : true))
+const keyOk = computed(() => keyCount.value > 0 && (activeTab.value === 'batch' ? keyCount.value <= 50 : true) &&
+  // 类型声明了实时校验器（azure 三段式 / openai 计行）：有格式错误才拦
+  (!keyCheck.value || keyCheck.value.bad === 0))
+
+/** 类型声明的逐行校验统计（可上传/格式错误/共几行 + 首个坏行号）：azure
+ *  三段式验形状、aws claude_proxy 验 密钥,BaseURL+白名单（口径同后端
+ *  parseAzureKey / parseAwsClaudeProxyKey），openai 只数行不限格式。密钥
+ *  框下方实时展示；聚合一致性仍由后端把关。 */
+const keyCheck = computed(() => {
+  const v = activeValidator.value
+  if (!v || keyCount.value === 0) return null
+  return v === 'azure' ? azureKeyStats(keyRaw.value)
+    : v === 'awsClaudeProxy' ? awsClaudeProxyStats(keyRaw.value)
+      : openaiKeyStats(keyRaw.value)
+})
+
+/** 首个坏行的报错文案：AWS claude_proxy 区分「缺 BaseURL」与「不在白名单」，
+ *  其余类型（azure 三段式）用统一句式。 */
+const keyErrorText = computed(() => {
+  const kc = keyCheck.value
+  if (!kc || kc.firstBad === 0) return ''
+  if (activeValidator.value === 'awsClaudeProxy') {
+    return t(kc.firstBadKind === 'whitelist' ? 'nasub.upload.awsBadLineWhitelist' : 'nasub.upload.awsBadLineShape', { n: kc.firstBad })
+  }
+  return t('nasub.upload.azureBadLine', { n: kc.firstBad })
+})
+
+/** 统计行是否带「格式错误」项：openai 只数行没有格式概念。 */
+const keyCheckHasFormat = computed(() => activeValidator.value !== 'openai')
 
 // ---- 模型映射 / 出口代理 / RPM 保护 ----
 const modelMapping = ref('')
+/** 高级选项折叠面板展开的项：默认收起；保存被拦时由闸门展开（模型映射住在里面）。 */
+const advancedOpen = ref<string[]>([])
 const rpmEnabled = ref(false)
 const rpmLimit = ref(1000)
 const rpmRamp = ref(5)
@@ -437,8 +538,9 @@ const mmDefaults = computed(() => [
   { label: t('nasub.upload.fillExample'), value: '{"gpt-4o":"gpt-4o-2024-08-06"}' }
 ])
 
-/** 代理示例（socks5 口径）：「填入示例」按钮带入，可改可清空。 */
-const PROXY_EXAMPLE = 'socks5://127.0.0.1:1080'
+/** 代理示例（socks5 口径）：「填入示例」按钮带入，可改可清空。写公网地址——
+ *  服务端拒收内网/回环代理（出口代理由站点去拨），127.0.0.1 填了也提交不了。 */
+const PROXY_EXAMPLE = 'socks5://user:pass@proxy.example.com:1080'
 const fillProxyExample = () => { proxyRaw.value = PROXY_EXAMPLE }
 
 const proxyLines = computed(() =>
@@ -448,7 +550,9 @@ function onFieldSet(key: string, value: unknown) {
   providerModel[key] = value
 }
 
-/** 换分类后重置分组、模型，并按 schema 重置动态字段与映射（批次名称保留）。 */
+/** 换分类后重置分组、模型，并按 schema 重置动态字段与映射（批次名称保留）。
+ *  Vertex 选中即预填部署地区默认值（默认 global + 常用模型专用区域，
+ *  对齐 tokenrio Vertex AI · Gemini 分组）。 */
 watch(pickedType, () => {
   typeTouched.value = true
   pickedGroup.value = 0
@@ -456,6 +560,9 @@ watch(pickedType, () => {
   pickedModels.value = []
   modelsTouched.value = false
   Object.assign(providerModel, blankProviderModel(channelFields.value))
+  if (pickedType.value === 41 && !String(providerModel.other ?? '').trim()) {
+    providerModel.other = VERTEX_REGION_PREFILL
+  }
   keyRaw.value = ''
   modelMapping.value = ''
   resetRelay()
@@ -508,26 +615,33 @@ async function runSubmit() {
       label: label.value,
       key: keyRaw.value,
       mode: mode.value,
-      multiKeyMode: multiKeyMode.value,
+      // 聚合密钥的分流策略固定随机（UI 不再暴露）；AWS 随形态胶囊下发
+      // key_mode（bedrock / claude_proxy），其余类型空串不携带
+      multiKeyMode: 'random',
       models: pickedModels.value,
       proxy: proxyRaw.value,
+      key_mode: activeKeyMode.value?.key ?? '',
       rpm_limit: rpmEnabled.value ? rpmLimit.value : 0,
       rpm_ramp_minutes: rpmEnabled.value ? rpmRamp.value : 0,
       extra
     })
-    // 提交幂等键：表单每次重置生成新值——双击/网络重试带着同一个键，
-    // 服务端命中唯一键即返回原批次，不再建出第二份渠道
+    // 提交幂等键：同一次填写的重复提交（双击/网络重试）带着同一个键，服务端
+    // 命中即返回原批次，不再建出第二份渠道。成功后换新键（见 runSubmit）。
     payload.request_id = requestId.value
     if (retryOfSupply.value > 0) payload.retry_of_supply = retryOfSupply.value
     const res = await addChannel(payload)
-    const data = (res.data ?? {}) as { ids?: number[]; label?: string; deduped?: number; matches?: ChannelMatchOutcome[] }
-    startResult(data.matches ?? [], data.label ?? label.value.trim())
+    const data = res.data ?? {}
+    // 提交成功（含幂等回放）即换新的幂等键：表单保留着、下一批密钥接着贴，
+    // 沿用旧键会被服务端当成上一次的重试整批回放——第二批密钥一个都推不
+    // 出去，弹窗却报「已提交 0 个渠道」。网络失败不动键：重试仍靠它去重。
+    requestId.value = nextRequestId()
+    startResult(data.matches ?? [], data.label ?? label.value.trim(), data)
   } finally {
     submitting.value = false
   }
 }
 
-function submit() {
+async function submit() {
   typeTouched.value = true
   groupTouched.value = true
   modelsTouched.value = true
@@ -553,14 +667,33 @@ function submit() {
     ElMessage.error(t('nasub.upload.tooMany'))
     return
   }
+  // JSON 字段的闸门：编辑器是所见即所存的，写坏的文本就留在表单里——提交
+  // 这一步逐个校验，有一处不合法就拦下并带到它面前，不拿坏值去请求
+  if (!await guardJsonFields(jsonFields())) return
   void runSubmit()
+}
+
+/** 本页的 JSON 字段：模型映射（住在折叠面板里）+ 类型附加里的 JSON 字段
+ *  （Vertex 部署区域）。映射被拦时先展开高级选项，闸门才量得到它的位置。 */
+function jsonFields(): JsonFieldRef[] {
+  return [
+    {
+      field: 'modelMapping', value: modelMapping.value, name: t('nasub.upload.modelMapping'),
+      example: MAPPING_EXAMPLE, mapping: true,
+      reveal: () => { advancedOpen.value = ['advanced'] }
+    },
+    ...providerJsonFields(channelFields.value, providerModel, key => t(key))
+  ]
 }
 
 // ---- 结果弹窗：提交成功不整页切换，表单保留、密钥就地清空，可继续贴
 // 下一批密钥；其余选择（分类/分组/模型/批次名称）不动 ----
 const result = reactive({
   visible: false, label: '',
-  matches: [] as ChannelMatchOutcome[]
+  matches: [] as ChannelMatchOutcome[],
+  // replayed：服务端判定本次是重复提交（同 request_id 的重试），没有新建
+  // 渠道，带回的是原批次的渠道数——如实说明，不报成「提交了 0 个」。
+  replayed: false, replayedCount: 0
 })
 
 const okCount = computed(() => result.matches.filter(m => m.ok).length)
@@ -569,10 +702,15 @@ const failedCount = computed(() => result.matches.filter(m => !m.ok).length)
 // 只显示数量会让「该模板的站点已停止接收新渠道」这类原因被吞掉。
 const failedMatches = computed(() => result.matches.filter(m => !m.ok))
 
-function startResult(matches: ChannelMatchOutcome[], label: string) {
+function startResult(
+  matches: ChannelMatchOutcome[], label: string,
+  meta: { replayed?: boolean; ids?: number[] } = {}
+) {
   result.visible = true
   result.matches = matches
   result.label = label
+  result.replayed = meta.replayed === true
+  result.replayedCount = meta.ids?.length ?? 0
   // 弹窗提示的同时清空密钥输入（换 Tab / 换分类的清空口径一致）
   keyRaw.value = ''
 }
@@ -584,11 +722,15 @@ function resetForm() {
   modelMapping.value = ''
   resetRelay()
   Object.assign(providerModel, blankProviderModel(channelFields.value))
+  if (pickedType.value === 41 && !String(providerModel.other ?? '').trim()) {
+    providerModel.other = VERTEX_REGION_PREFILL
+  }
   requestId.value = nextRequestId()
 }
 
-// 提交幂等键：每次表单重置（即下一次全新提交）换新；同一次填写的重复
-// 提交共享一个键。crypto.randomUUID 现代浏览器全支持；退化用时间戳+随机。
+// 提交幂等键：一次提交一个键——表单重置换新，提交成功后也换新（下一次
+// 提交是新的批次）；只有没拿到成功响应的重试才沿用旧键。crypto.randomUUID
+// 现代浏览器全支持；退化用时间戳+随机。
 function nextRequestId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID()
@@ -604,7 +746,7 @@ const requestId = ref(nextRequestId())
 .form-card {
   padding: 20px 24px;
   background: var(--el-bg-color);
-  border-radius: 6px;
+  border-radius: var(--ga-radius);
   border: 1px solid var(--el-border-color-lighter);
 }
 
@@ -615,9 +757,10 @@ const requestId = ref(nextRequestId())
   margin-bottom: 12px;
 }
 
+// 页头字号全站归一（ChannelsPanel 原也是 18px）：表单页标题与列表页同级
 .page-title {
   margin: 0;
-  font-size: 20px;
+  font-size: 18px;
   font-weight: 600;
   color: var(--el-text-color-primary);
 }
@@ -631,6 +774,8 @@ const requestId = ref(nextRequestId())
 .alert-body {
   font-size: 13px;
   line-height: 1.6;
+  // 类型说明（Azure 三段式三条款）按 \n 分行、超宽自动折行
+  white-space: pre-line;
 }
 
 .mode-row { margin-bottom: 16px; }
@@ -726,9 +871,9 @@ const requestId = ref(nextRequestId())
   &.is-active {
     background: var(--el-color-primary);
     border-color: var(--el-color-primary);
-    color: #fff;
+    color: var(--ga-text-inverse);
     font-weight: 600;
-    box-shadow: 0 2px 8px var(--el-color-primary-light-7);
+    box-shadow: var(--ga-shadow);
   }
 }
 
@@ -751,6 +896,52 @@ const requestId = ref(nextRequestId())
 }
 
 .type-hint { margin-bottom: 12px; }
+
+// AWS 的形态胶囊（Bedrock 密钥 / Claude 代理 api.aws）：选中实心主色白字
+.key-mode-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.key-mode-pill {
+  padding: 6px 16px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 999px;
+  background: var(--el-bg-color);
+  color: var(--el-text-color-regular);
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color 0.2s, background 0.2s, color 0.2s;
+
+  &:hover { border-color: var(--el-color-primary-light-5); }
+
+  &.is-active {
+    border-color: var(--el-color-primary);
+    background: var(--el-color-primary);
+    color: #fff;
+  }
+}
+
+// Azure 三段式逐行校验：统计行（可上传/格式错误/共几行）与首个坏行报错
+.key-stats {
+  display: flex;
+  gap: 10px;
+  margin-top: 6px;
+  font-size: 12px;
+
+  .key-stat-ok { color: var(--el-color-success); }
+  .key-stat-bad { color: var(--el-color-danger); }
+  .key-stat-total { color: var(--el-text-color-secondary); }
+}
+
+.key-format-error {
+  margin: 4px 0 0;
+  color: var(--el-color-danger);
+  font-size: 12px;
+  line-height: 1.4;
+}
 
 .provider-fields { margin-bottom: 12px; }
 
@@ -845,8 +1036,8 @@ const requestId = ref(nextRequestId())
   max-height: 180px;
   overflow: auto;
   padding: 8px 10px;
-  background: var(--el-fill-color-light);
-  border-radius: 6px;
+  background: var(--ga-bg-subtle);
+  border-radius: var(--ga-radius);
 
   .result-failed-title {
     font-size: 13px;

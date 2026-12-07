@@ -90,7 +90,7 @@
     <!-- Create a supplier: the account, the workspace role and the profile in
          one step -- no detour through sys-user first. 类型选总代时赋
          nasub_portal_master 角色，可发展子供应商；子供应商由总代自建。 -->
-    <el-dialog v-model="make.visible" :title="$t('nasub.users.createTitle')" width="440px" :close-on-click-modal="false">
+    <el-dialog v-model="make.visible" :title="$t('nasub.users.createTitle')" width="440px" top="6vh" append-to-body :close-on-click-modal="false" class="ga-dlg">
       <el-form :model="make.model" label-width="auto" @submit.prevent>
         <el-form-item :label="$t('nasub.users.level')" required>
           <el-radio-group v-model="make.model.level">
@@ -118,7 +118,7 @@
     <!-- Edit a supplier: the nickname, an optional password reset and the tier.
          类型 1↔2 互转换工作台角色（供应商 ↔ 总代）；子供应商的类型不可改
          （归属其总代），昵称与密码仍可在此纠正。 -->
-    <el-dialog v-model="edit.visible" :title="$t('common.edit')" width="440px" :close-on-click-modal="false">
+    <el-dialog v-model="edit.visible" :title="$t('common.edit')" width="440px" top="6vh" append-to-body :close-on-click-modal="false" class="ga-dlg">
       <el-form :model="edit.model" label-width="auto" @submit.prevent>
         <el-form-item :label="$t('nasub.users.username')">
           <el-input :model-value="edit.model.username" disabled />
@@ -147,7 +147,7 @@
          账单日期/批次/渠道分类/渠道分组/面额/折扣/结算金额），多选要结的账单。
          结算金额 = 出账时冻结的面额 × 折扣，与列表待结同口径。1000px：七列合计
          约 800px，窄了会横向滚动把勾选框挤出可视区 -->
-    <el-dialog v-model="settle.visible" :title="$t('nasub.users.settle')" width="1000px" top="5vh" :close-on-click-modal="false">
+    <el-dialog v-model="settle.visible" :title="$t('nasub.users.settle')" width="960px" top="6vh" append-to-body :close-on-click-modal="false" class="ga-dlg">
       <div class="items-box">
         <!-- 过滤条：批次标识/渠道分类/渠道分组，改变即回第一页重查 -->
         <div class="items-toolbar">
@@ -234,7 +234,7 @@
     <!-- 第二步：结算确认 — 勾选账单的面额/应付合计 + 汇率 → 支付金额（自动 =
          应付合计 ÷ 汇率，两位小数，允许修改）。消耗与面额随账单由服务端冻结，
          这里只展示勾选的合计 -->
-    <el-dialog v-model="settleConfirm.visible" :title="$t('nasub.users.settleSelected')" width="480px" :close-on-click-modal="false">
+    <el-dialog v-model="settleConfirm.visible" :title="$t('nasub.users.settleSelected')" width="560px" top="6vh" append-to-body :close-on-click-modal="false" class="ga-dlg">
       <el-descriptions :column="2" border size="small" class="recon-card">
         <el-descriptions-item :label="$t('nasub.users.settleBills')">
           {{ settleConfirm.billCount }}
@@ -289,7 +289,7 @@
     <!-- All recorded payments of one supplier, newest first, with a date
          filter and paging; the total follows the filter. 布局与「渠道模板」弹窗
          同款 ProTable：搜索卡片（时间范围 + 重置/搜索右对齐）+ 表格卡片。 -->
-    <el-dialog v-model="payments.visible" :title="paymentsTitle" width="960px" top="6vh">
+    <el-dialog v-model="payments.visible" :title="paymentsTitle" width="960px" top="6vh" append-to-body class="ga-dlg">
       <el-row :gutter="16">
         <el-col :span="24" :xs="24">
           <ProTable :table="paymentsTable" row-key="id">
@@ -334,13 +334,16 @@
               </template>
             </el-table-column>
             <el-table-column :label="$t('nasub.users.note')" prop="note" min-width="160" show-overflow-tooltip />
-          </ProTable>
 
-          <!-- 窗口合计：当前筛选（全部行）的净结额 -->
-          <div class="payments-total">
-            {{ $t('nasub.users.paymentsTotal') }}: {{ paymentsSumUsd.toFixed(5) }}
-            <span class="form-hint">（{{ $t('nasub.settlementLog.windowSumHint') }}）</span>
-          </div>
+            <!-- 窗口合计：当前筛选（全部行）的净结额。放 footer 槽里，跟分页
+                 同一张数据卡片（settlement-log 页同款） -->
+            <template #footer>
+              <div v-if="paymentsTable.total > 0" class="payments-total">
+                {{ $t('nasub.users.paymentsTotal') }}: {{ paymentsSumUsd.toFixed(5) }}
+                <span class="form-hint">（{{ $t('nasub.settlementLog.windowSumHint') }}）</span>
+              </div>
+            </template>
+          </ProTable>
         </el-col>
       </el-row>
     </el-dialog>
@@ -375,6 +378,7 @@ import SettlementDetailDialog from '@/components/nasub/SettlementDetailDialog.vu
 import SettleBillChannelsDialog from '@/components/nasub/SettleBillChannelsDialog.vue'
 import UserRatesDialog, { type UserRatesTarget } from '@/components/nasub/UserRatesDialog.vue'
 import { useTable } from '@/composables'
+import { fmtMinute } from '@/utils/format'
 import { CHANNEL_TYPE_CATALOG, channelTypeOf } from '@/constants/nasubChannelTypes'
 import {
   listSuppliers, createSupplier, updateSupplier, recordSettlement, listSettlements,
@@ -661,14 +665,6 @@ const netOf = (row: SettlementRow) => Number(row.amountUsd || 0) - Number(row.re
 const isBackfilled = (row: SettlementRow) =>
   Number(row.paidAt || 0) > 0 && Math.abs(Number(row.paidAt) - Number(row.createdAt)) >= 60
 
-/** Timestamp to the minute -- settlement times are recorded to the minute. */
-const fmtMinute = (v: number | string) => {
-  if (!v) return ''
-  const d = new Date(v)
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
-}
-
 const openPayments = (row: SupplierView) => {
   paymentsWho.value = row.username
   payments.userId = row.userId
@@ -756,7 +752,7 @@ const openDetailItem = (item: SettlementItemRow) => {
   margin-bottom: 14px;
   padding: 8px;
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: 4px;
+  border-radius: var(--ga-radius-sm);
 }
 
 .items-toolbar {
@@ -776,8 +772,9 @@ const openDetailItem = (item: SettlementItemRow) => {
 
 .settle-footer-hint { margin-right: 12px; }
 
+// 窗口合计（footer 槽，与分页同卡片；settlement-log 同款右对齐）
 .payments-total {
-  margin-top: 10px;
+  padding: 2px 0;
   font-size: 13px;
   text-align: right;
 }

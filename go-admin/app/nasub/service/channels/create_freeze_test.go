@@ -24,7 +24,8 @@ import (
 var createFreezeDBRun atomic.Int64
 
 // createFreezeAPI 是一个站点的替身：建渠道时记下请求里的模型清单，按次
-// 序发远端 id。读回（回填缓存用）让它失败——那里只记日志，不碰落库。
+// 序发远端 id。读回（回填缓存用：列表读不到就按 id 点读）让它失败——那里
+// 只记日志，不碰落库。
 type createFreezeAPI struct {
 	newapi.PoolAPI
 	pushed []string
@@ -41,6 +42,10 @@ func (f *createFreezeAPI) RecentChannels(context.Context, int) ([]newapi.ListedC
 	return nil, 0, errors.New("reading the fresh list back is not part of this test")
 }
 
+func (f *createFreezeAPI) Channel(context.Context, int) (newapi.Channel, error) {
+	return newapi.Channel{}, errors.New("reading the fresh channel back is not part of this test")
+}
+
 func TestCreateFreezesEachChannelsOwnIntersection(t *testing.T) {
 	home, far := &createFreezeAPI{next: 1000}, &createFreezeAPI{next: 2000}
 	previous := runtime.SwapPools(connection.Fixed(
@@ -53,8 +58,9 @@ func TestCreateFreezesEachChannelsOwnIntersection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
+	// 停用模型名单读不到就不提交（fail-closed）：基座带上这张表。
 	for _, m := range []any{&models.Supply{}, &models.Channel{}, &models.ChannelPlacement{}, &models.Template{},
-		&models.ChannelGroup{}, &models.Pool{}, &models.ProxyPoolItem{}, &models.PortalProfile{}} {
+		&models.ChannelGroup{}, &models.Pool{}, &models.ProxyPoolItem{}, &models.PortalProfile{}, &models.TypeModels{}} {
 		if err := db.AutoMigrate(m); err != nil {
 			t.Fatalf("migrate %T: %v", m, err)
 		}

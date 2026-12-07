@@ -58,6 +58,50 @@ beforeAll(() => {
   }
 })
 
+// 真 el-select 在 jsdom 里递归更新到爆栈（导航/尺寸观察链），这里只需要
+// 「有下拉、占位符对得上、change 能触发」——行为替身即可，其余组件全用
+// 真的。multiple 口径发数组（数值选项还原成数字，对齐渠道分组绑定的
+// number[]）；单选把纯数字串还原成数字（站点/渠道分组绑的是 number，对齐
+// 真 el-select 直接发选项 value 的口径），其余保持字符串。布尔 prop 用类
+// 型声明（数组式声明下裸属性是 ""，falsy，多选分支走不进）
+const selectStubs = {
+  'el-select': {
+    props: {
+      modelValue: null, placeholder: String,
+      clearable: Boolean, filterable: Boolean,
+      multiple: Boolean, disabled: Boolean, loading: Boolean
+    },
+    emits: ['update:modelValue', 'change'],
+    template: `<div class="select-stub">
+      <input class="select-stub-input" :value="modelValue" :placeholder="placeholder"
+        :disabled="disabled" @input="onInput" />
+      <slot />
+    </div>`,
+    methods: {
+      // 替身组件的最小形态：multiple prop + $emit（独立对象没有 mount 选项
+      // 的上下文推导，this 得自己标）
+      onInput(
+        this: { multiple: boolean; $emit: (ev: string, ...args: unknown[]) => void },
+        e: Event
+      ) {
+        const raw = (e.target as HTMLInputElement).value
+        if (this.multiple) {
+          const arr = raw.split(',').map(s => s.trim()).filter(Boolean)
+            .map(v => (/^\d+$/.test(v) ? Number(v) : v))
+          this.$emit('update:modelValue', arr)
+          this.$emit('change', arr)
+        } else {
+          const v = /^\d+$/.test(raw) ? Number(raw) : raw
+          this.$emit('update:modelValue', v)
+          this.$emit('change', v)
+        }
+      }
+    }
+  },
+  'el-option': { props: ['label', 'value'], template: '<div class="option-stub">{{ label }}</div>' },
+  'el-option-group': { props: ['label'], template: '<div class="option-group-stub"><slot /></div>' }
+}
+
 async function openDialog() {
   const wrapper = mount(TemplatesPanel, {
     global: {
@@ -67,40 +111,7 @@ async function openDialog() {
         // 默认插槽是 el-table-column（真 el-table-column 离开 el-table 会
         // 在 setup 里炸），只渲染 search / toolbar 两个具名插槽
         ProTable: { template: '<div class="protable-stub"><slot name="search" /><slot name="toolbar" /></div>' },
-        // 真 el-select 在 jsdom 里递归更新到爆栈（导航/尺寸观察链），这里
-        // 只需要「有下拉、占位符对得上、change 能触发」——行为替身即可，
-        // 其余组件全用真的。multiple 口径发数组（数值选项还原成数字，对齐
-        // 渠道分组绑定的 number[]；其余保持字符串）；布尔 prop 用类型声明
-        // （数组式声明下裸属性是 ""，falsy，多选分支走不进）
-        'el-select': {
-          props: {
-            modelValue: null, placeholder: String,
-            clearable: Boolean, filterable: Boolean,
-            multiple: Boolean, disabled: Boolean, loading: Boolean
-          },
-          emits: ['update:modelValue', 'change'],
-          template: `<div class="select-stub">
-            <input class="select-stub-input" :value="modelValue" :placeholder="placeholder"
-              @input="onInput" />
-            <slot />
-          </div>`,
-          methods: {
-            onInput(e: Event) {
-              const raw = (e.target as HTMLInputElement).value
-              if (this.multiple) {
-                const arr = raw.split(',').map(s => s.trim()).filter(Boolean)
-                  .map(v => (/^\d+$/.test(v) ? Number(v) : v))
-                this.$emit('update:modelValue', arr)
-                this.$emit('change', arr)
-              } else {
-                this.$emit('update:modelValue', raw)
-                this.$emit('change', raw)
-              }
-            }
-          }
-        },
-        'el-option': { props: ['label', 'value'], template: '<div class="option-stub">{{ label }}</div>' },
-        'el-option-group': { props: ['label'], template: '<div class="option-group-stub"><slot /></div>' }
+        ...selectStubs
       }
     }
   })
@@ -151,14 +162,14 @@ describe('TemplatesPanel 表单的 Tab 分区（直接 JSON 配置）', () => {
     await clickTab(wrapper, 1)
     // 公共字段只住在基础配置：名称不在路由与映射分区里
     expect(wrapper.findAll('.el-dialog input[maxlength="128"]').filter(inActivePane)).toHaveLength(0)
-    // 路由与映射：模型重定向是双模式编辑器，默认可视化（键值行；默认类型
-    // 非 Vertex，无区域字段）
+    // 路由与映射：模型重定向是双模式编辑器，默认可视化（空值 = 空表空态；
+    // 默认类型非 Vertex，无区域字段）
     expect(wrapper.findAll('.code-json').filter(inActivePane)).toHaveLength(1)
-    expect(wrapper.findAll('.code-json .kv-table').filter(inActivePane)).toHaveLength(1)
+    expect(wrapper.findAll('.code-json .cje__empty').filter(inActivePane)).toHaveLength(1)
     await clickTab(wrapper, 2)
     // 请求与响应：状态码映射 + 参数覆盖 / 请求头覆盖，三处同款
     expect(wrapper.findAll('.code-json').filter(inActivePane)).toHaveLength(3)
-    expect(wrapper.findAll('.code-json .kv-table').filter(inActivePane)).toHaveLength(3)
+    expect(wrapper.findAll('.code-json .cje__empty').filter(inActivePane)).toHaveLength(3)
     wrapper.unmount()
   })
 
@@ -187,7 +198,7 @@ describe('TemplatesPanel 表单的 Tab 分区（直接 JSON 配置）', () => {
     wrapper.unmount()
   })
 
-  it('渠道分组多选：同类型集合内增删不清已填内容；换类型重置基线并按新集合的交集带出模型', async() => {
+  it('渠道分组单选：换绑即按新分组带出模型；换类型重置基线，范围空走自由填写', async() => {
     mocks.listChannelGroups.mockResolvedValueOnce({ code: 200, data: [
       { id: 7, name: 'A', channelType: 1, settleRate: 1, models: 'gpt-4o,gpt-4o-mini', enabled: true },
       { id: 9, name: 'B', channelType: 1, settleRate: 0.8, models: 'gpt-4o,o3', enabled: true },
@@ -199,17 +210,16 @@ describe('TemplatesPanel 表单的 Tab 分区（直接 JSON 配置）', () => {
     // 新建默认绑 A：模型整单带出
     expect((groupInput().element as HTMLInputElement).value).toBe('7')
     expect((modelsSelect().element as HTMLInputElement).value).toBe('gpt-4o,gpt-4o-mini')
-    // 同类型增删（A+B）：类型不变，已填内容不动（模型不重置）
-    await groupInput().setValue('7,9')
-    expect((groupInput().element as HTMLInputElement).value).toBe('7,9')
-    expect((modelsSelect().element as HTMLInputElement).value).toBe('gpt-4o,gpt-4o-mini')
-    // 换到另一类型（C，Azure、无范围）：基线重置，范围空走自由填写
+    // 同类型换绑（A→B）：模型跟随新分组的范围带出
+    await groupInput().setValue('9')
+    expect((modelsSelect().element as HTMLInputElement).value).toBe('gpt-4o,o3')
+    // 换类型（C，Azure、无范围）：基线重置，范围空走自由填写（textarea）
     await groupInput().setValue('11')
     expect(wrapper.findAll('.el-dialog .select-stub-input')).toHaveLength(3)
     expect(wrapper.find('.el-dialog textarea[placeholder="gpt-4o,gpt-4o-mini"]').exists()).toBe(true)
-    // 回到同类型的 A+B：模型按两分组范围的交集带出
-    await groupInput().setValue('7,9')
-    expect((modelsSelect().element as HTMLInputElement).value).toBe('gpt-4o')
+    // 再换回 A：模型按 A 的范围整单带出
+    await groupInput().setValue('7')
+    expect((modelsSelect().element as HTMLInputElement).value).toBe('gpt-4o,gpt-4o-mini')
     wrapper.unmount()
   })
 
@@ -256,13 +266,13 @@ describe('TemplatesPanel 表单的 Tab 分区（直接 JSON 配置）', () => {
     const fill = editor().findAll('button').find(b => b.text() === t('nasub.templates.jsonTemplate'))
     await fill!.trigger('click')
     await nextTick()
-    expect((editor().get('.kv-row .kv-key input').element as HTMLInputElement).value).toBe('gpt-4o')
-    expect((editor().get('.kv-row .kv-value input').element as HTMLInputElement).value).toBe('gpt-4o-2024-08-06')
+    expect((editor().get('.kv-key input').element as HTMLInputElement).value).toBe('gpt-4o')
+    expect((editor().get('.kv-value input').element as HTMLInputElement).value).toBe('gpt-4o-2024-08-06')
     // 一键清空：行没了、值回空串
     const clear = editor().findAll('button').find(b => b.text() === t('nasub.editors.clear'))
     await clear!.trigger('click')
     await nextTick()
-    expect(editor().findAll('.kv-row')).toHaveLength(0)
+    expect(editor().findAll('.kv-key input')).toHaveLength(0)
     wrapper.unmount()
   })
 
@@ -279,9 +289,10 @@ describe('TemplatesPanel 表单的 Tab 分区（直接 JSON 配置）', () => {
     // 合法值正常回传
     await area().setValue('{"gpt-4o":"gpt-4o-2024-08-06"}')
     expect(editor().find('.code-error').exists()).toBe(false)
-    // 打坏它：就地报错，且组件不向父级回传非法值（保存天然拿不到坏 JSON）
+    // 打坏它：就地报错（原因条说清哪里不对；期望形态的警示条是另一条）
     await area().setValue('{"gpt-4o":}')
-    expect(editor().find('.code-error').text()).toBe(t('nasub.editors.jsonBad'))
+    expect(editor().find('.cje__alert:not(.cje__alert--guard)').text())
+      .toBe(i18n.global.t('nasub.editors.jsonBad', { name: t('nasub.templates.modelMapping') }))
     // 修好：报错消失。el-input 对「与 modelValue 相同的值」不回传（非法输入
     // 后原生框已被重置回合法串），恢复步的值必须真的变化才会再进校验
     await area().setValue('{"gpt-4o": "gpt-4o-2024-08-06"}')
@@ -292,7 +303,8 @@ describe('TemplatesPanel 表单的 Tab 分区（直接 JSON 配置）', () => {
 })
 
 /** 列表渲染形态：ProTable 的 default 槽包进真 el-table（列定义靠它注入
- *  表格上下文，行渲染也要它）——站点状态标记列的用例走这里。 */
+ *  表格上下文，行渲染也要它）——站点状态标记列与行操作（编辑弹窗）的
+ *  用例走这里。actions 具名槽挂在表格后面，行取第一行。 */
 async function mountList() {
   const wrapper = mount(TemplatesPanel, {
     global: {
@@ -301,8 +313,10 @@ async function mountList() {
         teleport: true,
         ProTable: {
           props: ['table'],
-          template: '<div class="protable-stub"><el-table :data="table.rows"><slot /></el-table></div>'
-        }
+          template: '<div class="protable-stub"><el-table :data="table.rows"><slot /></el-table>' +
+            '<slot name="actions" :row="table.rows[0]" /></div>'
+        },
+        ...selectStubs
       }
     }
   })
@@ -331,6 +345,31 @@ describe('TemplatesPanel 模板列表的站点状态标记', () => {
     expect(rows[0].find('.pool-state-tag').exists()).toBe(false)
     expect(rows[1].find('.pool-state-tag').text()).toBe(t('nasub.templates.poolStopped'))
     expect(rows[2].find('.pool-state-tag').text()).toBe(t('nasub.templates.poolDisabled'))
+    wrapper.unmount()
+  })
+})
+
+describe('TemplatesPanel 编辑弹窗的渠道分组只读', () => {
+  // 绑定分组创建后锁定：编辑弹窗里渠道分组下拉禁用，提示语换成锁定口径
+  // （换分组走新建模板）——列表的编辑按钮经 actions 槽点进去
+  it('编辑模板：渠道分组下拉禁用，提示绑定创建后不可更改', async() => {
+    mocks.listTemplates.mockResolvedValueOnce({ code: 200, data: { list: [{
+      id: 5, name: 't5', groupIds: [7], channelGroupNames: ['官方直连'], channelType: 1,
+      baseUrl: 'https://api.example.com', models: 'gpt-4o', groupName: 'default', poolId: 1,
+      poolName: 'p1', priority: 0, weight: 0, enabled: true
+    }] as never, count: 1 }})
+    const wrapper = await mountList()
+    const edit = wrapper.findAll('button').find(b => b.text() === t('common.edit'))
+    await edit!.trigger('click')
+    await flushPromises()
+    await nextTick()
+    const inputs = wrapper.findAll('.el-dialog .select-stub-input')
+    // [0]=站点（恒锁定） [1]=渠道分组（编辑只读） [2]=远端分组 [3]=模型
+    expect(inputs).toHaveLength(4)
+    expect(inputs[1].attributes('disabled')).toBeDefined()
+    // 模型仍按存量行回显，未被只读的分组连累
+    expect((inputs[3].element as HTMLInputElement).value).toBe('gpt-4o')
+    expect(wrapper.get('.el-dialog').text()).toContain(t('nasub.templates.channelGroupLocked'))
     wrapper.unmount()
   })
 })

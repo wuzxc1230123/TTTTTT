@@ -221,3 +221,47 @@
   margin-bottom: 12px;
   flex-wrap: wrap;
 }
+
+// ── 弹窗体限高 ────────────────────────────────────────────────
+// 挂在 el-dialog 上的全局类（append-to-body 后弹窗落在 body，样式必须全局）：
+// 内容再长也只在弹窗内滚动，footer（取消/确定）恒在视口内。原来只有
+// 渠道修改与模板两个弹窗各自定义了这一规则，这里收成公共类给全部弹窗用。
+.ga-dlg .el-dialog__body {
+  max-height: 66vh;
+  overflow: auto;
+}
+
+// ── 弹窗/详情页里的汇总行 ────────────────────────────────────
+// SupplyDetail 与 SettleBillChannels 两处复制粘贴的同款样式收编：一行
+// 状态计数/合计，等宽数字，浅底圆角条。
+.sum-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  color: var(--ga-text-2);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  background: var(--ga-bg-subtle);
+  border-radius: var(--ga-radius);
+}
+
+// ── JSON 字段保存被拦时的提示 ────────────────────────────────
+// 保存被拦后页面滚到出问题的 JSON 编辑器并闪一下红边（jsonFieldGuard 挂类），
+// 让人一眼看到是哪一个。只动 box-shadow，不参与布局。
+@keyframes ga-json-flash {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(0, 0, 0, 0);
+  }
+
+  35% {
+    box-shadow: 0 0 0 5px var(--el-color-danger-light-7);
+  }
+}
+
+.is-json-flash {
+  animation: ga-json-flash 1.3s ease-out 1;
+}

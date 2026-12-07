@@ -57,8 +57,10 @@ const settleSpan = computed(() => (hasSettle.value ? 8 : 12))
 .stat-card {
   height: 100%;
   padding: 12px 16px;
-  background: var(--el-fill-color-light);
-  border-radius: 4px;
+  background: var(--ga-bg-container);
+  border: 1px solid var(--ga-border-light);
+  border-radius: var(--ga-radius);
+  box-shadow: var(--ga-shadow-sm);
 }
 
 .stat-label {

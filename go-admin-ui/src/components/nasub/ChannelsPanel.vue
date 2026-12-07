@@ -8,111 +8,6 @@
       :stale="usage?.stale"
     />
 
-    <div class="list-head">
-      <h2 class="list-title">{{ $t('nasub.channels.panelTitle') }}</h2>
-      <div class="list-actions">
-        <!-- 上号：后台与工作台都走各自的添加供货页（/nasub/admin/upload、
-             /portal/upload，按渠道分组匹配上号）；按钮随权限
-             （nasub:channels:add）显隐。旧的单模板上号弹窗已下线 -->
-        <el-button
-          v-permisaction="['nasub:channels:add']"
-          type="primary"
-          @click="goUpload"
-        >{{ $t('nasub.channels.addTitle') }}</el-button>
-        <el-button :loading="table.loading" @click="refresh">
-          {{ $t('nasub.portal.refresh') }}
-        </el-button>
-      </div>
-    </div>
-
-    <!-- 筛选（工作台同款横排）：关键字（批次名称/渠道名）/ 渠道类型 / 站点 /
-         模板 / 状态 / 归属（后台独有）；站点与模板联动规则见
-         channel-filter-options -->
-    <div class="filter-row">
-      <el-input
-        v-model="table.query.name"
-        clearable
-        :placeholder="$t('nasub.portal.keywordPh')"
-        class="filter-keyword"
-        @keyup.enter="table.search()"
-        @clear="table.search()"
-      />
-      <el-select v-model="table.query.type" clearable :placeholder="$t('nasub.portal.filterType')" class="filter-select" @change="table.search()">
-        <el-option v-for="tp in typeOptions" :key="tp.value" :label="tp.label" :value="tp.value" />
-      </el-select>
-      <el-select
-        v-model="table.query.poolId"
-        clearable
-        filterable
-        :placeholder="$t('nasub.channels.pool')"
-        class="filter-select"
-        @change="onPoolFilterChange"
-      >
-        <el-option
-          v-for="p in searchPoolOptions"
-          :key="p.id"
-          :value="p.id"
-          :label="p.name ? `${p.name} (#${p.id})` : `#${p.id}`"
-        />
-      </el-select>
-      <el-select
-        v-model="table.query.templateId"
-        clearable
-        filterable
-        :placeholder="$t('nasub.channels.template')"
-        class="filter-select"
-        @change="table.search()"
-      >
-        <el-option
-          v-for="tp in templateOptions"
-          :key="tp.id"
-          :value="tp.id"
-          :label="tp.name ? `${tp.name} (#${tp.id})` : `#${tp.id}`"
-        />
-      </el-select>
-      <el-select v-model="table.query.status" class="filter-select" @change="table.search()">
-        <el-option :label="$t('nasub.channels.enabled')" :value="1" />
-        <el-option :label="$t('nasub.channels.disabled')" :value="2" />
-        <el-option :label="$t('nasub.channels.allStatus')" :value="0" />
-      </el-select>
-      <!-- 归属：供应商下拉（user_id 精确过滤；结算场景
-           最常用的"选供应商看总额"不再手打名字） -->
-      <el-select
-        v-model="table.query.ownerId"
-        clearable
-        filterable
-        :placeholder="$t('nasub.channels.owner')"
-        class="filter-select"
-        @change="table.search()"
-      >
-        <el-option v-for="s in suppliers" :key="s.userId" :label="s.username" :value="s.userId" />
-      </el-select>
-      <el-button link @click="clearFilters">{{ $t('nasub.portal.clearFilters') }}</el-button>
-    </div>
-
-    <!-- 批量条：勾选后出现，批量测试（前端并发循环现有测试接口）与批量启停 -->
-    <div v-if="table.selection.length > 0" class="batch-bar">
-      <span class="batch-count">{{ $t('nasub.portal.selectedOf', { count: table.selection.length }) }}</span>
-      <el-button
-        size="small"
-        type="primary"
-        :loading="batchRunning"
-        @click="runBatchTest"
-      >{{ $t('nasub.portal.batchTest') }}</el-button>
-      <el-button
-        size="small"
-        type="success"
-        :loading="batchStatusRunning"
-        @click="batchSetStatus(true)"
-      >{{ $t('nasub.portal.batchEnable') }}</el-button>
-      <el-button
-        size="small"
-        type="danger"
-        :loading="batchStatusRunning"
-        @click="batchSetStatus(false)"
-      >{{ $t('nasub.portal.batchDisable') }}</el-button>
-    </div>
-
     <!-- 批次汇总（渠道主表）：本页渠道挂的每次上号提交一行——已用 = 批次
          下全部渠道（含软删）的消耗实时汇总，已结 = 已结算批次账单的面额
          合计，待结 = 已用 − 已结；三数读时现算、不落库。点批次名称即按该
@@ -152,7 +47,115 @@
       </el-collapse-item>
     </el-collapse>
 
+    <!-- 筛选走 ProTable 的 search 槽（搜索面板栅格 + 自动折叠 + 窄屏抽屉）：
+         关键字（批次名称/渠道名）/ 渠道类型 / 站点 / 模板 / 状态 /
+         归属（后台独有）；站点与模板联动规则见 channel-filter-options -->
     <ProTable :table="table" row-key="id" selection :actions-width="240">
+      <template #search>
+        <el-form-item :label="$t('nasub.portal.keyword')">
+          <el-input
+            v-model="table.query.name"
+            clearable
+            :placeholder="$t('nasub.portal.keywordPh')"
+            @clear="table.search()"
+          />
+        </el-form-item>
+        <el-form-item :label="$t('nasub.portal.colType')">
+          <el-select v-model="table.query.type" clearable :placeholder="$t('nasub.portal.filterType')" @change="table.search()">
+            <el-option v-for="tp in typeOptions" :key="tp.value" :label="tp.label" :value="tp.value" />
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="$t('nasub.channels.pool')">
+          <el-select
+            v-model="table.query.poolId"
+            clearable
+            filterable
+            :placeholder="$t('nasub.channels.allStatus')"
+            @change="onPoolFilterChange"
+          >
+            <el-option
+              v-for="p in searchPoolOptions"
+              :key="p.id"
+              :value="p.id"
+              :label="p.name ? `${p.name} (#${p.id})` : `#${p.id}`"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="$t('nasub.channels.template')">
+          <el-select
+            v-model="table.query.templateId"
+            clearable
+            filterable
+            :placeholder="$t('nasub.channels.allStatus')"
+            @change="table.search()"
+          >
+            <el-option
+              v-for="tp in templateOptions"
+              :key="tp.id"
+              :value="tp.id"
+              :label="tp.name ? `${tp.name} (#${tp.id})` : `#${tp.id}`"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="$t('nasub.portal.colStatus')">
+          <el-select v-model="table.query.status" @change="table.search()">
+            <el-option :label="$t('nasub.channels.enabled')" :value="1" />
+            <el-option :label="$t('nasub.channels.disabled')" :value="2" />
+            <el-option :label="$t('nasub.channels.allStatus')" :value="0" />
+          </el-select>
+        </el-form-item>
+        <!-- 归属：供应商下拉（user_id 精确过滤；结算场景
+             最常用的"选供应商看总额"不再手打名字） -->
+        <el-form-item v-if="admin" :label="$t('nasub.channels.owner')">
+          <el-select
+            v-model="table.query.ownerId"
+            clearable
+            filterable
+            :placeholder="$t('nasub.channels.allStatus')"
+            @change="table.search()"
+          >
+            <el-option v-for="s in suppliers" :key="s.userId" :label="s.username" :value="s.userId" />
+          </el-select>
+        </el-form-item>
+      </template>
+
+      <template #toolbar>
+        <!-- 上号：后台与工作台都走各自的添加供货页（/nasub/admin/upload、
+             /portal/upload，按渠道分组匹配上号）；按钮随权限
+             （nasub:channels:add）显隐。旧的单模板上号弹窗已下线 -->
+        <el-button
+          v-permisaction="['nasub:channels:add']"
+          type="primary"
+          @click="goUpload"
+        >{{ $t('nasub.channels.addTitle') }}</el-button>
+        <!-- 归属筛选路由带来的批次名等一整套复位：比内置重置多清掉路由
+             keyword，所以留在工具栏而不是用 ProTable 自带的 -->
+        <el-button link @click="clearFilters">{{ $t('nasub.portal.clearFilters') }}</el-button>
+
+        <!-- 批量条：勾选后出现，批量测试（前端并发循环现有测试接口）与批量启停 -->
+        <template v-if="table.selection.length > 0">
+          <span class="batch-count">{{ $t('nasub.portal.selectedOf', { count: table.selection.length }) }}</span>
+          <el-button
+            type="primary"
+            plain
+            :loading="batchRunning"
+            @click="runBatchTest"
+          >{{ $t('nasub.portal.batchTest') }}</el-button>
+          <el-button
+            type="success"
+            plain
+            :loading="batchStatusRunning"
+            @click="batchSetStatus(true)"
+          >{{ $t('nasub.portal.batchEnable') }}</el-button>
+          <el-button
+            type="danger"
+            plain
+            :loading="batchStatusRunning"
+            @click="batchSetStatus(false)"
+          >{{ $t('nasub.portal.batchDisable') }}</el-button>
+        </template>
+      </template>
+
       <!-- 渠道ID：本地 id 主显（系统内沟通/筛选都用它），远端 new-api 的
            id 次行小字——在远端平台操作时才需要它 -->
       <el-table-column :label="$t('nasub.channels.channelId')" min-width="110">
@@ -185,7 +188,7 @@
       </el-table-column>
       <el-table-column :label="$t('nasub.portal.colModels')" min-width="90">
         <template #default="{ row }">
-          <el-tooltip :content="row.models" placement="top">
+          <el-tooltip :content="row.models" :disabled="!row.models" placement="top">
             <span>{{ $t('nasub.portal.modelCount', { count: modelCount(row) }) }}</span>
           </el-tooltip>
         </template>
@@ -260,10 +263,6 @@
       v-model:visible="detail.visible"
       :channel="detail.channel"
       :disable-failed="!!detail.channel && disableFailed.includes(detail.channel.id)"
-      @test="detail.channel && openTest(detail.channel)"
-      @edit="detail.channel && openEdit(detail.channel)"
-      @toggle="detail.channel && toggleRow(detail.channel)"
-      @retry="detail.channel && retryRow(detail.channel)"
     />
   </div>
 </template>
@@ -285,6 +284,7 @@ import {
 } from '@/components/nasub/channel-filter-options'
 import { useTable } from '@/composables'
 import { useVisiblePolling } from '@/composables/useVisiblePolling'
+import { fmtMinute } from '@/utils/format'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
 import {
   listChannels, setChannelStatus, retryPlacement, testChannel,
@@ -295,10 +295,11 @@ import {
 
 /**
  * 后台渠道管理（/nasub/admin/channels，设计文档 §5.2）：与工作台
- * /portal/channels 同一套结构（统计卡 + 横排筛选 + 批量条 + 精简列表 +
- * 详情弹窗），后台独有的部分保留——配置详情展开行、模板/归属筛选、
- * 结算折扣、30s 自动刷新；工作台有而这里补齐的：类型筛选、批量测试
- * 与批量启停、手动刷新、详情弹窗。启停先改 new-api、成功后再落库。
+ * /portal/channels 同一套结构（统计卡 + ProTable 搜索槽筛选 + 工具栏
+ * （上号/清筛选/勾选后的批量条）+ 批次汇总折叠面板 + 精简列表 + 详情
+ * 弹窗），后台独有的部分保留——模板/归属筛选、结算折扣、30s 自动刷新；
+ * 工作台有而这里补齐的：类型筛选、批量测试与批量启停、详情弹窗。启停
+ * 先改 new-api、成功后再落库。
  */
 const props = withDefaults(defineProps<{ admin?: boolean }>(), { admin: false })
 
@@ -308,7 +309,7 @@ const { t } = useI18n()
 
 const typeName = (id: number) => channelTypeOf(id).name
 const modelCount = (row: ChannelItem) => (row.models || '').split(',').filter(Boolean).length
-const formatTime = (sec?: number) => (sec ? new Date(sec * 1000).toLocaleString() : '—')
+const formatTime = (sec?: number) => (sec ? fmtMinute(sec * 1000) : '—')
 
 const types = ref<ChannelTypeView[]>([])
 const poolNames = ref<Map<number, { name: string; accept_new: boolean; enabled?: boolean }>>(new Map())
@@ -601,46 +602,11 @@ function clearFilters() {
 // 渠道ID列的远端 id 次行：弱化小字
 .remote-id { color: var(--el-text-color-secondary); font-size: 12px; }
 
-.list-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 10px;
-}
-
-.list-title {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
-}
-
-.list-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.filter-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-  margin-bottom: 12px;
-}
-
-.filter-keyword { width: 240px; }
-
-.filter-select { width: 150px; }
-
-.batch-bar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 12px;
-  margin-bottom: 10px;
-  background: var(--el-color-primary-light-9);
-  border-radius: 4px;
+// 批量操作随工具栏出现（勾选后才有内容）：计数与按钮的间距对齐工具栏
+.batch-count {
+  margin-left: 4px;
+  color: var(--el-text-color-regular);
+  font-size: 13px;
 }
 
 // 批次汇总（上传主表的子表汇总）：折叠面板 + 紧凑小表，金额 5 位小数与
@@ -657,11 +623,6 @@ function clearFilters() {
   font-size: 13px;
   font-weight: 600;
   color: var(--el-text-color-primary);
-}
-
-.batch-count {
-  color: var(--el-text-color-regular);
-  font-size: 13px;
 }
 
 .name-link {

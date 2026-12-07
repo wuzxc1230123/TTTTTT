@@ -2,9 +2,11 @@
   <el-dialog
     v-model="visible"
     :title="bill ? `${$t('nasub.users.billDetailTitle')} · ${bill.billDate} ${bill.label}` : $t('nasub.users.billDetailTitle')"
-    width="860px"
+    width="960px"
+    top="6vh"
+    append-to-body
     destroy-on-close
-    class="bill-channels-dialog"
+    class="ga-dlg bill-channels-dialog"
   >
     <!-- 账单冻结值条：明细行在这里只读展开（出账时点冻结的读数与面额） -->
     <div v-if="bill" class="sum-line">
@@ -34,6 +36,10 @@
         <el-empty :description="$t('nasub.users.noDetails')" />
       </template>
     </el-table>
+
+    <template #footer>
+      <el-button @click="visible = false">{{ $t('common.close') }}</el-button>
+    </template>
   </el-dialog>
 </template>
 
@@ -74,22 +80,11 @@ async function load() {
 </script>
 
 <style lang="scss" scoped>
-.sum-line {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 18px;
-  margin-bottom: 14px;
-  padding: 10px 14px;
-  background: var(--el-fill-color-light);
-  border-radius: 6px;
-  font-size: 13px;
-  color: var(--el-text-color-secondary);
-
-  b {
-    color: var(--el-text-color-primary);
-    font-weight: 600;
-    margin-left: 4px;
-  }
+/* 汇总条本体在 admin.scss 的共享 .sum-line；这里只补 b 的强调色 */
+.sum-line b {
+  color: var(--ga-text-1);
+  font-weight: 600;
+  margin-left: 4px;
 }
 
 .label-line {

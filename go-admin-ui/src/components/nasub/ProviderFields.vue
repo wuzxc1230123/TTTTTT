@@ -25,14 +25,14 @@
           :label="o.labelKey ? t(o.labelKey) : o.label"
         />
       </el-select>
-      <!-- Vertex 部署区域：双模式 JSON 编辑框（可视化 ↔ 代码，复用
-           CodeJsonEditor），「填入默认选项」按钮带入默认区域（模板基线，
-           无则内置默认） -->
-      <CodeJsonEditor
+      <!-- Vertex 部署区域：可视化（默认区域 + 模型专用区域行）↔ 手动编辑
+           JSON，「填入模板」带入模板基线（无则内置默认 global）。field 是
+           保存被拦时定位用的 id（与 providerJsonFields 同一口径） -->
+      <VertexRegionEditor
         v-else-if="f.widget === 'vertexRegion'"
         :model-value="String(model[f.key] ?? '')"
-        :rows="4"
-        :templates="vertexDefaults"
+        :field="providerJsonFieldId(f.key)"
+        :template-baseline="templateOther"
         @update:model-value="emit('set', f.key, $event)"
       />
       <el-switch
@@ -52,14 +52,17 @@
  * 随密钥走的类型附加配置（other/settings/organization）。字段规格、显隐
  * 条件与文案键都来自 schema（src/constants/nasubChannelTypes.ts），本组件
  * 只管渲染；值经 set 事件回写父级 model，不直接改 prop。Vertex 的部署
- * 地区是双模式 JSON 编辑框（CodeJsonEditor，可视化 ↔ 代码），「填入默认
- * 选项」一键带入模板基线（templateOther，未配置时用内置默认区域）。
+ * 地区是专用双模式编辑器（VertexRegionEditor，可视化默认区域+模型专用行
+ * ↔ 手动 JSON），「填入模板」一键带入模板基线（templateOther，未配置时
+ * 用内置默认区域）。
  */
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import CodeJsonEditor from '@/components/nasub/CodeJsonEditor.vue'
-import { DEFAULT_VERTEX_REGION, type ProviderField } from '@/constants/nasubChannelTypes'
+import VertexRegionEditor from '@/components/nasub/VertexRegionEditor.vue'
+import {
+  providerJsonFieldId, type ProviderField
+} from '@/constants/nasubChannelTypes'
 
 const props = withDefaults(defineProps<{
   fields: ProviderField[]
@@ -75,12 +78,6 @@ const { t } = useI18n()
 const visibleFields = computed(() =>
   props.fields.filter(f => !f.visibleWhen || props.model[f.visibleWhen.key] === f.visibleWhen.equals)
 )
-
-/** 部署区域的「填入默认选项」：模板基线优先，模板未配置用内置默认。 */
-const vertexDefaults = computed(() => [{
-  label: t('nasub.upload.vxFillDefault'),
-  value: props.templateOther.trim() || DEFAULT_VERTEX_REGION
-}])
 </script>
 
 <style lang="scss" scoped>

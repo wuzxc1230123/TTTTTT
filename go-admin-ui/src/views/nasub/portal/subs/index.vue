@@ -49,7 +49,7 @@
     <el-alert type="info" :closable="false" class="hint">{{ $t('nasub.subs.familyHint') }}</el-alert>
 
     <!-- 创建子供应商：建号（工作台角色，归属本总代）+ level=3 档案一步完成 -->
-    <el-dialog v-model="make.visible" :title="$t('nasub.subs.createTitle')" width="440px" :close-on-click-modal="false">
+    <el-dialog v-model="make.visible" :title="$t('nasub.subs.createTitle')" width="440px" top="6vh" append-to-body :close-on-click-modal="false" class="ga-dlg">
       <el-form :model="make.model" label-width="auto" @submit.prevent>
         <el-form-item :label="$t('nasub.users.username')" required>
           <el-input v-model="make.model.username" maxlength="64" />
@@ -69,7 +69,7 @@
     </el-dialog>
 
     <!-- 修改子供应商：改名 + 可选重置密码；归属与类型（level 3）不可在此改 -->
-    <el-dialog v-model="edit.visible" :title="$t('common.edit')" width="440px" :close-on-click-modal="false">
+    <el-dialog v-model="edit.visible" :title="$t('common.edit')" width="440px" top="6vh" append-to-body :close-on-click-modal="false" class="ga-dlg">
       <el-form :model="edit.model" label-width="auto" @submit.prevent>
         <el-form-item :label="$t('nasub.users.username')">
           <el-input :model-value="edit.model.username" disabled />
@@ -105,6 +105,7 @@ import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
 import SupplierSuppliesDialog from '@/components/nasub/SupplierSuppliesDialog.vue'
 import { useTable } from '@/composables'
+import { fmtMinute } from '@/utils/format'
 import { listSubSuppliers, createSubSupplier, updateSubSupplier, type SupplierView } from '@/api/nasub'
 // Must match the menu_name the backend serves, or keep-alive silently misses
 defineOptions({ name: 'NaSubPortalSubs' })
@@ -190,14 +191,6 @@ const chans = reactive<{ visible: boolean; supplier: SupplierView | null }>({ vi
 const openChannels = (row: SupplierView) => {
   chans.supplier = row
   chans.visible = true
-}
-
-/** Timestamp to the minute -- the list's 成为子供应商 column. */
-const fmtMinute = (v: number | string) => {
-  if (!v) return ''
-  const d = new Date(v)
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
 </script>
 

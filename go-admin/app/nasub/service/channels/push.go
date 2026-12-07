@@ -7,9 +7,11 @@ import (
 	"time"
 )
 
-// 上号是异步落库（设计变更）：保存请求只做校验并把渠道行记成 pending，
-// 由 worker 的推送队列按站点限速逐个推到 new-api 并回填远程 id（推造名
-// 由批次名称生成，remark 用于断answer 后按标识找回）。
+// 上号是同步推送（方案 B，见 createMatched）：密钥只随请求飞行、不落库，提交
+// 时逐命中并行推到 new-api，推成功的按远端 id 记成 created；没推出去的命中
+// 不落库——处置是补齐（RetryOfSupply，带上密钥重新提交那几个命中）。推送名
+// 的随机后缀是唯一性所在：站点响应没带回 id 时按推送名读回确认；remark
+// （归属＋随机数）在站点面板上标出这条渠道是谁的。
 
 // nameAlphabet is the random suffix's alphabet: unambiguous letters and digits.
 const nameAlphabet = "abcdefghjkmnpqrstuvwxyz23456789"

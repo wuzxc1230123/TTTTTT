@@ -2,9 +2,11 @@
   <el-dialog
     v-model="visible"
     :title="supply ? $t('nasub.supplies.viewTitle', { label: supply.label }) : $t('nasub.supplies.viewTitle', { label: '' })"
-    width="860px"
+    width="960px"
+    top="6vh"
+    append-to-body
     destroy-on-close
-    class="supply-view-dialog"
+    class="ga-dlg supply-view-dialog"
   >
     <!-- 只读面：批次（上传主表）提交时的配置原样展示。密钥不落库，这里只有
          密钥数量；extra 对供应商剥过 base_url，展示即所见。 -->
@@ -19,7 +21,9 @@
       <el-descriptions-item :label="$t('nasub.upload.rpmEnable')">{{ rpmLabel }}</el-descriptions-item>
       <el-descriptions-item :label="$t('nasub.upload.proxyLabel')" :span="2">{{ supply.proxy || '—' }}</el-descriptions-item>
       <el-descriptions-item :label="$t('nasub.upload.modelMapping')" :span="2">
-        <code v-if="modelMapping" class="mm">{{ modelMapping }}</code>
+        <!-- 只读展示也走编辑器同款排版：缩进 2 格 + 语法着色，等宽由
+             --ga-font-mono 保证（原来挂在 --el-font-family 上，等宽从未生效） -->
+        <pre v-if="modelMapping" class="mm" v-html="mappingHtml" />
         <span v-else>—</span>
       </el-descriptions-item>
       <el-descriptions-item
@@ -43,9 +47,9 @@
       <el-descriptions-item :label="$t('nasub.channels.owner')" :span="2">{{ owner }}</el-descriptions-item>
     </el-descriptions>
 
-    <div class="submit-row">
+    <template #footer>
       <el-button type="primary" @click="visible = false">{{ $t('common.dialogConfirm') }}</el-button>
-    </div>
+    </template>
   </el-dialog>
 </template>
 
@@ -56,6 +60,8 @@ import { useI18n } from 'vue-i18n'
 import StatusTag from '@/components/nasub/StatusTag.vue'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
 import type { ProviderField } from '@/constants/nasubChannelTypes'
+import { highlightJson } from '@/utils/jsonHighlight'
+import { fmtMinute } from '@/utils/format'
 import { listChannelTypes, type ChannelTypeView, type SupplyRow } from '@/api/nasub'
 
 /**
@@ -123,6 +129,17 @@ const modelMapping = computed(() => {
   return typeof mm === 'string' && mm.trim() ? mm : ''
 })
 
+/** 展示文本：能解析就缩进 2 格；着色层会先转义用户文本，v-html 安全。 */
+const mappingHtml = computed(() => highlightJson(prettyOrRaw(modelMapping.value)))
+
+function prettyOrRaw(text: string): string {
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2)
+  } catch {
+    return text
+  }
+}
+
 // ---- 类型附加配置（extra 与类型字段目录的交集，出现即展示） ----
 const extraFields = computed(() => {
   const s = props.supply
@@ -144,28 +161,41 @@ function fieldValue(f: ProviderField, v: unknown): string {
 
 const created = computed(() => {
   const sec = props.supply?.created_time
-  return sec ? new Date(sec * 1000).toLocaleString() : '—'
+  return sec ? fmtMinute(sec * 1000) : '—'
 })
 
 const owner = computed(() => props.supply?.owner?.username || props.supply?.owner?.admin_username || '—')
 </script>
 
 <style lang="scss" scoped>
+/* 着色语义与 JsonCodeArea 同一套：浅色两套色相，暗色下换成深底可读的 */
 .mm {
-  display: block;
+  --mm-str: #16833a;
+  --mm-num: #b35c00;
+  --mm-lit: #953800;
+
+  margin: 0;
   padding: 6px 8px;
-  border-radius: 4px;
-  background: var(--el-fill-color-light);
-  color: var(--el-text-color-regular);
-  font-family: var(--el-font-family, monospace);
+  border-radius: var(--ga-radius-sm);
+  background: var(--ga-bg-subtle);
+  color: var(--ga-text-2);
+  font-family: var(--ga-font-mono);
   font-size: 12px;
+  line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-all;
 }
 
-.submit-row {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 14px;
+:global(html.dark) .mm {
+  --mm-str: #7ee787;
+  --mm-num: #f2cc60;
+  --mm-lit: #ff7b72;
 }
+
+:deep(.tok-key) { color: var(--el-color-primary); }
+:deep(.tok-str) { color: var(--mm-str); }
+:deep(.tok-num) { color: var(--mm-num); }
+:deep(.tok-bool),
+:deep(.tok-null) { color: var(--mm-lit); }
+:deep(.tok-punct) { color: var(--ga-text-2); }
 </style>

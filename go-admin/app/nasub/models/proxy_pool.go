@@ -27,9 +27,11 @@ type ProxyPoolItem struct {
 	LastCheckAt int64  // unix 秒；0 = 从未检测
 	LastError   string `gorm:"size:255"` // 最近失败原因（截断）
 	// AssignedCount 是分到这台代理的渠道数：提交留空代理时按「最少分配优先」
-	// 挑池子并 +1，任何时刻各代理计数差 ≤1——轮转均匀性的保证。渠道迁移
-	// （死代理的引用迁到替补，service.ReplaceProxyRefs）计数跟着渠道走：
-	// 迁走的从死代理减，接手的给替补加。
+	// 挑池子并 +1（挑选与 +1 同事务、候选行加锁，channels.assignPoolProxy）
+	// ——轮转均匀性的保证。计数跟着渠道走：命中的渠道没建出来/没落库就
+	// 还回（releasePoolProxy）；编辑把出口换离这台代理则交回、换到另一台
+	// 由它接手（movePoolProxyCount）；死代理的引用迁到替补时同样迁移
+	// （service.ReplaceProxyRefs）。软删的渠道仍在站点上（停用待恢复），不减。
 	AssignedCount int64
 	models.ControlBy
 	models.ModelTime

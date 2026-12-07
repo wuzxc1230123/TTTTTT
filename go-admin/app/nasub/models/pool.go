@@ -30,7 +30,9 @@ type Pool struct {
 	QuotaPerUnit float64 `gorm:"type:decimal(18,6)"`
 	// ServiceIdentity 是本系统在该站点的服务身份（用户名，非密）：站点审计
 	// 行的操作者与它相等 = 我方推送的回声，不等 = 站点带外改动。连接层开池
-	// 时自动发现（登录模式取登录名；PAT 模式经 /api/user/self）并回写本列。
+	// 时自动发现（登录模式取登录名；PAT 模式经 /api/user/self）并回写本列；
+	// 换登录账号/换地址保存时随 LoginSession 一起清空（connection.Save），
+	// 下一次开池按新身份重新发现。
 	ServiceIdentity string `gorm:"size:64"`
 	Version         int    `` // optimistic lock
 	UpdatedBy    int

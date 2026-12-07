@@ -101,6 +101,7 @@ import SettleBillChannelsDialog from '@/components/nasub/SettleBillChannelsDialo
 import SettlementDetailDialog from '@/components/nasub/SettlementDetailDialog.vue'
 import { useTable } from '@/composables'
 import { useUserStore } from '@/stores/user'
+import { fmtMinute } from '@/utils/format'
 import {
   listAllSettlements,
   type SettleBillRow, type SettlementItemRow, type SettlementLogRow
@@ -124,13 +125,6 @@ const range = ref<[string, string]>([
   String(Math.floor(Date.now() / 1000 - 30 * day)),
   String(Math.floor(Date.now() / 1000))
 ])
-
-/** Timestamp to the minute -- settlement times are recorded to the minute. */
-const fmtMinute = (v: number | string) => {
-  const d = new Date(v)
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
-}
 
 const search = () => table.search()
 

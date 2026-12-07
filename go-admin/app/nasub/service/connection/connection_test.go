@@ -180,6 +180,61 @@ func TestPoolCredentialShapeValidation(t *testing.T) {
 	}
 }
 
+// 换身份时站点行的「记忆」跟着作废：换地址、换登录账号 → login_session 与
+// service_identity 清空，下一次开池按新凭据重新登录、重新确认身份——留着
+// 就是拿旧账号的会话继续用、拿旧用户名做「我方」归因。同账号只改密码、或
+// 只改名 → 保留：会话仍属于这个用户，重新登录只会在站点上多占一个并发
+// 会话名额。
+func TestPoolReconnectDropsTheOldSessionAndIdentity(t *testing.T) {
+	for name, tc := range map[string]struct {
+		in        Input
+		reconnect bool
+	}{
+		"rename only":                {Input{Name: "p1-renamed", BaseURL: "https://na.example"}, false},
+		"same user, new password":    {Input{Name: "p1", BaseURL: "https://na.example", PAT: "admin:new-pass"}, false},
+		"another user":               {Input{Name: "p1", BaseURL: "https://na.example", PAT: "ops:pass"}, true},
+		"another address, same user": {Input{Name: "p1", BaseURL: "https://other.example", PAT: "admin:pass", ConfirmAddressChange: true}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := newTestDB(t)
+			box := newTestBox(t, 0x2a)
+			id, _ := mergeSave(t, db, box, 0, Input{Name: "p1", BaseURL: "https://na.example", PAT: "admin:pass"})
+			// 开池后写回的登录会话与服务身份
+			session := box.NewAPI.Seal(fmt.Sprintf("pool:%d:login_session", id), []byte(`{"token":"t"}`))
+			if err := db.Model(&models.Pool{}).Where("id = ?", id).
+				Updates(map[string]any{"login_session": session, "service_identity": "admin"}).Error; err != nil {
+				t.Fatalf("plant the session and identity: %v", err)
+			}
+
+			m, err := Merge(db, box, id, tc.in)
+			if err != nil {
+				t.Fatalf("Merge: %v", err)
+			}
+			if m.Reconnect != tc.reconnect {
+				t.Fatalf("Reconnect = %v; want %v", m.Reconnect, tc.reconnect)
+			}
+			if _, err := Save(context.Background(), db, box, m, 1); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+			var row models.Pool
+			if err := db.First(&row, "id = ?", id).Error; err != nil {
+				t.Fatalf("reload row: %v", err)
+			}
+			if tc.reconnect {
+				if len(row.LoginSession) != 0 || row.ServiceIdentity != "" {
+					t.Fatalf("the old identity's session (%d bytes) / identity %q survived the change",
+						len(row.LoginSession), row.ServiceIdentity)
+				}
+				return
+			}
+			if len(row.LoginSession) == 0 || row.ServiceIdentity != "admin" {
+				t.Fatalf("nothing changed identity, yet the session (%d bytes) / identity %q was dropped",
+					len(row.LoginSession), row.ServiceIdentity)
+			}
+		})
+	}
+}
+
 func TestLoginModePoolIDsClassifiesCredentials(t *testing.T) {
 	db := newTestDB(t)
 	box := newTestBox(t, 0x2a)

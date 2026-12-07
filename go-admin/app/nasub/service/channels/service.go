@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -101,7 +102,7 @@ type ListItem struct {
 	// nil = 该渠道没有附加配置。
 	EditExtra *newapi.Extra `json:"edit_extra,omitempty"`
 	// EditSetting：spec 冻结的出口代理与 RPM（修改弹窗回填；供应商与管理
-	// 员都可见——代理是渠道 owner 自带的基础设施）。nil = 未配置。
+	// 员都可见）。池代理对供应商去掉凭据回显（maskPoolProxy）。nil = 未配置。
 	EditSetting *SettingPublic `json:"edit_setting,omitempty"`
 	// SpecMode/SpecMultiKeyMode/SpecGroup：spec 冻结的密钥模式、聚合策略与
 	// 分组——表格配置详情展示用，非机密（密钥本身在密文列，永不回显）。
@@ -245,7 +246,8 @@ func item(c Caller, pools *connection.Pools, m Mapping, found map[PoolChannel]ne
 			e = supplierEditExtra(e)
 		}
 		it.EditExtra = &e
-		// 出口代理/RPM 对可编辑方回显（proxy 是渠道 owner 自带的基础设施）。
+		// 出口代理/RPM 对可编辑方回显。池代理的凭据在 List/Get 出口前被
+		// maskPoolProxy 抹掉——它是平台的共享基础设施，不是 owner 自带的。
 		if st := parseSettingPublic(sp.Extra.Setting); st != (SettingPublic{}) {
 			it.EditSetting = &st
 		}
@@ -433,9 +435,15 @@ func (s Service) List(ctx context.Context, c Caller, q ListQuery) ([]ListItem, i
 		ids = append(ids, id)
 	}
 	cfgs = supplyCfgs(ctx, orm, ids)
+	// 供应商不拿池代理的凭据（见 maskPoolProxy）；空表 = 不遮（管理员与非供应商）。
+	proxyMask := map[string]bool{}
+	if c.Supplier {
+		proxyMask = supplierProxyMask(ctx, orm)
+	}
 	out := make([]ListItem, len(ms))
 	for i, m := range ms {
 		out[i] = item(c, pools, m, found, down, tplNames, tplRates, rates, cfgs)
+		maskPoolProxy(&out[i], proxyMask)
 	}
 	// 消耗列按快照口径（同步日志聚合已下线）：渠道字段的 used_quota 由
 	// new-api 批量刷盘滞后数分钟，item() 已换算美元（÷主站点
@@ -626,12 +634,16 @@ func supplySettled(ctx context.Context, orm *gorm.DB, supplyIDs []int) map[int]f
 		SupplyID int
 		Settled  float64
 	}
-	_ = orm.WithContext(ctx).Raw(`SELECT COALESCE(NULLIF(b.supply_id, 0), c.supply_id) AS supply_id,
+	// 读失败按 0 展示并留痕（与上面的聚合同一哲学：列表不能因为一个统计列
+	// 挂掉）：已结显示为 0 时待结会虚高到已用全额，日志是核对时的线索。
+	if err := orm.WithContext(ctx).Raw(`SELECT COALESCE(NULLIF(b.supply_id, 0), c.supply_id) AS supply_id,
 			COALESCE(SUM(b.face_usd), 0) AS settled
 		FROM nasub_settle_bill b LEFT JOIN nasub_channel c ON c.id = b.channel_id
 		WHERE b.status = ? AND COALESCE(NULLIF(b.supply_id, 0), c.supply_id) IN ?
 		GROUP BY COALESCE(NULLIF(b.supply_id, 0), c.supply_id)`,
-		models.BillSettled, supplyIDs).Scan(&rows).Error
+		models.BillSettled, supplyIDs).Scan(&rows).Error; err != nil {
+		logf("supply settled: %v", err)
+	}
 	for _, r := range rows {
 		out[r.SupplyID] = r.Settled
 	}
@@ -733,7 +745,11 @@ func (s Service) Get(ctx context.Context, c Caller, channelID int) (ListItem, er
 	if t.m.SupplyID > 0 {
 		cfgs = supplyCfgs(ctx, orm, []int{t.m.SupplyID})
 	}
-	return item(c, pools, t.m, found, down, tplNames, tplRates, rates, cfgs), nil
+	it := item(c, pools, t.m, found, down, tplNames, tplRates, rates, cfgs)
+	if c.Supplier {
+		maskPoolProxy(&it, supplierProxyMask(ctx, orm))
+	}
+	return it, nil
 }
 
 // Test runs new-api's channel test on the lead pool. When the channel's spec
@@ -778,8 +794,8 @@ func (s Service) SetStatus(ctx context.Context, c Caller, channelID, status int,
 	if err != nil {
 		return nil, err
 	}
-	if t.gone() {
-		return nil, errGone
+	if err := t.unreachable(); err != nil {
+		return nil, err
 	}
 	if status != 1 && status != 2 {
 		return nil, errf(http.StatusBadRequest, "status 只能为 1 或 2")
@@ -859,6 +875,63 @@ func parseSettingPublic(raw string) SettingPublic {
 	return out
 }
 
+// poolProxyAddresses answers the addresses of every proxy in the pool as
+// scheme://host[:port] — no credentials. A channel whose relay proxy is one
+// of them carries the pool's credentials: 提交留空代理时平台按最少分配从池里
+// 挑一台（assignPoolProxy），URL 连账号密码一起冻进渠道 setting。那是平台
+// 的基础设施、全体供应商共用的一把钥匙，不是「渠道 owner 自带」的地址。
+func poolProxyAddresses(ctx context.Context, orm *gorm.DB) (map[string]bool, error) {
+	var rows []models.ProxyPoolItem
+	if err := orm.WithContext(ctx).Select("scheme", "host").Where("deleted_at = 0").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		out[r.Scheme+"://"+r.Host] = true
+	}
+	return out, nil
+}
+
+// supplierProxyMask answers what a supplier's view masks against: the pool's
+// addresses, or nil when they could not be read — nil masks every proxy that
+// carries credentials, the closed side of a failed lookup.
+func supplierProxyMask(ctx context.Context, orm *gorm.DB) map[string]bool {
+	addresses, err := poolProxyAddresses(ctx, orm)
+	if err != nil {
+		logf("pool proxy addresses: %v", err)
+		return nil
+	}
+	return addresses
+}
+
+// maskProxy strips the credentials off a proxy address, leaving
+// scheme://host[:port]; anything without userinfo comes back as it was.
+func maskProxy(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		return raw
+	}
+	u.User = nil
+	return u.String()
+}
+
+// maskPoolProxy takes the pool's credentials out of a channel view before it
+// reaches a supplier: a relay proxy with userinfo whose address is in mask
+// (nil = every address) is echoed without it. The supplier still sees which
+// proxy the channel uses and may replace or clear it — SetKey reads the
+// masked form submitted back as "unchanged", so the round trip through the
+// edit form cannot strip the credentials off the channel. An empty mask
+// masks nothing (admins and non-suppliers see the full address).
+func maskPoolProxy(it *ListItem, mask map[string]bool) {
+	if it.EditSetting == nil || it.EditSetting.Proxy == "" {
+		return
+	}
+	masked := maskProxy(it.EditSetting.Proxy)
+	if masked != it.EditSetting.Proxy && (mask == nil || mask[masked]) {
+		it.EditSetting.Proxy = masked
+	}
+}
+
 func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey string, rawModels *string, rawExtra json.RawMessage, pol RelayPolicy, by int, byName string) ([]int64, error) {
 	key := CleanKey(rawKey)
 	if key == "" && rawModels == nil && len(rawExtra) == 0 && !pol.present() {
@@ -872,10 +945,35 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 	if err != nil {
 		return nil, err
 	}
-	if t.gone() {
-		return nil, errGone
+	if err := t.unreachable(); err != nil {
+		return nil, err
 	}
 	sp := ParseSpec(t.m.Spec)
+	// Azure 的三段式密钥（资源段|密钥|API版本）：先拆出纯密钥与渠道级的上游
+	// 地址、API 版本——地址与版本随新密钥换装，是这两个字段的权威来源（编辑
+	// 表单不再渲染它们，合并出的旧值以密钥覆盖）；key 为空（只改附加配置/
+	// 出口/模型）时不动，留空 = 保持现值。资源段解析失败按 400 拒。
+	keyBase, keyVer := "", ""
+	if sp.Type == typeAzure && key != "" {
+		pure, base, ver, perr := parseAzureKey(key)
+		if perr != nil {
+			return nil, perr
+		}
+		key = pure
+		keyBase, keyVer = base, ver
+	}
+	// AWS Claude 代理形态的换密钥：密钥行含逗号即「密钥,BaseURL」——拆出纯
+	// 密钥与渠道级 Base URL（白名单三个 AWS 官方地址），随密钥换装（同
+	// Azure 三段式）；不含逗号按 Bedrock 形态原样（AK/SK 或 ABSK 系统探测）。
+	awsKeyMode, keyBaseURL := "", ""
+	if sp.Type == typeAWS && key != "" && strings.Contains(key, ",") {
+		pure, base, perr := parseAwsClaudeProxyKey(key)
+		if perr != nil {
+			return nil, perr
+		}
+		key = pure
+		awsKeyMode, keyBaseURL = "claude_proxy", base
+	}
 	extra := sp.Extra // 未提交 extra 时沿用 spec 里的现值（patch 重放无害）
 	if len(rawExtra) > 0 {
 		parsed, perr := newapi.ParseExtra(rawExtra)
@@ -899,7 +997,24 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 		if !c.Supplier {
 			merged = mergeEditExtra(sp.Extra, parsed, editExtraKeys(rawExtra))
 		}
-		out, oerr := extraRules(sp.Type, merged, sp.BaseURL)
+		// Azure：表单已不渲染地址与版本（都随三段式密钥走）。无新密钥的
+		// extra 编辑按「留空 = 不动」回填渠道现值——提交里的空值是字段
+		// 不存在的形状，不是要清掉；有新密钥则下面整体以密钥为准。
+		if sp.Type == typeAzure && keyBase == "" {
+			if strings.TrimSpace(merged.BaseURL) == "" {
+				merged.BaseURL = sp.BaseURL
+			}
+			if strings.TrimSpace(merged.Other) == "" {
+				merged.Other = sp.Extra.Other
+			}
+		}
+		if keyBase != "" {
+			merged.BaseURL, merged.Other = keyBase, keyVer
+		}
+		if keyBaseURL != "" {
+			merged.BaseURL = keyBaseURL
+		}
+		out, oerr := extraRules(sp.Type, merged, sp.BaseURL, awsKeyMode)
 		if oerr != nil {
 			return nil, oerr
 		}
@@ -907,12 +1022,34 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 		sp.BaseURL = out.baseURL
 		sp.Extra = extra
 	}
+	// 有新密钥：地址与版本无条件随密钥换装（覆盖上面从 spec/表单合出来的值）。
+	if keyBase != "" {
+		sp.BaseURL = keyBase
+		sp.Extra.BaseURL = keyBase
+		sp.Extra.Other = keyVer
+		extra = sp.Extra
+	}
+	// AWS claude_proxy 换密钥：Base URL 随密钥行换装；bedrock 换密钥保持
+	// 渠道级地址（sp.BaseURL 权威），只同步 extra 镜像。
+	if keyBaseURL != "" {
+		sp.BaseURL = keyBaseURL
+		sp.Extra.BaseURL = keyBaseURL
+		extra = sp.Extra
+	}
 	// 出口代理 / RPM：与 extra 同为 patch 语义——字段出现才改（nil = 不动），
 	// 显式空 = 清除。值组合进渠道的 new-api setting（relay 出口）。
+	var proxyWas, proxyNow string
 	if pol.present() {
 		cur := parseSettingPublic(sp.Extra.Setting)
+		proxyWas = cur.Proxy
 		if pol.Proxy != nil {
-			cur.Proxy = strings.TrimSpace(*pol.Proxy)
+			// 掩码回显的往返：供应商拿到的是去掉凭据的池代理（maskPoolProxy），
+			// 编辑表单原样提交回来 = 没改——照单全收会把凭据抹掉、把渠道的
+			// 出口改坏。清空（空串）与换成别的地址都照常生效。
+			submitted := strings.TrimSpace(*pol.Proxy)
+			if cur.Proxy == "" || submitted != maskProxy(cur.Proxy) {
+				cur.Proxy = submitted
+			}
 		}
 		if pol.RpmLimit != nil {
 			cur.RpmLimit = *pol.RpmLimit
@@ -935,6 +1072,7 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 			return nil, errf(http.StatusBadRequest, "配置了爬坡时间就必须启用 RPM 上限")
 		}
 		sp.Extra.Setting = composeSetting(cur.Proxy, cur.RpmLimit, cur.RpmRampMinutes)
+		proxyNow = cur.Proxy
 		// extra 是 sp.Extra 的值拷贝(上面的 rawExtra 分支),本块只改了
 		// sp.Extra.Setting——不同步的话 fanOut 发的还是旧 setting:RPM/代理
 		// 的修改会落本地 spec 却不推远端(reconcile 也不补,因为 config_dirty
@@ -989,6 +1127,8 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 	if err := UpdateChannelEdit(wctx, orm, t.m.ChannelID, spec, by); err != nil {
 		return nil, err
 	}
+	// 出口换了：离开的那台池代理交回这条渠道的分配计数，接手的记上。
+	movePoolProxyCount(wctx, orm, proxyWas, proxyNow)
 	// 未能送达的站点标 config_dirty：reconcile 会按新 spec（附加配置与模型）
 	// 重推——patch 不带 key 字段，站点保留其现有密钥（方案 B：密钥不落库，
 	// 轮换的新密钥对当时离线的站点无法自动补达，恢复后需重新提交密钥）。
@@ -1154,7 +1294,11 @@ func (s Service) Types(ctx context.Context, c Caller) ([]map[string]any, error) 
 	// 交集，停用组行不摘也无人可选）——同一模板在不同分组下候选随口径收
 	// 窄，所见即所选；匹配定型侧同口径兜底存量行。
 	cat := channelGroupCatalog(ctx, runtime.Orm())
-	tdisabled := typeDisabledByType(ctx, runtime.Orm())
+	tdisabled, err := typeDisabledByType(ctx, runtime.Orm())
+	if err != nil {
+		// 读不到停用名单就不出目录：照发等于把停用模型当可选（提交侧同样拒）。
+		return nil, err
+	}
 	out := make([]map[string]any, 0, len(ts))
 	for _, t := range ts {
 		gids := t.GroupIDs
@@ -1163,11 +1307,11 @@ func (s Service) Types(ctx context.Context, c Caller) ([]map[string]any, error) 
 		}
 		for _, gid := range gids {
 			row := map[string]any{"type": t.ChannelType, "template_id": t.ID, "template_name": t.Name,
-				"models": matchClaims(t.Models, tdisabled[t.ChannelType], cat.scope[gid]),
+				"models":  matchClaims(t.Models, tdisabled[t.ChannelType], cat.scope[gid]),
 				"pool_id": t.PoolID,
-				"group": t.Group, "group_id": gid, "group_name": cat.names[gid],
+				"group":   t.Group, "group_id": gid, "group_name": cat.names[gid],
 				"group_enabled": !cat.disabled[gid],
-				"priority": t.Priority, "weight": t.Weight}
+				"priority":      t.Priority, "weight": t.Weight}
 			if t.Extra != nil {
 				row["other"] = t.Extra.Other
 				row["model_mapping"] = t.Extra.ModelMapping

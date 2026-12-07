@@ -6,7 +6,7 @@
     top="6vh"
     append-to-body
     :close-on-click-modal="false"
-    class="edit-dialog"
+    class="ga-dlg"
     @update:model-value="emit('update:visible', $event)"
   >
     <!-- 表单结构对齐渠道模板弹窗：顶部只读身份区（站点/模板/标识/类型），
@@ -60,7 +60,13 @@
               type="textarea"
               :rows="3"
               :placeholder="$t('nasub.channels.keyPlaceholder')"
+              :class="{ 'key-textarea-invalid': keyBadAt > 0 }"
+              :aria-invalid="keyBadAt > 0 || undefined"
             />
+            <!-- Vertex JSON 凭据：坏了哪一段就地说明，不等提交才报 -->
+            <p v-if="keyBadAt > 0" class="key-json-error">
+              {{ $t('nasub.channels.tf.keyNotJson', { n: keyBadAt }) }}
+            </p>
             <div class="form-hint">{{ $t('nasub.channels.keyHint') }}</div>
           </el-form-item>
         </el-tab-pane>
@@ -76,8 +82,14 @@
             @set="onFieldSet"
           />
           <el-form-item :label="$t('nasub.upload.modelMapping')">
+            <!-- 键候选 = 模板全量 ∪ 渠道现值：可视化行是组合框，可按规则批量生成映射 -->
             <CodeJsonEditor
               v-model="modelMapping"
+              field="modelMapping"
+              mapping
+              :name="$t('nasub.upload.modelMapping')"
+              :example="MAPPING_EXAMPLE"
+              :key-options="modelCandidates"
               :rows="4"
               :templates="mmDefaults"
             />
@@ -125,8 +137,11 @@ import { ElMessage } from 'element-plus'
 
 import ProviderFields from '@/components/nasub/ProviderFields.vue'
 import CodeJsonEditor from '@/components/nasub/CodeJsonEditor.vue'
+import { guardJsonFields } from '@/composables/jsonFieldGuard'
+import { MAPPING_EXAMPLE } from '@/constants/jsonField'
+import { vertexJsonBadAt } from '@/constants/channelKeyMode'
 import {
-  buildExtra, channelTypeOf, type ProviderField
+  buildExtra, channelTypeOf, providerJsonFields, type ProviderField
 } from '@/constants/nasubChannelTypes'
 import {
   listChannelTypes, setChannelKey, type ChannelItem, type ChannelTypeView
@@ -178,6 +193,15 @@ const form = reactive<Record<string, unknown>>({ key: '' })
 const editTab = ref('basic')
 
 const typeName = (id: number) => channelTypeOf(id).name
+
+/** Vertex JSON 凭据（type 41 非 api_key 模式）：第一段非法 JSON 的序号
+ *  （1 起；0 = 全合法）。与上号页、提交闸门同一函数——就地红框说的和
+ *  保存时拦的是同一件事。 */
+const keyBadAt = computed(() => {
+  const key = String(form.key ?? '').trim()
+  if (!key || channelTypeOf(type.value).id !== 41 || form.vertexKeyType === 'api_key') return 0
+  return vertexJsonBadAt(key)
+})
 
 /** 逗号串 → 去重后的模型名数组（与后端 ModelList 同口径）。 */
 const splitModels = (s: string) => {
@@ -339,7 +363,7 @@ const runKey = async() => {
   }
 }
 
-const keyRun = () => {
+const keyRun = async() => {
   // 修改路径与上号同一道 Vertex JSON 校验（留空 = 保持密钥时跳过）
   const key = String(form.key ?? '').trim()
   if (key && channelTypeOf(type.value).id === 41 && form.vertexKeyType !== 'api_key') {
@@ -351,6 +375,16 @@ const keyRun = () => {
       }
     }
   }
+  // JSON 字段的闸门（与上号页、模板弹窗同一道）：编辑器是所见即所存的，
+  // 写坏的文本就留在表单里——保存前逐个校验，不合法就切到「路由与映射」
+  // 带到它面前，不拿坏值去请求
+  const routing = () => { editTab.value = 'routing' }
+  const jsonFields = [
+    { field: 'modelMapping', value: modelMapping.value, name: t('nasub.upload.modelMapping'),
+      example: MAPPING_EXAMPLE, mapping: true, reveal: routing },
+    ...providerJsonFields(editFields.value, form, labelKey => t(labelKey)).map(f => ({ ...f, reveal: routing }))
+  ]
+  if (!await guardJsonFields(jsonFields)) return
   void runKey()
 }
 </script>
@@ -360,19 +394,24 @@ const keyRun = () => {
 .group-tag { margin-left: 8px; }
 .rate-context { margin-bottom: 12px; }
 
+// Vertex JSON 凭据坏了哪一段：就地红框 + 行内报错（与上号页同一套）
+.key-json-error {
+  margin: 6px 0 0;
+  color: var(--el-color-danger);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.key-textarea-invalid {
+  :deep(.el-textarea__inner) {
+    box-shadow: 0 0 0 1px var(--el-color-danger) inset;
+  }
+}
+
 // 修改弹窗（渠道模板弹窗同款结构）：顶部只读身份区标准横向布局，
 // 配置主体在 Tabs 里
 .edit-tabs {
   width: 100%;
   margin-top: 4px;
-}
-</style>
-
-<style lang="scss">
-// 弹窗落在本组件作用域外，body 限高走全局类（类名唯一）：公共字段与
-// 三个 Tab 的内容再长也只在弹窗内滚动，footer（取消/确定）恒在视口内
-.edit-dialog .el-dialog__body {
-  max-height: 66vh;
-  overflow: auto;
 }
 </style>

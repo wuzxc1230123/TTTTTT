@@ -1,24 +1,20 @@
 package dto
 
-import (
-	"go-admin/common/dto"
-)
-
 // TemplateGetPageReq 模板列表搜索（与站点一致：默认仅启用）。
 type TemplateGetPageReq struct {
-	dto.Pagination `search:"-"`
-	Name           string `form:"name"`        // 名称模糊
-	PoolId         int64  `form:"poolId"`      // 站点过滤
-	ChannelType    int    `form:"channelType"` // 供应商（渠道类型）过滤
-	All            string `form:"all"`         // ""=仅启用（默认），"disabled"=仅禁用，"all"=全部
+	Pagination  `search:"-"`
+	Name        string `form:"name"`        // 名称模糊
+	PoolId      int64  `form:"poolId"`      // 站点过滤
+	ChannelType int    `form:"channelType"` // 供应商（渠道类型）过滤
+	All         string `form:"all"`         // ""=仅启用（默认），"disabled"=仅禁用，"all"=全部
 }
 
 func (m *TemplateGetPageReq) GetNeedSearch() interface{} { return *m }
 
 // TemplateExtra 模板的 new-api 透传基线（对齐 newapi.Extra 子集）：
-// 上号时请求 extra 逐字段覆盖模板值，请求缺的字段由模板补底。区域 other
-// 按渠道类型换语义（Azure=API 版本、Vertex=部署地区）；密钥格式的
-// setting/settings 与随资源的 base_url 仍属上号域，不在模板上。
+// 上号时请求 extra 逐字段覆盖模板值，请求缺的字段由模板补底。other 只剩
+// Vertex 的部署地区（Azure 的 API 版本随三段式上号密钥走，模板不再配置）；
+// 密钥格式的 setting/settings 与随资源的 base_url 仍属上号域，不在模板上。
 type TemplateExtra struct {
 	Other              string `json:"other"`
 	ModelMapping       string `json:"modelMapping"`

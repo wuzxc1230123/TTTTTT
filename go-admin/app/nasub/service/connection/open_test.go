@@ -141,6 +141,76 @@ func TestRetryOnceShowsWhyThePoolIsStillDown(t *testing.T) {
 	}
 }
 
+// 换登录账号保存后，站点行里的会话与服务身份清空，重新开池按新身份登录并
+// 落库；还开在旧行上的连接器（开池时记的旧版本号）不能把旧账号的会话写
+// 回去——保存到重新开池之间、别的副本还没重载时，它都在跑。
+func TestReconnectResetsTheSessionUnderTheNewLogin(t *testing.T) {
+	db := newTestDB(t)
+	box := newTestBox(t, 0x13)
+	_, srv := newFakeSite(t)
+	id := seedPoolRow(t, db, box, "p", srv.URL)
+	ctx := context.Background()
+
+	pools, err := Load(ctx, db, box)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if p := pools.Get(id); p == nil || p.Reason != "" || p.ServiceIdentity != "admin" {
+		t.Fatalf("pool = %+v, want open as admin", p)
+	}
+	var before models.Pool
+	if err := db.First(&before, "id = ?", id).Error; err != nil {
+		t.Fatalf("reload row: %v", err)
+	}
+	if len(before.LoginSession) == 0 {
+		t.Fatal("the first open persisted no session")
+	}
+	stale := poolSessionStore(db, box, id, int(before.Version)) // 还开在旧版本上的连接器
+
+	// 管理员换成另一个登录账号保存
+	m, err := Merge(db, box, id, Input{Name: "p", BaseURL: srv.URL, PAT: "ops:another-pass"})
+	if err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	if _, err := Save(ctx, db, box, m, 1); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	var cleared models.Pool
+	if err := db.First(&cleared, "id = ?", id).Error; err != nil {
+		t.Fatalf("reload row: %v", err)
+	}
+	if len(cleared.LoginSession) != 0 || cleared.ServiceIdentity != "" {
+		t.Fatalf("the old login's session (%d bytes) / identity %q survived the save",
+			len(cleared.LoginSession), cleared.ServiceIdentity)
+	}
+
+	// 旧连接器续期后想把会话写回去：落空
+	if err := stale.Save(`{"jwt":"old","refresh":"r","sid":"s"}`); err == nil {
+		t.Fatal("a client opened on the earlier row wrote its session back")
+	}
+	if err := db.First(&cleared, "id = ?", id).Error; err != nil {
+		t.Fatalf("reload row: %v", err)
+	}
+	if len(cleared.LoginSession) != 0 {
+		t.Fatalf("the stale client's session (%d bytes) landed over the cleared column", len(cleared.LoginSession))
+	}
+
+	// 重新开池：按新账号登录、落新会话，服务身份是新登录名
+	if _, err := Load(ctx, db, box); err != nil {
+		t.Fatalf("Load after the save: %v", err)
+	}
+	var after models.Pool
+	if err := db.First(&after, "id = ?", id).Error; err != nil {
+		t.Fatalf("reload row: %v", err)
+	}
+	if len(after.LoginSession) == 0 {
+		t.Fatal("the reopened client persisted no session")
+	}
+	if after.ServiceIdentity != "ops" {
+		t.Fatalf("service identity = %q after switching the login; want the new login name", after.ServiceIdentity)
+	}
+}
+
 // 「还没配站点」是带原因的 ErrUnavailable：runtime 靠 errors.Is 认它（此前
 // 用 == 比较包装过的错误，永远不相等）；站点行读不出来则是别的错。
 func TestLoadSeparatesNoPoolsFromAnUnreadableTable(t *testing.T) {

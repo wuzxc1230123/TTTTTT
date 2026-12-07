@@ -10,9 +10,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -36,6 +34,9 @@ var (
 	errPoolDown = errf(http.StatusServiceUnavailable, "站点暂时不可用，请稍后再试")
 	errGone     = errf(http.StatusNotFound, "渠道已在 new-api 删除")
 	errFailed   = errf(http.StatusConflict, "渠道推送到站点失败，请联系管理员重试")
+	// errCreateFailed 与 errGone 分开说：创建失败的投放从未到达站点，站点上
+	// 没有它可改；方案 B 不存密钥，这里也补推不了。处置不是「渠道被删了」。
+	errCreateFailed = errf(http.StatusConflict, "该渠道当时未能推送到站点，站点上没有它可改；系统不保存密钥，无法在这里补推，请用同一把密钥重新上号")
 )
 
 // errNotRead: the push worker has not read the channels of a pool since one
@@ -297,6 +298,21 @@ func (t target) pushing() bool {
 // gone: no pool has the channel or will get it.
 func (t target) gone() bool { return len(t.lives) == 0 && len(t.down) == 0 && !t.pushing() }
 
+// unreachable answers why no site can take an operation for a channel that
+// has nothing live and nothing coming, nil when it is not that channel. A
+// creation that failed never reached the site — nothing there to edit, and
+// 方案 B keeps no key to push with — so it must not read as a channel the
+// site deleted: the remedy is another onboarding, not a lookup on the site.
+func (t target) unreachable() error {
+	if !t.gone() {
+		return nil
+	}
+	if slices.ContainsFunc(t.m.Placements, func(p Placement) bool { return p.State == "failed" }) {
+		return errCreateFailed
+	}
+	return errGone
+}
+
 // need is for what only a live new-api channel can do.
 func (t target) need() error {
 	switch {
@@ -491,10 +507,6 @@ func UpstreamErr(err error) error {
 	}
 	return errf(http.StatusBadGateway, "new-api 暂时不可用")
 }
-
-var _ = strconv.Itoa
-var _ = sync.WaitGroup{}
-var _ = gorm.ErrRecordNotFound
 
 // CachedRow is the row a placement was last read with, exported for the push
 // worker's own reads: nil if new-api no longer had it, errNotRead before the

@@ -1,5 +1,5 @@
 <template>
-  <el-dialog v-model="visible" :title="title" width="1020px" top="8vh">
+  <el-dialog v-model="visible" :title="title" width="960px" top="6vh" append-to-body class="ga-dlg">
     <!-- 结账明细：这笔结账覆盖了哪些账单——哪个批次、哪一天、按什么折扣
          结算了多少（金额全部是记账/登记时点的冻结值）。三种口径同一张表：
          批次账单（当前口径）带账单日、分类与分组；批次口径之前的渠道账单带
@@ -27,7 +27,7 @@
       </el-descriptions>
 
       <div v-if="items.length" class="items-detail">
-        <el-table :data="paged" size="small" border>
+        <el-table :data="paged" size="small">
           <el-table-column :label="$t('nasub.bills.date')" width="105">
             <template #default="{ row: r }">
               <!-- enableBillDetail：批次账单的账单日可点开渠道消耗明细（事件交
@@ -73,13 +73,13 @@
           </el-table-column>
         </el-table>
         <!-- items 是随流水冻结的快照（前端分页）：账单多时几十条，不分页会把弹窗撑出屏幕 -->
-        <el-pagination
-          v-model:current-page="page"
-          v-model:page-size="pageSize"
+        <Pagination
+          v-model:page="page"
+          v-model:limit="pageSize"
           :page-sizes="[10, 20, 50]"
           :total="items.length"
+          :auto-scroll="false"
           layout="total, sizes, prev, pager, next"
-          class="detail-pager"
         />
       </div>
       <div v-else class="form-hint items-detail">
@@ -93,7 +93,9 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
+import Pagination from '@/components/Pagination/index.vue'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
+import { fmtMinute } from '@/utils/format'
 import type { SettlementDetailLike, SettlementItemRow } from '@/api/nasub'
 
 /**
@@ -139,14 +141,6 @@ const hasLegacy = computed(() => items.value.some(it => !it.billDate))
 
 // 存量行（渠道账单/冻结明细）没有类型/分组，只有模板名：模板列只在混有时出现
 const hasTemplate = computed(() => items.value.some(it => it.kind !== 'supply' && it.template))
-
-/** Timestamp to the minute -- settlement times are recorded to the minute. */
-const fmtMinute = (v: number | string) => {
-  if (!v) return ''
-  const d = new Date(v)
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
-}
 </script>
 
 <style lang="scss" scoped>
@@ -154,14 +148,9 @@ const fmtMinute = (v: number | string) => {
 
 .form-hint { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.5; }
 
-.items-detail { margin-top: 12px; padding: 6px 12px 10px 8px; }
+.items-detail { margin-top: 12px; }
 
 .time-link {
   font-weight: 500;
-}
-
-.detail-pager {
-  justify-content: flex-end;
-  margin-top: 10px;
 }
 </style>

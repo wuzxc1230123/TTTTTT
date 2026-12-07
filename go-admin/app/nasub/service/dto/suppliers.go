@@ -1,7 +1,5 @@
 package dto
 
-import "go-admin/common/dto"
-
 // SupplierView 是名下供应商列表的一行：账号本身与 nasub 侧的计数。
 // 已用/已结/待结（美元）不随行下发（金额三列不落库、列表不再聚合）。
 type SupplierView struct {
@@ -17,10 +15,10 @@ type SupplierView struct {
 
 // SuppliersGetPageReq 供应商列表搜索（服务端分页，账号/昵称模糊匹配）。
 type SuppliersGetPageReq struct {
-	dto.Pagination `search:"-"`
-	Username       string `form:"username"`  // 账号模糊匹配
-	NickName       string `form:"nick_name"` // 昵称模糊匹配
-	Level          int    `form:"level"`     // 类型筛选：1/2/3；0 = 全部
+	Pagination `search:"-"`
+	Username   string `form:"username"`  // 账号模糊匹配
+	NickName   string `form:"nick_name"` // 昵称模糊匹配
+	Level      int    `form:"level"`     // 类型筛选：1/2/3；0 = 全部
 }
 
 // MakeSupplierReq 设为供应商。
@@ -64,9 +62,9 @@ type SubUpdateReq struct {
 
 // SubSuppliersGetPageReq 总代的子供应商列表搜索（分页，账号/昵称模糊）。
 type SubSuppliersGetPageReq struct {
-	dto.Pagination `search:"-"`
-	Username       string `form:"username"`
-	NickName       string `form:"nick_name"`
+	Pagination `search:"-"`
+	Username   string `form:"username"`
+	NickName   string `form:"nick_name"`
 }
 
 // SettlementReq 登记一笔结账。
@@ -132,10 +130,10 @@ type SettleBillsResp struct {
 // SettlementsGetPageReq 结账记录搜索（服务端分页，可选时间范围）。
 // SumUsd 是响应侧输出：窗口净额合计（含冲销，全部行非仅本页）。
 type SettlementsGetPageReq struct {
-	dto.Pagination `search:"-"`
-	Id             int   `uri:"id" form:"-"`
-	Start          int64 `form:"start"` // Unix 秒，含
-	End            int64 `form:"end"`   // Unix 秒，不含
+	Pagination `search:"-"`
+	Id         int   `uri:"id" form:"-"`
+	Start      int64 `form:"start"` // Unix 秒，含
+	End        int64 `form:"end"`   // Unix 秒，不含
 }
 
 // SettlementsAllGetPageReq 结账日志（跨供应商）搜索：账号/昵称模糊 + 时间范围。
@@ -143,11 +141,11 @@ type SettlementsGetPageReq struct {
 // 看全部/名下）。SumUsd 是响应侧输出：当前筛选窗口的净额合计（含冲销，
 // 全部行非仅本页）。
 type SettlementsAllGetPageReq struct {
-	dto.Pagination `search:"-"`
-	Username       string `form:"username"`  // 账号模糊匹配
-	NickName       string `form:"nick_name"` // 昵称模糊匹配
-	Start          int64  `form:"start"`     // Unix 秒，含
-	End            int64  `form:"end"`       // Unix 秒，不含
+	Pagination `search:"-"`
+	Username   string `form:"username"`  // 账号模糊匹配
+	NickName   string `form:"nick_name"` // 昵称模糊匹配
+	Start      int64  `form:"start"`     // Unix 秒，含
+	End        int64  `form:"end"`       // Unix 秒，不含
 }
 
 // SettlementAllRow 结账日志的一行：金额之外还带供应商是谁。
@@ -203,10 +201,10 @@ type StatementSupply struct {
 
 // SettleItemsReq 登记结账弹窗的账单表：过滤 + 分页。
 type SettleItemsReq struct {
-	dto.Pagination `search:"-"`
-	Label          string `form:"label"`    // 批次标识模糊
-	Type           int    `form:"type"`     // 渠道分类
-	GroupId        int64  `form:"group_id"` // 渠道分组
+	Pagination `search:"-"`
+	Label      string `form:"label"`    // 批次标识模糊
+	Type       int    `form:"type"`     // 渠道分类
+	GroupId    int64  `form:"group_id"` // 渠道分组
 }
 
 // StatementPayment 对账单里一条期间内的结账（含冲销）。

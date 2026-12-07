@@ -16,11 +16,13 @@ func init() {
 
 // registerChannelsRouter 渠道（上号）路由：门户与后台共用（设计文档 §4.3）。
 // 供应商能到达哪些由 Casbin 白名单决定（种子只授工作台 API）。上号与启停
-// 是敏感操作，审计中间件留痕。
+// 是敏感操作，审计中间件留痕。WorkbenchGuard 与后台各组的 SupplierGuard
+// 相对：穿着工作台角色却没有供应商档案的账号（取消供应商身份后仍在有效
+// 期的旧令牌）在这里被拒，拒绝自带一条审计。
 func registerChannelsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.Channels{}
 	r := v1.Group("/nasub").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.Audit())
+		Use(nasubmw.WorkbenchGuard()).Use(nasubmw.Audit())
 	{
 		r.GET("/channels", api.GetChannelsList)
 		// 批次意图与子表/远端状态未收敛的渠道（失联渠道页的对账口径）

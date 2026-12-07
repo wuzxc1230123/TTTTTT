@@ -123,6 +123,7 @@ import { useI18n } from 'vue-i18n'
 
 import ProTable from '@/components/ProTable/index.vue'
 import { useTable } from '@/composables'
+import { fmtMinute } from '@/utils/format'
 import { listChannelAnomalies, type ChannelAnomalyRow } from '@/api/nasub'
 import {
   anomalyCategories, anomalyKindView, anomalyKindLabel, anomalyCategoryView,
@@ -185,7 +186,7 @@ function refresh() {
 }
 
 function formatAt(sec?: number): string {
-  return sec ? new Date(sec * 1000).toLocaleString() : '—'
+  return sec ? fmtMinute(sec * 1000) : '—'
 }
 </script>
 

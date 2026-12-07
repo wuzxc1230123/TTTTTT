@@ -7,7 +7,6 @@ import (
 	"errors"
 	"log"
 	"math/big"
-	"net"
 	"net/url"
 	"slices"
 	"strings"
@@ -431,34 +430,9 @@ func parseProxyItem(item dto.ProxyPoolAddItem) (*models.ProxyPoolItem, error) {
 	}, nil
 }
 
-// forbiddenProxyHost SSRF 硬化：host 是字面 IP 时直接判私网/回环/链路本地/
-// 未指定；是「localhost」直接拒。域名形态不做 DNS 解析校验（解析型内网
-// 地址由心跳判活兜底——内网域名拨不出公网目标，自然标 dead），保持校验
-// 纯函数、可单测、无网络往返。
-func forbiddenProxyHost(host string) (string, bool) {
-	h := host
-	if nh, _, err := net.SplitHostPort(host); err == nil {
-		h = nh
-	}
-	if strings.EqualFold(h, "localhost") {
-		return "loopback", true
-	}
-	ip := net.ParseIP(h)
-	if ip == nil {
-		return "", false
-	}
-	switch {
-	case ip.IsLoopback():
-		return "loopback（" + ip.String() + "）", true
-	case ip.IsPrivate():
-		return "private（" + ip.String() + "）", true
-	case ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast():
-		return "link-local（" + ip.String() + "）", true
-	case ip.IsUnspecified():
-		return "unspecified（" + ip.String() + "）", true
-	}
-	return "", false
-}
+// forbiddenProxyHost 与供应商自填的中转代理共用同一把尺——实现与口径说明
+// 在 channels.ForbiddenProxyHost（两个入口在同一处判定，不会一边收一边拒）。
+var forbiddenProxyHost = channels.ForbiddenProxyHost
 
 // proxyPassword 取 URL 里的密码（Set 与无密码都归空串）。
 func proxyPassword(u *url.URL) string {

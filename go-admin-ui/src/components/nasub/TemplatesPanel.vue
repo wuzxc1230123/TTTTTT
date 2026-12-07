@@ -35,7 +35,7 @@
             <el-tag type="info" disable-transitions>{{ typeName(row.channelType) }}</el-tag>
           </template>
         </el-table-column>
-        <!-- 绑定分组列：整页与弹窗都显示（多选集合，名字按绑定顺序顿号连接） -->
+        <!-- 绑定分组列：整页与弹窗都显示（单选绑定；存量多绑行按顺序顿号连接） -->
         <el-table-column :label="$t('nasub.templates.channelGroup')" min-width="120" show-overflow-tooltip>
           <template #default="{ row }">{{ (row.channelGroupNames || []).join('、') || '—' }}</template>
         </el-table-column>
@@ -102,7 +102,7 @@
     top="6vh"
     append-to-body
     :close-on-click-modal="false"
-    class="tpl-dialog"
+    class="ga-dlg"
   >
     <!-- 标签列定宽 150px：auto 宽按激活分区实测，隐藏分区量出 0，切换 Tab
          即左右跳动；全表单最长标签（渠道参数覆盖 / Status code mapping）
@@ -133,24 +133,24 @@
             <div class="form-hint">{{ $t('nasub.templates.poolLockedHint') }}</div>
           </el-form-item>
           <el-form-item :label="$t('nasub.templates.channelGroup')" required>
-            <!-- 模板绑定渠道分组：可多选（同类型集合，类型随首个分组派生；下拉
-                 项带类型名，选中后其余选项按该类型过滤），模型按各启用分组的
-                 可用范围交集带出。编辑可增删分组，校验同新建。 -->
+            <!-- 模板绑定渠道分组：单选（类型随分组派生；下拉项带类型名），模型
+                 按分组可用范围带出。编辑态只读：绑定分组创建后锁定，要换分组
+                 就新建模板（存量多绑行原样保留、不在这里被动）。 -->
             <el-select
-              v-model="form.model.groupIds"
-              multiple
+              v-model="groupIdValue"
               filterable
               style="width: 100%"
-              :disabled="dialectBlocked"
+              :disabled="dialectBlocked || !!form.id"
               :placeholder="$t('nasub.templates.channelGroupPh')"
-              @change="onGroupsChange"
             >
               <el-option v-for="g in groupOptions" :key="g.id" :value="g.id" :label="g.label" :disabled="g.disabled" />
             </el-select>
             <div v-if="dialectBlocked" class="form-hint">{{ $t('nasub.templates.dialectNoTemplate') }}</div>
+            <div v-else-if="form.id" class="form-hint">{{ $t('nasub.templates.channelGroupLocked') }}</div>
             <div v-else class="form-hint">{{ $t('nasub.templates.channelGroupHint') }}</div>
           </el-form-item>
-          <!-- 渠道类型随绑定集合带出（只读展示）：Azure/Vertex 的 other 语义仍随它 -->
+          <!-- 渠道类型随绑定分组带出（只读展示）：地址必填性随它；
+               Azure 的版本随上号密钥，模板里已无 other -->
           <el-form-item v-if="form.model.channelType > 0" :label="$t('nasub.templates.supplier')">
             <el-tag type="info" disable-transitions>{{ typeName(form.model.channelType) }}</el-tag>
           </el-form-item>
@@ -202,28 +202,22 @@
           </el-form-item>
         </el-tab-pane>
 
-        <!-- 路由与映射：模型重定向 + 类型附加（Azure API 版本为纯文本 /
-             Vertex 部署地区为 JSON 对象），全部双模式编辑器 + 一键示例 -->
+        <!-- 路由与映射：模型重定向（双模式编辑器）。类型附加已下线：
+             Azure 的 API 版本随上号密钥，Vertex 部署地区不再由模板配置 -->
         <el-tab-pane :label="$t('nasub.templates.tabRouting')" name="routing">
           <el-form-item :label="$t('nasub.templates.modelMapping')">
+            <!-- 键候选 = 模板的模型清单：可视化行是组合框，并可按规则批量生成映射 -->
             <CodeJsonEditor
               v-model="form.model.modelMapping"
+              field="modelMapping"
+              mapping
+              :name="$t('nasub.templates.modelMapping')"
+              :example="JSON_EXAMPLES.mapping"
+              :key-options="modelsValue"
               :rows="4"
               :templates="mmTemplates"
             />
             <div class="form-hint">{{ $t('nasub.templates.modelMappingHint') }}</div>
-          </el-form-item>
-          <el-form-item v-if="showOther && !isVertexType" :label="otherLabel">
-            <el-input v-model="form.model.other" :placeholder="otherPlaceholder" />
-            <div class="form-hint">{{ otherHint }}</div>
-          </el-form-item>
-          <el-form-item v-if="isVertexType" :label="otherLabel">
-            <CodeJsonEditor
-              v-model="form.model.other"
-              :rows="4"
-              :templates="regionTemplates"
-            />
-            <div class="form-hint">{{ otherHint }}</div>
           </el-form-item>
         </el-tab-pane>
 
@@ -233,6 +227,12 @@
           <el-form-item :label="$t('nasub.templates.statusCodeMapping')">
             <CodeJsonEditor
               v-model="form.model.statusCodeMapping"
+              field="statusCodeMapping"
+              :name="$t('nasub.templates.statusCodeMapping')"
+              :example="JSON_EXAMPLES.status"
+              :key-label="$t('nasub.templates.scmKey')"
+              :value-label="$t('nasub.templates.scmValue')"
+              :key-placeholder="$t('nasub.templates.scmKeyPh')"
               :rows="4"
               :templates="scmTemplates"
             />
@@ -241,6 +241,11 @@
           <el-form-item :label="$t('nasub.templates.paramOverride')">
             <CodeJsonEditor
               v-model="form.model.paramOverride"
+              field="paramOverride"
+              :name="$t('nasub.templates.paramOverride')"
+              :example="JSON_EXAMPLES.param"
+              :key-label="$t('nasub.templates.paramKey')"
+              :value-label="$t('nasub.templates.paramValue')"
               :rows="4"
               :templates="paramTemplates"
             />
@@ -249,6 +254,10 @@
           <el-form-item :label="$t('nasub.templates.headerOverride')">
             <CodeJsonEditor
               v-model="form.model.headerOverride"
+              field="headerOverride"
+              :name="$t('nasub.templates.headerOverride')"
+              :example="JSON_EXAMPLES.header"
+              :key-label="$t('nasub.templates.hoKey')"
               :rows="4"
               :templates="hoTemplates"
             />
@@ -303,6 +312,8 @@ import { ElMessage } from 'element-plus'
 import ProTable from '@/components/ProTable/index.vue'
 import CodeJsonEditor from '@/components/nasub/CodeJsonEditor.vue'
 import { useTable } from '@/composables'
+import { guardJsonFields, type JsonFieldRef } from '@/composables/jsonFieldGuard'
+import { MAPPING_EXAMPLE } from '@/constants/jsonField'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
 import {
   listTemplates, listPools, listPoolGroups, listPoolDialects, listChannelGroups, addTemplate, updateTemplate, setTemplateStatus,
@@ -416,8 +427,8 @@ const activeTab = ref<TabName>('basic')
 function blank() {
   return {
     name: '',
-    // 绑定的渠道分组集合（多选，同类型；类型由首个分组派生——只读口径：
-    // Azure/Vertex 的 other 语义、地址必填性随它），不随表单提交的类型字段
+    // 绑定的渠道分组（表单单选，落库仍是数组口径；类型由它派生——只读口径：
+    // 地址必填性随它；Azure 的版本随上号密钥），不随表单提交的类型字段
     groupIds: [] as number[],
     channelType: 0,
     baseUrl: '',
@@ -427,9 +438,8 @@ function blank() {
     priority: 0,
     weight: 0,
     // ── 路由与映射 / 请求与响应 / 测试与运维（Tab 分区字段） ──
-    // 标签已下线
+    // 标签与 Vertex 部署地区（other）已下线
     autoBan: false,
-    other: '',
     modelMapping: '',
     statusCodeMapping: '',
     paramOverride: '',
@@ -441,23 +451,18 @@ function blank() {
   }
 }
 
-// ── 高级选项：类型联动 ─────────────────────────────────────────────
-
-/** other 的语义随类型换装（仿上 Key 工具的"同一输入框换标签"）：
- *  Azure=API 版本、Vertex=部署地区，其余类型不显示。 */
-const isAzureType = computed(() => form.model.channelType === 3)
-const isVertexType = computed(() => form.model.channelType === 41)
-
-// 编辑器的一键示例（new-api 同款；script 常量避免模板属性转义问题）
+// ── 编辑器的一键示例（new-api 同款；script 常量避免模板属性转义问题） ──
 const mmTemplates = [{ label: t('nasub.templates.jsonTemplate'), value: '{"gpt-4o":"gpt-4o-2024-08-06"}' }]
 const scmTemplates = [{ label: t('nasub.templates.scmTemplate'), value: '{"429":"500","503":"500"}' }]
-const regionTemplates = [{ label: t('nasub.templates.jsonTemplate'), value: '{"default":"global"}' }]
 const paramTemplates = [{ label: t('nasub.templates.jsonTemplate'), value: '{"temperature":0.7,"max_tokens":4096}' }]
 const hoTemplates = [{ label: t('nasub.templates.hoTemplate'), value: '{"X-Api-Key":"{api_key}"}' }]
-const showOther = computed(() => isAzureType.value || isVertexType.value)
-const otherLabel = computed(() => t(isAzureType.value ? 'nasub.templates.azureVersion' : 'nasub.templates.deployRegion'))
-const otherPlaceholder = computed(() => t(isAzureType.value ? 'nasub.templates.azureVersionPh' : 'nasub.templates.deployRegionPh'))
-const otherHint = computed(() => t(isAzureType.value ? 'nasub.templates.azureVersionHint' : 'nasub.templates.deployRegionHint'))
+/** 校验提示里展示的「应该长什么样」：每个字段一句，照着改就能过。 */
+const JSON_EXAMPLES = {
+  mapping: MAPPING_EXAMPLE,
+  status: '{"429":"500"}',
+  param: '{"temperature":0.7}',
+  header: '{"X-Api-Key":"{api_key}"}'
+} as const
 
 /** 当前站点的方言（方言列存在之前的存量站点说 newapi）。 */
 const poolDialect = computed(() =>
@@ -471,16 +476,21 @@ const dialectBlocked = computed(() => dialects.value.length > 0 && !dialectPolic
 /** 该站点类型允许的渠道类型；未加载完成前不过滤。 */
 const allowedTypes = computed(() => dialectPolicy.value?.channel_types)
 
-/** 下拉选项：同类型约束——选中集合的类型（首个分组的类型）圈定其余可选
- *  分组；已选中的分组即使停用也保留展示（禁选 + 「已停用」标记），编辑
- *  回显不落空。 */
+/** 渠道分组的单选值：表单口径仍是 groupIds 数组（落库形状不变），单选框
+ *  只取首元素；换绑即 applyGroups（类型、模型随行）。编辑态下拉只读，存
+ *  量多绑定行原样保留、不会被这里动到。 */
+const groupIdValue = computed<number | undefined>({
+  get: () => form.model.groupIds[0],
+  set: v => { if (typeof v === 'number' && v > 0) applyGroups([v]) }
+})
+
+/** 下拉选项：启用 ∩ 站点类型允许；当前绑定的分组即使停用也保留展示（禁
+ *  选 + 「已停用」标记），编辑回显不落空。 */
 const groupOptions = computed(() => {
   const allowed = allowedTypes.value
-  const selType = selectedGroups.value[0]?.channelType
   const picked = new Set(form.model.groupIds)
   const canPick = (g: ChannelGroupItem) =>
-    g.enabled && (allowed === undefined || allowed.includes(g.channelType)) &&
-    (selType === undefined || g.channelType === selType)
+    g.enabled && (allowed === undefined || allowed.includes(g.channelType))
   return channelGroups.value
     .filter(g => picked.has(g.id) || canPick(g))
     .map(g => canPick(g)
@@ -494,9 +504,8 @@ const selectedGroups = computed(() =>
     .map(id => channelGroups.value.find(g => g.id === id))
     .filter((g): g is ChannelGroupItem => !!g))
 
-/** 各启用绑定分组的可用模型范围交集；集合里无非空范围的启用分组 = 不限
- *  （模型字段保持自由填写）。声明落在每个启用分组范围内才能在任何绑定
- *  分组的提交里命中——与后端保存校验同口径。 */
+/** 绑定分组的可用模型范围；分组未配范围（或不存在/停用）= 不限（模型字
+ *  段保持自由填写）。口径与后端保存校验一致（范围非空时须落在其中）。 */
 const scopeIntersection = (ids: number[]) => {
   const scoped = ids
     .map(id => channelGroups.value.find(g => g.id === id))
@@ -558,28 +567,22 @@ async function loadGroups(poolId: number, keep: string) {
 
 watch(() => form.model.poolId, id => { loadGroups(id, form.id ? form.model.groupName : '') })
 
-// 绑定集合变化（多选，可增删）：类型随首个分组派生（同类型约束下集合共
-// 享一个类型，与后端落库的派生快照同款）。类型变化才重置基线（地址、优
-// 先级与权重清空重来，模型按新集合的交集范围带出）；同类型集合内增删不
-// 清已填内容。other 语义随派生类型换装（API 版本↔部署地区）。
+// 绑定分组变化（单选换绑）：类型随分组派生（与后端落库的派生快照同款）。
+// 类型变化才重置基线（地址、优先级与权重清空重来）；模型一律按新分组的
+// 可用范围整单带出（换绑即跟随，可删减）。openEdit 的直接回填不走这里，
+// 不会清存量行的模型。
 function applyGroups(ids: number[]) {
-  form.model.groupIds = [...ids]
-  const first = channelGroups.value.find(g => g.id === ids[0])
+  const id = ids[0] ?? 0
+  form.model.groupIds = id > 0 ? [id] : []
+  const first = channelGroups.value.find(g => g.id === id)
   const newType = first?.channelType ?? 0
   if (newType !== form.model.channelType) {
     form.model.channelType = newType
     form.model.baseUrl = ''
-    form.model.models = scopeIntersection(ids).join(',')
     form.model.priority = 0
     form.model.weight = 0
-    form.model.other = ''
   }
-}
-
-// 下拉 change（el-select multiple 以数组为参）；openEdit 的直接回填不走
-// 这里，不会清掉存量行自己的模型
-function onGroupsChange(ids: number[]) {
-  applyGroups(ids)
+  form.model.models = scopeIntersection(form.model.groupIds).join(',')
 }
 
 const openCreate = async() => {
@@ -624,7 +627,7 @@ const openEdit = (row: TemplateItem) => {
   form.model = { ...blank(), name: row.name, groupIds: [...(row.groupIds || [])], channelType: row.channelType, baseUrl: row.baseUrl,
     models: row.models, groupName: row.groupName, poolId: row.poolId,
     priority: row.priority, weight: row.weight,
-    autoBan: x?.autoBan ?? false, other: x?.other || '',
+    autoBan: x?.autoBan ?? false,
     modelMapping: x?.modelMapping || '', statusCodeMapping: x?.statusCodeMapping || '',
     paramOverride: x?.paramOverride || '', headerOverride: x?.headerOverride || '',
     rpmLimit: x?.rpmLimit ?? 0, rpmRamp: x?.rpmRampMinutes ?? 0 }
@@ -634,7 +637,9 @@ const openEdit = (row: TemplateItem) => {
 
 // ── 保存 / 状态开关 ───────────────────────────────────────────────
 // 模板只增不删（删除接口已下线）：不要的模板停用即可，停用视同不投放。
-// 标签不随表单提交（字段已下线）：后端 extra 全量替换，保存即清空存量值。
+// 标签与 Vertex 部署地区（other）不随表单提交（字段已下线）：后端 extra
+// 全量替换，保存即清空存量值（上号侧区域基线落到内置默认，供货自填的
+// 区域不受影响）。
 function toControl(): TemplateControl {
   const m = form.model
   return {
@@ -642,7 +647,7 @@ function toControl(): TemplateControl {
     models: m.models, groupName: m.groupName, poolId: m.poolId,
     priority: m.priority, weight: m.weight,
     extra: {
-      other: m.other.trim(), modelMapping: m.modelMapping.trim(),
+      modelMapping: m.modelMapping.trim(),
       statusCodeMapping: m.statusCodeMapping.trim(), headerOverride: m.headerOverride.trim(),
       paramOverride: m.paramOverride.trim(), autoBan: m.autoBan,
       rpmLimit: m.rpmLimit, rpmRampMinutes: m.rpmRamp
@@ -653,8 +658,28 @@ function toControl(): TemplateControl {
   }
 }
 
+/** 本次表单里出现的 JSON 字段，各带「怎么把它露出来」——拦下后先切到它
+ *  所在的 Tab，闸门再把页面滚到编辑器上。 */
+function jsonFields(): JsonFieldRef[] {
+  const m = form.model
+  const routing = () => { activeTab.value = 'routing' }
+  const reqres = () => { activeTab.value = 'reqres' }
+  return [
+    { field: 'modelMapping', value: m.modelMapping, name: t('nasub.templates.modelMapping'),
+      example: JSON_EXAMPLES.mapping, mapping: true, reveal: routing },
+    { field: 'statusCodeMapping', value: m.statusCodeMapping, name: t('nasub.templates.statusCodeMapping'),
+      example: JSON_EXAMPLES.status, reveal: reqres },
+    { field: 'paramOverride', value: m.paramOverride, name: t('nasub.templates.paramOverride'),
+      example: JSON_EXAMPLES.param, reveal: reqres },
+    { field: 'headerOverride', value: m.headerOverride, name: t('nasub.templates.headerOverride'),
+      example: JSON_EXAMPLES.header, reveal: reqres }
+  ]
+}
+
 const save = async() => {
-  // JSON 由双模式编辑器就地校验（不合法不会回传），直接保存
+  // JSON 字段的闸门：编辑器是所见即所存的，写坏的文本就留在表单里——保存
+  // 这一步逐个校验，有一处不合法就拦下并带到它面前，不拿坏值去请求
+  if (!await guardJsonFields(jsonFields())) return
   saving.value = true
   try {
     if (form.id) {
@@ -712,15 +737,5 @@ defineExpose({ refresh: () => table.getList() })
   gap: 8px;
 
   :deep(.el-input-number) { width: 160px; }
-}
-</style>
-
-<style lang="scss">
-// 弹窗 append-to-body：落在组件作用域外，body 限高走全局类（类名唯一）。
-// 公共字段 + 四个 Tab 的 JSON 编辑器再长也只在弹窗内滚动，footer（保存/
-// 取消）恒在视口内。
-.tpl-dialog .el-dialog__body {
-  max-height: 66vh;
-  overflow: auto;
 }
 </style>

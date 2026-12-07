@@ -105,7 +105,7 @@
           </template>
 
           <template #empty>
-            <div class="form-hint">{{ $t('nasub.typeModels.emptyHint') }}</div>
+            <el-empty :description="$t('nasub.typeModels.emptyHint')" />
           </template>
         </ProTable>
       </el-col>
@@ -117,8 +117,11 @@
       v-model="add.visible"
       :title="$t('nasub.typeModels.addTitle')"
       width="440px"
+      top="6vh"
+      append-to-body
       :close-on-click-modal="false"
       :close-on-press-escape="false"
+      class="ga-dlg"
     >
       <el-form :model="add.model" label-width="auto" @submit.prevent>
         <el-form-item :label="$t('nasub.typeModels.model')" required>
@@ -147,8 +150,11 @@
       v-model="edit.visible"
       :title="$t('nasub.typeModels.editTitle')"
       width="440px"
+      top="6vh"
+      append-to-body
       :close-on-click-modal="false"
       :close-on-press-escape="false"
+      class="ga-dlg"
     >
       <el-form :model="edit.model" label-width="auto" @submit.prevent>
         <el-form-item :label="$t('nasub.typeModels.model')" required>

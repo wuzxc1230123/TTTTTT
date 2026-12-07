@@ -114,6 +114,10 @@ func (e Suppliers) UpdateSupplier(c *gin.Context) {
 		return
 	}
 	req.Id = id
+	if err := s.Reachable(c.Request.Context(), supplierCaller(c), req.Id); err != nil {
+		nasubBizErr(&e.Api, err) // 非全数据的管理员只能改自己创建链上的账号
+		return
+	}
 	if err := s.UpdateSupplier(c.Request.Context(), req, user.GetUserId(c), user.GetUserName(c)); err != nil {
 		nasubBizErr(&e.Api, err) // ValidationError 带具体文案（昵称/密码/类型…）
 		return
@@ -139,6 +143,10 @@ func (e Suppliers) MakeSupplier(c *gin.Context) {
 	}
 	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
 		e.Errors = err
+		return
+	}
+	if err := s.Reachable(c.Request.Context(), supplierCaller(c), id); err != nil {
+		nasubBizErr(&e.Api, err) // 非全数据的管理员只能设自己创建的账号
 		return
 	}
 	if err := s.MakeSupplier(c.Request.Context(), id, user.GetUserId(c), user.GetUserName(c)); err != nil {
@@ -170,6 +178,10 @@ func (e Suppliers) UnmakeSupplier(c *gin.Context) {
 	}
 	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
 		e.Errors = err
+		return
+	}
+	if err := s.Reachable(c.Request.Context(), supplierCaller(c), id); err != nil {
+		nasubBizErr(&e.Api, err) // 非全数据的管理员只能取消自己创建链上的账号
 		return
 	}
 	if err := s.UnmakeSupplier(c.Request.Context(), id, user.GetUserId(c), user.GetUserName(c)); err != nil {
@@ -248,13 +260,15 @@ func (e Suppliers) ExportStatement(c *gin.Context) {
 	w := c.Writer
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition",
-		fmt.Sprintf(`attachment; filename="statement-%s-%d.csv"`, out.Username, time.Now().Unix()))
+		fmt.Sprintf(`attachment; filename="%s"`, statementFilename(out.Username, time.Now().Unix())))
 	w.WriteHeader(http.StatusOK)
 	cw := csv.NewWriter(w)
 	day := func(ts int64) string { return time.Unix(ts, 0).Format("2006-01-02 15:04") }
 	f6 := func(v float64) string { return strconv.FormatFloat(v, 'f', 6, 64) }
 	row := func(cells ...string) { _ = cw.Write(cells) }
-	row("供应商", out.Username+" ("+out.NickName+")")
+	// 自由文本列（账号/昵称/备注/标识/分组名/提示）逐格过 csvCell：以 = + - @
+	// 开头的值会被表格软件当公式执行。金额列不垫——负号在那里是数字。
+	row("供应商", csvCell(out.Username+" ("+out.NickName+")"))
 	row("期间", day(start)+" ~ "+day(end))
 	row("生成时间", day(time.Now().Unix()))
 	row("")
@@ -264,7 +278,7 @@ func (e Suppliers) ExportStatement(c *gin.Context) {
 	row("期间结账（净额，含冲销）", f6(out.PeriodSettledUsd))
 	row("全周期已用", f6(out.UsedUsd))
 	row("全周期已结", f6(out.SettledUsd))
-	row("全周期待结（负数=预付结余）", f6(out.PendingUsd))
+	row("全周期待结（负数=预付结账）", f6(out.PendingUsd))
 	if out.LastSettledAt != nil {
 		row("上次结账", day(*out.LastSettledAt))
 	}
@@ -279,18 +293,18 @@ func (e Suppliers) ExportStatement(c *gin.Context) {
 		if p.ReversesId > 0 {
 			rev = fmt.Sprintf("冲销 #%d", p.ReversesId)
 		}
-		row(p.Time, f6(p.AmountUsd), p.Note, rev)
+		row(p.Time, f6(p.AmountUsd), csvCell(p.Note), rev)
 	}
 	row("")
 
 	row("期间批次消耗（账单冻结值）")
 	row("批次ID", "标识", "分类", "分组", "账单数", "面额（美元）", "折扣", "应付（美元）")
 	for _, sp := range out.Supplies {
-		row(strconv.Itoa(sp.SupplyId), sp.Label, strconv.Itoa(sp.Type), sp.Group, strconv.Itoa(sp.Bills),
+		row(strconv.Itoa(sp.SupplyId), csvCell(sp.Label), strconv.Itoa(sp.Type), csvCell(sp.Group), strconv.Itoa(sp.Bills),
 			f6(sp.UsedUsd), f6(sp.Rate), f6(sp.PayableUsd))
 	}
 	for _, n := range out.Notes {
-		row("注意", n)
+		row("注意", csvCell(n))
 	}
 	cw.Flush()
 	_ = audit.Write(c.Request.Context(), runtime.Orm(), audit.Record{ActorID: int(supplierCaller(c).UserID),

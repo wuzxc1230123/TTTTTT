@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -27,9 +28,11 @@ type Suppliers struct {
 	service.Service
 }
 
-// workspaceMenuID is the「供应商工作台」directory the menu seed (P2e) plants;
-// the subtree under it is what a supplier's roles may hold.
-const workspaceMenuID = 9600
+// workspaceMenuIDs are the「供应商工作台」directories the menu seeds plant;
+// the union of the subtrees under them is what a supplier's roles may hold.
+// 1807000000000 把工作台的细化分组拆成顶层目录（渠道管理 9600、消费与
+// 结算 9630、总览与账户 9631），工作台自此不是一个子树而是这组根。
+var workspaceMenuIDs = []int{9600, 9630, 9631}
 
 // ── 供应商家族：层级与结算归属 ─────────────────────────────────────
 //
@@ -357,6 +360,27 @@ func gateSupplierAt(ctx context.Context, orm *gorm.DB, c channels.Caller, userID
 	return nil
 }
 
+// Reachable is the creator-chain gate of the supplier-management writes (设为
+// 供应商 / 修改 / 取消): a caller without all-data reach may act only on the
+// accounts they created — exactly the ones their supplier list answers (List
+// scopes by sys_user.create_by). Any other id reads like a missing account.
+// The writes themselves take the actor by id, so the API layer asks this
+// first; it is the same reach the per-supplier reads (gateSupplier) enforce,
+// which the writes used to go without.
+func (e *Suppliers) Reachable(ctx context.Context, c channels.Caller, userID int) error {
+	if c.AllData {
+		return nil
+	}
+	var row struct{ CreateBy int }
+	if err := e.Orm.WithContext(ctx).Raw(`SELECT create_by FROM sys_user WHERE user_id = ?`, userID).Scan(&row).Error; err != nil {
+		return err
+	}
+	if int64(row.CreateBy) != c.UserID {
+		return ValidationError{errors.New("用户不存在")}
+	}
+	return nil
+}
+
 // Statement answers one supplier's period bill: the reconciliation figures
 // (used from the channel snapshots, settled/pending from the daily bills),
 // the payments whose period falls in [start, end) (reversals included), and
@@ -558,23 +582,25 @@ func (e *Suppliers) SettleBillChannels(ctx context.Context, c channels.Caller, u
 // against, so nothing can be marked a supplier until it is planted.
 var ErrWorkspaceTree = errors.New("供应商工作台菜单尚未配置，无法设为供应商")
 
-// workspaceSubtree is every menu id at or under the workspace directory,
-// empty when the directory does not exist (yet).
+// workspaceSubtree is every menu id at or under the workspace directories,
+// empty when any of them does not exist (yet).
 func (e *Suppliers) workspaceSubtree() (map[int]bool, error) {
-	var dir int64
-	if err := e.Orm.Table("sys_menu").Where("menu_id = ?", workspaceMenuID).
-		Where("menu_type = 'M'").Count(&dir).Error; err != nil {
+	var dirs int64
+	if err := e.Orm.Table("sys_menu").Where("menu_id IN ?", workspaceMenuIDs).
+		Where("menu_type = 'M'").Count(&dirs).Error; err != nil {
 		return nil, err
 	}
-	if dir == 0 {
+	if dirs < int64(len(workspaceMenuIDs)) {
 		return nil, ErrWorkspaceTree
 	}
 	// sys_menu.paths holds the materialized path ("/0/9600/..."), so one
-	// LIKE over it walks the subtree without recursion.
+	// LIKE per root walks its subtree without recursion.
+	query := e.Orm.Table("sys_menu").Where("menu_id IN ?", workspaceMenuIDs)
+	for _, id := range workspaceMenuIDs {
+		query = query.Or("paths LIKE ?", fmt.Sprintf("/0/%d/%%", id))
+	}
 	var ids []int
-	if err := e.Orm.Table("sys_menu").
-		Where("menu_id = ? OR paths LIKE ?", workspaceMenuID, fmt.Sprintf("/0/%d/%%", workspaceMenuID)).
-		Pluck("menu_id", &ids).Error; err != nil {
+	if err := query.Pluck("menu_id", &ids).Error; err != nil {
 		return nil, err
 	}
 	out := make(map[int]bool, len(ids))
@@ -728,7 +754,7 @@ func (e *Suppliers) CreateSupplier(ctx context.Context, req dto.SupplierCreateRe
 	if taken > 0 {
 		return 0, ValidationError{errors.New("用户名已存在")}
 	}
-	roleKey := "nasub_portal"
+	roleKey := models.RoleKeyPortal
 	if level == models.LevelMaster {
 		roleKey = "nasub_portal_master"
 	}
@@ -776,7 +802,7 @@ func (e *Suppliers) CreateSubSupplier(ctx context.Context, caller int64, req dto
 	}
 	// 子供应商穿专用角色（nasub_portal_sub）：工作台只留 添加供货/我的渠道
 	// ——看不到结账记录、操作记录、折扣申请与子供应商管理。
-	roleID, extra, err := e.workspaceRoleID(ctx, "nasub_portal_sub")
+	roleID, extra, err := e.workspaceRoleID(ctx, models.RoleKeyPortalSub)
 	if err != nil {
 		return 0, err
 	}
@@ -888,9 +914,9 @@ func (e *Suppliers) UpdateSupplier(ctx context.Context, req dto.SupplierUpdateRe
 		case cur.Level == models.LevelSub:
 			return ValidationError{errors.New("子供应商的类型不可修改（归属其总代）")}
 		case req.Level == models.LevelSupplier || req.Level == models.LevelMaster:
-			roleKey := "nasub_portal"
+			roleKey := models.RoleKeyPortal
 			if req.Level == models.LevelMaster {
-				roleKey = "nasub_portal_master"
+				roleKey = models.RoleKeyPortalMaster
 			}
 			id, extra, err := e.workspaceRoleID(ctx, roleKey)
 			if err != nil {
@@ -952,11 +978,11 @@ func (e *Suppliers) UpdateSupplier(ctx context.Context, req dto.SupplierUpdateRe
 	return nil
 }
 
-// UnmakeSupplier drops the mark (A3's precondition): only an account with no
-// channel of its own — soft-deleted ones included, their records still
-// reconcile — no live upload batch (渠道主表), no settlement and no
-// sub-supplier may stop being a supplier (a master agent with children would
-// orphan the family's settlement path).
+// UnmakeSupplier drops the mark (A3's precondition) and the workspace role
+// with it: only an account with no channel of its own — soft-deleted ones
+// included, their records still reconcile — no live upload batch (渠道主表),
+// no settlement and no sub-supplier may stop being a supplier (a master agent
+// with children would orphan the family's settlement path).
 func (e *Suppliers) UnmakeSupplier(ctx context.Context, id int, by int, byName string) error {
 	var account struct {
 		Profile    int64
@@ -988,11 +1014,24 @@ func (e *Suppliers) UnmakeSupplier(ctx context.Context, id int, by int, byName s
 	case account.Settlement > 0:
 		return ValidationError{errors.New("该供应商已有结账记录，不能取消供应商身份")}
 	}
-	if err := e.Orm.WithContext(ctx).Delete(&models.PortalProfile{}, "user_id = ?", id).Error; err != nil {
+	// 摘身份与摘角色同一事务。只删档案会留下一个「能登录工作台、能过
+	// Casbin 的上号白名单、却没有档案」的账号：resolveOwner 对无档案的账号
+	// 按管理员自带号处理，它上出的渠道永远不出账。工作台角色置 0，与
+	// 1805000000000 下线角色时同一口径——等待管理员重新分配角色；账号若已
+	// 改穿别的角色，那不是工作台的角色，不动。
+	err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Delete(&models.PortalProfile{}, "user_id = ?", id).Error; err != nil {
+			return err
+		}
+		return tx.Exec("UPDATE sys_user SET role_id = 0 WHERE user_id = ? AND role_id IN "+
+			"(SELECT role_id FROM sys_role WHERE role_key IN ?)", id, models.WorkbenchRoleKeys()).Error
+	})
+	if err != nil {
 		return err
 	}
 	_ = audit.Write(ctx, e.Orm, audit.Record{ActorID: by, ActorName: byName, Action: "user.unsupplier",
-		Target: "user", TargetID: fmt.Sprint(id), Success: true, Detail: nil})
+		Target: "user", TargetID: fmt.Sprint(id), Success: true,
+		Detail: audit.Detail{"workspace_role": "cleared"}})
 	return nil
 }
 
@@ -1002,7 +1041,8 @@ func (e *Suppliers) UnmakeSupplier(ctx context.Context, id int, by int, byName s
 // so a correction is another row, never a rewrite. A reversal row (ReversesId
 // > 0) undoes an earlier row: its amount is negative, the target must be a
 // normal row of the same supplier, and the reversals may never take the
-// original below zero.
+// original below zero. Reversed in full, the original takes its bills back
+// to unsettled（reopenSettledBills）；a partial reversal leaves them settled.
 func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req dto.SettlementReq, by int, byName string) error {
 	if req.AmountUsd > 1e12 || req.AmountUsd < -1e12 {
 		return ValidationError{errors.New("金额须在 -10^12 至 10^12 之间")}
@@ -1047,35 +1087,12 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 	if target.Level == models.LevelSub {
 		settleUserId = settleOwnerOf(ctx, e.Orm, settleUserId)
 	}
-	// 冲销：目标是同供应商的普通行，且已冲销额 + 本次不得超过原额
-	if req.ReversesId > 0 {
-		if req.AmountUsd >= 0 {
-			return ValidationError{errors.New("冲销金额须为负数")}
-		}
-		var orig models.Settlement
-		if err := e.Orm.WithContext(ctx).First(&orig, "id = ?", req.ReversesId).Error; err != nil {
-			return ValidationError{errors.New("被冲销的记录不存在")}
-		}
-		if orig.UserId != int(settleUserId) {
-			return ValidationError{errors.New("被冲销的记录不属于该供应商")}
-		}
-		if orig.ReversesId != 0 {
-			return ValidationError{errors.New("冲销记录不能再被冲销，请冲销原记录")}
-		}
-		var reversed float64
-		if err := e.Orm.WithContext(ctx).Model(&models.Settlement{}).
-			Where("reverses_id = ?", req.ReversesId).
-			Select("COALESCE(SUM(amount_usd), 0)").Scan(&reversed).Error; err != nil {
-			return err
-		}
-		// 全额冲销必须精确可行：req 的金额经 JSON 浮点、remaining 经 DECIMAL
-		// 读回，两条路径的同一十进制值可能差一个 ulp，严格 > 会把全额冲销误判
-		// 为超额。容差 1e-9 美元（远小于任何记账单位）只吸收表示误差。
-		if remaining := orig.AmountUsd + reversed; -req.AmountUsd > remaining+1e-9 {
-			return ValidationError{fmt.Errorf("冲销金额超过原记录可冲销余额（剩 %.2f）", remaining)}
-		}
-	}
+	// 冲销的目标、归属与可冲余额挪到事务里、锁内复核（reversalTarget）：校验
+	// 留在事务外时，两个管理员（或一次双击）同时冲销同一笔都读到「已冲 0」、
+	// 都过校验，原记录被冲成负数。
 	var row models.Settlement
+	var orig *models.Settlement
+	var reopened []int
 	err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 并发结账串行化：锁住该供应商的用户行，两个管理员同时登记时
 		// 不会把同一批账单结算两次。SQLite（测试基座）无 FOR UPDATE，
@@ -1085,6 +1102,13 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 			if rerr := tx.Raw("SELECT user_id FROM sys_user WHERE user_id = ? FOR UPDATE", settleUserId).Scan(&locked).Error; rerr != nil {
 				return rerr
 			}
+		}
+		if req.ReversesId > 0 {
+			target, rerr := reversalTarget(tx, req.ReversesId, settleUserId, req.AmountUsd)
+			if rerr != nil {
+				return rerr
+			}
+			orig = target
 		}
 		// 勾选的批次账单：必须整个属于该家族且仍是未结算（给总代结账时，名下
 		// 子供应商的账单一并勾选），全有或全无——少一条就整笔拒绝，不做部分
@@ -1136,16 +1160,103 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 				return ValidationError{errors.New("勾选的账单已被结算，请刷新后重试")}
 			}
 		}
+		if orig != nil {
+			// 全额冲销的原记录结清过哪些账单，哪些就回到未结算（部分冲销不动）
+			ids, rerr := reopenSettledBills(tx, orig)
+			if rerr != nil {
+				return rerr
+			}
+			reopened = ids
+		}
 		return nil
 	})
 	if err != nil {
 		return err
 	}
+	detail := audit.Detail{"user_id": req.Id, "settle_user_id": settleUserId, "amount_usd": req.AmountUsd,
+		"paid_at": req.PaidAt, "reverses_id": req.ReversesId, "bills": req.BillIds}
+	if len(reopened) > 0 {
+		detail["reopened_bills"] = reopened
+	}
 	_ = audit.Write(ctx, e.Orm, audit.Record{ActorID: by, ActorName: byName, Action: "settlement.create",
-		Target: "settlement", TargetID: fmt.Sprint(row.Id), Success: true,
-		Detail: audit.Detail{"user_id": req.Id, "settle_user_id": settleUserId, "amount_usd": req.AmountUsd, "paid_at": req.PaidAt,
-			"reverses_id": req.ReversesId, "bills": req.BillIds}})
+		Target: "settlement", TargetID: fmt.Sprint(row.Id), Success: true, Detail: detail})
 	return nil
+}
+
+// reversalTarget checks the row a reversal undoes, on the tx that holds the
+// supplier's lock: the amount must be negative, the target a normal row of
+// that supplier (a reversal is never reversed — undo the original), and with
+// this reversal the reversed total may not pass the original. 在锁内读：并发
+// 的两次冲销串行过这里，后到的看得到先到的那一行。
+func reversalTarget(tx *gorm.DB, reversesID int, settleUserID int64, amount float64) (*models.Settlement, error) {
+	if amount >= 0 {
+		return nil, ValidationError{errors.New("冲销金额须为负数")}
+	}
+	var orig models.Settlement
+	if err := tx.First(&orig, "id = ?", reversesID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ValidationError{errors.New("被冲销的记录不存在")}
+		}
+		return nil, err
+	}
+	if orig.UserId != int(settleUserID) {
+		return nil, ValidationError{errors.New("被冲销的记录不属于该供应商")}
+	}
+	if orig.ReversesId != 0 {
+		return nil, ValidationError{errors.New("冲销记录不能再被冲销，请冲销原记录")}
+	}
+	var reversed float64
+	if err := tx.Model(&models.Settlement{}).
+		Where("reverses_id = ?", reversesID).
+		Select("COALESCE(SUM(amount_usd), 0)").Scan(&reversed).Error; err != nil {
+		return nil, err
+	}
+	// 全额冲销必须精确可行：req 的金额经 JSON 浮点、remaining 经 DECIMAL
+	// 读回，两条路径的同一十进制值可能差一个 ulp，严格 > 会把全额冲销误判
+	// 为超额。容差 1e-9 美元（远小于任何记账单位）只吸收表示误差。
+	if remaining := orig.AmountUsd + reversed; -amount > remaining+1e-9 {
+		return nil, ValidationError{fmt.Errorf("冲销金额超过原记录可冲销余额（剩 %.2f）", remaining)}
+	}
+	return &orig, nil
+}
+
+// reopenSettledBills puts the batch bills a settlement settled back to
+// unsettled — once that settlement is reversed in full. 冲正一笔结账，被它
+// 结清的账单就重新欠着：此前只有「未结→已结」一个方向，全额冲销后账单仍
+// 挂在原流水上算已结算——待结被低估，这些账单也没法再被勾选。部分冲销
+// （折让调整）不动账单：消耗仍算已结，只是钱少了。存量渠道口径的账单
+// （supply_id = 0）勾选框里不列、结算不回它们，保持为那笔流水的只读痕迹。
+// 调用时本次冲销行已落库：净额归零即全额。Answers the bill ids reopened.
+func reopenSettledBills(tx *gorm.DB, orig *models.Settlement) ([]int, error) {
+	var reversed float64
+	if err := tx.Model(&models.Settlement{}).
+		Where("reverses_id = ?", orig.Id).
+		Select("COALESCE(SUM(amount_usd), 0)").Scan(&reversed).Error; err != nil {
+		return nil, err
+	}
+	// 「归零」按相对容差判：金额到 10^12 时浮点的表示误差已超过固定的 1e-9。
+	if remaining := orig.AmountUsd + reversed; math.Abs(remaining) > 1e-9*math.Max(1, math.Abs(orig.AmountUsd)) {
+		return nil, nil
+	}
+	var ids []int
+	if err := tx.Model(&models.SettleBill{}).
+		Where("settlement_id = ? AND status = ? AND supply_id > 0", orig.Id, models.BillSettled).
+		Order("id").Pluck("id", &ids).Error; err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	q := tx.Model(&models.SettleBill{}).
+		Where("id IN ? AND status = ?", ids, models.BillSettled).
+		Updates(map[string]any{"status": models.BillUnsettled, "settlement_id": 0, "settled_at": nil})
+	if q.Error != nil {
+		return nil, q.Error
+	}
+	if q.RowsAffected != int64(len(ids)) {
+		return nil, ValidationError{errors.New("账单状态已变更，请刷新后重试")}
+	}
+	return ids, nil
 }
 
 // uniqueIDs answers ids without duplicates and without non-positive values:

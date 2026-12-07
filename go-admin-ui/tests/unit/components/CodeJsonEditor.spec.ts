@@ -37,8 +37,10 @@ function mountEditor(modelValue = '', templates?: { label: string; value: string
 
 type Ctx = ReturnType<typeof mountEditor>
 
-const keyAt = (c: Ctx, i = 0) => c.w.findAll('.kv-row .kv-key input')[i]!
-const valueAt = (c: Ctx, i = 0) => c.w.findAll('.kv-row .kv-value input')[i]!
+const keyAt = (c: Ctx, i = 0) => c.w.findAll('.kv-key input')[i]!
+const valueAt = (c: Ctx, i = 0) => c.w.findAll('.kv-value input')[i]!
+/** 就地报错条（原因 alert；期望形态的常驻警示条带 --guard 修饰符，不在其列）。 */
+const reasonAlert = (c: Ctx) => c.w.find('.cje__alert:not(.cje__alert--guard)')
 /** 最近一次回传值（解析过的）；emittedRaw 取原始串。 */
 const lastEmitted = (c: Ctx) => JSON.parse(c.updates[c.updates.length - 1])
 const emittedRaw = (c: Ctx) => c.updates[c.updates.length - 1]
@@ -48,7 +50,7 @@ const modeBtn = (c: Ctx, which: 'visual' | 'code') =>
 describe('可视化模式（默认）', () => {
   it('空值默认可视化成空表：添加行、填写键值即回传 JSON；键留空的行不落', async() => {
     const c = mountEditor()
-    expect(c.w.find('.kv-table').exists()).toBe(true)
+    expect(c.w.find('.cje__empty').exists()).toBe(true)
     expect(c.w.find('.code-area').exists()).toBe(false)
     // 两行：第二行键在、值留空也照落（键在即算数）
     await c.w.get('.kv-add').trigger('click')
@@ -84,7 +86,7 @@ describe('值的类型保真', () => {
 
   it('非字符串值按类型往返：数字/布尔/嵌套对象不被拍平成字符串', async() => {
     const c = mountEditor('{"temperature":0.7,"on":true,"thinking":{"type":"disabled"}}')
-    const cells = c.w.findAll('.kv-row .kv-value input').map(i => (i.element as HTMLInputElement).value)
+    const cells = c.w.findAll('.kv-value input').map(i => (i.element as HTMLInputElement).value)
     expect(cells).toEqual(['0.7', 'true', '{"type":"disabled"}'])
     await valueAt(c, 0).setValue('0.9')
     const out = lastEmitted(c) as Record<string, unknown>
@@ -101,16 +103,19 @@ describe('模式切换', () => {
     await modeBtn(c, 'code').trigger('click')
     await nextTick()
     const area = () => c.w.get('.code-area textarea')
-    expect((area().element as HTMLTextAreaElement).value).toBe('{"a":"b"}')
-    // 打坏它：就地报错，且从不向父级回传非法值（流水一条不进）
+    // 切到代码态给的是给人读的一份：缩进 2 格、一行一键
+    expect((area().element as HTMLTextAreaElement).value).toBe('{\n  "a": "b"\n}')
+    // 打坏它：就地报错；代码态所见即所存——坏文本也原样回传（保存前的
+    // jsonFieldGuard 闸门负责拦），编辑器自己不悄悄替换父级的值
     await area().setValue('{"a":}')
-    expect(c.w.get('.code-error').text()).toBe(t('nasub.editors.jsonBad'))
-    expect(c.updates).toEqual([])
+    expect(reasonAlert(c).text()).toBe(i18n.global.t('nasub.editors.jsonBad', { name: t('nasub.editors.unnamed') }))
+    expect(emittedRaw(c)).toBe('{"a":}')
     // 修好：报错消失，合法值正常回传
     await area().setValue('{"a":"c"}')
     await nextTick()
     expect(c.w.find('.code-error').exists()).toBe(false)
-    expect(c.updates).toEqual(['{"a":"c"}'])
+    expect(reasonAlert(c).exists()).toBe(false)
+    expect(emittedRaw(c)).toBe('{"a":"c"}')
     c.w.unmount()
   })
 
@@ -118,7 +123,7 @@ describe('模式切换', () => {
     const c = mountEditor('{"bad":}') // 初始即坏 → 落在代码态
     expect(c.w.find('.code-area').exists()).toBe(true)
     await modeBtn(c, 'visual').trigger('click')
-    expect(c.w.find('.code-error').text()).toBe(t('nasub.editors.jsonBad'))
+    expect(reasonAlert(c).text()).toBe(i18n.global.t('nasub.editors.jsonBad', { name: t('nasub.editors.unnamed') }))
     expect(c.w.find('.code-area').exists()).toBe(true)
     expect((c.w.get('.code-area textarea').element as HTMLTextAreaElement).value).toBe('{"bad":}')
     c.w.unmount()
@@ -135,12 +140,12 @@ describe('工具栏', () => {
     expect(lastEmitted(c)).toEqual({ 'gpt-4o': 'gpt-4o-2024-08-06' })
     await c.w.findAll('button').find(b => b.text() === t('nasub.editors.clear'))!.trigger('click')
     await nextTick()
-    expect(c.w.findAll('.kv-row')).toHaveLength(0)
+    expect(c.w.findAll('.kv-key input')).toHaveLength(0)
     expect(emittedRaw(c)).toBe('')
     c.w.unmount()
   })
 
-  it('格式化只在代码态出现：点了即紧凑化回传', async() => {
+  it('格式化只在代码态出现：点了即缩进 2 格重排回传', async() => {
     const c = mountEditor('')
     expect(c.w.findAll('button').some(b => b.text() === t('nasub.editors.format'))).toBe(false)
     await modeBtn(c, 'code').trigger('click')
@@ -149,7 +154,7 @@ describe('工具栏', () => {
     await c.w.get('.code-area textarea').setValue('{ "a": "b" }')
     await nextTick() // 回传先落回 prop，格式化读的是现值
     await c.w.findAll('button').find(b => b.text() === t('nasub.editors.format'))!.trigger('click')
-    expect(emittedRaw(c)).toBe('{"a":"b"}')
+    expect(emittedRaw(c)).toBe('{\n  "a": "b"\n}')
     c.w.unmount()
   })
 })
@@ -160,15 +165,15 @@ describe('外部值变化（父级回填/重置）', () => {
     await c.w.get('.kv-add').trigger('click')
     await keyAt(c).setValue('a')
     await valueAt(c).setValue('b')
-    expect(c.w.findAll('.kv-row')).toHaveLength(1)
+    expect(c.w.findAll('.kv-key input')).toHaveLength(1)
     c.setOuter('{"x":"1","y":"2"}')
     await nextTick()
-    expect(c.w.findAll('.kv-row')).toHaveLength(2)
+    expect(c.w.findAll('.kv-key input')).toHaveLength(2)
     expect((keyAt(c, 1).element as HTMLInputElement).value).toBe('y')
     c.setOuter('')
     await nextTick()
-    expect(c.w.findAll('.kv-row')).toHaveLength(0)
-    expect(c.w.find('.kv-table').exists()).toBe(true)
+    expect(c.w.findAll('.kv-key input')).toHaveLength(0)
+    expect(c.w.find('.cje__empty').exists()).toBe(true)
     c.w.unmount()
   })
 })

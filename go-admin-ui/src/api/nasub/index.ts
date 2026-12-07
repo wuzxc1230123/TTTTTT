@@ -758,10 +758,12 @@ export interface ChannelMatchOutcome {
 
 /** 上号（按渠道分组匹配）：校验后在请求内同步推送并落库，返回本地 id、
  *  批次行 supply_id（主表）与逐命中回执 matches；标识留空时后端自动生成
- *  （label 回显）。单模板上号（传 template_id）已下线，后端直接 400。 */
+ *  （label 回显）。单模板上号（传 template_id）已下线，后端直接 400。
+ *  replayed=true：本次是同 request_id 的重复提交（重试），没有新建渠道，
+ *  ids/label 是原批次的、matches 缺省——调用方如实提示，别当成提交了 0 个。 */
 export function addChannel(data: Record<string, unknown>) {
   return request<ApiResponse<{ ids: number[]; label?: string;
-    supply_id?: number; matches?: ChannelMatchOutcome[] }>>({
+    supply_id?: number; matches?: ChannelMatchOutcome[]; replayed?: boolean }>>({
     url: '/api/v1/nasub/channels', method: 'post', data
   })
 }

@@ -118,5 +118,3 @@ func FilterTemplatesTakingNew(ts []Template, disabled map[int64]struct{}) []Temp
 	}
 	return out
 }
-
-var _ = gorm.ErrRecordNotFound

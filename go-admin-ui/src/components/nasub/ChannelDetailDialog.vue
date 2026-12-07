@@ -1,7 +1,10 @@
 <template>
   <el-dialog
     :model-value="visible"
-    width="520px"
+    width="560px"
+    top="6vh"
+    append-to-body
+    class="ga-dlg"
     :title="channel?.name || channel?.label || ''"
     @update:model-value="emit('update:visible', $event)"
   >
@@ -41,6 +44,10 @@
         <span v-if="modelList.length === 0" class="muted">—</span>
       </div>
     </template>
+
+    <template #footer>
+      <el-button @click="emit('update:visible', false)">{{ $t('common.close') }}</el-button>
+    </template>
   </el-dialog>
 </template>
 
@@ -49,12 +56,13 @@ import { computed } from 'vue'
 
 import ChannelStatusCell from '@/components/nasub/ChannelStatusCell.vue'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
+import { fmtMinute } from '@/utils/format'
 import type { ChannelItem } from '@/api/nasub'
 
 /**
  * 渠道详情弹窗（只读）：把列表行放不下的信息收进来——远端 id、优先级 /
  * 权重、全量模型标签。不展示：上游地址、模板基线（映射/覆盖/标签）、
- * 密钥及其片段（密文不回显红线）。
+ * 密钥及其片段（密文不回显红线）。动作都在列表行内，这里没有操作。
  */
 const props = withDefaults(defineProps<{
   visible: boolean
@@ -63,13 +71,7 @@ const props = withDefaults(defineProps<{
   disableFailed?: boolean
 }>(), { disableFailed: false })
 
-const emit = defineEmits<{
-  'update:visible': [value: boolean]
-  test: []
-  edit: []
-  toggle: []
-  retry: []
-}>()
+const emit = defineEmits<{ 'update:visible': [value: boolean] }>()
 
 const typeName = (id: number) => channelTypeOf(id).name
 
@@ -81,11 +83,8 @@ const priorityWeight = computed(() => ({
   weight: props.channel?.weight ?? '—'
 }))
 
-/** Unix 秒 → 本地时间（列表口径一致）。 */
-const formatTime = (sec?: number) => {
-  if (!sec) return '—'
-  return new Date(sec * 1000).toLocaleString()
-}
+/** Unix 秒 → 分钟精度本地时间（全站时间列同一口径）。 */
+const formatTime = (sec?: number) => (sec ? fmtMinute(sec * 1000) : '—')
 </script>
 
 <style lang="scss" scoped>

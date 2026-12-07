@@ -3,6 +3,7 @@ package apis
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -160,7 +161,12 @@ func (e Channels) InsertChannel(c *gin.Context) {
 		idStrs[i] = strconv.Itoa(m.ID)
 	}
 	// The supplier reads their own audit log: it names no owner or template.
-	detail := audit.Detail{"count": len(made.Channels), "type": req.Type, "mode": req.Mode}
+	// 幂等回放不是一次新建：count 记 0（本次建出的渠道数），原批次条数另记。
+	created := len(made.Channels)
+	if made.Replayed {
+		created = 0
+	}
+	detail := audit.Detail{"count": created, "type": req.Type, "mode": req.Mode}
 	matched, failed := 0, 0
 	for _, m := range made.Matches { // 主表行与逐命中结果进审计
 		if m.OK {
@@ -170,11 +176,35 @@ func (e Channels) InsertChannel(c *gin.Context) {
 		}
 	}
 	detail["supply_id"], detail["matched"], detail["failed"] = made.SupplyID, matched, failed
+	if made.Replayed {
+		detail["replayed"], detail["returned"] = true, len(made.Channels)
+	}
 	_ = audit.Write(c.Request.Context(), runtime.Orm(), audit.Record{ActorID: int(cl.UserID), ActorName: cl.Username,
-		Action: "channel.create", Target: "channel", TargetID: strings.Join(idStrs, ","), Success: true,
+		Action: "channel.create", Target: "channel", TargetID: auditTargetID(idStrs), Success: true,
 		Detail: detail})
-	e.OK(gin.H{"ids": ids, "label": made.Label, "supply_id": made.SupplyID, "matches": made.Matches},
-		"提交成功，后台推送中")
+	// 推送在请求内同步完成（方案 B），没有「后台推送中」这回事；replayed 让
+	// 前端把重复提交如实报出来，而不是「已提交 0 个渠道」。
+	e.OK(gin.H{"ids": ids, "label": made.Label, "supply_id": made.SupplyID, "matches": made.Matches,
+		"replayed": made.Replayed}, "提交成功")
+}
+
+// auditTargetID fits a batch's channel ids into the audit target_id column
+// (64 chars): all of them when they fit, else the leading ones with 「+N」
+// for the rest — the full count is in the record's detail. Ids start at 10000,
+// so eleven of them already overflow the column, and the overflow used to
+// cost the whole audit row (the insert failed and nobody looked).
+func auditTargetID(ids []string) string {
+	const width = 64
+	all := strings.Join(ids, ",")
+	if len(all) <= width {
+		return all
+	}
+	for n := len(ids) - 1; n > 0; n-- {
+		if head := strings.Join(ids[:n], ",") + fmt.Sprintf("+%d", len(ids)-n); len(head) <= width {
+			return head
+		}
+	}
+	return fmt.Sprintf("+%d", len(ids))
 }
 
 // SetSupplyStatus

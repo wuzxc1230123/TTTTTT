@@ -1,14 +1,10 @@
 package dto
 
-import (
-	"go-admin/common/dto"
-)
-
 // PoolsGetPageReq 站点列表搜索。
 type PoolsGetPageReq struct {
-	dto.Pagination `search:"-"`
-	Name           string `form:"name" search:"type:contains;column:name;table:nasub_pool"`
-	All            string `form:"all"` // ""=仅启用（默认），"disabled"=仅禁用，"all"=全部
+	Pagination `search:"-"`
+	Name       string `form:"name" search:"type:contains;column:name;table:nasub_pool"`
+	All        string `form:"all"` // ""=仅启用（默认），"disabled"=仅禁用，"all"=全部
 }
 
 func (m *PoolsGetPageReq) GetNeedSearch() interface{} { return *m }

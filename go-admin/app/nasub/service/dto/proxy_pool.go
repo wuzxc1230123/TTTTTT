@@ -1,17 +1,13 @@
 package dto
 
-import (
-	"go-admin/common/dto"
-)
-
 // ProxyPoolGetPageReq 代理池列表搜索（服务端分页）：label 模糊匹配备注或
 // host；status 过滤心跳状态。状态里 0（未检测）是合法值，int 的零值分不
 // 出「不过滤」，故用字符串："alive"=可用 / "dead"=不可用 / "unknown"=未
 // 检测，空 = 全部（同 templates 页 All 的做法）。
 type ProxyPoolGetPageReq struct {
-	dto.Pagination `search:"-"`
-	Label          string `form:"label"`  // 备注/地址模糊匹配
-	Status         string `form:"status"` // alive / dead / unknown；空 = 全部
+	Pagination `search:"-"`
+	Label      string `form:"label"`  // 备注/地址模糊匹配
+	Status     string `form:"status"` // alive / dead / unknown；空 = 全部
 }
 
 // ProxyPoolAddItem 一条待入库代理：前端把「备注输入框 + 多行地址」解析成

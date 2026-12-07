@@ -110,7 +110,8 @@ func TestListSuppliesLostOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	if err := db.AutoMigrate(&models.Supply{}, &models.Channel{}, &models.ChannelPlacement{}); err != nil {
+	// 已结现算读 nasub_settle_bill（读失败会留日志）：把表带上。
+	if err := db.AutoMigrate(&models.Supply{}, &models.Channel{}, &models.ChannelPlacement{}, &models.SettleBill{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	sdk.Runtime.SetDbByTenant("*", db)

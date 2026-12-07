@@ -216,6 +216,7 @@ import SupplyDetailDialog from '@/components/nasub/SupplyDetailDialog.vue'
 import ChannelTestDialog from '@/components/nasub/ChannelTestDialog.vue'
 import { supplySyncIssueCount, supplySyncIssueLines, supplySyncIssueDanger } from '@/constants/channelStatus'
 import { useTable } from '@/composables'
+import { fmtMinute } from '@/utils/format'
 import { ElMessage } from 'element-plus'
 import { useUserStore } from '@/stores/user'
 import { channelTypeOf, CHANNEL_TYPE_CATALOG } from '@/constants/nasubChannelTypes'
@@ -289,7 +290,7 @@ async function loadOwners() {
 }
 
 const typeName = (id: number) => channelTypeOf(id).name
-const formatTime = (sec?: number) => (sec ? new Date(sec * 1000).toLocaleString() : '—')
+const formatTime = (sec?: number) => (sec ? fmtMinute(sec * 1000) : '—')
 
 // ---- 同步错误列：文案/配色都在 constants/channelStatus（与渠道状态列同一套）----
 const issueCount = (row: SupplyRow) => supplySyncIssueCount(row)

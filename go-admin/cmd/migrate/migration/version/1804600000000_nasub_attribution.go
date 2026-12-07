@@ -7,6 +7,7 @@ import (
 
 	"go-admin/app/nasub/models"
 	"go-admin/cmd/migrate/migration"
+	common "go-admin/common/models"
 )
 
 // 失联归因与上号健壮性三列（AutoMigrate 补列即幂等）：
@@ -24,8 +25,13 @@ func init() {
 	migration.Migrate.SetVersion(migration.GetFilename(fileName), _1804600000000NasubAttribution)
 }
 
+// 收尾照例写完成记录：运行器不替迁移记（迁移在自己的事务里写），漏写的
+// 迁移每次启动都重跑一遍、status 永远报未应用。
 func _1804600000000NasubAttribution(db *gorm.DB, version string) error {
 	return db.Transaction(func(tx *gorm.DB) error {
-		return tx.AutoMigrate(&models.Pool{}, &models.ChannelPlacement{}, &models.Supply{})
+		if err := tx.AutoMigrate(&models.Pool{}, &models.ChannelPlacement{}, &models.Supply{}); err != nil {
+			return err
+		}
+		return tx.Create(&common.Migration{Version: version}).Error
 	})
 }

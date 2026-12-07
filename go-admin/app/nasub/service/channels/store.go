@@ -1232,12 +1232,15 @@ var ErrNoBatch = errors.New("nasub: channel without a batch")
 // created here (Id == 0 on the way in). The ids come from the table's
 // own allocation (which starts at 10000 — see the tables migration). The key
 // is NOT stored (方案 B): it rides the submission only — the synchronous push
-// carries it to the pool, and a pool that was down leaves a pending placement
-// the worker can never create (it has no key); the remedy is re-submitting
-// the key via the channel key edit (SetKey), which pushes pending placements
-// with the key in hand. A queued channel (NewAPIID 0) still checks the pool
-// takes new channels and lands pending for the push worker; a synchronously
-// pushed one is recorded created with the new-api id it already has there.
+// (createMatched) carries it to the pool, and only the hits that were pushed
+// get here, recorded created with the new-api id they already have there. A
+// hit whose push failed is not recorded at all; its remedy is 补齐
+// (RetryOfSupply): the supplier re-submits the key for the failed hits. The
+// channel key edit (SetKey) cannot stand in for it — it pushes the live
+// placements only, and with no key stored it has nothing to create a missing
+// one with. A queued channel (NewAPIID 0) is the legacy shape: it still
+// checks the pool takes new channels and lands pending for the push worker,
+// which has no key and can only fail it.
 func createChannels(ctx context.Context, orm *gorm.DB, chs []NewChannel, supply *models.Supply) ([]int, error) {
 	if supply == nil {
 		return nil, ErrNoBatch

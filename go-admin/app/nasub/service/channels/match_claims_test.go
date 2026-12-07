@@ -41,7 +41,7 @@ func TestMatchClaims(t *testing.T) {
 }
 
 // typeDisabledByType 的读取口径：按类型号归集 Disabled 名单，查无行 = 未
-// 配置（空表放行，保存校验仍是底线）。
+// 配置（空表）；读失败返回错误——调用方据此拒答，不把停用模型放出来。
 func TestTypeDisabledByType(t *testing.T) {
 	db := syncSupplyDB(t)
 	if err := db.AutoMigrate(&models.TypeModels{}); err != nil {
@@ -52,11 +52,22 @@ func TestTypeDisabledByType(t *testing.T) {
 		t.Fatalf("seed type models: %v", err)
 	}
 
-	got := typeDisabledByType(ctx, db)
+	got, err := typeDisabledByType(ctx, db)
+	if err != nil {
+		t.Fatalf("read type disabled models: %v", err)
+	}
 	if !got[1]["m-off"] || got[1]["gpt-4o"] {
 		t.Fatalf("类型 1 的停用集应只含 m-off, 得 %v", got[1])
 	}
 	if len(got[14]) != 0 {
 		t.Fatalf("未配置类型应为空集, 得 %v", got[14])
+	}
+
+	// 读不到（表不在）是错误，不是「没停用」。
+	if err := db.Migrator().DropTable(&models.TypeModels{}); err != nil {
+		t.Fatalf("drop type models: %v", err)
+	}
+	if got, err := typeDisabledByType(ctx, db); err == nil {
+		t.Fatalf("读失败应返回错误, 得 %v", got)
 	}
 }

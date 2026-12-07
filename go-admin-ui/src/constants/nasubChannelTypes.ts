@@ -8,6 +8,8 @@
  * 附加配置（other/settings/organization/base_url），提交时按 target 组装
  * extra。增删供应商只改这份注册表（后端同步改白名单）。
  */
+import type { JsonFieldRef } from '@/composables/jsonFieldGuard'
+
 export type ProviderCategory = 'overseas' | 'domestic'
 
 export interface ProviderFieldOption {
@@ -38,16 +40,41 @@ export interface ProviderField {
   visibleWhen?: { key: string; equals: string }
 }
 
+/** AWS 的密钥形态（配置区胶囊二选一，切换提示/占位/校验） */
+export interface ProviderKeyMode {
+  /** 形态标识（随提交 key_mode 下发） */
+  key: string
+  /** 胶囊文案 i18n 键 */
+  labelKey: string
+  /** 说明文案 i18n 键 */
+  hintKey: string
+  placeholderSingle: string
+  placeholderMulti: string
+  /** 'openai' = 只数行；'awsClaudeProxy' = 密钥,BaseURL 逐行校验 */
+  validator: 'openai' | 'awsClaudeProxy'
+}
+
 export interface NasubChannelType {
   id: number
   name: string
   category: ProviderCategory
-  /** 地址随密钥走上号层（仅 Azure：endpoint 逐资源不同），模板层不再出现 */
+  /** 地址随密钥走上号层（仅 Azure：endpoint 逐资源不同且与 API 版本一起
+   *  编进三段式密钥的第一/第三段），模板层不再出现 */
   baseUrlInChannel?: boolean
   /** 上号表单的动态字段（密钥 + 与密钥绑定的类型附加配置） */
   fields: ProviderField[]
-  /** 密钥格式提示 i18n 键 */
+  /** 密钥格式提示 i18n 键（渲染在右上类型提示框，密钥输入处不重复出现） */
   keyHintKey?: string
+  /** 密钥输入占位（单个上传）：类型专属格式示例，空 = 通用占位 */
+  keyPlaceholderSingle?: string
+  /** 密钥输入占位（批量/聚合）：一行一把的多行示例，\n 换行 */
+  keyPlaceholderMulti?: string
+  /** 密钥实时校验器（上号页逐行统计+报错；'azure' = 三段式
+   *  资源段|密钥|API版本，'openai' = 只数行不限格式） */
+  keyValidator?: 'azure' | 'openai'
+  /** 密钥形态清单（AWS：Bedrock 密钥 / Claude 代理 api.aws，配置区胶囊
+   *  二选一）；有此项时提示/占位/校验随所选形态切换，顶层字段不生效 */
+  keyModes?: ProviderKeyMode[]
   /** 密钥支持文件上传（Vertex 的服务账号 JSON）：accept 值 */
   keyUploadAccept?: string
   /** 条件满足时只支持单个添加（Vertex API 密钥模式） */
@@ -66,75 +93,94 @@ export const CHANNEL_TYPE_CATALOG: NasubChannelType[] = [
     id: 1,
     name: 'OpenAI',
     category: 'overseas',
-    fields: [
-      { key: 'organization', target: 'organization', widget: 'input', labelKey: 'nasub.channels.tf.openaiOrg', placeholder: 'org-...' }
-    ]
+    // 对齐 tokenrio：OpenAI 上号只有密钥本身（sk-...，走官方地址），组织等
+    // 附加配置不再作为表单字段
+    fields: [],
+    keyHintKey: 'nasub.channels.tf.openaiKeyHint',
+    keyPlaceholderSingle: 'sk-...',
+    keyPlaceholderMulti: 'sk-xxx1\nsk-xxx2',
+    // 无格式校验：任意非空行都计「可上传」（openaiKeyStats 只数行）
+    keyValidator: 'openai'
   },
   {
     id: 3,
     name: 'Azure',
     category: 'overseas',
     baseUrlInChannel: true,
-    fields: [
-      { key: 'azureEndpoint', target: 'base_url', widget: 'input', labelKey: 'nasub.channels.tf.azureEndpoint', placeholder: 'https://docs-test-001.openai.azure.com', required: true },
-      { key: 'other', target: 'other', widget: 'input', labelKey: 'nasub.channels.tf.azureVersion', placeholderKey: 'nasub.channels.tf.azureVersionPh', required: true },
-      { key: 'azureResponses', target: 'settings', settingKey: 'azure_responses_version', widget: 'input', labelKey: 'nasub.channels.tf.azureResponses', placeholder: 'preview' }
-    ]
+    // 密钥是三段式「资源段|密钥|API版本」（资源段=资源名/完整地址/地区，
+    // 后端 parseAzureKey 解析成渠道级 base_url，版本进 extra.other）——
+    // 地址/版本/Responses 版本都不再是表单字段，全部随密钥走
+    fields: [],
+    keyHintKey: 'nasub.channels.tf.azureKeyHint',
+    // 三段式密钥的占位示例（批量多行 / 单个单行），格式与后端 parseAzureKey 同一口径
+    keyPlaceholderSingle: 'citoai-xxx|ApiKey|2025-04-01-preview',
+    keyPlaceholderMulti: 'resource-a|key1|2025-04-01-preview\nresource-b|key2|2025-04-01-preview',
+    keyValidator: 'azure'
   },
   {
     id: 14,
     name: 'Anthropic',
     category: 'overseas',
+    // 对齐 tokenrio「官方 API」：只有密钥本身（sk-ant-...，走官方地址）
     fields: [],
-    keyHintKey: 'nasub.channels.tf.anthropicKeyHint'
+    keyHintKey: 'nasub.channels.tf.anthropicKeyHint',
+    keyPlaceholderSingle: 'sk-ant-...',
+    keyPlaceholderMulti: 'sk-ant-xxx1\nsk-ant-xxx2',
+    // 无格式校验：任意非空行都计「可上传」（openaiKeyStats 只数行）
+    keyValidator: 'openai'
   },
   {
     id: 20,
     name: 'OpenRouter',
     category: 'overseas',
-    fields: [
-      { key: 'enterprise', target: 'settings', settingKey: 'openrouter_enterprise', widget: 'switch', labelKey: 'nasub.channels.tf.enterprise' }
-    ]
+    // 对齐 tokenrio 默认分组：只有密钥本身（sk-or-v1-...，系统自动走官方地址）
+    fields: [],
+    keyHintKey: 'nasub.channels.tf.openrouterKeyHint',
+    keyPlaceholderSingle: 'sk-or-v1-...',
+    keyPlaceholderMulti: 'sk-or-v1-xxx1\nsk-or-v1-xxx2',
+    // 无格式校验：任意非空行都计「可上传」（openaiKeyStats 只数行）
+    keyValidator: 'openai'
   },
   {
     id: 24,
     name: 'Gemini',
     category: 'overseas',
-    // 无附加字段：Gemini 的 URL 版本由 new-api 系统设置按模型下发
-    // （geminiSettings.VersionSettings），渠道级版本无人消费
-    fields: []
+    // 对齐 tokenrio「AI Studio · Gemini」：只有密钥本身（AIza...，走 Google
+    // AI Studio 官方地址），URL 版本由 new-api 系统设置按模型下发
+    fields: [],
+    keyHintKey: 'nasub.channels.tf.geminiKeyHint',
+    keyPlaceholderSingle: 'AIza...',
+    keyPlaceholderMulti: 'AIza-xxx1\nAIza-xxx2',
+    // 无格式校验：任意非空行都计「可上传」（openaiKeyStats 只数行）
+    keyValidator: 'openai'
   },
   {
     id: 33,
     name: 'AWS',
     category: 'overseas',
-    fields: [
+    // 对齐 tokenrio：配置区胶囊二选一（Bedrock 密钥 / Claude 代理 api.aws），
+    // 两枚 radios（密钥类型/调用方式）删除——Bedrock 两种格式系统探测，
+    // Claude 代理形态密钥行自带 Base URL（后端 parseAwsClaudeProxyKey 拆解，
+    // 白名单三个 AWS 官方地址），所选形态随提交 key_mode 下发
+    fields: [],
+    keyModes: [
       {
-        key: 'awsKeyType',
-        target: 'settings',
-        settingKey: 'aws_key_type',
-        widget: 'radio',
-        labelKey: 'nasub.channels.tf.awsKeyType',
-        required: true,
-        options: [
-          { value: 'ak_sk', labelKey: 'nasub.channels.tf.awsAkSk' },
-          { value: 'api_key', labelKey: 'nasub.channels.tf.awsApiKey' }
-        ]
+        key: 'bedrock',
+        labelKey: 'nasub.channels.tf.awsBedrockLabel',
+        hintKey: 'nasub.channels.tf.awsBedrockHint',
+        placeholderSingle: 'AKIAxxx1|secret1',
+        placeholderMulti: 'AKIAxxx1|secret1\nABSKxxx2',
+        validator: 'openai'
       },
       {
-        key: 'awsApiType',
-        target: 'settings',
-        settingKey: 'aws_api_type',
-        widget: 'radio',
-        labelKey: 'nasub.channels.tf.awsApiType',
-        required: true,
-        options: [
-          { value: 'invoke_model', label: 'invoke_model' },
-          { value: 'mantle', label: 'mantle' }
-        ]
+        key: 'claudeProxy',
+        labelKey: 'nasub.channels.tf.awsClaudeProxyLabel',
+        hintKey: 'nasub.channels.tf.awsClaudeProxyHint',
+        placeholderSingle: 'sk-ant-xxx1,https://a.api.aws',
+        placeholderMulti: 'sk-ant-xxx1,https://a.api.aws\nsk-ant-xxx2,https://b.api.aws',
+        validator: 'awsClaudeProxy'
       }
-    ],
-    keyHintKey: 'nasub.channels.tf.awsKeyHint'
+    ]
   },
   {
     id: 41,
@@ -154,33 +200,10 @@ export const CHANNEL_TYPE_CATALOG: NasubChannelType[] = [
         ]
       },
       {
-        key: 'vertexApiVersion',
-        target: 'settings',
-        settingKey: 'vertex_api_version',
-        widget: 'radio',
-        labelKey: 'nasub.channels.tf.vertexApiVersion',
-        hintKey: 'nasub.channels.tf.vertexApiVersionHint',
-        options: [
-          { value: 'v1', label: 'v1' },
-          { value: 'v1beta1', label: 'v1beta1' }
-        ]
-      },
-      {
-        key: 'vertexProjectId',
-        target: 'settings',
-        settingKey: 'vertex_project_id',
-        widget: 'input',
-        labelKey: 'nasub.channels.tf.vertexProjectId',
-        placeholder: 'my-project-123',
-        hintKey: 'nasub.channels.tf.vertexProjectIdHint',
-        visibleWhen: { key: 'vertexKeyType', equals: 'api_key' }
-      },
-      {
         key: 'other',
         target: 'other',
         widget: 'vertexRegion',
         labelKey: 'nasub.channels.tf.vertexRegion',
-        hintKey: 'nasub.channels.tf.vertexRegionHint',
         required: true
       }
     ],
@@ -231,4 +254,26 @@ export function blankProviderModel(fields: ProviderField[]): Record<string, unkn
   const model: Record<string, unknown> = {}
   for (const f of fields) model[f.key] = f.widget === 'switch' ? false : f.options ? f.options[0]?.value ?? '' : ''
   return model
+}
+
+/** 类型附加字段里的 JSON 编辑框在页面上的定位 id（编辑器的 data-json-field
+ *  与保存闸门共用）。带上前缀：同一个表单里还有模型映射那类字段。 */
+export const providerJsonFieldId = (key: string) => `pf:${key}`
+
+/** 类型附加字段里渲染成 JSON 编辑框的那些（当前只有 Vertex 的部署区域），
+ *  按保存闸门要的形状列出。reveal 由调用方按自己的布局补——上号页在右栏、
+ *  修改弹窗在「路由与映射」Tab。 */
+export function providerJsonFields(
+  fields: ProviderField[],
+  model: Record<string, unknown>,
+  label: (labelKey: string) => string
+): JsonFieldRef[] {
+  return fields
+    .filter(f => f.widget === 'vertexRegion' && (!f.visibleWhen || model[f.visibleWhen.key] === f.visibleWhen.equals))
+    .map(f => ({
+      field: providerJsonFieldId(f.key),
+      value: String(model[f.key] ?? ''),
+      name: label(f.labelKey),
+      example: DEFAULT_VERTEX_REGION
+    }))
 }

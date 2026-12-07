@@ -232,7 +232,7 @@ func openPool(ctx context.Context, orm *gorm.DB, box *secret.Box, row models.Poo
 	// 同一会话,不再每个重启都产生一个永久登录会话(站点并发会话数有上限,
 	// 会话 30 天才过期,累积即锁死)。
 	if client, ok := api.(*newapi.Client); ok && c.LoginMode {
-		client.SetSessionStore(poolSessionStore(orm, box, int64(row.Id)))
+		client.SetSessionStore(poolSessionStore(orm, box, int64(row.Id), int(row.Version)))
 	}
 	if err := api.Ping(ctx); err != nil {
 		p.Reason = reason(err)
@@ -251,7 +251,8 @@ func openPool(ctx context.Context, orm *gorm.DB, box *secret.Box, row models.Poo
 	// 服务身份锚（失联归因）：站点审计行的操作者与它相等 = 我方推送的回声，
 	// 不等 = 站点带外改动。登录模式自带登录名；PAT 模式经 /api/user/self
 	// 现读一次并回写站点行，之后的开池不再请求。发现失败不挡开池——归因
-	// 降级为「来源不明」。
+	// 降级为「来源不明」。换登录账号/换地址时 Save 把这一列连同登录会话
+	// 清掉（Merged.Reconnect），这里按新身份重新发现。
 	if client, ok := api.(*newapi.Client); ok {
 		identity := p.ServiceIdentity
 		if identity == "" {
@@ -277,8 +278,11 @@ func openPool(ctx context.Context, orm *gorm.DB, box *secret.Box, row models.Poo
 // poolSessionStore is the site row's login-session persistence: the blob is
 // the client's session JSON (access token + rotating refresh cookie), sealed
 // at rest under "pool:<id>:login_session". Contexts are detached — the
-// session outlives whichever open/reload call created it.
-func poolSessionStore(orm *gorm.DB, box *secret.Box, id int64) newapi.SessionStore {
+// session outlives whichever open/reload call created it. Writes are fenced
+// by the row's version: a save under the pool (Save bumps the version —
+// another account, another address) clears the column, and a client still
+// open on the earlier row must not write its session back over it.
+func poolSessionStore(orm *gorm.DB, box *secret.Box, id int64, version int) newapi.SessionStore {
 	field := fmt.Sprintf("pool:%d:login_session", id)
 	return newapi.SessionStore{
 		Load: func() (string, bool) {
@@ -297,8 +301,15 @@ func poolSessionStore(orm *gorm.DB, box *secret.Box, id int64) newapi.SessionSto
 		},
 		Save: func(s string) error {
 			sealed := box.NewAPI.Seal(field, []byte(s))
-			return orm.WithContext(context.Background()).Model(&models.Pool{}).
-				Where("id = ?", id).Update("login_session", sealed).Error
+			db := orm.WithContext(context.Background()).Model(&models.Pool{}).
+				Where("id = ? AND version = ?", id, version).Update("login_session", sealed)
+			if db.Error != nil {
+				return db.Error
+			}
+			if db.RowsAffected == 0 {
+				return fmt.Errorf("pool %d was re-saved under this session (row version %d)", id, version)
+			}
+			return nil
 		},
 	}
 }
@@ -385,6 +396,11 @@ type Merged struct {
 	Config    ConnConfig
 	Version   int      // of the row it was merged onto
 	Fields    []string // names of what changes
+	// Reconnect says the pool now reaches the site as someone or something
+	// else — another address, another dialect, or a credential that logs in
+	// as another user. What the row remembers of the old sessions goes with
+	// it: Save clears the stored login session and the service identity.
+	Reconnect bool
 }
 
 // Merge applies in to pool id, or to a new pool for id 0. Moving the address
@@ -484,7 +500,31 @@ func Merge(orm *gorm.DB, box *secret.Box, id int64, in Input) (Merged, error) {
 			m.Fields = append(m.Fields, f.name)
 		}
 	}
+	// 换登录身份/地址/方言：站点行里持久化的登录会话与服务身份是旧身份留
+	// 下的，留着就是下一次开池时拿旧账号的会话继续用、拿旧用户名做「我方」
+	// 归因。同一账号只改密码不算换：会话仍属于这个用户，而重新登录会在站
+	// 点上多占一个并发会话名额（见 openPool）。
+	m.Reconnect = next.BaseURL != old.BaseURL || next.DialectName() != old.DialectName() ||
+		next.PAT != old.PAT && !sameLogin(old.PAT, next.PAT)
 	return m, nil
+}
+
+// sameLogin reports whether two credentials log in as the same user: only two
+// login credentials (user:password) naming a non-empty user can — a retired
+// nap_ PAT says nothing about who it is, so a change to or from one is never
+// the same login.
+func sameLogin(a, b string) bool {
+	who := loginName(b)
+	return who != "" && who == loginName(a)
+}
+
+// loginName is the user a login credential names ("" for anything else).
+func loginName(pat string) string {
+	user, _, ok := strings.Cut(pat, ":")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(user)
 }
 
 // ErrConflict: the pool changed meanwhile, or another took its name or
@@ -509,10 +549,15 @@ func Save(ctx context.Context, orm *gorm.DB, box *secret.Box, m Merged, by int) 
 				Updates(map[string]any{"pat": pat}).Error
 		}
 		pat := seal(box, int(m.ID), m.Config)
-		db := tx.Model(&models.Pool{}).Where("id = ? AND version = ?", m.ID, m.Version).
-			Updates(map[string]any{"name": m.Name, "base_url": m.Config.BaseURL, "pat": pat,
-				"accept_new": m.AcceptNew, "version": m.Version + 1, "updated_by": by,
-				"dialect": m.Config.DialectName()})
+		upd := map[string]any{"name": m.Name, "base_url": m.Config.BaseURL, "pat": pat,
+			"accept_new": m.AcceptNew, "version": m.Version + 1, "updated_by": by,
+			"dialect": m.Config.DialectName()}
+		if m.Reconnect {
+			// 旧身份的登录会话与服务身份随旧身份作废：下一次开池按新凭据重
+			// 新登录、重新确认身份（openPool）。
+			upd["login_session"], upd["service_identity"] = nil, ""
+		}
+		db := tx.Model(&models.Pool{}).Where("id = ? AND version = ?", m.ID, m.Version).Updates(upd)
 		if db.Error != nil {
 			return db.Error
 		}
@@ -564,9 +609,10 @@ func Check(ctx context.Context, orm *gorm.DB, box *secret.Box, m Merged) (steps 
 	if !step("状态接口", statusErr) {
 		return steps, false
 	}
-	// 额度单位一致性：结算定价统一用 home 池（最小 id）的单位，候选站点单位
-	// 不一致会让该站渠道的账错倍率——上线前拒绝，而不是上线后错账。首站即
-	// 基准（提示一句话）；库不可用或候选没读出单位则跳过。
+	// 额度单位一致性：结算定价统一用 home 池（最小 id）的单位；快照管线按
+	// factor() 把各池消耗折算到主站口径，所以单位不一致只提示、不拦截——这
+	// 一步是告诉运营方换算关系（见 unitConsistencyStep）。库不可用或候选没
+	// 读出单位则跳过。
 	if qpu > 0 && orm != nil {
 		steps = append(steps, unitConsistencyStep(orm, m.ID, qpu))
 		if !steps[len(steps)-1].OK {

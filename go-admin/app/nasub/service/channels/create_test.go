@@ -313,9 +313,12 @@ func TestCreateRetryOfSupplyRefusals(t *testing.T) {
 	}
 
 	// 幂等键命中优先：同 request_id 的重放即使带着未知 retry_of_supply 也
-	// 返回原批次（预检在补齐查询之前）。
+	// 返回原批次（预检在补齐查询之前）。批次行照 createMatched 落库的形态
+	// 播种——名称是「标识-日期-时间-随机码」、模式已定型——回放要拿它比对
+	// 内容（见 replayAllowed），不是只认键。
 	rid := "retry-idem-1"
-	idem := models.Supply{OwnerUserId: 7, Label: "audit-idem", Status: 1, RequestId: &rid}
+	idem := models.Supply{OwnerUserId: 7, Label: "audit-idem-20260101-000000-abcd", Mode: "single", KeyCount: 1,
+		Status: 1, RequestId: &rid}
 	if err := db.Create(&idem).Error; err != nil {
 		t.Fatalf("seed idem supply: %v", err)
 	}
@@ -326,9 +329,12 @@ func TestCreateRetryOfSupplyRefusals(t *testing.T) {
 		t.Fatalf("fix deleted_at: %v", err)
 	}
 	res, err := Create(context.Background(), db, 7, false,
-		CreateRequest{RequestId: rid, RetryOfSupply: 999, Key: "sk-x"})
+		CreateRequest{RequestId: rid, Label: "audit-idem", RetryOfSupply: 999, Key: "sk-x"})
 	if err != nil {
 		t.Fatalf("幂等回放不应失败, 得 %v", err)
+	}
+	if !res.Replayed {
+		t.Errorf("幂等回放应带 Replayed 标记")
 	}
 	if res.SupplyID != int(idem.Id) || len(res.Channels) != 1 || res.Channels[0].ID != 700 {
 		t.Fatalf("幂等回放应返回原批次, 得 %+v", res)

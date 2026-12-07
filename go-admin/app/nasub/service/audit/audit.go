@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"time"
+	"unicode/utf8"
 
 	"gorm.io/gorm"
 
@@ -35,6 +36,17 @@ type Record struct {
 	Detail    Detail
 }
 
+// Column widths of nasub_audit_log, in characters (MySQL 的 VARCHAR 按字符计，
+// 不是字节)。超长一律截断而不是让插入失败：一次上号命中十几个模板时，
+// 逗号拼接的渠道 id 曾撑破 target_id，整行审计就这样丢了——调用方都按
+// best effort 忽略错误，没有人会发现。
+const (
+	maxActorName = 128
+	maxAction    = 64
+	maxTarget    = 32
+	maxTargetID  = 64
+)
+
 // Write stores r, best effort: an error is returned to the caller's log, not
 // to whoever made the event happen.
 func Write(parent context.Context, orm *gorm.DB, r Record) error {
@@ -45,8 +57,16 @@ func Write(parent context.Context, orm *gorm.DB, r Record) error {
 		detail = []byte("{}")
 	}
 	return orm.WithContext(ctx).Create(&models.AuditLog{
-		ActorId: r.ActorID, ActorName: r.ActorName, Action: r.Action,
-		TargetType: r.Target, TargetId: r.TargetID, Success: r.Success,
+		ActorId: r.ActorID, ActorName: clip(r.ActorName, maxActorName), Action: clip(r.Action, maxAction),
+		TargetType: clip(r.Target, maxTarget), TargetId: clip(r.TargetID, maxTargetID), Success: r.Success,
 		Detail: detail,
 	}).Error
+}
+
+// clip cuts a text to at most max characters; shorter text comes back as is.
+func clip(s string, max int) string {
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	return string([]rune(s)[:max])
 }

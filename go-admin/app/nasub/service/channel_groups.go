@@ -68,7 +68,7 @@ func (e *ChannelGroups) Create(ctx context.Context, req dto.ChannelGroupSaveReq,
 	return nil
 }
 
-// Update 保存分组：同 Create 的校验（重名/占用排除自身）；改折扣/范围
+// Update 保存分组：同 Create 的校验（重名校验排除自身）；改折扣/范围
 // 只影响下一张账。
 func (e *ChannelGroups) Update(ctx context.Context, req dto.ChannelGroupIdReq, body dto.ChannelGroupSaveReq, by int, byName string) error {
 	name, scoped, err := e.validate(body, req.Id)

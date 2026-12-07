@@ -1,8 +1,8 @@
 package dto
 
 // ChannelGroupView 一行 = 一个渠道分组。ChannelType 是本分组的渠道类型
-//（new-api 渠道号），Models 是逗号分隔的可用模型范围原始串（空 = 不限
-// 制，与 Template.Models 同口径），页面自行拆分。
+//（new-api 渠道号；一个类型可挂多个分组），Models 是逗号分隔的可用模型
+// 范围原始串（保存时必选；存量行可能为空 = 该组不收窄），页面自行拆分。
 type ChannelGroupView struct {
 	Id          int     `json:"id"`
 	Name        string  `json:"name"`
@@ -12,9 +12,10 @@ type ChannelGroupView struct {
 	Enabled     bool    `json:"enabled"`
 }
 
-// ChannelGroupSaveReq 新建/保存一个分组：0 < settleRate <= 1000（1 = 面额）；
-// channelType 不得与其他分组占用冲突；models 空 = 不限制（该范围在该类型
-// 下替代类型白名单约束模板可选模型）。
+// ChannelGroupSaveReq 新建/保存一个分组：分组名唯一（≤40 字符）、
+// 0 < settleRate <= 1000（1 = 面额）、类型在白名单内（同类型可建多个分组）；
+// models 必选（「不限制」已下线），逐名校验后落库：组内模板的可选模型由
+// 这个范围收窄。
 type ChannelGroupSaveReq struct {
 	Name        string  `json:"name"`
 	ChannelType int     `json:"channelType"`

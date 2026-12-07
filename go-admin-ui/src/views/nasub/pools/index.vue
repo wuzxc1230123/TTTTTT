@@ -53,11 +53,12 @@
               />
             </template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.pools.status')" min-width="100">
+          <el-table-column :label="$t('nasub.pools.status')" min-width="140">
             <template #default="{ row }">
               <el-tag v-if="!row.reason" type="success" disable-transitions>{{ $t('nasub.pools.available') }}</el-tag>
+              <!-- 异常原因全文在悬浮提示里，tag 内按列宽截断——不再硬切 18 字符 -->
               <el-tooltip v-else :content="row.reason" placement="top">
-                <el-tag type="danger" disable-transitions>{{ row.reason.slice(0, 18) }}</el-tag>
+                <el-tag type="danger" disable-transitions class="reason-tag">{{ row.reason }}</el-tag>
               </el-tooltip>
             </template>
           </el-table-column>
@@ -77,8 +78,11 @@
       v-model="form.visible"
       :title="form.id ? $t('nasub.pools.editTitle') : $t('nasub.pools.addTitle')"
       width="560px"
+      top="6vh"
+      append-to-body
       :close-on-click-modal="false"
       :close-on-press-escape="false"
+      class="ga-dlg"
     >
       <el-form ref="formRef" :model="form.model" :rules="rules" label-width="auto">
         <el-form-item :label="$t('nasub.pools.dialect')" required>
@@ -113,7 +117,7 @@
     </el-dialog>
 
     <!-- 测试连接：分步结果 -->
-    <el-dialog v-model="test.visible" :title="$t('nasub.pools.test')" width="520px">
+    <el-dialog v-model="test.visible" :title="$t('nasub.pools.test')" width="560px" top="6vh" append-to-body class="ga-dlg">
       <el-steps :active="test.steps.filter(s => s.ok).length" align-center class="test-steps">
         <el-step v-for="(s, i) in test.steps" :key="i" :title="s.name" :status="s.ok ? 'success' : 'error'" />
       </el-steps>
@@ -138,7 +142,9 @@
       :title="$t('nasub.pools.templatesOf', { pool: tpl.poolName })"
       width="960px"
       top="6vh"
+      append-to-body
       :close-on-click-modal="false"
+      class="ga-dlg"
     >
       <TemplatesPanel v-if="tpl.visible" :pool-id="tpl.poolId" />
     </el-dialog>
@@ -350,6 +356,16 @@ const openTest = async(row: PoolView) => {
 }
 
 .managed-tag { cursor: help; }
+
+// 状态异常原因：超列宽省略号截断，全文在 tooltip
+.reason-tag {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: top;
+}
+
 .form-hint { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.4; }
 .test-steps { margin-bottom: 12px; }
 .test-detail {

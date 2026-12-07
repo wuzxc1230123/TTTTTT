@@ -96,7 +96,10 @@
       v-model="add.visible"
       :title="$t('nasub.proxyPool.addTitle')"
       width="640px"
+      top="6vh"
+      append-to-body
       :close-on-click-modal="false"
+      class="ga-dlg"
     >
       <el-form label-width="auto">
         <el-form-item :label="$t('nasub.proxyPool.colLabel')">
@@ -139,6 +142,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import ProTable from '@/components/ProTable/index.vue'
 import { useTable } from '@/composables'
 import { useVisiblePolling } from '@/composables/useVisiblePolling'
+import { fmtMinute } from '@/utils/format'
 import {
   listProxyPool, addProxyPool, deleteProxyPool, type ProxyPoolItem, type ProxyPoolAddItem, type ProxyPoolAddResult
 } from '@/api/nasub'
@@ -155,7 +159,7 @@ defineOptions({ name: 'NaSubProxyPoolPanel' })
 
 const { t } = useI18n()
 
-const formatTime = (sec?: number) => (sec ? new Date(sec * 1000).toLocaleString() : '—')
+const formatTime = (sec?: number) => (sec ? fmtMinute(sec * 1000) : '—')
 
 // 协议 tag 配色：socks 系一色、http 系一色，扫一眼能分出池子构成
 const schemeTag = (scheme: string) => (scheme === 'http' || scheme === 'https' ? 'success' : 'primary')
@@ -306,7 +310,7 @@ defineExpose({ refresh })
 .muted { color: var(--el-text-color-secondary); }
 
 .mono {
-  font-family: var(--el-font-family-mono, monospace);
+  font-family: var(--ga-font-mono);
   font-size: 12px;
 }
 
@@ -326,7 +330,7 @@ defineExpose({ refresh })
 
 .skip-line {
   font-size: 12px;
-  font-family: var(--el-font-family-mono, monospace);
+  font-family: var(--ga-font-mono);
   word-break: break-all;
 }
 </style>

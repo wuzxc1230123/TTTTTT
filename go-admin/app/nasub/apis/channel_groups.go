@@ -16,7 +16,7 @@ type ChannelGroups struct {
 // List
 //
 //	@Summary      渠道分组清单
-//	@Description  全部分组一行一条（无分页）：分组名、结算折扣、组内渠道类型、可用模型范围（空 = 不限制）
+//	@Description  全部分组一行一条（无分页）：分组名、结算折扣、渠道类型、可用模型范围（保存时必选）
 //	@Tags         nasub-channel-groups
 //	@Security     Bearer
 //	@Success      200  {object} response.Response
@@ -38,10 +38,10 @@ func (e ChannelGroups) List(c *gin.Context) {
 // Create
 //
 //	@Summary      新建渠道分组
-//	@Description  把若干渠道类型归入一个具名分组，共用结算折扣并限定可用模型范围（类型不得与其他分组冲突）；敏感操作、审计留痕
+//	@Description  给一个渠道类型建一个具名分组（同类型可建多个），带结算折扣与可用模型范围（必选）；敏感操作、审计留痕
 //	@Tags         nasub-channel-groups
 //	@Accept       json
-//	@Param        body  body  dto.ChannelGroupSaveReq  true  "name/settleRate/typeIds/models"
+//	@Param        body  body  dto.ChannelGroupSaveReq  true  "name/channelType/settleRate/models"
 //	@Security     Bearer
 //	@Success      200  {object} response.Response
 //	@Router       /api/v1/nasub/channel-groups [post]
@@ -70,11 +70,11 @@ func (e ChannelGroups) Create(c *gin.Context) {
 // Update
 //
 //	@Summary      保存渠道分组
-//	@Description  更新分组名/折扣/成员类型/模型范围（成员先清后插，类型冲突整单拒绝）；敏感操作、审计留痕
+//	@Description  更新分组名/折扣/类型/模型范围；改折扣与范围只影响下一张账；敏感操作、审计留痕
 //	@Tags         nasub-channel-groups
 //	@Accept       json
 //	@Param        id    path  int                      true  "分组 id"
-//	@Param        body  body  dto.ChannelGroupSaveReq  true  "name/settleRate/typeIds/models"
+//	@Param        body  body  dto.ChannelGroupSaveReq  true  "name/channelType/settleRate/models"
 //	@Security     Bearer
 //	@Success      200  {object} response.Response
 //	@Router       /api/v1/nasub/channel-groups/{id} [put]
@@ -108,7 +108,7 @@ func (e ChannelGroups) Update(c *gin.Context) {
 // Status
 //
 //	@Summary      快捷启停分组
-//	@Description  状态开关（参考模板管理）：停用整组视同未分组，敏感操作、审计留痕
+//	@Description  状态开关（参考模板管理）：停用整组视同未分组（折扣面价 1、模型可选按类型白名单）；敏感操作、审计留痕
 //	@Tags         nasub-channel-groups
 //	@Param        id    path  int                           true  "分组 id"
 //	@Param        body  body  dto.ChannelGroupStatusReq     true  "enabled"
@@ -144,7 +144,7 @@ func (e ChannelGroups) Status(c *gin.Context) {
 // Remove
 //
 //	@Summary      删除渠道分组
-//	@Description  删除分组，组内类型回到未分组态（折扣面价 1、模型可选按类型白名单）；敏感操作、审计留痕
+//	@Description  删除分组，绑定了它的模板回到未分组态（折扣面价 1、模型可选按类型白名单）；敏感操作、审计留痕
 //	@Tags         nasub-channel-groups
 //	@Param        id  path  int  true  "分组 id"
 //	@Security     Bearer

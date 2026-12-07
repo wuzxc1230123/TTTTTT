@@ -1,8 +1,6 @@
 package apis
 
 import (
-	"strconv"
-
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
 	"github.com/go-admin-team/go-admin-core/v2/jwtauth/user"
@@ -124,8 +122,6 @@ func (e Templates) Update(c *gin.Context) {
 	}
 	e.OK(nil, "修改模板成功")
 }
-
-var _ = strconv.Itoa
 
 // Status
 //

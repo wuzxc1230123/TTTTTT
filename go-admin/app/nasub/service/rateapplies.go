@@ -59,6 +59,27 @@ func (e *RateApplies) List(ctx context.Context, c channels.Caller, q dto.RateApp
 	return nil
 }
 
+// Reachable is the chain gate of Review: the list above answers the
+// applications whose applicant the caller created unless they see all data,
+// so those are the only ones they may approve or reject. Any other id reads
+// like a missing application. Review itself takes the actor by id, so the
+// API layer asks this first — the list was scoped, the review was not.
+func (e *RateApplies) Reachable(ctx context.Context, c channels.Caller, applyID int) error {
+	if c.AllData {
+		return nil
+	}
+	var mine int64
+	if err := e.Orm.WithContext(ctx).Raw(`SELECT COUNT(*) FROM nasub_rate_apply ra
+		JOIN sys_user u ON u.user_id = ra.owner_user_id
+		WHERE ra.id = ? AND u.create_by = ?`, applyID, c.UserID).Scan(&mine).Error; err != nil {
+		return err
+	}
+	if mine == 0 {
+		return ValidationError{errors.New("申请不存在")}
+	}
+	return nil
+}
+
 // Own answers the caller's applications (portal side), newest first, each
 // carrying the channel group's CURRENT effective rate for them.
 func (e *RateApplies) Own(ctx context.Context, caller int64, q dto.OwnRateAppliesGetPageReq, list *[]dto.RateApplyView, count *int64) error {

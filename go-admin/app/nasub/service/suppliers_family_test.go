@@ -214,6 +214,70 @@ func TestUnmakeSupplierFamilyGates(t *testing.T) {
 	}
 }
 
+// 取消供应商身份把工作台角色一并摘掉：只删档案会留下一个「能登录工作台、
+// 能过上号白名单、却没有档案」的账号——它上出的号按管理员自带处理，永不出
+// 账。角色置 0 与 1805000000000 下线角色时同一口径（等待重新分配）；账号
+// 已改穿别的角色则不动，被拒的取消也不动。
+func TestUnmakeSupplierClearsTheWorkspaceRole(t *testing.T) {
+	db := familyDB(t)
+	portal := seedFamilyRole(t, db, models.RoleKeyPortal)
+	master := seedFamilyRole(t, db, models.RoleKeyPortalMaster)
+	other := seedFamilyRole(t, db, "ops")
+	e := &Suppliers{}
+	e.Orm = db
+	ctx := context.Background()
+	roleOf := func(id int) int {
+		t.Helper()
+		var role int
+		if err := db.Raw("SELECT role_id FROM sys_user WHERE user_id = ?", id).Scan(&role).Error; err != nil {
+			t.Fatalf("read role of %d: %v", id, err)
+		}
+		return role
+	}
+	wear := func(id, role int) {
+		t.Helper()
+		if err := db.Exec("UPDATE sys_user SET role_id = ? WHERE user_id = ?", role, id).Error; err != nil {
+			t.Fatalf("dress user %d in role %d: %v", id, role, err)
+		}
+	}
+
+	for i, role := range []int{portal, master} {
+		id := 401 + i
+		seedFamilyUser(t, db, id, fmt.Sprintf("s%d", id), 1)
+		wear(id, role)
+		seedFamilyProfile(t, db, id, models.LevelSupplier)
+		if err := e.UnmakeSupplier(ctx, id, 1, "admin"); err != nil {
+			t.Fatalf("unmake %d: %v", id, err)
+		}
+		if got := roleOf(id); got != 0 {
+			t.Errorf("user %d keeps role_id %d after unmake; want 0 (no workspace left to sign into)", id, got)
+		}
+	}
+
+	// 改穿了工作台之外的角色：那不是工作台的角色，留着
+	seedFamilyUser(t, db, 403, "ops", 1)
+	wear(403, other)
+	seedFamilyProfile(t, db, 403, models.LevelSupplier)
+	if err := e.UnmakeSupplier(ctx, 403, 1, "admin"); err != nil {
+		t.Fatalf("unmake a non-workspace account: %v", err)
+	}
+	if got := roleOf(403); got != other {
+		t.Errorf("a non-workspace role was changed to %d; want it kept (%d)", got, other)
+	}
+
+	// 被拒的取消（名下还有渠道）：档案与角色都不动
+	seedFamilyUser(t, db, 404, "busy", 1)
+	wear(404, portal)
+	seedFamilyProfile(t, db, 404, models.LevelSupplier)
+	seedFamilyChannel(t, db, 9001, 404, 1)
+	if err := e.UnmakeSupplier(ctx, 404, 1, "admin"); err == nil {
+		t.Fatal("an account with channels must not be unmade")
+	}
+	if got := roleOf(404); got != portal {
+		t.Errorf("a refused unmake changed the role to %d; want it kept (%d)", got, portal)
+	}
+}
+
 func TestUpdateSupplierEditAndTierSwap(t *testing.T) {
 	db := familyDB(t)
 	seedFamilyRole(t, db, "nasub_portal")

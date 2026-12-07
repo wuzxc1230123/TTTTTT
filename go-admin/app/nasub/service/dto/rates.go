@@ -1,7 +1,5 @@
 package dto
 
-import "go-admin/common/dto"
-
 // 特殊折扣申请（供应商按渠道分组申请，管理员审批）的出入参。
 
 // RateApplyView 折扣申请的一行：admin 全量列表与 portal「我的申请」共用。
@@ -31,7 +29,7 @@ type RateApplyView struct {
 
 // RateAppliesGetPageReq 折扣申请列表搜索（admin 全量）：状态/分组/账号模糊。
 type RateAppliesGetPageReq struct {
-	dto.Pagination `search:"-"`
+	Pagination     `search:"-"`
 	Status         int    `form:"status"` // 0 = 全部
 	ChannelGroupId int    `form:"group_id"`
 	Username       string `form:"username"` // 申请人账号模糊
@@ -39,7 +37,7 @@ type RateAppliesGetPageReq struct {
 
 // OwnRateAppliesGetPageReq 我的申请搜索（portal，固定 owner = 调用者）。
 type OwnRateAppliesGetPageReq struct {
-	dto.Pagination `search:"-"`
+	Pagination     `search:"-"`
 	Status         int `form:"status"`
 	ChannelGroupId int `form:"group_id"`
 }
@@ -47,7 +45,7 @@ type OwnRateAppliesGetPageReq struct {
 // RateTypesGetReq 启用分组折扣列表查询（portal）：行数 ≤ 启用分组数，无
 // 筛选，仅保留分页参数（响应形状与旧列表一致，表格可直接用）。
 type RateTypesGetReq struct {
-	dto.Pagination `search:"-"`
+	Pagination `search:"-"`
 }
 
 // RateApplyGroupRow 工作台折扣信息的一行：一个启用中的渠道分组（行集 =

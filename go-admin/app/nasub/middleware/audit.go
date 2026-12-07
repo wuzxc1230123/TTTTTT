@@ -18,10 +18,11 @@ import (
 // 中间件在路由层，天然两侧都覆盖。
 //
 // 与服务层埋点的分工：主写路径已由各 service 调 audit.Write 记录了更富的
-// 业务细节（映射表里 covered 标记这些路由）——中间件对它们跳过，避免一次
-// 操作两行记录；其余写路由（今天的 pool.test，以及将来新增的任何写接口）
-// 无需任何代码即被记录（动作降级为 http.<method>）。新接口的可扩展性就在
-// 这里：先自动有行，需要更精确的动作名时在映射表加一条即可。
+// 业务细节（映射表里 covered 标记这些路由）——中间件对它们的成功跳过，避免
+// 一次操作两行记录；失败则由中间件补一行（服务层只在成功时落笔，被拒的
+// 敏感写不能零留痕）。其余写路由（今天的 pool.test，以及将来新增的任何写
+// 接口）无需任何代码即被记录（动作降级为 http.<method>）。新接口的可扩展性
+// 就在这里：先自动有行，需要更精确的动作名时在映射表加一条即可。
 //
 // 只记写操作（POST/PUT/DELETE/PATCH），GET 不进审计表；不读请求体——凭据
 // （站点 PAT / 渠道密钥 / 登录密码）都在 body 里，中间件层面就不碰它们。
@@ -30,7 +31,7 @@ type auditRoute struct {
 	action  string // 审计动作名；未映射路由降级为 http.<method>
 	target  string // 目标类型（channel/pool/…）；空记 route
 	idParam string // 从哪个路径参数取目标 id；空不取
-	covered bool   // 服务层已埋点：中间件跳过
+	covered bool   // 服务层已埋点：成功时中间件跳过，失败由中间件补记
 }
 
 var auditRoutes = map[string]auditRoute{
@@ -91,10 +92,21 @@ func Audit() gin.HandlerFunc {
 		if actorID == 0 {
 			return // 没有身份：JWT/Casbin 链在上游已经答过
 		}
+		// 业务结果：框架 response.OK/Error 会把业务码放进 "status"
+		// （200=成功）；没走过响应助手的按 HTTP 状态兜底。
+		success := c.Writer.Status() == http.StatusOK
+		if v, ok := c.Get("status"); ok {
+			if code, ok := v.(int); ok {
+				success = code == http.StatusOK
+			}
+		}
 		spec, mapped := auditRoutes[c.Request.Method+" "+pattern]
-		if mapped && spec.covered {
+		if mapped && spec.covered && success {
 			return // 服务层已记更富的一行
 		}
+		// covered 路由的失败由这里补记：服务层只在成功时落笔，连失败一并跳过
+		// 的话，被拒的敏感写（校验不过、远端拒绝、越权 404）就零留痕——「每次
+		// 拒绝都留痕」是这个包对审计表的承诺。
 
 		action, target := "http."+strings.ToLower(c.Request.Method), "route"
 		if mapped {
@@ -103,14 +115,6 @@ func Audit() gin.HandlerFunc {
 			}
 			if spec.target != "" {
 				target = spec.target
-			}
-		}
-		// 业务结果：框架 response.OK/Error 会把业务码放进 "status"
-		// （200=成功）；没走过响应助手的按 HTTP 状态兜底。
-		success := c.Writer.Status() == http.StatusOK
-		if v, ok := c.Get("status"); ok {
-			if code, ok := v.(int); ok {
-				success = code == http.StatusOK
 			}
 		}
 

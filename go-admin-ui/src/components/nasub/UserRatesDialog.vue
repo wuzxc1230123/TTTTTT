@@ -1,12 +1,12 @@
 <template>
-  <el-dialog v-model="visible" :title="title" width="880px" top="8vh" :close-on-click-modal="false">
+  <el-dialog v-model="visible" :title="title" width="960px" top="6vh" append-to-body :close-on-click-modal="false" class="ga-dlg">
     <!-- 折扣直调弹窗（供应商管理页）：一个供应商在全部启用分组上的折扣
          全景。生效折扣与账单同规则（自己最新通过的申请 > 总代家族折扣 >
          分组折扣 > 1），来源列决定「恢复分组价」对哪些行有意义：来源是
          总代家族时作废自己的记录不改变家族折扣，该操作置灰并提示。设定
          即落一条管理员已通过记录，恢复即作废该组全部已通过记录——都只影
          响下一张账（记账时点冻结）。 -->
-    <el-table v-loading="loading" :data="rows" size="small" border row-key="groupId">
+    <el-table v-loading="loading" :data="rows" size="small" row-key="groupId">
       <el-table-column :label="$t('nasub.userRates.group')" min-width="150">
         <template #default="{ row }">
           <div class="group-cell">
@@ -74,7 +74,7 @@
         </template>
       </el-table-column>
       <template #empty>
-        <div class="form-hint">{{ $t('nasub.userRates.empty') }}</div>
+        <el-empty :description="$t('nasub.userRates.empty')" />
       </template>
     </el-table>
     <div class="form-hint hint-line">{{ $t('nasub.userRates.hint') }}</div>

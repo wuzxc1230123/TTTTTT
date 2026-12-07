@@ -47,6 +47,84 @@ export function vertexJsonBadAt(raw: string): number {
   return 0
 }
 
+/** Azure 三段式密钥（资源段|密钥|API版本）逐行校验统计（与后端 parseAzureKey
+ *  同口径：每行恰好三段且段段非空；聚合多行的资源段/版本一致性交给后端，
+ *  这里只管「形状像不像」）。total 数非空行，ok 数可上传行，firstBad 是第一
+ *  处不合规格的行号（1 起，全合法为 0）。 */
+export interface AzureKeyStats {
+  ok: number
+  bad: number
+  total: number
+  firstBad: number
+  /** 首个坏行的原因（awsClaudeProxy 区分「缺 BaseURL」与「不在白名单」） */
+  firstBadKind?: 'shape' | 'whitelist'
+}
+
+export function azureKeyStats(raw: string): AzureKeyStats {
+  const st: AzureKeyStats = { ok: 0, bad: 0, total: 0, firstBad: 0 }
+  let i = 0
+  for (const line of (raw ?? '').split(/\r?\n/)) {
+    const s = line.trim()
+    if (!s) continue
+    i++
+    st.total++
+    const parts = s.split('|')
+    if (parts.length === 3 && parts.every(p => p.trim())) {
+      st.ok++
+    } else {
+      st.bad++
+      if (st.firstBad === 0) st.firstBad = i
+    }
+  }
+  return st
+}
+
+/** OpenAI 密钥（sk-...）只数行不限格式：任意非空行都计「可上传」（对齐
+ *  tokenrio——sk 前缀的深浅校验交给上游探测，客户端不拦）。同一统计形状，
+ *  bad 恒 0。 */
+export function openaiKeyStats(raw: string): AzureKeyStats {
+  const st: AzureKeyStats = { ok: 0, bad: 0, total: 0, firstBad: 0 }
+  for (const line of (raw ?? '').split(/\r?\n/)) {
+    if (!line.trim()) continue
+    st.total++
+    st.ok++
+  }
+  return st
+}
+
+/** AWS Claude 代理形态（每行 密钥,BaseURL）逐行校验：逗号或空格分隔恰好
+ *  两段；BaseURL 须落在 AWS 官方地址白名单（bedrock-mantle/{region}.api.aws、
+ *  bedrock-runtime/{region}.amazonaws.com、aws-external-anthropic/{region}.api.aws，
+ *  region 非空、scheme 可省）——口径与后端 parseAwsClaudeProxyKey 一致
+ *  （聚合多行的 Base URL 一致性由后端把关）。 */
+export function awsClaudeProxyStats(raw: string): AzureKeyStats {
+  const st: AzureKeyStats = { ok: 0, bad: 0, total: 0, firstBad: 0 }
+  let i = 0
+  for (const line of (raw ?? '').split(/\r?\n/)) {
+    const s = line.trim()
+    if (!s) continue
+    i++
+    st.total++
+    const parts = s.split(/[,\s]+/).filter(Boolean)
+    const baseOk = parts.length === 2 && parts.every(p => p.trim()) && awsClaudeProxyBaseOk(parts[1]!)
+    if (baseOk) {
+      st.ok++
+    } else {
+      st.bad++
+      if (st.firstBad === 0) {
+        st.firstBad = i
+        st.firstBadKind = parts.length === 2 ? 'whitelist' : 'shape'
+      }
+    }
+  }
+  return st
+}
+
+function awsClaudeProxyBaseOk(base: string): boolean {
+  const u = base.replace(/\/+$/, '').replace(/^https?:\/\//i, '').toLowerCase()
+  return /^(bedrock-mantle\.[a-z0-9-]+\.api\.aws|bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com|aws-external-anthropic\.[a-z0-9-]+\.api\.aws)$/.test(u)
+}
+
 /** 自动识别添加模式：单行 = 单个、多行 = 批量；singleOnly（Vertex API 密钥
  *  模式）恒为单个；Vertex JSON 模式按完整 JSON 对象计数（手动粘贴半截
  *  对象不计，落定后自然归单个）。 */
@@ -189,6 +267,9 @@ export interface MatchPayloadInput {
   models: string[]
   /** 出口代理：匹配口径只有共用一行（命中数由系统算出，无行序可对应） */
   proxy?: string
+  /** AWS 的密钥形态（bedrock / claude_proxy）：随提交下发，后端按形态
+   *  解析密钥（claude_proxy = 每行 密钥,BaseURL）；空 = 类型默认形态 */
+  key_mode?: string
   rpm_limit?: number
   rpm_ramp_minutes?: number
   extra?: Record<string, unknown>
@@ -209,6 +290,9 @@ export function buildMatchPayload(input: MatchPayloadInput): Record<string, unkn
   }
   if (input.mode === 'multi_to_single' && input.multiKeyMode) {
     payload.multi_key_mode = input.multiKeyMode
+  }
+  if (input.key_mode) {
+    payload.key_mode = input.key_mode
   }
   if (input.proxy && input.proxy.trim()) {
     payload.proxy = input.proxy.trim()
