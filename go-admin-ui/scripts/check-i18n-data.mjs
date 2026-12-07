@@ -85,15 +85,54 @@ const rowsOf = table => [
 ].map(match => splitTuple(match[1]))
 
 // Column order is positional in these inserts; the indexes are the seed's own.
-const MENU_NAME = 1; const MENU_TITLE = 2; const MENU_TYPE = 6
+const MENU_ID = 0; const MENU_NAME = 1; const MENU_TITLE = 2; const MENU_TYPE = 6
 
 // menu_type 'F' is a button: a permission point that never renders a title.
-const menus = rowsOf('sys_menu').filter(row => row[MENU_TYPE] !== 'F')
+const dbMenus = rowsOf('sys_menu').filter(row => row[MENU_TYPE] !== 'F')
 
-if (!menus.length) {
+if (!dbMenus.length) {
   console.error('parsed no rows out of db.sql -- the insert format has changed, and this check would pass vacuously')
   process.exit(1)
 }
+
+// ── The migration side ────────────────────────────────────────────
+//
+// The seed is split: framework menus live in db.sql, nasub menus are planted
+// by the migration chain -- which also deletes menus (the drop_* family),
+// re-titles them, and even renames menu_name in place. A name that appears in
+// some migration is therefore not a name that is still alive, so a grep over
+// the migration sources would both over- and under-count. The Go side derives
+// the final live set for us: TestMenuSeedManifest walks the whole chain and
+// writes scripts/menu-seed.json (live M/C rows + the ids/names it saw die).
+// When a migration touches menus and the manifest goes stale, that test
+// fails and says how to regenerate it:
+//
+//   (in go-admin/) go test ./cmd/migrate/migration/version -run TestMenuSeedManifest -update-menu-seed
+const manifestPath = join(UI, 'scripts', 'menu-seed.json')
+if (!existsSync(manifestPath)) {
+  console.error(`missing ${manifestPath} -- regenerate from the Go side:`)
+  console.error('  go test ./cmd/migrate/migration/version -run TestMenuSeedManifest -update-menu-seed')
+  process.exit(1)
+}
+const seed = JSON.parse(readFileSync(manifestPath, 'utf8'))
+const deadIds = new Set(seed.deletedIds)
+const deadNames = new Set(seed.deletedNames)
+
+// name -> title. db.sql lands first; the chain's final state overrides it
+// (same menu_id re-planted by a migration), deletions prune both sides.
+const menuRows = new Map()
+for (const row of dbMenus) {
+  if (deadIds.has(Number(row[MENU_ID]))) continue
+  menuRows.set(row[MENU_NAME], row[MENU_TITLE])
+}
+for (const row of seed.menus) {
+  if (row.type === 'F') continue
+  menuRows.set(row.name, row.title)
+}
+for (const name of deadNames) {
+  menuRows.delete(name)
+}
+const menus = [...menuRows].map(([name, title]) => ({ name, title }))
 
 // ── The language-pack side ────────────────────────────────────────
 
@@ -130,14 +169,14 @@ let failed = false
 for (const language of languages) {
   const menu = await load(join(LANG_DIR, language, 'menu.ts'))
 
-  const report = (label, keys, rows, describe) => {
-    const known = new Set(rows.map(describe))
+  const report = (label, keys, entries) => {
+    const known = new Set(entries.map(entry => entry.name))
     const unknown = keys.filter(key => !known.has(key))
     const untranslated = [...known].filter(key => !keys.includes(key))
 
     if (unknown.length) {
       failed = true
-      console.error(`${language}/${label}: ${unknown.length} key(s) with no row in db.sql -- ${unknown.join(', ')}`)
+      console.error(`${language}/${label}: ${unknown.length} key(s) with no row behind them (db.sql + migrations) -- ${unknown.join(', ')}`)
     }
     if (untranslated.length) {
       console.log(`${language}/${label}: ${untranslated.length} untranslated, falls back to Chinese -- ${untranslated.join(', ')}`)
@@ -147,7 +186,7 @@ for (const language of languages) {
     }
   }
 
-  report('menu', Object.keys(menu), menus, row => row[MENU_NAME])
+  report('menu', Object.keys(menu), menus)
 
   /**
    * A translation identical to the Chinese is almost always a copy-paste that
@@ -158,8 +197,8 @@ for (const language of languages) {
    * 术语表.md.
    */
   const echoes = menus
-    .filter(row => menu[row[MENU_NAME]] === row[MENU_TITLE])
-    .map(row => `menu.${row[MENU_NAME]}`)
+    .filter(entry => menu[entry.name] === entry.title)
+    .map(entry => `menu.${entry.name}`)
   if (echoes.length) {
     console.log(`${language}: ${echoes.length} translation(s) identical to the Chinese -- ${echoes.join(', ')}`)
   }

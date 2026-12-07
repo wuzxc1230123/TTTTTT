@@ -1,0 +1,244 @@
+{
+  "menus": [
+    {
+      "id": 9500,
+      "name": "NaSubAdmin",
+      "title": "总览与账户",
+      "type": "M"
+    },
+    {
+      "id": 9501,
+      "name": "NaSubPools",
+      "title": "站点管理",
+      "type": "C"
+    },
+    {
+      "id": 9510,
+      "name": "NaSubAdminChannels",
+      "title": "渠道管理",
+      "type": "C"
+    },
+    {
+      "id": 9516,
+      "name": "NaSubUsers",
+      "title": "供应商管理",
+      "type": "C"
+    },
+    {
+      "id": 9520,
+      "name": "NaSubSettlementLog",
+      "title": "结账日志",
+      "type": "C"
+    },
+    {
+      "id": 9522,
+      "name": "NaSubTemplates",
+      "title": "渠道模板",
+      "type": "C"
+    },
+    {
+      "id": 9528,
+      "name": "NaSubTypeModels",
+      "title": "模型配置",
+      "type": "C"
+    },
+    {
+      "id": 9531,
+      "name": "NaSubAdminAuditLogs",
+      "title": "操作日志",
+      "type": "C"
+    },
+    {
+      "id": 9532,
+      "name": "NaSubRateApplies",
+      "title": "折扣审批",
+      "type": "C"
+    },
+    {
+      "id": 9534,
+      "name": "NaSubAdminUpload",
+      "title": "上号",
+      "type": "C"
+    },
+    {
+      "id": 9536,
+      "name": "NaSubAdminLostChannels",
+      "title": "失联渠道",
+      "type": "C"
+    },
+    {
+      "id": 9538,
+      "name": "NaSubChannelGroups",
+      "title": "渠道分组",
+      "type": "C"
+    },
+    {
+      "id": 9540,
+      "name": "NaSubAdminProxyPool",
+      "title": "代理池",
+      "type": "C"
+    },
+    {
+      "id": 9541,
+      "name": "NaSubAdminRequestLogs",
+      "title": "请求日志",
+      "type": "C"
+    },
+    {
+      "id": 9543,
+      "name": "NaSubAdminAnomalies",
+      "title": "同步异常",
+      "type": "C"
+    },
+    {
+      "id": 9544,
+      "name": "NaSubAdminBroadcasts",
+      "title": "播报管理",
+      "type": "C"
+    },
+    {
+      "id": 9545,
+      "name": "NaSubAdminChannelDir",
+      "title": "渠道管理",
+      "type": "M"
+    },
+    {
+      "id": 9546,
+      "name": "NaSubAdminBillingDir",
+      "title": "消费与结算",
+      "type": "M"
+    },
+    {
+      "id": 9547,
+      "name": "NaSubAdminOpsDir",
+      "title": "配置与运维",
+      "type": "M"
+    },
+    {
+      "id": 9600,
+      "name": "NaSubPortal",
+      "title": "渠道管理",
+      "type": "M"
+    },
+    {
+      "id": 9601,
+      "name": "NaSubPortalChannels",
+      "title": "我的渠道",
+      "type": "C"
+    },
+    {
+      "id": 9609,
+      "name": "NaSubSettlementLog",
+      "title": "结账记录",
+      "type": "C"
+    },
+    {
+      "id": 9610,
+      "name": "NaSubPortalUpload",
+      "title": "添加供货",
+      "type": "C"
+    },
+    {
+      "id": 9613,
+      "name": "NaSubPortalRateApplies",
+      "title": "折扣申请",
+      "type": "C"
+    },
+    {
+      "id": 9615,
+      "name": "NaSubPortalRequestLogs",
+      "title": "请求日志",
+      "type": "C"
+    },
+    {
+      "id": 9620,
+      "name": "NaSubPortalSubs",
+      "title": "子供应商管理",
+      "type": "C"
+    },
+    {
+      "id": 9630,
+      "name": "NaSubPortalBillingDir",
+      "title": "消费与结算",
+      "type": "M"
+    },
+    {
+      "id": 9631,
+      "name": "NaSubPortalAccountDir",
+      "title": "总览与账户",
+      "type": "M"
+    }
+  ],
+  "deletedIds": [
+    56,
+    57,
+    58,
+    59,
+    60,
+    61,
+    62,
+    211,
+    212,
+    216,
+    228,
+    229,
+    230,
+    231,
+    232,
+    233,
+    234,
+    235,
+    236,
+    237,
+    238,
+    239,
+    240,
+    241,
+    242,
+    243,
+    244,
+    245,
+    246,
+    247,
+    248,
+    249,
+    250,
+    251,
+    261,
+    262,
+    264,
+    269,
+    459,
+    460,
+    461,
+    462,
+    463,
+    464,
+    471,
+    537,
+    9000,
+    9001,
+    9002,
+    9003,
+    9004,
+    9512,
+    9513,
+    9514,
+    9515,
+    9525,
+    9526,
+    9527,
+    9530,
+    9537,
+    9602,
+    9603,
+    9604,
+    9605,
+    9606,
+    9607,
+    9612
+  ],
+  "deletedNames": [
+    "NaSubPoolsDelete"
+  ]
+}

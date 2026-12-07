@@ -1,10 +1,13 @@
 /**
  * Menu titles, keyed by `sys_menu.menu_name`.
  *
- * Generated against config/db.sql: every visible menu (menu_type M or C -- the
- * button rows are permission points and never render) has a non-empty, unique
- * menu_name, which is what makes it usable as a key. Buttons are absent on
- * purpose.
+ * Checked by scripts/check-i18n-data.mjs against the backend seed: the
+ * framework menus live in go-admin's config/db.sql and the nasub menus in the
+ * migration chain, whose final live rows go-admin derives into
+ * scripts/menu-seed.json (TestMenuSeedManifest). Every visible menu
+ * (menu_type M or C -- the button rows are permission points and never
+ * render) has a non-empty menu_name, which is what makes it usable as a key.
+ * Buttons are absent on purpose.
  *
  * A menu the user created themselves has no entry here, and that is a normal
  * state, not a gap: lang/backend.ts falls back to the database title. Adding a
@@ -28,7 +31,6 @@ export default {
   NaSubPortalAccountDir: 'Overview', // 总览与账户(供应商门户)
 
   // ── 总览与账户 ─────────────────────────────────────────────
-  Dashboard: 'Console', // 控制台
   NaSubUsers: 'Suppliers', // 供应商管理
   SysUserManage: 'Users', // 用户管理
   SysRoleManage: 'Roles', // 角色管理
@@ -61,7 +63,6 @@ export default {
   // ── 供应商门户 ─────────────────────────────────────────────
   NaSubPortalUpload: 'Add Supply', // 添加供货
   NaSubPortalChannels: 'My Channels', // 我的渠道
-  NaSubSettlements: 'Settlements', // 结账记录
   NaSubPortalRateApplies: 'Rate Requests', // 折扣申请
   NaSubPortalRequestLogs: 'Usage Logs', // 消费日志
   NaSubPortalSubs: 'Sub-Suppliers' // 子供应商管理
