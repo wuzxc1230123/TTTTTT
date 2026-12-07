@@ -124,10 +124,21 @@ export default {
       text-overflow: ellipsis;
     }
 
-    // 折叠态的单字标记：放大字号补偿信息量的缺失
+    // 折叠态的单字标记：一个品牌渐变小方块——青到主色的 45° 渐变坐在
+    // 深海军蓝轨上,是整条轨唯一允许饱和的位置。单字白居中,替代原先
+    // 放大的裸文字。
     & .sidebar-title--mark {
-      font-size: 22px;
+      width: 32px;
+      height: 32px;
+      line-height: 32px;
+      text-align: center;
+      font-size: 16px;
+      font-weight: 700;
       letter-spacing: 0;
+      color: #fff;
+      border-radius: var(--ga-radius);
+      background: linear-gradient(135deg, var(--ga-accent), var(--ga-brand));
+      box-shadow: var(--ga-shadow-brand);
     }
   }
 

@@ -315,11 +315,11 @@ test.describe('侧边栏菜单导航功能验证', () => {
     console.log(`URL 变化: ${urlAfter5 !== urlBefore5 ? 'YES' : 'NO'}`)
     await saveScreenshot(page, '05-role-management')
 
-    // ==================== 步骤 6：点击首页 ====================
-    console.log('\n=== 步骤 6：点击"首页" ===')
+    // ==================== 步骤 6：点击控制台 ====================
+    console.log('\n=== 步骤 6：点击"控制台" ===')
     let homeClicked = false
     const homeSelectors = [
-      '.el-menu-item:has-text("首页")',
+      '.el-menu-item:has-text("控制台")',
       '.el-menu-item:has-text("Dashboard")',
       '.el-menu-item:has-text("仪表盘")',
       '.el-menu > .el-menu-item:first-child'
@@ -330,19 +330,19 @@ test.describe('侧边栏菜单导航功能验证', () => {
       if (await el.isVisible({ timeout: 2000 }).catch(() => false)) {
         const text = await el.textContent()
         await el.click()
-        console.log(`[OK] 点击首页 (${sel}): "${text?.trim()}"`)
+        console.log(`[OK] 点击控制台 (${sel}): "${text?.trim()}"`)
         homeClicked = true
         break
       }
     }
 
     if (!homeClicked) {
-      console.log('[WARN] 未找到首页菜单项')
+      console.log('[WARN] 未找到控制台菜单项')
     }
 
     await page.waitForTimeout(2000)
     const urlAfterHome = page.url()
-    console.log('首页 URL:', urlAfterHome)
+    console.log('控制台 URL:', urlAfterHome)
     await saveScreenshot(page, '06-home-after-navigate')
 
     // ==================== 步骤 7：检查菜单文字样式 ====================

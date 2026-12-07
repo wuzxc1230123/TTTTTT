@@ -307,11 +307,11 @@ onMounted(reload)
       font-size: 13px;
 
       &.stale {
-        color: #e6a23c;
+        color: var(--ga-warning);
       }
 
       &.failed {
-        color: #f56c6c;
+        color: var(--ga-danger);
       }
     }
   }
@@ -322,7 +322,7 @@ onMounted(reload)
 
   .stat-card {
     margin-bottom: 12px;
-    border-radius: 8px;
+    border-radius: var(--ga-radius-lg);
 
     :deep(.el-card__body) {
       padding: 16px 20px;
@@ -340,31 +340,33 @@ onMounted(reload)
       justify-content: center;
       width: 28px;
       height: 28px;
-      border-radius: 8px;
+      border-radius: var(--ga-radius);
       color: #fff;
 
+      // 色板与设计令牌对齐:同样的六个 tone 槽位,颜色改由语义/图表
+      // 令牌供给,明暗主题与品牌换色自动跟随。
       &.blue {
-        background: #409eff;
+        background: var(--ga-chart-1);
       }
 
       &.green {
-        background: #67c23a;
+        background: var(--ga-chart-4);
       }
 
       &.purple {
-        background: #8b5cf6;
+        background: var(--ga-chart-3);
       }
 
       &.orange {
-        background: #e6a23c;
+        background: var(--ga-chart-5);
       }
 
       &.pink {
-        background: #f56c6c;
+        background: var(--ga-chart-6);
       }
 
       &.chart {
-        background: #67c23a;
+        background: var(--ga-chart-2);
       }
     }
 
@@ -375,9 +377,11 @@ onMounted(reload)
 
     .stat-value {
       margin-top: 10px;
-      font-size: 26px;
+      font-size: 28px;
       font-weight: 700;
       line-height: 1.2;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
     }
 
     .stat-sub {
@@ -435,7 +439,7 @@ onMounted(reload)
   }
 
   .empty-card {
-    border-radius: 8px;
+    border-radius: var(--ga-radius-lg);
   }
 
   .site-option {
@@ -448,14 +452,22 @@ onMounted(reload)
       height: 8px;
       border-radius: 50%;
 
+      // 在线点呼吸:同 admin.scss 的 ga-pulse 节奏,本地守卫降级
       &.up {
-        background: #67c23a;
+        background: var(--ga-success);
+        animation: ga-pulse 2s var(--ga-ease) infinite;
       }
 
       &.down {
-        background: #c0c4cc;
+        background: var(--ga-text-disabled);
       }
     }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .board-panel .site-option .dot.up {
+    animation: none;
   }
 }
 </style>

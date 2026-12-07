@@ -472,11 +472,18 @@ watch(asCards, cards => { if (!cards) fabOpen.value = false })
  * for behind a collapsed panel.
  */
 const PAGING_KEYS = new Set(['pageIndex', 'pageSize', 'orderBy', 'sort', 'order'])
+
+// 挂载时的出厂默认快照。筛选计数相对它算"用户改动数":像 status='1'
+// 这类默认值从第一帧起就在生效,把它算进计数会让数字常驻 1——关在抽屉
+// 后面、被用户真正改过的条件,才是这个数字要显形的东西。
+const queryBaseline = JSON.parse(JSON.stringify(props.table.query ?? {})) as Record<string, unknown>
+
 const activeFilters = computed(() =>
-  Object.entries(props.table.query as Record<string, unknown>).filter(([key, value]) => {
+  Object.entries((props.table.query ?? {}) as Record<string, unknown>).filter(([key, value]) => {
     if (PAGING_KEYS.has(key)) return false
     if (value === undefined || value === null || value === '') return false
-    return !(Array.isArray(value) && value.length === 0)
+    if (Array.isArray(value) && value.length === 0) return false
+    return JSON.stringify(value) !== JSON.stringify(key in queryBaseline ? queryBaseline[key] : undefined)
   }).length
 )
 
@@ -676,7 +683,7 @@ defineExpose({
   height: 56px;
   color: #fff;
   cursor: pointer;
-  background: var(--ga-brand, #1677ff);
+  background: var(--ga-brand, #1668dc);
   border: none;
   border-radius: 50%;
   box-shadow: 0 4px 12px rgb(0 0 0 / 18%);
@@ -820,10 +827,28 @@ defineExpose({
   /* It re-reads what is on screen rather than changing it, so it sits slightly
      apart from the actions instead of in the same run. */
   margin-left: 4px;
-  /* Square: overrides the toolbar's button padding, which would stretch a
-     circular icon button into a lozenge. */
+  /* Circle: overrides the toolbar's button padding, and matches the round
+     instrument buttons the rest of the chrome speaks in. */
   width: 28px;
   padding: 0;
+  border-radius: 50%;
+}
+
+/*
+ * Empty state: the stock el-empty drawing is the one place a list page shows
+ * something that is not ours. The image slot is filled by the component
+ * markup, so this is done in CSS -- the stock drawing is retired and the
+ * brand's wave motif (the same path the login backdrop and the hero use)
+ * takes its place, drawn from a data URI onto a quiet plate.
+ */
+.pro-table :deep(.el-empty__image) {
+  width: 160px;
+  height: 112px;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 160 112'%3E%3Crect x='24' y='30' width='112' height='52' rx='14' fill='none' stroke='%23e8edf3' stroke-width='3'/%3E%3Cpath d='M40 56c6-5 12-5 18 0s12 5 18 0 12-5 18 0 12 5 18 0' fill='none' stroke='%2313c2c2' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat center / contain;
+
+  img {
+    display: none;
+  }
 }
 
 /* el-table renders the cell, so this needs :deep to reach it. Lives with the
@@ -847,6 +872,7 @@ defineExpose({
   display: flex;
   gap: 12px;
   align-items: center;
+  justify-content: center;
   min-width: 0;
 
   /* The flex gaps own the spacing; Element Plus's own 12px between sibling

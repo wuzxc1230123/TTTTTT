@@ -5,7 +5,7 @@
       :table="table"
       :paginated="false"
       row-key="menuId"
-      :actions-width="132"
+      :actions-width="184"
       default-expand-all
       :tree-props="{ children: 'children', hasChildren: 'hasChildren' }"
     >

@@ -182,7 +182,7 @@ test.describe('sys-user', () => {
     const { calls } = await installApiMocks(page)
 
     await page.goto('/#/admin/sys-user')
-    await page.getByRole('row', { name: /tester/ }).locator('.row-icon-action').click()
+    await page.getByRole('button', { name: '重置密码：tester' }).click()
 
     const dialog = page.getByRole('dialog').filter({ hasText: '重置密码' })
     await expect(dialog).toBeVisible()
@@ -209,7 +209,7 @@ test.describe('sys-user', () => {
     delays.passwordReset = 1500
 
     await page.goto('/#/admin/sys-user')
-    await page.getByRole('row', { name: /tester/ }).locator('.row-icon-action').click()
+    await page.getByRole('button', { name: '重置密码：tester' }).click()
 
     const dialog = page.getByRole('dialog').filter({ hasText: '重置密码' })
     const input = dialog.getByPlaceholder('请输入新密码')
@@ -233,7 +233,7 @@ test.describe('sys-user', () => {
 
     await page.goto('/#/admin/sys-user')
 
-    await page.getByRole('row', { name: /tester/ }).locator('.row-icon-action').click()
+    await page.getByRole('button', { name: '重置密码：tester' }).click()
     const passwordDialog = page.getByRole('dialog').filter({ hasText: '重置密码' })
     await passwordDialog.getByPlaceholder('请输入新密码').fill('Secret@123')
     await passwordDialog.getByRole('button', { name: '取 消' }).click()

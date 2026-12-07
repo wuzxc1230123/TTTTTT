@@ -66,12 +66,16 @@ export const constantRoutes = [
     path: '/',
     component: Layout,
     redirect: '/dashboard',
+    // 控制台在菜单表里挂到「总览与账户」下(见 sys_menu 的 Dashboard 行),
+    // 这条静态路由只负责登录后的落点重定向和固定标签页,不再单独出现在
+    // 侧边栏——否则会和菜单表里的同名行渲染成两个入口。
+    hidden: true,
     children: [
       {
         path: 'dashboard',
         component: () => import('@/views/dashboard/index'),
         name: 'Dashboard',
-        meta: { title: '首页', titleKey: 'route.dashboard', icon: 'dashboard', affix: true }
+        meta: { title: '控制台', titleKey: 'route.dashboard', icon: 'dashboard', affix: true }
       }
     ]
   },

@@ -123,11 +123,11 @@ export default {
   // which is close enough that a missing border there read as this covering it.
 
   .hamburger-container {
-    line-height: 46px;
+    line-height: var(--ga-header-h);
     height: 100%;
     float: left;
     cursor: pointer;
-    transition: background .3s;
+    transition: background var(--ga-dur) var(--ga-ease);
     -webkit-tap-highlight-color: transparent;
     color: var(--ga-brand);
 
@@ -148,7 +148,12 @@ export default {
   .right-menu {
     float: right;
     height: 100%;
-    line-height: 50px;
+    // 这行子项靠 flex 垂直居中。曾经由 line-height: var(--ga-header-h) 承担
+    // 居中,但圆形按钮改成 36px 定高的 inline-flex 后仍在基线行盒里定位,
+    // 56px 头部中圆块实测落到 top 29.8px、下缘溢出 9.8px——基线对齐只会
+    // 把定高盒子按"基线 + x 高一半"下坠,救不回来,必须换 flex。
+    display: flex;
+    align-items: center;
 
     &:focus {
       outline: none;
@@ -160,15 +165,31 @@ export default {
       height: 100%;
       font-size: 18px;
       color: var(--ga-text-2);
-      vertical-align: text-bottom;
 
+      // Icon actions read as round instrument buttons: a 36px circle with a
+      // quiet border, lighting up in the accent family on hover. Every entry
+      // in this row (search is its own popover trigger aside) is icon-only,
+      // so the circle costs nothing in width.
       &.hover-effect {
         cursor: pointer;
-        transition: background .3s, color .3s;
-        border-radius: 4px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 36px;
+        height: 36px;
+        margin-left: 8px;
+        padding: 0;
+        font-size: 16px;
+        border: 1px solid var(--ga-border-light);
+        border-radius: 50%;
+        background: var(--ga-bg-container);
+        transition: background var(--ga-dur) var(--ga-ease),
+          color var(--ga-dur) var(--ga-ease),
+          border-color var(--ga-dur) var(--ga-ease);
 
         &:hover {
-          background: var(--ga-bg-hover);
+          background: var(--el-color-primary-light-9);
+          border-color: var(--el-color-primary-light-5);
           color: var(--ga-brand);
         }
       }
@@ -177,24 +198,30 @@ export default {
     .avatar-container {
       margin-right: 20px;
 
+      // The user area is one quiet capsule: avatar + caret inside a single
+      // pill that fills on hover, instead of a ringed avatar with a floating
+      // caret bolted on beside it. (margin-top 曾是给基线错位打的补丁,flex
+      // 居中后会把胶囊推出 36px 圆的下缘,已移除。)
       .avatar-wrapper {
-        margin-top: 5px;
         position: relative;
         display: flex;
         align-items: center;
         gap: 6px;
+        padding: 4px 10px 4px 4px;
+        border-radius: var(--ga-radius-pill);
+        cursor: pointer;
+        transition: background var(--ga-dur) var(--ga-ease);
+
+        &:hover {
+          background: var(--ga-bg-hover);
+        }
 
         .user-avatar {
           cursor: pointer;
-          border: 2px solid var(--el-color-primary-light-7);
-          box-shadow: 0 0 0 2px var(--ga-bg-container);
         }
 
         .ri-arrow-down-s-fill {
           cursor: pointer;
-          position: absolute;
-          right: -18px;
-          top: 16px;
           font-size: 12px;
           color: var(--ga-text-3);
         }

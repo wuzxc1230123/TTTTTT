@@ -42,7 +42,7 @@
 .search-form {
   padding: 14px 16px 6px;
   background: var(--ga-bg-container);
-  border-radius: 10px;
+  border-radius: var(--ga-radius-lg);
   border: 1px solid var(--ga-border-light);
   margin-bottom: 12px;
   box-shadow: var(--ga-shadow-sm);
@@ -92,26 +92,19 @@
 }
 
 // ── 表单分区标题 .form-header ────────────────────────────────
+// 段落头:小号加宽字距的标题坐在发丝线上,靠排版而不是色条分区——
+// 品牌色留给真正可点的东西。
 .form-header {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
+  letter-spacing: 0.02em;
   color: var(--ga-text-1);
-  border-bottom: 2px solid var(--el-color-primary-light-9);
+  border-bottom: 1px solid var(--ga-border-light);
   margin: 8px 0 20px;
   padding-bottom: 10px;
-
-  &::before {
-    content: '';
-    display: inline-block;
-    width: 4px;
-    height: 16px;
-    background: linear-gradient(135deg, var(--ga-brand), var(--el-color-primary-light-3));
-    border-radius: 2px;
-    flex-shrink: 0;
-  }
 }
 
 // ── 卡片容器 .card-box ──────────────────────────────────────
@@ -209,8 +202,74 @@
 
 // ── 子菜单顶部导航栏修正 ──────────────────────────────────
 .el-menu--horizontal > .el-submenu .el-submenu__title {
-  height: 50px !important;
-  line-height: 50px !important;
+  height: var(--ga-header-h) !important;
+  line-height: var(--ga-header-h) !important;
+}
+
+// ── 数字工具类 ───────────────────────────────────────────────
+// 表格之外出现金额/计数的地方(汇总行、描述列表、弹窗统计)随手可挂,
+// 与表格内的全局 tabular-nums 同一节奏。
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+// ── 全局细滚动条 ─────────────────────────────────────────────
+// 页面与卡片内的滚动条统一为 5px 冷灰圆条:默认的 16px 系统滚动条在
+// 密表右侧会压掉一列内容的视觉宽度。
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--ga-border) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--ga-border);
+  border-radius: var(--ga-radius-pill);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ga-text-3);
+}
+
+// ── 呼吸状态灯 ────────────────────────────────────────────────
+// 挂在已有状态点元素上的动画类(在线/测试中/异常):呼吸的圆光晕让
+// "活着的状态"一眼可辨。纯动画,不改任何布局;reduced-motion 下静止。
+@keyframes ga-pulse {
+
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in oklab, currentColor 45%, transparent);
+  }
+
+  50% {
+    box-shadow: 0 0 0 4px color-mix(in oklab, currentColor 0%, transparent);
+  }
+}
+
+.ga-pulse {
+  animation: ga-pulse var(--ga-dur-slow) var(--ga-ease) infinite;
+
+  &.ga-pulse--slow {
+    animation-duration: 2s;
+  }
+
+  &.ga-pulse--fast {
+    animation-duration: 1.2s;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ga-pulse {
+    animation: none;
+  }
 }
 
 // ── 操作工具栏（替代 el-row :gutter="10" class="mb8"）──────

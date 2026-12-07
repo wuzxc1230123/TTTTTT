@@ -58,6 +58,32 @@ onBeforeUnmount(() => {
 
 interface Slice { hour: number; name: string; usd: number }
 
+/**
+ * 图表皮肤：echarts 画在 canvas 上吃不到 CSS 变量，渲染时从设计令牌取
+ * 计算值。每次 buildOption 都重新读取——数据轮询与粒度切换本来就会重建
+ * 图表，明暗切换随之在下一帧生效，无需额外的观察器。
+ */
+function chartSkin() {
+  const css = getComputedStyle(document.documentElement)
+  const v = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback
+  return {
+    palette: [1, 2, 3, 4, 5, 6, 7, 8].map(i => v(`--ga-chart-${i}`, '#1668dc')),
+    hairline: v('--ga-border-light', '#e8edf3'),
+    text: v('--ga-text-3', 'rgba(15, 30, 55, 0.45)'),
+    textStrong: v('--ga-text-1', 'rgba(15, 30, 55, 0.88)'),
+    surface: v('--ga-bg-elevated', '#ffffff')
+  }
+}
+
+/** '#rrggbb' → 'rgba(r, g, b, a)'，供渐变的透明端使用。 */
+function withAlpha(hex: string, alpha: number): string {
+  const full = hex.length === 4
+    ? hex.slice(1).split('').map(c => c + c).join('')
+    : hex.slice(1)
+  const n = Number.parseInt(full, 16)
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`
+}
+
 function buildOption({ rows, groupBy, chartType, granularity, windowHours }:
 {
   rows: BoardModelHour[]; groupBy: 'model' | 'vendor'; chartType: 'bar' | 'area'; granularity: TimeGranularity; windowHours: number
@@ -71,41 +97,62 @@ function buildOption({ rows, groupBy, chartType, granularity, windowHours }:
   const byName = new Map<string, number>()
   for (const s of slices) byName.set(s.name, (byName.get(s.name) ?? 0) + s.usd)
   const names = [...byName.entries()].sort((a, b) => b[1] - a[1]).map(([n]) => n)
-  const series = names.map(name => ({
-    name,
-    type: chartType === 'bar' ? 'bar' : 'line',
-    stack: 'total',
-    barMaxWidth: 26,
-    smooth: chartType === 'area' ? false : undefined,
-    areaStyle: chartType === 'area' ? { opacity: 0.35 } : undefined,
-    emphasis: { focus: 'series' },
-    data: buckets.map(h => slices.filter(s => s.hour === h && s.name === name)
-      .reduce((sum, s) => sum + s.usd, 0))
-  }))
+  const skin = chartSkin()
+  const series = names.map((name, i) => {
+    const color = skin.palette[i % skin.palette.length]
+    return {
+      name,
+      type: chartType === 'bar' ? 'bar' : 'line',
+      stack: 'total',
+      barMaxWidth: 26,
+      smooth: chartType === 'area' ? false : undefined,
+      itemStyle: { color },
+      areaStyle: chartType === 'area' ? {
+        color: {
+          type: 'linear',
+          x: 0,
+          y: 0,
+          x2: 0,
+          y2: 1,
+          colorStops: [
+            { offset: 0, color: withAlpha(color, 0.30) },
+            { offset: 1, color: withAlpha(color, 0.02) }
+          ]
+        }
+      } : undefined,
+      emphasis: { focus: 'series' },
+      data: buckets.map(h => slices.filter(s => s.hour === h && s.name === name)
+        .reduce((sum, s) => sum + s.usd, 0))
+    }
+  })
   return {
     tooltip: {
       trigger: 'axis',
       axisPointer: { type: chartType === 'bar' ? 'shadow' : 'line' },
+      backgroundColor: withAlpha(skin.surface, 0.96),
+      borderColor: skin.hairline,
+      textStyle: { color: skin.textStrong },
       valueFormatter: (v: number) => formatAxisUsd(v)
     },
-    // 轴与图例取中灰、网格半透明：明暗两套皮肤都可读（echarts 不吃 CSS 变量）
+    // 轴与图例取令牌的发丝线/三档文字色:明暗两套皮肤都可读
     legend: {
       type: 'scroll', bottom: 0, icon: 'roundRect', itemHeight: 10, itemWidth: 14,
-      textStyle: { color: '#909399' }
+      textStyle: { color: skin.text }
     },
     grid: { left: 8, right: 16, top: 24, bottom: names.length > 8 ? 56 : 32, containLabel: true },
     xAxis: {
       type: 'category',
       data: buckets.map(h => axisLabel(h, granularity)),
-      axisLine: { lineStyle: { color: 'rgba(144, 147, 153, 0.35)' }},
+      axisLine: { lineStyle: { color: skin.hairline }},
       axisTick: { show: false },
-      axisLabel: { color: '#909399' }
+      axisLabel: { color: skin.text }
     },
     yAxis: {
       type: 'value',
-      splitLine: { lineStyle: { color: 'rgba(144, 147, 153, 0.25)' }},
-      axisLabel: { color: '#909399', formatter: (v: number) => formatAxisUsd(v) }
+      splitLine: { lineStyle: { color: skin.hairline }},
+      axisLabel: { color: skin.text, formatter: (v: number) => formatAxisUsd(v) }
     },
+    color: skin.palette,
     series
   }
 }

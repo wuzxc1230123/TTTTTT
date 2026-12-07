@@ -34,12 +34,42 @@
 }
 
 // ── Button ────────────────────────────────────────────────────────
+// Medium weight: the primary action carries a brand-coloured halo, which is
+// what makes the accent read as chosen rather than painted on. The hover
+// stacks the glow token on top for the one deliberate "light" moment in the
+// palette. Link/text buttons stay at 400: they are words, not surfaces, and
+// the actions column's fit logic measures them against a tight row -- a
+// heavier run of link buttons overflows the measure and gets clipped.
 .el-button {
-  font-weight: 400;
+  font-weight: 500;
+
+  &.is-link,
+  &.is-text {
+    font-weight: 400;
+  }
 
   &--small {
     padding: 5px 11px;
   }
+
+  &--primary:not(.is-link):not(.is-text) {
+    box-shadow: var(--ga-shadow-brand);
+
+    &:hover:not(.is-disabled) {
+      box-shadow: var(--ga-shadow-brand), var(--ga-glow);
+    }
+  }
+}
+
+// ── Tag ───────────────────────────────────────────────────────────
+// The capsule voice: every status tag in the app speaks as a pill. Element
+// Plus already fills tags from the light-9 ramp of each semantic colour, so
+// dropping the border and rounding to 999px is the whole transformation --
+// every table cell, drawer and dialog inherits it untouched.
+.el-tag {
+  border: none;
+  border-radius: var(--ga-radius-pill);
+  font-weight: 500;
 }
 
 // ── Table ─────────────────────────────────────────────────────────
@@ -48,6 +78,12 @@
   overflow: hidden;
   font-size: 13px;
   border: 1px solid var(--ga-border-light);
+
+  // Tabular numerals down every column: amounts and counts stay readable
+  // without the eye re-aligning each row. Costs nothing for text columns.
+  .cell {
+    font-variant-numeric: tabular-nums;
+  }
 
   // element-plus paints a 1px pseudo-element border on the wrapper; the card
   // around the table already provides that edge.
@@ -58,7 +94,8 @@
 
   th.el-table__cell {
     font-weight: 600;
-    font-size: 13px;
+    font-size: 12px;
+    color: var(--ga-text-3);
     padding: 10px 0;
     background: var(--ga-bg-subtle);
     border-bottom: 1px solid var(--ga-border-light);
@@ -75,6 +112,15 @@
   td.el-table__cell {
     padding: 9px 0;
     font-size: 13px;
+  }
+
+  // 全站表格列文本默认居中：业务列以短值为主（折扣/金额/状态/计数），
+  // 居中看齐比整列左贴边整齐。EP 基础样式把单元格钉在 left（低特异度），
+  // 这里元素+类选择器天然压过；显式 align="right" 的数字列带 is-right
+  // 类（特异度更高），仍按列自己的设置走。
+  th.el-table__cell,
+  td.el-table__cell {
+    text-align: center;
   }
 
   .el-table__row:last-child td.el-table__cell {
@@ -101,6 +147,7 @@
 // ── Dialog ────────────────────────────────────────────────────────
 .el-dialog {
   overflow: hidden;
+  border-radius: var(--ga-radius-xl);
 
   &:not(.is-fullscreen) {
     margin-top: 6vh;
@@ -113,6 +160,14 @@
   &:not(.is-fullscreen) {
     width: min(1200px, 92vw) !important;
   }
+
+  // 窄弹窗例外通道：内容少、列少的弹窗（折扣明细、单供应商渠道管理）挂
+  // ga-dlg--sm / ga-dlg--md 收窄到贴近内容的宽度——统一大窗会把稀疏表格
+  // 的 min-width 列拉出大片空档，又不能窄到把金额/操作列挤在一起。与上
+  // 面的统一规则同特异度，靠排在后面取胜；同样要 !important 才能压过
+  // EP 的 width 行内样式。
+  &.ga-dlg--sm { width: min(960px, 92vw) !important; }
+  &.ga-dlg--md { width: min(1120px, 92vw) !important; }
 
   .el-dialog__header {
     padding: 15px 20px;

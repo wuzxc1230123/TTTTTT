@@ -115,14 +115,14 @@ export default {
 
 <style lang="scss" scoped>
 .tags-view-container {
-  height: 34px;
+  height: 36px;
   width: 100%;
-  background: #fff;
-  border-bottom: 1px solid #d8dce5;
-  box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.08);
+  background: var(--ga-bg-container);
+  border-bottom: 1px solid var(--ga-border-light);
+  box-shadow: none;
 
   .tags-view-tabs {
-    height: 34px;
+    height: 36px;
 
     :deep(.el-tabs__header) {
       margin: 0;
@@ -131,34 +131,46 @@ export default {
 
     :deep(.el-tabs__nav-wrap) {
       margin-bottom: 0;
+
+      // 页签是页面上唯一保留 tab 形态的地方,选中页签的底部指示线与胶囊
+      // 形态互相打架,收掉。
+      &::after {
+        display: none;
+      }
     }
 
     :deep(.el-tabs__nav) {
       border: none;
     }
 
+    // 页签重设计为胶囊:选中 = 白底浮起 + 主色字,未选 = 透明灰字。
+    // 原先的描边梯形 tab 与现主题的胶囊语言冲突。
     :deep(.el-tabs__item) {
-      height: 34px;
-      line-height: 34px;
-      font-size: 12px;
-      color: #495060;
-      border: 1px solid #d8dce5;
-      border-radius: 3px 3px 0 0;
-      margin-right: 4px;
+      height: 26px;
+      line-height: 26px;
+      margin: 5px 6px 0 0;
       padding: 0 12px;
+      font-size: 12px;
+      color: var(--ga-text-2);
+      border: none;
+      border-radius: var(--ga-radius-pill);
+      transition: background var(--ga-dur) var(--ga-ease),
+        color var(--ga-dur) var(--ga-ease);
 
       &:first-child {
-        margin-left: 4px;
+        margin-left: 8px;
       }
 
       &.is-active {
-        color: #409eff;
-        background-color: #fff;
-        border-bottom-color: #fff;
+        color: var(--ga-brand);
+        font-weight: 500;
+        background-color: var(--ga-bg-container);
+        box-shadow: var(--ga-shadow-sm), 0 0 0 1px var(--ga-border-light);
       }
 
       &:not(.is-active):hover {
-        color: #409eff;
+        color: var(--ga-brand);
+        background-color: var(--ga-bg-hover);
       }
     }
 

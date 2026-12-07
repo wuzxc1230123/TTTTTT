@@ -35,6 +35,7 @@ interface RailColours {
   rowText: string
   rowBg: string
   railBg: string
+  subBg: string
   titleText: string
   headerBg: string
 }
@@ -46,6 +47,7 @@ const railColours = (page: Page): Promise<RailColours> => page.evaluate(() => {
     rowText: getComputedStyle(row).color,
     rowBg: getComputedStyle(row).backgroundColor,
     railBg: getComputedStyle(at('.sidebar-container')).backgroundColor,
+    subBg: getComputedStyle(at('.el-sub-menu .el-menu-item:not(.is-active)')).backgroundColor,
     titleText: getComputedStyle(at('.sidebar-title')).color,
     headerBg: getComputedStyle(at('.sidebar-logo-container')).backgroundColor
   }
@@ -120,14 +122,18 @@ test.describe('sidebar rail', () => {
     // These used to differ by a full-saturation gradient, which is what made the
     // corner read as a plaque stuck onto the navigation rather than its header.
     expect(c.headerBg).toBe(c.railBg)
-    expect(c.rowBg).toBe(c.railBg)
+    // A row sits on a rail surface -- the rail itself or the recessed slab the
+    // floating rows wear -- never on the brand colour; the active row alone
+    // wears that.
+    expect([c.railBg, c.subBg]).toContain(c.rowBg)
   })
 
   test('the other rail is legible too, and the switch reaches it', async({ page }) => {
     await open(page)
     const before = await railColours(page)
 
-    await switchRail(page, 'dark')
+    // 默认轨现在是暗色(themeStyle: 'dark'),"另一条轨"即亮色轨。
+    await switchRail(page, 'light')
 
     const after = await railColours(page)
     expect(after.railBg, 'the rail actually changed').not.toBe(before.railBg)

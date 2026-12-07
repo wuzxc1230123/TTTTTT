@@ -364,7 +364,7 @@ test.describe('go-admin-ui Navigation and Content Rendering Validation', () => {
     }
   })
 
-  test('07 - Return to dashboard via 首页 menu', async({ page, context }) => {
+  test('07 - Return to dashboard via 控制台 menu', async({ page, context }) => {
     const errors: string[] = []
     page.on('console', msg => {
       if (msg.type() === 'error') errors.push(msg.text())
@@ -384,10 +384,10 @@ test.describe('go-admin-ui Navigation and Content Rendering Validation', () => {
     await page.waitForTimeout(1500)
     console.log('On role management:', page.url())
 
-    // Click 首页 in sidebar
-    const homeMenu = page.locator('.el-menu-item').filter({ hasText: '首页' }).first()
+    // Click 控制台 in sidebar (菜单表里挂在 总览与账户 下)
+    const homeMenu = page.locator('.el-menu-item').filter({ hasText: '控制台' }).first()
     const homeCount = await homeMenu.count()
-    console.log('首页 menu item found:', homeCount > 0)
+    console.log('控制台 menu item found:', homeCount > 0)
 
     if (homeCount > 0) {
       await homeMenu.click()

@@ -1,7 +1,7 @@
 <template>
   <el-color-picker
     v-model="theme"
-    :predefine="['#1890FF', '#F5222D', '#FA541C','#FAAD14','#13C2C2', '#52C460', '#2F54EB', '#722ED1', '#00b38a', '#2878FF']"
+    :predefine="['#1668DC', '#0F7C7A', '#13C2C2', '#0052D9', '#2F54EB', '#5B47D6', '#722ED1', '#B7791F', '#2B3445', '#2878FF']"
     class="theme-picker"
     popper-class="theme-picker-dropdown"
   />

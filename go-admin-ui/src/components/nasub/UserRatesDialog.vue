@@ -1,13 +1,32 @@
 <template>
-  <el-dialog v-model="visible" :title="title" width="960px" top="6vh" append-to-body :close-on-click-modal="false" class="ga-dlg">
-    <!-- 折扣直调弹窗（供应商管理页）：一个供应商在全部启用分组上的折扣
-         全景。生效折扣与账单同规则（自己最新通过的申请 > 总代家族折扣 >
-         分组折扣 > 1），来源列决定「恢复分组价」对哪些行有意义：来源是
-         总代家族时作废自己的记录不改变家族折扣，该操作置灰并提示。设定
-         即落一条管理员已通过记录，恢复即作废该组全部已通过记录——都只影
-         响下一张账（记账时点冻结）。 -->
+  <el-dialog v-model="visible" :title="title" width="960px" top="6vh" append-to-body :close-on-click-modal="false" class="ga-dlg ga-dlg--sm">
+    <!-- 折扣直调弹窗（供应商管理页）：一个供应商在启用分组上的折扣全景，
+         服务端分页 + 渠道分组筛选。生效折扣与账单同规则（自己最新通过的
+         申请 > 总代家族折扣 > 分组折扣 > 1），来源列决定「恢复分组价」对
+         哪些行有意义：来源是总代家族时作废自己的记录不改变家族折扣，该
+         操作置灰并提示。设定即落一条管理员已通过记录，恢复即作废该组全
+         部已通过记录——都只影响下一张账（记账时点冻结）。 -->
+    <!-- 筛选：渠道分组（下拉只列启用中的分组，与行集同口径；选了组
+         pageIndex 归一并重查） -->
+    <div class="filter-bar">
+      <span class="filter-label">{{ $t('nasub.userRates.group') }}</span>
+      <el-select
+        v-model="groupId"
+        clearable
+        filterable
+        :placeholder="$t('nasub.channels.allStatus')"
+        class="group-select"
+        @change="onFilterChange"
+      >
+        <el-option v-for="g in enabledGroups" :key="g.id" :label="g.name" :value="g.id" />
+      </el-select>
+    </div>
+
+    <!-- 列宽按 960 窄窗定死（min 合计 ≈ 弹窗体宽）：折扣/待审批这类短值
+         列留足呼吸感又不被统一大窗拉出大片空档；渠道分组列 220 保证
+         长组名 + 类型标签不换行 -->
     <el-table v-loading="loading" :data="rows" size="small" row-key="groupId">
-      <el-table-column :label="$t('nasub.userRates.group')" min-width="150">
+      <el-table-column :label="$t('nasub.userRates.group')" min-width="220">
         <template #default="{ row }">
           <div class="group-cell">
             <span>{{ row.groupName }}</span>
@@ -15,10 +34,10 @@
           </div>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.userRates.refRate')" width="90" align="center">
+      <el-table-column :label="$t('nasub.userRates.refRate')" width="95" align="center">
         <template #default="{ row }">{{ formatRate(row.refRate) }}</template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.userRates.effective')" width="150">
+      <el-table-column :label="$t('nasub.userRates.effective')" width="180">
         <template #default="{ row }">
           <div class="group-cell">
             <span class="rate-strong">{{ formatRate(row.rate) }}</span>
@@ -28,19 +47,19 @@
           </div>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.userRates.pending')" width="110" align="center">
+      <el-table-column :label="$t('nasub.userRates.pending')" width="90" align="center">
         <template #default="{ row }">
           <span v-if="row.pending">{{ formatRate(row.pendingRate ?? 0) }}</span>
           <span v-else>—</span>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.userRates.noteCol')" min-width="160" show-overflow-tooltip>
+      <el-table-column :label="$t('nasub.userRates.noteCol')" min-width="140" show-overflow-tooltip>
         <template #default="{ row }">
           <span v-if="row.applyReason">{{ row.applyReason }}</span>
           <span v-else class="form-hint">—</span>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.userRates.actions')" width="200">
+      <el-table-column :label="$t('nasub.userRates.actions')" width="190" fixed="right">
         <template #default="{ row }">
           <!-- 行内编辑：设定折扣 = 折扣值 + 备注（可选）→ 落管理员已通过记录 -->
           <template v-if="editing && editing.groupId === row.groupId">
@@ -74,9 +93,20 @@
         </template>
       </el-table-column>
       <template #empty>
-        <el-empty :description="$t('nasub.userRates.empty')" />
+        <el-empty :description="groupId ? $t('nasub.portal.emptyFiltered') : $t('nasub.userRates.empty')" />
       </template>
     </el-table>
+
+    <!-- 服务端分页：折扣按用户 + 分组取本页行；换页清掉进行中的行内编辑 -->
+    <Pagination
+      v-model:page="pageIndex"
+      :limit="pageSize"
+      :total="total"
+      :auto-scroll="false"
+      layout="total, prev, pager, next"
+      @pagination="onPageChange"
+    />
+
     <div class="form-hint hint-line">{{ $t('nasub.userRates.hint') }}</div>
   </el-dialog>
 </template>
@@ -86,8 +116,12 @@ import { ref, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
+import Pagination from '@/components/Pagination/index.vue'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
-import { getUserRates, setUserRate, resetUserRate, type UserRateGroupRow } from '@/api/nasub'
+import {
+  getUserRates, setUserRate, resetUserRate, listChannelGroups,
+  type UserRateGroupRow, type ChannelGroupItem
+} from '@/api/nasub'
 
 /** 折扣弹窗的目标用户（供应商管理页行）。 */
 export interface UserRatesTarget {
@@ -117,24 +151,65 @@ const title = computed(() =>
 const typeName = (id: number) => channelTypeOf(id)?.name ?? `#${id}`
 const formatRate = (v: number) => String(Number((v ?? 0).toFixed(4)))
 
-// ── 数据：目标用户在全部启用分组上的折扣全景 ─────────────────────────
+// ── 数据：目标用户在启用分组上的折扣全景（服务端分页 + 分组筛选） ──
+// 分组下拉用全量分组清单（分组数 ≤ 渠道类型数，一页拉足），只列启用中
+// 的分组——与行集同口径；首次打开拉一次，之后复用。
+const groups = ref<ChannelGroupItem[]>([])
+const enabledGroups = computed(() => groups.value.filter(g => g.enabled))
+const groupId = ref<number | undefined>(undefined)
+
 const rows = ref<UserRateGroupRow[]>([])
 const loading = ref(false)
+const pageIndex = ref(1)
+const pageSize = 10
+const total = ref(0)
 
 const load = async() => {
   if (!props.user) return
   loading.value = true
   try {
-    const res = await getUserRates(props.user.userId)
-    rows.value = res.data ?? []
+    const res = await getUserRates(props.user.userId, {
+      pageIndex: pageIndex.value, pageSize, groupId: groupId.value || undefined
+    })
+    rows.value = res.data?.list ?? []
+    total.value = res.data?.count ?? 0
   } catch {
     rows.value = []
+    total.value = 0
     ElMessage.error(t('nasub.userRates.loadFail'))
   } finally {
     loading.value = false
   }
 }
-watch(() => props.visible, v => { if (v) load() })
+
+const loadGroups = async() => {
+  if (groups.value.length > 0) return
+  try {
+    const res = await listChannelGroups()
+    groups.value = res.data ?? []
+  } catch { /* 拦截器已报错：下拉留空，不挡列表 */ }
+}
+
+// 筛选变化：页码归一重查；翻页/换筛选都清掉进行中的行内编辑（行不在
+// 本页时编辑框随行消失，残留状态会在回到该页时以旧值复现）
+const onFilterChange = () => {
+  editing.value = null
+  pageIndex.value = 1
+  void load()
+}
+
+const onPageChange = () => {
+  editing.value = null
+  void load()
+}
+
+watch(() => props.visible, v => {
+  if (v) {
+    pageIndex.value = 1
+    void loadGroups()
+    void load()
+  }
+})
 
 // ── 来源标签：生效折扣的来路决定「恢复分组价」的可用性 ───────────────
 const sourceText = (s: number) => t(
@@ -198,9 +273,27 @@ const resetRow = async(row: UserRateGroupRow) => {
 </script>
 
 <style lang="scss" scoped>
+// 分组筛选条：与弹窗内表格同宽的一条，下拉 220 够放分组名 + 类型
+.filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+
+  .filter-label {
+    color: var(--el-text-color-regular);
+    font-size: 13px;
+  }
+
+  .group-select {
+    width: 220px;
+  }
+}
+
 .group-cell {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
 }
 
@@ -224,12 +317,10 @@ const resetRow = async(row: UserRateGroupRow) => {
   flex-direction: column;
   gap: 4px;
 
-  .edit-rate {
-    width: 150px;
-  }
-
+  // 随操作列宽自适应（190px 列 − 单元格内边距），不再定死像素宽
+  .edit-rate,
   .edit-note {
-    width: 170px;
+    width: 100%;
   }
 
   .edit-btns {

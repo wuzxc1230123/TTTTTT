@@ -70,8 +70,11 @@
       </template>
 
       <!-- 主表列：批次名称。allowDetail=true（管理端）可点开子表渠道明细
-           弹窗；false（工作台）名称不可点——渠道明细只在管理端开放 -->
-      <el-table-column :label="$t('nasub.supplies.name')" min-width="190">
+           弹窗；false（工作台）名称不可点——渠道明细只在管理端开放。
+           列宽收得比整页紧一点：供应商管理页的「渠道管理」弹窗
+           （ga-dlg--md 1060）也挂本面板，min 合计不超过弹窗体宽，
+           readonly 形态不出现横向滚动 -->
+      <el-table-column :label="$t('nasub.supplies.name')" min-width="170" show-overflow-tooltip>
         <template #default="{ row }">
           <el-link
             v-if="allowDetail"
@@ -84,7 +87,7 @@
           <span v-else>{{ row.label }}</span>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.portal.colType')" min-width="100">
+      <el-table-column :label="$t('nasub.portal.colType')" min-width="90">
         <template #default="{ row }">
           <el-tag type="info" size="small" disable-transitions>{{ typeName(row.type) }}</el-tag>
         </template>
@@ -92,20 +95,20 @@
       <!-- 金额三列 = 主表的已用（子表消耗实时汇总）/已结（落库列）/待结（= 已用 − 已结）；
            5 位小数与渠道消耗列同口径。失联渠道页（lostOnly）不渲染——
            该页只对账未收敛批次，列面收窄为 名称/类型/状态/创建时间/归属人 -->
-      <el-table-column v-if="!lostOnly" :label="$t('nasub.channels.supplyUsed')" min-width="110">
+      <el-table-column v-if="!lostOnly" :label="$t('nasub.channels.supplyUsed')" min-width="100">
         <template #default="{ row }">${{ Number(row.used ?? 0).toFixed(5) }}</template>
       </el-table-column>
-      <el-table-column v-if="!lostOnly" :label="$t('nasub.channels.supplySettled')" min-width="110">
+      <el-table-column v-if="!lostOnly" :label="$t('nasub.channels.supplySettled')" min-width="100">
         <template #default="{ row }">${{ Number(row.settlement ?? 0).toFixed(5) }}</template>
       </el-table-column>
-      <el-table-column v-if="!lostOnly" :label="$t('nasub.channels.supplyPending')" min-width="110">
+      <el-table-column v-if="!lostOnly" :label="$t('nasub.channels.supplyPending')" min-width="100">
         <template #default="{ row }">${{ Number(row.pending ?? 0).toFixed(5) }}</template>
       </el-table-column>
       <!-- 批次状态：人工启停开关是意图入口（先改主表，子表渠道由推送服务
            级联收敛，CAP 意图先行）；同步链路随后按子渠道实况自动校准本行
            （全关→停用、有一条 want=1 的启用→启用）。只读面（失联渠道页）
            退为标签。表头悬浮提示说明这一跟随语义 -->
-      <el-table-column :label="$t('nasub.portal.colStatus')" min-width="90">
+      <el-table-column :label="$t('nasub.portal.colStatus')" min-width="80">
         <template #header>
           <el-tooltip placement="top" :show-after="150" :content="$t('nasub.supplies.statusSyncHint')">
             <span class="status-head">{{ $t('nasub.portal.colStatus') }}</span>
@@ -131,7 +134,7 @@
            配置不完整 / 站点自动禁用），后端每渠道一条、封顶 20 条——标签给
            计数，悬浮逐行看原因（文案拼装见 constants/channelStatus）；无问题
            批次显示 — -->
-      <el-table-column :label="$t('nasub.supplies.syncErrors')" min-width="130">
+      <el-table-column :label="$t('nasub.supplies.syncErrors')" min-width="110">
         <template #default="{ row }">
           <el-tooltip v-if="issueCount(row)" placement="top" :show-after="150">
             <template #content>
@@ -147,13 +150,13 @@
           <span v-else class="muted">—</span>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.portal.createdAt')" min-width="150">
+      <el-table-column :label="$t('nasub.portal.createdAt')" min-width="140">
         <template #default="{ row }">
           <span v-if="row.created_time">{{ formatTime(row.created_time) }}</span>
           <span v-else class="muted">—</span>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.channels.owner')" min-width="120">
+      <el-table-column :label="$t('nasub.channels.owner')" min-width="100">
         <template #default="{ row }">{{ row.owner?.username || row.owner?.admin_username || '—' }}</template>
       </el-table-column>
       <!-- 操作：查看 = 批次配置只读弹窗（提交原样：分类/分组/模型/密钥模式

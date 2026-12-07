@@ -42,14 +42,14 @@ export default {
   /**
    * Sidebar surface: 'light' or 'dark', switched from the settings drawer.
    *
-   * Light is the default because it is what the systems this gets compared
-   * against do, Ant Design Pro among them: navigation and content share one
-   * plane separated by a hairline, and the accent is spent on the few things
-   * that are actually interactive rather than on the largest block of screen
-   * nobody looks at. The dark rail is one switch away for deployments that
-   * prefer it, and both are covered by tests/e2e/mocked/sidebar-rail.spec.ts.
+   * Dark is the default: the navy rail (--ga-navy) is the brand anchor -- it
+   * reads as chrome, so the content cards stay the brightest plane and the
+   * tech-blue accent lands on the few interactive things rather than being
+   * spread over the biggest block of screen. The light rail is one switch
+   * away in the drawer, and both are covered by
+   * tests/e2e/mocked/sidebar-rail.spec.ts.
    */
-  themeStyle: 'light'
+  themeStyle: 'dark'
 
   /**
    * Light and dark are NOT set here.

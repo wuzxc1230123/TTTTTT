@@ -2,7 +2,9 @@
   <PageContainer>
     <el-row :gutter="16">
       <el-col :span="24" :xs="24">
-        <ProTable :table="table" selection row-key="userId" :actions-width="140">
+        <!-- actions-width:三个动作(修改/删除/重置密码)实测需 ~152px 内容宽
+             + 24px 单元格内距,140 的旧预估放不下,fit 会把删除/重置收进「更多」。 -->
+        <ProTable :table="table" selection row-key="userId" :actions-width="184">
           <template #search>
             <el-form-item :label="$t('admin.sysUser.username')">
               <el-input

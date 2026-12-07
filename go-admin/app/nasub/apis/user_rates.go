@@ -22,17 +22,22 @@ type UserRates struct {
 
 // GetUserRates
 //
-//	@Summary      用户折扣视图（一个供应商在全部启用分组上的折扣全景）
-//	@Description  每启用分组一行：分组折扣 / 当前生效折扣（自己最新通过的申请 > 总代家族 > 分组折扣 > 1）/ 来源（分组价·供应商申请·管理员设定·总代家族）/ 待审批标记；停用分组不列
+//	@Summary      用户折扣视图（一个供应商在全部启用分组上的折扣全景，分页）
+//	@Description  每启用分组一行：分组折扣 / 当前生效折扣（自己最新通过的申请 > 总代家族 > 分组折扣 > 1）/ 来源（分组价·供应商申请·管理员设定·总代家族）/ 待审批标记；停用分组不列；group_id 收窄到单个分组
 //	@Tags         nasub-users
-//	@Param        id  path  int  true  "供应商 sys_user.id"
+//	@Param        id         path  int  true   "供应商 sys_user.id"
+//	@Param        pageIndex  query int  false  "页码，从 1 起"
+//	@Param        pageSize   query int  false  "每页行数"
+//	@Param        group_id   query int  false  "渠道分组 id（0/缺省 = 全部启用分组）"
 //	@Security    Bearer
 //	@Success     200  {object} response.Response
 //	@Router      /api/v1/nasub/users/{id}/rates [get]
 func (e UserRates) GetUserRates(c *gin.Context) {
 	s := service.RateApplies{}
 	uri := dto.UserIdReq{}
+	req := dto.UserRatesGetPageReq{}
 	list := make([]dto.UserRateGroupRow, 0)
+	var count int64
 	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
 		e.Errors = err
 		return
@@ -41,11 +46,17 @@ func (e UserRates) GetUserRates(c *gin.Context) {
 		e.Error(400, err, "参数不合法")
 		return
 	}
-	if err := s.UserGroups(c.Request.Context(), nasubCaller(c), uri.Id, &list); err != nil {
+	if err := c.ShouldBindQuery(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	if err := s.UserGroups(c.Request.Context(), nasubCaller(c), uri.Id, req, &list, &count); err != nil {
 		nasubBizErr(&e.Api, err)
 		return
 	}
-	e.OK(list, "ok")
+	// 分页信封与其余 nasub 列表同形 {list,count,pageIndex,pageSize}
+	e.OK(gin.H{"list": list, "count": count, "pageIndex": req.GetPageIndex(),
+		"pageSize": req.GetPageSize()}, "ok")
 }
 
 // SetUserRate

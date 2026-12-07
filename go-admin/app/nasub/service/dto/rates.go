@@ -110,6 +110,13 @@ type UserRateSetReq struct {
 	Note    string  `json:"note"`
 }
 
+// UserRatesGetPageReq 折扣弹窗查询（admin）：行集 = 启用分组全集，行数
+// 少但仍走分页信封与列表页同构；group_id 收窄到单个启用分组（0 = 全部）。
+type UserRatesGetPageReq struct {
+	Pagination `search:"-"`
+	GroupId    int `form:"group_id"`
+}
+
 // UserIdReq 折扣直调路由的目标用户（URI :id）。
 type UserIdReq struct {
 	Id int `uri:"id"`

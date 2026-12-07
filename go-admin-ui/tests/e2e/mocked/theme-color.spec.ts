@@ -81,13 +81,16 @@ test.describe('the theme colour', () => {
     await picker.click()
     await panel.locator('.el-color-predefine__color-selector').nth(1).click()
     await panel.getByRole('button', { name: '确定' }).click()
-    await expect.poll(primary).toBe('#F5222D')
+    // 预设第二位与出厂主色随品牌换肤同步更新(ThemePicker predefine /
+    // element-variables.scss):第二位现在是松石青 #0F7C7A,出厂主色是
+    // 科技蓝 #1668DC。
+    await expect.poll(primary).toBe('#0F7C7A')
 
     // 清空 used to blank the swatch and leave the page painted with the colour
     // just picked, until the next reload.
     await picker.click()
     await panel.getByRole('button', { name: '清空' }).click()
-    await expect.poll(primary).toBe('#0D7D9E')
+    await expect.poll(primary).toBe('#1668DC')
     await expect(page.locator('.theme-picker .el-color-picker__color')).toBeVisible()
   })
 })

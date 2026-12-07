@@ -420,8 +420,10 @@ func (e *RateApplies) Review(ctx context.Context, id int, approve bool, note str
 // UserGroups answers one supplier's discount panorama for the admin dialog:
 // one row per ENABLED channel group（与工作台 OwnGroups 同口径，只是按任
 // 意目标用户解析，且行上带来源与最新通过行的说明/时间）。停用分组不列
-// （视同未分组，面价 1，无处可调）。
-func (e *RateApplies) UserGroups(ctx context.Context, c channels.Caller, ownerUserID int, list *[]dto.UserRateGroupRow) error {
+// （视同未分组，面价 1，无处可调）。group_id > 0 收窄到单个启用分组；
+// 分页在拼装后的行集上切片（count = 过滤后的总行数）——行数 ≤ 启用分组
+// 数，内存切片比数组分页信封更省一次往返。
+func (e *RateApplies) UserGroups(ctx context.Context, c channels.Caller, ownerUserID int, q dto.UserRatesGetPageReq, list *[]dto.UserRateGroupRow, count *int64) error {
 	if err := gateSupplierAt(ctx, e.Orm, c, ownerUserID); err != nil {
 		return err
 	}
@@ -431,11 +433,17 @@ func (e *RateApplies) UserGroups(ctx context.Context, c channels.Caller, ownerUs
 		ChannelType int     `gorm:"column:channel_type"`
 		RefRate     float64 `gorm:"column:ref_rate"`
 	}
-	if err := e.Orm.WithContext(ctx).Raw(`SELECT id AS group_id, name AS group_name,
+	groupSQL := `SELECT id AS group_id, name AS group_name,
 			channel_type AS channel_type, settle_rate AS ref_rate
 		FROM nasub_channel_group
-		WHERE deleted_at = 0 AND enabled = 1
-		ORDER BY id`).Scan(&rows).Error; err != nil {
+		WHERE deleted_at = 0 AND enabled = 1`
+	args := []any{}
+	if q.GroupId > 0 {
+		groupSQL += ` AND id = ?`
+		args = append(args, q.GroupId)
+	}
+	groupSQL += ` ORDER BY id`
+	if err := e.Orm.WithContext(ctx).Raw(groupSQL, args...).Scan(&rows).Error; err != nil {
 		return err
 	}
 	// 该用户的通过申请：id 序后写覆盖 = 最新一条生效；行上的来源/说明随时
@@ -500,7 +508,19 @@ func (e *RateApplies) UserGroups(ctx context.Context, c channels.Caller, ownerUs
 		row.PendingRate = pendingRate[row.GroupId]
 		out = append(out, row)
 	}
-	*list = out
+	// 分页切片：count = 过滤后的总行数；越界页回空列表但不清空 count，
+	// 前端翻页/空态判断要用总数。
+	*count = int64(len(out))
+	start := (q.GetPageIndex() - 1) * q.GetPageSize()
+	if start >= len(out) {
+		*list = make([]dto.UserRateGroupRow, 0)
+		return nil
+	}
+	end := start + q.GetPageSize()
+	if end > len(out) {
+		end = len(out)
+	}
+	*list = out[start:end]
 	return nil
 }
 

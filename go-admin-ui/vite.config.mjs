@@ -161,10 +161,7 @@ export default defineConfig(({ mode }) => {
     css: {
       preprocessorOptions: {
         less: {
-          javascriptEnabled: true,
-          modifyVars: {
-            'border-radius-base': '2px'
-          }
+          javascriptEnabled: true
         },
         scss: {
           silenceDeprecations: ['legacy-js-api', 'import', 'global-builtin']

@@ -345,9 +345,18 @@ export interface UserRateGroupRow {
   applyAt?: number
 }
 
-/** 用户折扣视图：全部启用分组一行一条（管理员按用户查看）。 */
-export function getUserRates(id: number) {
-  return request<ApiResponse<UserRateGroupRow[]>>({ url: `/api/v1/nasub/users/${id}/rates`, method: 'get' })
+/** 用户折扣视图分页查询参数：groupId 收窄到单个启用分组（缺省 = 全部）。 */
+export interface UserRatesQuery {
+  pageIndex?: number
+  pageSize?: number
+  groupId?: number
+}
+
+/** 用户折扣视图：启用分组一行一条，服务端分页（管理员按用户查看）。 */
+export function getUserRates(id: number, params?: UserRatesQuery) {
+  return request<ApiResponse<{ list: UserRateGroupRow[]; count: number; pageIndex: number; pageSize: number }>>({
+    url: `/api/v1/nasub/users/${id}/rates`, method: 'get', params
+  })
 }
 
 /** 设定用户折扣（管理员直调）：落一条已通过记录，自下一张账单起生效。 */

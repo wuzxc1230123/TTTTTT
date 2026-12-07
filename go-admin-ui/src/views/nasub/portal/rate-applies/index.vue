@@ -254,6 +254,7 @@ const applyRun = async() => {
 .group-cell {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
 }
 

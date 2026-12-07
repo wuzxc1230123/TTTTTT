@@ -23,15 +23,21 @@
   /* ── Brand ────────────────────────────────────────────────────────
    * Change this one value to retheme the application.
    *
-   * Ant Design's colorPrimary, verified against antd 6.6.1's computed design
-   * tokens rather than copied from a blog post. The palette below follows the
-   * rest of that system too, because this is a framework people build admin
-   * panels on
-   * and the least surprising thing it can look like is the one every Chinese
-   * admin panel already looks like. It is also what index.html's first-paint
-   * loader has always used, so the two finally agree.
+   * 科技蓝 #1668DC: a deeper, more saturated primary than the antd blue it
+   * replaces. It sits against the navy anchor (--ga-navy) the way a signal
+   * colour sits on instrument panels -- the chrome is dark and quiet, the
+   * interactive colour carries the page. Keep element-variables.scss in sync.
    */
-  --ga-brand: #1677ff;
+  --ga-brand: #1668dc;
+
+  /* ── Brand anchor ─────────────────────────────────────────────────
+   * The fixed chrome layer: sidebar rail, login backdrop, hero banners.
+   * These never participate in theme-colour switching; the accent is the
+   * cyan end of the brand gradient (logo mark, glows, loading ring).
+   */
+  --ga-navy:      #0b1f3a;
+  --ga-navy-deep: #071629;
+  --ga-accent:    #13c2c2;
 
   /* Direction tints are mixed toward. Flipped under .dark so the single set of
    * derivation rules below works for both themes. */
@@ -47,39 +53,36 @@
   --ga-info:    #8c8c8c;
 
   /* ── Neutrals ──────────────────────────────────────────────────
-   * antd 6's neutral ramp, which is achromatic: text is black at four
-   * opacities, surfaces are true greys. These used to carry a slight brand tint
-   * so they would "read as chosen"; next to a blue accent that tint is what
-   * made the greys look faintly green instead.
+   * A cold, navy-tinted ramp: text is a blue-black at four opacities,
+   * surfaces sit on a cool grey canvas. The tint is what separates this
+   * palette from an achromatic grey one -- ink reads navy, hairlines read
+   * cold, and the whole surface family agrees with the navy rail.
    */
-  --ga-bg-body:      #f5f5f5;  /* colorBgLayout */
+  --ga-bg-body:      #f4f6fa;  /* colorBgLayout */
   --ga-bg-container: #ffffff;  /* colorBgContainer */
   --ga-bg-elevated:  #ffffff;  /* colorBgElevated */
-  --ga-bg-subtle:    #fafafa;  /* table headers, striped rows */
-  --ga-bg-hover:     rgba(0, 0, 0, 0.04);  /* colorFillTertiary */
+  --ga-bg-subtle:    #f7f9fc;  /* table headers, striped rows */
+  --ga-bg-hover:     rgba(15, 30, 55, 0.04);  /* colorFillTertiary */
 
-  --ga-text-1:        rgba(0, 0, 0, 0.88);
-  --ga-text-2:        rgba(0, 0, 0, 0.65);
-  --ga-text-3:        rgba(0, 0, 0, 0.45);
-  --ga-text-disabled: rgba(0, 0, 0, 0.25);
+  --ga-text-1:        rgba(15, 30, 55, 0.88);
+  --ga-text-2:        rgba(15, 30, 55, 0.65);
+  --ga-text-3:        rgba(15, 30, 55, 0.45);
+  --ga-text-disabled: rgba(15, 30, 55, 0.25);
   --ga-text-inverse:  #ffffff;
 
-  --ga-border:       #d9d9d9;  /* colorBorder */
-  --ga-border-light: #f0f0f0;  /* colorBorderSecondary */
+  --ga-border:       #d3dae3;  /* colorBorder */
+  --ga-border-light: #e8edf3;  /* colorBorderSecondary */
 
   /* ── Sidebar ───────────────────────────────────────────────────
-   * Two sets, chosen by the themeStyle setting. The light one is the default
-   * (src/settings.js) and is what Ant Design Pro does: the navigation is a
-   * white plane like the content, separated by a hairline rather than by
-   * inversion, so the page reads as one surface instead of two.
-   *
-   * The dark set stays for deployments that prefer it, and is now navy rather
-   * than the teal it was -- it has to sit under the same blue accent.
+   * Two sets, chosen by the themeStyle setting. The dark one is the default
+   * (src/settings.js): a navy rail anchored at --ga-navy, reading as chrome
+   * so the content cards stay the brightest plane. The light set remains for
+   * deployments that prefer the Ant Design Pro hairline look, one switch away.
    */
-  --ga-sidebar-bg:        #001529;
-  --ga-sidebar-bg-sub:    #000c17;
-  --ga-sidebar-hover:     #0a2540;
-  --ga-sidebar-text:      rgba(255, 255, 255, 0.65);
+  --ga-sidebar-bg:        var(--ga-navy);
+  --ga-sidebar-bg-sub:    var(--ga-navy-deep);
+  --ga-sidebar-hover:     rgba(255, 255, 255, 0.06);
+  --ga-sidebar-text:      rgba(255, 255, 255, 0.68);
   --ga-sidebar-text-active: #ffffff;
   --ga-sidebar-title:     #ffffff;
 
@@ -97,12 +100,17 @@
    *
    * The sidebar's scroll area subtracts it too, so the menu still starts right
    * below the logo. */
-  --ga-header-h: 50px;
+  --ga-header-h: 56px;
 
-  /* ── Shape ─────────────────────────────────────────────────────── */
-  --ga-radius-sm: 4px;
-  --ga-radius:    6px;
-  --ga-radius-lg: 8px;
+  /* ── Shape ───────────────────────────────────────────────────────
+   * The pill radius is the semantic voice: every status tag speaks in
+   * capsules, while containers stay rectangular. xl is for top-level
+   * floating surfaces (dialogs). */
+  --ga-radius-sm:  6px;
+  --ga-radius:     8px;
+  --ga-radius-lg:  12px;
+  --ga-radius-xl:  16px;
+  --ga-radius-pill: 999px;
 
   /* ── Monospace ───────────────────────────────────────────────────
    * One stack for every place that renders code or machine data (JSON
@@ -113,12 +121,45 @@
   --ga-font-mono: 'JetBrains Mono', 'Cascadia Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
 
   /* ── Elevation ─────────────────────────────────────────────────
-   * Deliberately shallow. Admin surfaces are dense; heavy shadows on every
-   * card turn a table page into a relief map.
+   * Deliberately shallow, and tinted with the ink colour rather than pure
+   * black so shadows read cold on the cool canvas. The brand shadow is the
+   * one deliberate exception: primary actions carry a coloured halo, which
+   * is what makes the accent read as chosen rather than painted on.
    */
-  --ga-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.03);
-  --ga-shadow:    0 1px 2px rgba(0, 0, 0, 0.03), 0 2px 8px rgba(0, 0, 0, 0.04);
-  --ga-shadow-lg: 0 4px 16px rgba(0, 0, 0, 0.08);
+  --ga-shadow-sm: 0 1px 2px rgba(15, 30, 55, 0.05);
+  --ga-shadow:    0 1px 2px rgba(15, 30, 55, 0.05), 0 2px 8px rgba(15, 30, 55, 0.05);
+  --ga-shadow-lg: 0 4px 16px rgba(15, 30, 55, 0.10);
+  --ga-shadow-brand: 0 2px 6px color-mix(in oklab, var(--ga-brand) 28%, transparent);
+
+  /* ── Tech layer ──────────────────────────────────────────────────
+   * The restrained sci-fi voice: one glow token for hover halos, one
+   * blueprint grid line for hero surfaces. Both degrade to nothing under
+   * prefers-reduced-motion at the rule site. */
+  --ga-glow: 0 0 20px color-mix(in oklab, var(--ga-brand) 30%, transparent);
+  --ga-glow-accent: 0 0 16px color-mix(in oklab, var(--ga-accent) 40%, transparent);
+  --ga-grid-line: rgba(15, 30, 55, 0.045);
+
+  /* ── Motion ──────────────────────────────────────────────────────
+   * Three durations and two curves, so every transition in the app moves on
+   * the same clock. ease-out is the entrance curve (slight settle), ease the
+   * state-change curve. */
+  --ga-dur-fast: 120ms;
+  --ga-dur:      200ms;
+  --ga-dur-slow: 320ms;
+  --ga-ease:     cubic-bezier(0.4, 0, 0.2, 1);
+  --ga-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* ── Data-viz palette ────────────────────────────────────────────
+   * Eight series hues that agree with the brand family; charts read these
+   * at render time so light/dark can hand over different ramps. */
+  --ga-chart-1: #1668dc;
+  --ga-chart-2: #13c2c2;
+  --ga-chart-3: #722ed1;
+  --ga-chart-4: #52c41a;
+  --ga-chart-5: #fa8c16;
+  --ga-chart-6: #eb2f96;
+  --ga-chart-7: #2f54eb;
+  --ga-chart-8: #faad14;
 
   /* ── Focus ring ──────────────────────────────────────────────────
    * The halo a focused control wears outside its own border, so the border
@@ -128,15 +169,17 @@
 }
 
 .dark {
-  /* antd 6's darkAlgorithm output: the same hues, pulled down so they do not
-   * glare on a black ground. */
-  --ga-brand: #1668dc;
+  /* The same hue lifted so it does not sink into the dark ground; the tech
+   * layer glows a step brighter here, which is the dark theme's privilege. */
+  --ga-brand: #4096ff;
   --ga-mix-toward: #000000;
 
   --ga-success: #49aa19;
   --ga-warning: #d89614;
   --ga-danger:  #dc4446;
   --ga-info:    #8c8c8c;
+
+  --ga-grid-line: rgba(255, 255, 255, 0.05);
 
   /* Light mode separates the sidebar by inverting it; dark mode cannot, so the
    * separation has to come from value. These five surfaces climb monotonically
@@ -164,10 +207,13 @@
   --ga-border:       #424242;  /* colorBorder */
   --ga-border-light: #303030;  /* colorBorderSecondary */
 
-  --ga-sidebar-bg:        #000c17;
-  --ga-sidebar-bg-sub:    #000710;
-  --ga-sidebar-hover:     #0a2540;
-  --ga-sidebar-text:      rgba(255, 255, 255, 0.65);
+  /* The navy rail stays navy under the dark scheme -- it is already the
+   * darkest blue-black plane on screen, and value, not hue, keeps it below
+   * the content cards. */
+  --ga-sidebar-bg:        #081729;
+  --ga-sidebar-bg-sub:    #050f1d;
+  --ga-sidebar-hover:     rgba(255, 255, 255, 0.08);
+  --ga-sidebar-text:      rgba(255, 255, 255, 0.68);
   --ga-sidebar-text-active: #ffffff;
   --ga-sidebar-title:     #ffffff;
 
@@ -178,6 +224,17 @@
   --ga-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
   --ga-shadow:    0 1px 2px rgba(0, 0, 0, 0.32), 0 2px 8px rgba(0, 0, 0, 0.28);
   --ga-shadow-lg: 0 4px 16px rgba(0, 0, 0, 0.48);
+
+  --ga-shadow-brand: 0 2px 6px color-mix(in oklab, var(--ga-brand) 35%, transparent);
+
+  --ga-chart-1: #4096ff;
+  --ga-chart-2: #36c2ce;
+  --ga-chart-3: #9254de;
+  --ga-chart-4: #6abe39;
+  --ga-chart-5: #ffa940;
+  --ga-chart-6: #f759ab;
+  --ga-chart-7: #597ef7;
+  --ga-chart-8: #ffc53d;
 
   --ga-focus-ring: 0 0 0 3px color-mix(in oklab, var(--ga-brand) 28%, transparent);
 }

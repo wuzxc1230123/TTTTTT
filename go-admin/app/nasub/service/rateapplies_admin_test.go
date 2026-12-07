@@ -88,7 +88,7 @@ func TestUserRateGrantAndRevoke(t *testing.T) {
 		t.Fatalf("review master apply: %v", err)
 	}
 	var rows []dto.UserRateGroupRow
-	if err := s.UserGroups(ctx, caller, 801, &rows); err != nil {
+	if err := s.UserGroups(ctx, caller, 801, dto.UserRatesGetPageReq{}, &rows, new(int64)); err != nil {
 		t.Fatalf("user groups: %v", err)
 	}
 	if row := userGroupRow(t, rows, g); row.Rate != 0.7 || row.Source != 3 {
@@ -106,7 +106,7 @@ func TestUserRateGrantAndRevoke(t *testing.T) {
 	if err := s.Grant(ctx, caller, 801, dto.UserRateSetReq{GroupId: g, Rate: 0.6, Note: "直调测试"}, 1, "admin"); err != nil {
 		t.Fatalf("grant: %v", err)
 	}
-	if err := s.UserGroups(ctx, caller, 801, &rows); err != nil {
+	if err := s.UserGroups(ctx, caller, 801, dto.UserRatesGetPageReq{}, &rows, new(int64)); err != nil {
 		t.Fatalf("user groups: %v", err)
 	}
 	row := userGroupRow(t, rows, g)
@@ -130,7 +130,7 @@ func TestUserRateGrantAndRevoke(t *testing.T) {
 	if err := s.Revoke(ctx, caller, 801, g, 1, "admin"); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
-	if err := s.UserGroups(ctx, caller, 801, &rows); err != nil {
+	if err := s.UserGroups(ctx, caller, 801, dto.UserRatesGetPageReq{}, &rows, new(int64)); err != nil {
 		t.Fatalf("user groups: %v", err)
 	}
 	if row := userGroupRow(t, rows, g); row.Rate != 0.7 || row.Source != 3 {
@@ -149,7 +149,7 @@ func TestUserRateGrantAndRevoke(t *testing.T) {
 	if err := s.Revoke(ctx, caller, 802, g, 1, "admin"); err != nil {
 		t.Fatalf("revoke master: %v", err)
 	}
-	if err := s.UserGroups(ctx, caller, 801, &rows); err != nil {
+	if err := s.UserGroups(ctx, caller, 801, dto.UserRatesGetPageReq{}, &rows, new(int64)); err != nil {
 		t.Fatalf("user groups: %v", err)
 	}
 	if row := userGroupRow(t, rows, g); row.Rate != 0.9 || row.Source != 0 {
@@ -218,7 +218,7 @@ func TestGroupRateChangeVoidsApproved(t *testing.T) {
 	}
 	// 两级用户的生效价都回落新分组价。
 	var rows []dto.UserRateGroupRow
-	if err := rate.UserGroups(ctx, caller, 801, &rows); err != nil {
+	if err := rate.UserGroups(ctx, caller, 801, dto.UserRatesGetPageReq{}, &rows, new(int64)); err != nil {
 		t.Fatalf("user groups: %v", err)
 	}
 	if row := userGroupRow(t, rows, g); row.Rate != 0.95 || row.Source != 0 {
@@ -275,5 +275,61 @@ func TestReviewNotePersists(t *testing.T) {
 	}
 	if len(list) != 1 || list[0].ReviewNote != "折扣过低，不通过" || list[0].Source != models.RateSourceApply {
 		t.Fatalf("own list row: %+v", list)
+	}
+}
+
+func TestUserGroupsPagingAndFilter(t *testing.T) {
+	db := familyDB(t)
+	ctx := context.Background()
+	seedFamilyRole(t, db, "nasub_portal")
+	seedFamilyUser(t, db, 801, "s", 1)
+	seedFamilyProfile(t, db, 801, models.LevelSupplier)
+	seedGroup(t, db, "g-page-1", 1, 0.9)
+	seedGroup(t, db, "g-page-2", 2, 0.8)
+	g3 := seedGroup(t, db, "g-page-3", 3, 1)
+
+	s := &RateApplies{}
+	s.Orm = db
+	caller := adminCaller()
+	var count int64
+
+	// 分页切片：pageSize=2 的第 2 页只剩一条（id 序最后一组）。
+	var rows []dto.UserRateGroupRow
+	if err := s.UserGroups(ctx, caller, 801,
+		dto.UserRatesGetPageReq{Pagination: dto.Pagination{PageIndex: 2, PageSize: 2}},
+		&rows, new(int64)); err != nil {
+		t.Fatalf("user groups page 2: %v", err)
+	}
+	if len(rows) != 1 || rows[0].GroupId != g3 {
+		t.Fatalf("page 2 rows = %+v, want only group %d", rows, g3)
+	}
+
+	// 全量：count 与行数一致，不随信封截断。
+	var all []dto.UserRateGroupRow
+	if err := s.UserGroups(ctx, caller, 801, dto.UserRatesGetPageReq{}, &all, &count); err != nil {
+		t.Fatalf("user groups all: %v", err)
+	}
+	if count != 3 || len(all) != 3 {
+		t.Fatalf("all rows = %d count = %d, want 3/3", len(all), count)
+	}
+
+	// group_id 过滤：只回该启用分组，count 同步收窄。
+	var one []dto.UserRateGroupRow
+	if err := s.UserGroups(ctx, caller, 801, dto.UserRatesGetPageReq{GroupId: all[0].GroupId}, &one, &count); err != nil {
+		t.Fatalf("user groups filter: %v", err)
+	}
+	if count != 1 || len(one) != 1 || one[0].GroupId != all[0].GroupId {
+		t.Fatalf("filtered rows = %+v count = %d, want group %d only", one, count, all[0].GroupId)
+	}
+
+	// 越界页：空列表但 count 不丢，前端空态判断要用总数。
+	var empty []dto.UserRateGroupRow
+	if err := s.UserGroups(ctx, caller, 801,
+		dto.UserRatesGetPageReq{Pagination: dto.Pagination{PageIndex: 9}},
+		&empty, &count); err != nil {
+		t.Fatalf("user groups overflow page: %v", err)
+	}
+	if len(empty) != 0 || count != 3 {
+		t.Fatalf("overflow page rows = %d count = %d, want 0/3", len(empty), count)
 	}
 }

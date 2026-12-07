@@ -181,6 +181,7 @@ onActivated(loadGroups)
 .group-cell {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
 }
 

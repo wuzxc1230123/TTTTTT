@@ -120,23 +120,37 @@
     }
 
     // One row height throughout: Element Plus 2.x defaults to 56px, which is
-    // tall for a dense admin menu.
+    // tall for a dense admin menu. Rows float as rounded slabs inside the rail
+    // (inset 10px) rather than edge-to-edge bands, and the active row wears a
+    // glowing marker on its left edge -- the "which section am I in" light.
+    // Every row -- parent or child -- wears the same slab: the moment parents
+    // stay transparent while children carry the recessed surface, the child
+    // slabs stop 20px short of the parent rows' edges and the rail reads as
+    // misregistered layers instead of one stack.
     .el-menu-item,
     .el-sub-menu__title,
     .el-submenu__title {
-      height: 50px !important;
-      line-height: 50px !important;
+      height: 40px !important;
+      line-height: 40px !important;
+      margin: 2px 10px !important;
+      border-radius: var(--ga-radius) !important;
       overflow: hidden !important;
       text-overflow: ellipsis !important;
       white-space: nowrap !important;
       color: var(--rail-text) !important;
+      background-color: var(--rail-bg-sub) !important;
     }
 
-    // Top-level rows paint the rail behind themselves: Element Plus leaves
-    // them transparent, which shows the scrollbar track through.
-    .el-menu-item {
-      background-color: var(--rail-bg) !important;
+    .el-menu-item-group__title {
+      padding: 12px 20px 4px;
+      font-size: 12px;
+      color: var(--rail-text);
+      opacity: 0.6;
+    }
 
+    // Top-level rows sit on the same recessed slab as every other row; the
+    // rail itself only shows through the 10px frame and the 2px gutters.
+    .el-menu-item {
       &:hover {
         background-color: var(--rail-hover) !important;
       }
@@ -144,15 +158,32 @@
       &.is-active {
         background-color: var(--rail-active-bg) !important;
         color: var(--rail-active-text) !important;
+
+        // The glowing edge marker. Coloured by the rail's own active-text so
+        // the dark rail gets a white blade and the light rail a brand one.
+        &::before {
+          content: '';
+          position: absolute;
+          left: 0;
+          top: 50%;
+          transform: translateY(-50%);
+          width: 3px;
+          height: 16px;
+          border-radius: var(--ga-radius-pill);
+          background: var(--rail-active-text);
+          box-shadow: var(--ga-glow);
+        }
       }
     }
 
-    // Rows inside an expanded submenu sit on the recessed surface.
+    // Rows inside an expanded submenu sit on the recessed surface. The
+    // min-width tracks the row inset so the recessed surface stays inside
+    // the rail instead of pushing 20px past it.
     .el-sub-menu .el-menu-item,
     .el-submenu .el-menu-item {
       background-color: var(--rail-bg-sub) !important;
       color: var(--rail-text) !important;
-      min-width: $sideBarWidth !important;
+      min-width: calc($sideBarWidth - 20px) !important;
 
       &:hover {
         background-color: var(--rail-hover) !important;
@@ -161,6 +192,19 @@
       &.is-active {
         background-color: var(--rail-active-bg) !important;
         color: var(--rail-active-text) !important;
+
+        &::before {
+          content: '';
+          position: absolute;
+          left: 0;
+          top: 50%;
+          transform: translateY(-50%);
+          width: 3px;
+          height: 16px;
+          border-radius: var(--ga-radius-pill);
+          background: var(--rail-active-text);
+          box-shadow: var(--ga-glow);
+        }
       }
     }
 
@@ -169,7 +213,7 @@
     .nest-menu .el-submenu > .el-submenu__title {
       background-color: var(--rail-bg-sub) !important;
       color: var(--rail-text) !important;
-      min-width: $sideBarWidth !important;
+      min-width: calc($sideBarWidth - 20px) !important;
 
       &:hover {
         background-color: var(--rail-hover) !important;
@@ -194,6 +238,15 @@
   .hideSidebar {
     .sidebar-container {
       width: 54px !important;
+
+      // 折叠轨 54px:行内缩从 10px 收到 4px,图标偏移按 46px 内容区重新
+      // 居中((46-16)/2=15px),选中标记与圆角在窄轨上仍然成立。
+      .el-menu-item,
+      .el-sub-menu > .el-sub-menu__title,
+      .el-submenu > .el-submenu__title {
+        margin-left: 4px !important;
+        margin-right: 4px !important;
+      }
     }
 
     .main-container {
@@ -213,7 +266,7 @@
 
         .svg-icon {
           margin-right: 0;
-          margin-left: 20px;
+          margin-left: 15px;
         }
       }
     }
@@ -227,7 +280,7 @@
         padding: 0 !important;
 
         .svg-icon {
-          margin-left: 20px;
+          margin-left: 15px;
         }
       }
     }

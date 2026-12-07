@@ -3,6 +3,6 @@
  * API. Referenced through `meta.titleKey`; see lang/backend.ts.
  */
 export default {
-  dashboard: '首页',
+  dashboard: '控制台',
   profile: '个人中心'
 }
