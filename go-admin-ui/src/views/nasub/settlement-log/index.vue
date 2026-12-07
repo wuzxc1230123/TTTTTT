@@ -33,10 +33,10 @@
           <!-- 消耗/面额/汇率随行冻结（面额 = 面额×折扣之和；支付金额 = 面额 ÷ 汇率，
                两位小数）；列宽全部 min-width 弹性分配，避免失衡；旧数据未记则显示 — -->
           <el-table-column :label="$t('nasub.channels.usedQuota')" min-width="105">
-            <template #default="{ row }">{{ row.usedUsd > 0 ? Number(row.usedUsd).toFixed(4) : '—' }}</template>
+            <template #default="{ row }">{{ row.usedUsd > 0 ? Number(row.usedUsd).toFixed(5) : '—' }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.face')" min-width="105">
-            <template #default="{ row }">{{ row.settleUsd > 0 ? Number(row.settleUsd).toFixed(4) : '—' }}</template>
+            <template #default="{ row }">{{ row.settleUsd > 0 ? Number(row.settleUsd).toFixed(5) : '—' }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.exchangeRate')" min-width="80">
             <template #default="{ row }">{{ row.exchangeRate > 0 ? row.exchangeRate : '—' }}</template>
@@ -73,7 +73,7 @@
                数据卡片——悬在卡片外的灰底上读起来像游离的孤行 -->
           <template #footer>
             <div v-if="table.total > 0" class="window-sum">
-              {{ $t('nasub.settlementLog.windowSum') }}: <span class="sum-num">{{ sumUsd.toFixed(4) }}</span>
+              {{ $t('nasub.settlementLog.windowSum') }}: <span class="sum-num">{{ sumUsd.toFixed(5) }}</span>
               <span class="form-hint">（{{ $t('nasub.settlementLog.windowSumHint') }}）</span>
             </div>
           </template>
@@ -179,10 +179,12 @@ const openDetailItem = (item: SettlementItemRow) => {
 <style lang="scss" scoped>
 .time-link { font-weight: 500; }
 
-// 金额两行小栈（净额 + 标记）与窗口合计条
+// 金额两行小栈（净额 + 标记）与窗口合计条；flex 子项不吃 td 的
+// text-align 居中，必须自己 justify 才能跟全站居中口径一致
 .amt-stack {
   display: flex;
   align-items: center;
+  justify-content: center;
   flex-wrap: wrap;
   gap: 4px;
 }

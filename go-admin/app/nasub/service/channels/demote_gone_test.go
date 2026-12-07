@@ -35,7 +35,7 @@ func TestDemoteGoneStatusesAndBatchFlip(t *testing.T) {
 		}
 	}
 
-	DemoteGoneStatuses(ctx, db)
+	DemoteGoneStatuses(ctx, db, nil)
 
 	cached := func(id int) *int {
 		var row models.Channel
@@ -62,7 +62,7 @@ func TestDemoteGoneStatusesAndBatchFlip(t *testing.T) {
 
 	// 批次状态兜底轮：先降快照再派生——批次 9 全关（守卫不再被 failed 挡住）
 	// 翻成 2；批次 10 有一条真启用保持 1。
-	DemoteGoneStatuses(ctx, db) // 幂等：再跑一遍同值 no-op
+	DemoteGoneStatuses(ctx, db, nil) // 幂等：再跑一遍同值 no-op
 	SyncAllSupplyStatuses(ctx, db)
 	if got := supplyStatus(t, db, 9); got != 2 {
 		t.Fatalf("远端归属全部落空的批次应自动翻成停用, 得 %d", got)

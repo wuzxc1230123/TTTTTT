@@ -104,6 +104,9 @@ func dailyLoop(ctx context.Context, orm *gorm.DB, pusher *Pusher) {
 		}
 		if pusher != nil {
 			pusher.sweepRecentBillChecks(rctx)
+			// 终身兜底（3 天一次的节奏，见 sweepLifetimeBillChecks）：48h 窗外
+			// 的迟到尾款唯一还在动的自动路径。
+			pusher.sweepLifetimeBillChecks(rctx)
 		}
 		n, err := service.FreezeDailyBills(rctx, orm)
 		if err != nil {
@@ -119,6 +122,18 @@ func dailyLoop(ctx context.Context, orm *gorm.DB, pusher *Pusher) {
 		retryAt = time.Time{}
 		if n > 0 {
 			log.Printf("nasub daily bills: %d rows frozen", n)
+		}
+		// 漂移对账（补偿闭环的检测端，service.BillDrift）：冻结成功后读一次
+		// 读数-账面缺口，仪表常驻、有缺口才告警。只读一查，跟随本轮剩余预算。
+		if batches, quota, usd, derr := service.BillDrift(rctx, orm); derr != nil {
+			log.Printf("nasub bill drift: %v", derr)
+		} else {
+			billDriftBatches.Set(float64(batches))
+			billDriftQuota.Set(quota)
+			if quota > 0 {
+				log.Printf("WARN nasub bill drift: %d batches below their billing watermark, %.6f quota (≈$%.4f) unbilled pending recovery",
+					batches, quota, usd)
+			}
 		}
 	}
 	round() // catch up before the first wait
@@ -237,7 +252,7 @@ func (p *Pusher) sweepRecentBillChecks(ctx context.Context) {
 				continue
 			}
 			read = append(read, row.Id)
-			if channels.WriteWatchedBill(ctx, p.DB, p.Pools(), row.PoolId, row.ChannelId, stat.Quota) {
+			if channels.WriteWatchedBill(ctx, p.DB, p.Pools(), row.PoolId, row.ChannelId, stat.Quota, p.Fence) {
 				p.invalidateSnap(row.ChannelId)
 				swept++
 			}
@@ -255,6 +270,87 @@ func (p *Pusher) sweepRecentBillChecks(ctx context.Context) {
 // alike, a run that every day reads as many rows as its budget allows would
 // read the same front rows every day and the ones behind them never.
 const billSweepLag = channels.BillCheckEvery / 2
+
+// ── 终身兜底 sweep：48h 窗外迟到的尾款 ─────────────────────────────
+//
+// 每日 sweep 只复核 48h 窗口内关闭的核对行；更晚的迟到入账（长流式请求在
+// 禁用后数天才结算）落在窗外，而停用渠道的常规刷新被 StaleDisabledIDs 跳
+// 过——那里曾是「少收且无信号」的唯一路径。终身兜底按 3 天一次的节奏重读
+// 3 天没被任何 sweep 复核过的关闭行（读数只向前，无增长只是空转一行），
+// 最久未复核优先、时间盒有界——行数随年月增长也自收敛。放在 recent sweep
+// 之后：48h 窗内的直接影响当日账单，窗外的兜底其次；墙根（冻结预留）不够
+// 时本轮跳过，下一轮节奏仍在。
+
+// lifetimeSweepEvery 是终身兜底的节奏线：关闭的核对行 3 天没被任何 sweep
+// 盖过戳的，本轮重读。
+const lifetimeSweepEvery = 3 * 24 * time.Hour
+
+// lifetimeSweepPage 是一页候选的条数。
+const lifetimeSweepPage = 100
+
+// sweepLifetimeBillChecks runs one bounded lifetime pass. 盒从本轮剩余里取
+// 固定 billSweepBudget，且只在冻结预留之外还有富余时才跑——recent 与冻结
+// 优先于兜底。
+func (p *Pusher) sweepLifetimeBillChecks(ctx context.Context) {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= freezeReserve+billSweepBudget {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, billSweepBudget)
+	defer cancel()
+	dueBefore := time.Now().Add(-lifetimeSweepEvery).Unix()
+	gated := p.Budget != nil || p.stateRate.limit > 0
+	dry := map[int64]bool{} // 本趟预算没回来的池：余下的行不再逐行去等
+	swept, total, left := 0, 0, 0
+	for ctx.Err() == nil {
+		rows := channels.LifetimeBillChecks(ctx, p.DB, dueBefore, lifetimeSweepPage)
+		if len(rows) == 0 {
+			break
+		}
+		total += len(rows)
+		read := make([]int, 0, len(rows))
+		deferred := make([]int, 0, len(rows))
+		for _, row := range rows {
+			if ctx.Err() != nil {
+				break
+			}
+			pool := poolOf(p.Pools(), row.PoolId)
+			if pool == nil || pool.Reason != "" || pool.API == nil || dry[pool.ID] {
+				left++
+				billSweepLeft.WithLabelValues(poolLabel(row.PoolId)).Inc()
+				deferred = append(deferred, row.Id)
+				continue
+			}
+			rctx, slot := ctx, 0
+			if gated {
+				var ok bool
+				rctx, slot, ok = p.takeReadWait(ctx, pool.ID, smoothWaitCap)
+				if !ok {
+					dry[pool.ID] = true
+					left++
+					billSweepLeft.WithLabelValues(poolLabel(pool.ID)).Inc()
+					deferred = append(deferred, row.Id)
+					continue
+				}
+			}
+			stat, err := pool.API.LogStat(rctx, row.NewApiId, newapi.LogQuery{})
+			if err != nil {
+				p.noteUpstreamErr(pool.ID, slot, err)
+				deferred = append(deferred, row.Id)
+				continue
+			}
+			read = append(read, row.Id)
+			if channels.WriteWatchedBill(ctx, p.DB, p.Pools(), row.PoolId, row.ChannelId, stat.Quota, p.Fence) {
+				p.invalidateSnap(row.ChannelId)
+				swept++
+			}
+		}
+		p.markSwept(ctx, read, deferred)
+	}
+	if ctx.Err() != nil {
+		log.Printf("WARN nasub bill sweep(lifetime): cut at its box after %d rows", total)
+	}
+	log.Printf("nasub bill sweep(lifetime): %d/%d watched bills refreshed, %d left", swept, total, left)
+}
 
 // markSwept stamps the rows this run got through — read ones as swept now,
 // deferred ones as swept billSweepLag earlier — cut short or not: the next

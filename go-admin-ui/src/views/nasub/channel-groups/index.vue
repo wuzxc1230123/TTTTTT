@@ -395,16 +395,28 @@ const save = async() => {
 }
 
 // ── 批量启停（勾选行；已在目标态的行跳过） ─────────────────────────
+// 逐条计数而非整批中止：此前中途一条失败会把余下条目静默跳过且无任何汇总。
 const batchSet = (enabled: boolean) => {
   const targets = table.selectedIds.filter((id): id is number => typeof id === 'number' && allGroups.value.some(r => r.id === id && r.enabled !== enabled))
   if (targets.length === 0) return
   void (async() => {
     toggling.value = true
     try {
+      let ok = 0
+      let fail = 0
       for (const id of targets) {
-        await setChannelGroupStatus(id, enabled)
+        try {
+          await setChannelGroupStatus(id, enabled)
+          ok++
+        } catch {
+          fail++
+        }
       }
-      ElMessage.success(enabled ? t('nasub.channelGroups.batchEnableOk', { n: targets.length }) : t('nasub.channelGroups.batchDisableOk', { n: targets.length }))
+      if (fail > 0) {
+        ElMessage.warning(t('nasub.channelGroups.batchPartial', { ok, fail }))
+      } else {
+        ElMessage.success(enabled ? t('nasub.channelGroups.batchEnableOk', { n: targets.length }) : t('nasub.channelGroups.batchDisableOk', { n: targets.length }))
+      }
     } finally {
       toggling.value = false
       await table.getList()

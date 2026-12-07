@@ -33,6 +33,8 @@ export default {
     placeholder: '请输入图标名称'
   },
   rightPanel: {
-    title: '系统布局配置'
+    title: '系统布局配置',
+    // 主题预览块选中角的圆勾图标,只面向读屏;视觉上图标即含义。
+    checkIcon: '图标: check'
   }
 }

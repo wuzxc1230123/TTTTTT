@@ -259,10 +259,13 @@ func DeferBillCheck(ctx context.Context, orm *gorm.DB, channelID int, nextDue in
 // WriteWatchedBill folds a watched bill's log-stat sum into BOTH the
 // placement's cached state_json (so later snapshot passes can never regress
 // the quota back to an older channel-row figure) and the channel's merged
-// cached_used_quota across all placements.
-// Returns false ONLY when the pool's or home pool's quota unit is unknown —
-// callers MUST NOT close the watch row when false is returned.
-func WriteWatchedBill(ctx context.Context, orm *gorm.DB, pools *connection.Pools, poolID int64, channelID int, quota int64) (written bool) {
+// cached_used_quota across all placements. fence 是写者的围栏租约：核对折叠
+// 兜的正是钱，迟到写者不得越过继任者落列（false = 本轮没落，调用方不得关
+// 行）。
+// Returns false when the pool's or home pool's quota unit is unknown, or the
+// fence was lost (a demoted writer) — callers MUST NOT close the watch row
+// when false is returned.
+func WriteWatchedBill(ctx context.Context, orm *gorm.DB, pools *connection.Pools, poolID int64, channelID int, quota int64, fence *syncinfra.LeaseGuard) (written bool) {
 	if pools == nil {
 		return false
 	}
@@ -277,6 +280,8 @@ func WriteWatchedBill(ctx context.Context, orm *gorm.DB, pools *connection.Pools
 
 	// 1. Update placement.state_json for poolID if a cached row exists and has
 	//    a smaller used_quota, preventing future snapshots() from rolling back.
+	//    续约是事务的第一条语句：围栏丢失即整条不落（fence == nil 时与旧行为
+	//    同形）。
 	var pl models.ChannelPlacement
 	if err := orm.WithContext(ctx).
 		Where("channel_id = ? AND pool_id = ? AND deleted_at = 0", channelID, poolID).
@@ -285,9 +290,24 @@ func WriteWatchedBill(ctx context.Context, orm *gorm.DB, pools *connection.Pools
 		if json.Unmarshal(pl.StateJson, &cached) == nil && quota > cached.UsedQuota {
 			cached.UsedQuota = quota
 			if raw, merr := json.Marshal(cached); merr == nil {
-				_ = orm.WithContext(ctx).Model(&models.ChannelPlacement{}).
-					Where("channel_id = ? AND pool_id = ?", channelID, poolID).
-					Updates(map[string]any{"state_json": raw, "state_at": time.Now().Unix()}).Error
+				write := func(db *gorm.DB) error {
+					return db.Model(&models.ChannelPlacement{}).
+						Where("channel_id = ? AND pool_id = ?", channelID, poolID).
+						Updates(map[string]any{"state_json": raw, "state_at": time.Now().Unix()}).Error
+				}
+				if fence != nil {
+					err = orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+						if !fence.FenceOn(ctx, tx) {
+							return syncinfra.ErrLeaseLost
+						}
+						return write(tx)
+					})
+					if err != nil {
+						return false
+					}
+				} else {
+					_ = write(orm.WithContext(ctx))
+				}
 			}
 		}
 	}
@@ -310,8 +330,30 @@ func WriteWatchedBill(ctx context.Context, orm *gorm.DB, pools *connection.Pools
 	if err := orm.WithContext(ctx).Unscoped().Select("cached_used_quota").Where("id = ?", channelID).First(&row).Error; err == nil && row.CachedUsedQuota != nil && *row.CachedUsedQuota >= float64(used) {
 		return true // the stored figure already covers the read
 	}
-	WriteSnapshot(ctx, orm, channelID, Snapshot{UsedQuota: used})
+	WriteSnapshotsFenced(ctx, orm, []SnapshotRow{{ChannelID: channelID, Snapshot: Snapshot{UsedQuota: used}}}, fence)
 	return true
+}
+
+// LifetimeBillChecks answers up to limit closed watch rows that NO sweep has
+// touched for at least the caller's gap (the worker passes 72h): the tail
+// beyond the 48h daily window where a charge landing after the last sweep
+// would otherwise never reach the snapshot — the channel is disabled, the
+// regular refresh skips it, and the daily sweep only reads the 48h window.
+// done=true AND due_at <= dueBefore (a closed row's due_at is its last sweep
+// stamp), oldest sweep first, so a pass cut at its time box advances through
+// the backlog instead of re-reading the front.
+func LifetimeBillChecks(ctx context.Context, orm *gorm.DB, dueBefore int64, limit int) []models.BillCheck {
+	if orm == nil || limit <= 0 {
+		return nil
+	}
+	var rows []models.BillCheck
+	if err := orm.WithContext(ctx).
+		Where("done = ? AND due_at <= ?", true, dueBefore).
+		Order("due_at ASC, id ASC").Limit(limit).Find(&rows).Error; err != nil {
+		logf("bill sweep(lifetime): read due: %v", err)
+		return nil
+	}
+	return rows
 }
 
 // SweepableBillChecks answers up to limit closed watch rows closed inside

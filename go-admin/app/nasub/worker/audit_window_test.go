@@ -80,7 +80,7 @@ func TestAuditWindowReadsEveryPage(t *testing.T) {
 	if note := noteOf(40505); strings.Contains(note, "ops-alice") {
 		t.Fatalf("our own echo on 505 must not be attributed to a hand edit: %q", note)
 	}
-	if p.auditAt[85] == 0 {
+	if p.cur(85).auditAt == 0 {
 		t.Fatal("the window read whole must advance the audit cursor")
 	}
 	if got := p.Egress.TotalRemaining(context.Background(), p.Budget, 85); got != 50-2-2 {
@@ -99,7 +99,7 @@ func TestAuditWindowBeyondItsPageCapIsABulkChange(t *testing.T) {
 	if len(api.asked) != auditReadPages {
 		t.Fatalf("asked %d pages, want the cap of %d — page after page of our own echoes is not worth the budget", len(api.asked), auditReadPages)
 	}
-	if p.pass[85] == nil {
+	if p.cur(85).pass == nil {
 		t.Fatal("a window with pages left unread must wake a pass: what they hold was not seen")
 	}
 }
@@ -115,10 +115,10 @@ func TestAuditWindowWithoutTheBudgetStaysUnread(t *testing.T) {
 	if !slices.Equal(api.asked, []int{1, 2}) {
 		t.Fatalf("asked pages %v, want 1 and 2 — the pages the budget paid for", api.asked)
 	}
-	if p.auditAt[85] != 0 {
+	if p.cur(85).auditAt != 0 {
 		t.Fatal("a window that could not be read whole must not be marked read — it is read again next tick")
 	}
-	if p.pass[85] != nil {
+	if p.cur(85).pass != nil {
 		t.Fatal("a window left unread for want of budget is not a bulk change: the next tick reads it")
 	}
 }

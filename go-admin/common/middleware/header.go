@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -9,7 +10,15 @@ import (
 
 // NoCache is a middleware function that appends headers
 // to prevent the client from caching the HTTP response.
+//
+// /static 下的上传文件例外(sys_router.go 的 staticHandler 自己下发缓存头):
+// 文件名是 UUID、内容写定后不变,no-store 只会逼浏览器把同一张头像反复
+// 拉一遍,还压掉了 c.File 本可免费给的 Last-Modified/304。
 func NoCache(c *gin.Context) {
+	if strings.HasPrefix(c.Request.URL.Path, "/static/") {
+		c.Next()
+		return
+	}
 	c.Header("Cache-Control", "no-cache, no-store, max-age=0, must-revalidate")
 	c.Header("Expires", "Thu, 01 Jan 1970 00:00:00 GMT")
 	c.Header("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
@@ -48,8 +57,9 @@ func Secure(c *gin.Context) {
 	// New-Token (sliding_token.go) is invisible to the SPA's JS without this
 	// when it talks to the API cross-origin — the dev setup does exactly that
 	// (vite :9527 → :8000, no proxy). Production is same-origin behind nginx,
-	// where the header is harmless redundancy.
-	c.Header("Access-Control-Expose-Headers", "New-Token")
+	// where the header is harmless redundancy. X-Nasub-Error-Code 同理：nasub
+	// 的业务错误码（service/errcode.go 注册表反查）供前端按码翻译错误文案。
+	c.Header("Access-Control-Expose-Headers", "New-Token, X-Nasub-Error-Code")
 	if c.Request.TLS != nil {
 		c.Header("Strict-Transport-Security", "max-age=31536000")
 	}

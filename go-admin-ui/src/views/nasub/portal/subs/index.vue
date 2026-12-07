@@ -10,6 +10,13 @@
             <el-form-item :label="$t('nasub.users.nickName')">
               <el-input v-model="table.query.nickName" clearable />
             </el-form-item>
+            <!-- 状态筛选：默认只看正常账号 -->
+            <el-form-item :label="$t('nasub.users.statusCol')">
+              <el-select v-model="table.query.status" clearable :placeholder="$t('nasub.users.statusAll')" class="status-select">
+                <el-option value="2" :label="$t('nasub.users.statusNormal')" />
+                <el-option value="1" :label="$t('nasub.users.statusDisable')" />
+              </el-select>
+            </el-form-item>
           </template>
 
           <template #toolbar>
@@ -22,10 +29,26 @@
 
           <el-table-column :label="$t('nasub.users.username')" prop="username" min-width="120" show-overflow-tooltip />
           <el-table-column :label="$t('nasub.users.nickName')" prop="nickName" min-width="120" show-overflow-tooltip />
+          <el-table-column :label="$t('nasub.users.channels')" prop="channels" min-width="90" />
+          <!-- 总消耗 = 名下渠道的用量读数合计（美元，含软删）；子供应商行的
+               用量归结到其总代结算，这里只展示自己的读数 -->
+          <el-table-column :label="$t('nasub.users.usedCol')" min-width="110">
+            <template #default="{ row }">{{ Number(row.usedUsd ?? 0).toFixed(5) }}</template>
+          </el-table-column>
+          <!-- 启停：翻 sys_user.status——框架登录按 status='2' 过滤，停用即登录
+               被拒；旧 JWT 由后端 ActiveGuard 兜住。确认后调用，失败自动回弹 -->
+          <el-table-column :label="$t('nasub.users.statusCol')" width="80">
+            <template #default="{ row }">
+              <el-switch
+                v-permisaction="['nasub:subs:manage']"
+                :model-value="row.status === '2'"
+                :before-change="() => toggleSubStatus(row)"
+              />
+            </template>
+          </el-table-column>
           <el-table-column :label="$t('nasub.users.madeAt')" min-width="140">
             <template #default="{ row }">{{ fmtMinute(row.madeAt * 1000) }}</template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.users.channels')" prop="channels" min-width="90" />
 
           <template #actions="{ row }">
             <!-- 渠道管理：复用渠道管理页的主表面板弹窗（SupplierSuppliesDialog，
@@ -99,29 +122,54 @@
 <script setup lang="ts">
 import { computed, reactive } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
 import SupplierSuppliesDialog from '@/components/nasub/SupplierSuppliesDialog.vue'
 import { useTable } from '@/composables'
 import { fmtMinute } from '@/utils/format'
-import { listSubSuppliers, createSubSupplier, updateSubSupplier, type SupplierView } from '@/api/nasub'
+import { listSubSuppliers, createSubSupplier, updateSubSupplier, setSubSupplierStatus, type SupplierView } from '@/api/nasub'
 // Must match the menu_name the backend serves, or keep-alive silently misses
 defineOptions({ name: 'NaSubPortalSubs' })
 
 const { t } = useI18n()
 
-// ── The list（服务端分页；账号/昵称模糊匹配） ──────────────────────
-const table = useTable<SupplierView, { username?: string; nickName?: string }>({
+// ── The list（服务端分页；账号/昵称模糊匹配 + 状态筛选，默认只看正常）──
+const table = useTable<SupplierView, { username?: string; nickName?: string; status?: string }>({
   api: q => listSubSuppliers({
     username: q.username || undefined,
     nick_name: q.nickName || undefined,
+    status: q.status || undefined,
     pageIndex: q.pageIndex, pageSize: q.pageSize
   }),
   idKey: 'userId',
-  defaultQuery: () => ({ username: undefined, nickName: undefined })
+  defaultQuery: () => ({ username: undefined, nickName: undefined, status: '2' })
 })
+
+// ── 账号启停：翻 sys_user.status——框架登录按 status='2' 过滤，停用即登录
+//    被拒；旧 JWT 由后端 ActiveGuard 兜住。before-change 里确认后调用，
+//    resolve 才翻开关；失败/取消自动回弹。
+const toggleSubStatus = async(row: SupplierView) => {
+  const enable = row.status !== '2'
+  const verb = enable ? t('nasub.subs.statusEnable') : t('nasub.subs.statusDisable')
+  try {
+    await ElMessageBox.confirm(
+      t('nasub.subs.statusConfirm', { name: row.username, verb }),
+      verb, { type: 'warning' }
+    )
+  } catch {
+    return false
+  }
+  try {
+    await setSubSupplierStatus(row.userId, enable)
+    ElMessage.success(enable ? t('nasub.subs.statusOn') : t('nasub.subs.statusOff'))
+    table.getList()
+    return true
+  } catch {
+    return false
+  }
+}
 
 // ── 创建子供应商（建号+档案一步，与管理员建供应商同） ───────────────
 const make = reactive({

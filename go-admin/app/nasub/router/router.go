@@ -48,8 +48,14 @@ func InitRouter() {
 	}
 
 	// 后台任务（推送/行刷新/日志同步/站点重试）在单写者锁下运行：拿不到锁
-	// 的副本只服务读路径（设计文档 D8/§4.6）。
-	go worker.Start(context.Background())
+	// 的副本只服务读路径（设计文档 D8/§4.6）。停函数挂进 BeforeExit 钩子
+	// （HTTP 关停之后执行）：SIGTERM 走有序交接——advisory lock 释放、
+	// fencing 租约让出、Asynq 优雅退出——而不是硬切后等下一个写者熬满
+	// 租约 TTL。
+	stopWorker := worker.Start(context.Background())
+	sdk.Runtime.SetShutdown(func(ctx context.Context) {
+		stopWorker()
+	})
 
 	// the jwt middleware: shared instance InitMiddleware built at startup,
 	// not one built here per module (see common/middleware.GetAuthMiddleware).

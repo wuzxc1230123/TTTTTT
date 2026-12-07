@@ -8,6 +8,12 @@
       <div :class="{'fixed-header':fixedHeader}">
         <navbar @open-settings="settingsOpen = true" />
         <!--
+          播报条（导航栏正下方、标签栏正上方）：无播报时整条不渲染。
+          AppMain 的顶部留白按 broadcast store 的同一条事实加减 40px，
+          两处读不同的来源就会互相留一条空白（同 tags-view 的约定）。
+        -->
+        <broadcast-bar />
+        <!--
           Not rendered on a phone. Multiple open tabs is a desktop idea: closing
           one needs a pointer, and showing more than two needs horizontal room.
           Hidden with v-if rather than CSS because AppMain computes its own top
@@ -27,6 +33,7 @@
 <script>
 import RightPanel from '@/components/RightPanel'
 import { AppMain, Navbar, Settings, Sidebar, TagsView } from './components'
+import BroadcastBar from '@/components/nasub/BroadcastBar.vue'
 import ResizeMixin from './mixin/ResizeHandler'
 import { mapState } from 'pinia'
 import { useSettingsStore } from '@/stores/settings'
@@ -37,6 +44,7 @@ export default {
   name: 'MainLayout',
   components: {
     AppMain,
+    BroadcastBar,
     Navbar,
     RightPanel,
     Settings,

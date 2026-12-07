@@ -49,6 +49,7 @@ export default {
   NaSubPools: 'Sites', // 站点管理
   NaSubAdminProxyPool: 'Proxy Pools', // 代理池
   NaSubAdminLostChannels: 'Lost Channels', // 失联渠道
+  NaSubAdminBroadcasts: 'Broadcasts', // 播报管理
 
   // ── 系统管理 ───────────────────────────────────────────────
   SysApiManage: 'API Management', // 接口管理

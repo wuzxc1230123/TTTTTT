@@ -61,6 +61,9 @@ func TestGiveUpDirtyParksAndKeepsFlags(t *testing.T) {
 	if pl.LastError != "站点拒绝" {
 		t.Fatalf("last_error = %q, want 站点拒绝", pl.LastError)
 	}
+	if !pl.Abandoned {
+		t.Fatalf("abandoned 未置位：停泊的投放必须有终态标记，否则派生口径把它当在途，批次状态与快照被永久钉死")
+	}
 	parked := time.Unix(pl.NextAttemptAt, 0)
 	if want := before.Add(park); parked.Before(want.Add(-time.Minute)) || parked.After(want.Add(time.Minute)) {
 		t.Fatalf("next_attempt_at = %v, want 停泊在 %v 附近", parked, want)
@@ -106,3 +109,31 @@ func TestGiveUpDirtyLeaseMismatchIsErrNotFound(t *testing.T) {
 // pushTestAttempts 与 worker 的 pushMaxAttempts 同源：store 层测试不 import
 // worker 包（会成环），用同一语义的本地常量。
 const pushTestAttempts = 10
+
+// TestMarkDirtyClearsAbandoned 锁定放弃→再入队的出口：GiveUpDirty 停泊的
+// 渠道，运营重新标脏（重新编辑/启停/换钥）后 abandoned 清零、回到正常补推
+// 节奏——这是停泊渠道唯一的自动出口，没有它批次状态就真的卡死。
+func TestMarkDirtyClearsAbandoned(t *testing.T) {
+	db := giveupDB(t)
+	lease := time.Now().Unix()
+	seed := models.ChannelPlacement{ChannelId: 302, PoolId: 9, State: "created",
+		Attempts: pushTestAttempts, NextAttemptAt: lease, StatusDirty: true, Abandoned: true,
+		LastError: "站点拒绝"}
+	if err := db.Create(&seed).Error; err != nil {
+		t.Fatalf("seed placement: %v", err)
+	}
+
+	if err := MarkDirty(context.Background(), db, 302, nil, true, false, false); err != nil {
+		t.Fatalf("MarkDirty: %v", err)
+	}
+	var pl models.ChannelPlacement
+	if err := db.First(&pl, "channel_id = ? AND pool_id = ?", 302, int64(9)).Error; err != nil {
+		t.Fatalf("load placement: %v", err)
+	}
+	if pl.Abandoned {
+		t.Fatalf("MarkDirty 后 abandoned 仍为 true：人工介入必须撤销放弃、再入队")
+	}
+	if !pl.StatusDirty {
+		t.Fatalf("status_dirty 被清了：MarkDirty 是补推意图，不能反向冲掉事实")
+	}
+}

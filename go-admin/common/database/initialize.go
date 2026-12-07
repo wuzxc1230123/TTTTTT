@@ -48,6 +48,13 @@ func setupSimpleDatabase(host string, c *toolsConfig.Database) {
 		NamingStrategy: schema.NamingStrategy{
 			SingularTable: true,
 		},
+		// PrepareStmt: 每条 SQL 预编译一次并按语句文本缓存,热路径的列表/详情
+		// 查询省掉每次的 parse/prepare 往返。迁移命令(cmd/migrate)同样走本
+		// Setup,但它是一次性短进程、每条语句至多执行一次,DDL 撞上缓存
+		// "需重新准备"的窗口极小(MySQL 8 默认配置下会自动 re-prepare)。
+		// 若将来把迁移改成常驻进程内的热路径,再为它单独开
+		// Session{PrepareStmt:false}。
+		PrepareStmt: true,
 		Logger: New(
 			logger.Config{
 				SlowThreshold: time.Second,

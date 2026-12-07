@@ -13,6 +13,10 @@ export default {
   selectPlaceholder: 'Please select',
   loading: 'Loading',
 
+  // See the zh-CN note: the fallback product name for the sites that render it
+  // (sidebar logo, login page, browser tab title).
+  appName: 'AI Supplier System',
+
   add: 'Add',
   edit: 'Edit',
   delete: 'Delete',

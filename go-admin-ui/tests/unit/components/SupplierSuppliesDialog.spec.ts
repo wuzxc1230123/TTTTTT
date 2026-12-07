@@ -55,7 +55,7 @@ const t = (key: string, named?: Record<string, string | number>) =>
 // level 1 供应商：弹窗按它的 user_id 收窄主表
 const supplier = {
   userId: 42, username: 'sup_a', nickName: '供应商A', status: '', createBy: 0,
-  level: 1, madeAt: 1700000000, channels: 2, settlement: 1, used: 1.75, pending: 0.75
+  level: 1, madeAt: 1700000000, channels: 2, usedUsd: 1.75, settlement: 1, used: 1.75, pending: 0.75
 }
 
 beforeAll(() => {

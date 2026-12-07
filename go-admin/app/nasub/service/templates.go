@@ -249,7 +249,7 @@ func (e *Templates) GetPage(c *dto.TemplateGetPageReq, list *[]dto.TemplateView,
 	var rows []models.Template
 	q := e.Orm.Model(&models.Template{}).Order("id")
 	if c.Name != "" {
-		q = q.Where("name LIKE ?", "%"+c.Name+"%")
+		q = q.Where("name LIKE ? ESCAPE '\\'", "%"+channels.EscapeLike(c.Name)+"%")
 	}
 	if c.PoolId > 0 {
 		q = q.Where("pool_id = ?", c.PoolId)

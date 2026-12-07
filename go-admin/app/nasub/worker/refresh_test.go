@@ -249,11 +249,11 @@ func TestDriftTriggersFullPass(t *testing.T) {
 	if api.listCalls != 2 {
 		t.Fatalf("the list was paged %d times, want 2 (the pass and the drift pass)", api.listCalls)
 	}
-	if p.pass[73] != nil {
+	if p.cur(73).pass != nil {
 		t.Fatalf("the drift pass did not complete")
 	}
-	if left != 0 || len(p.backlog[73]) != 0 {
-		t.Fatalf("left=%d backlog=%v, both ids were on the page", left, p.backlog[73])
+	if left != 0 || len(p.cur(73).backlog) != 0 {
+		t.Fatalf("left=%d backlog=%v, both ids were on the page", left, p.cur(73).backlog)
 	}
 	var ch models.Channel
 	if err := p.DB.First(&ch, "id = ?", 500).Error; err != nil {
@@ -283,7 +283,7 @@ func TestPassBacklogClearsDeletedChannelCache(t *testing.T) {
 	// The pass covers the list but channel 12 was never on a page: it is
 	// left as the backlog — deleted remotely, or shifted past a page.
 	round(t, p, pool)
-	if ids := p.backlog[74]; len(ids) != 1 || ids[0] != 12 {
+	if ids := p.cur(74).backlog; len(ids) != 1 || ids[0] != 12 {
 		t.Fatalf("backlog = %v, want [12]", ids)
 	}
 
@@ -300,7 +300,7 @@ func TestPassBacklogClearsDeletedChannelCache(t *testing.T) {
 	if len(pl.StateJson) != 0 || pl.StateAt == 0 {
 		t.Fatalf("placement 501: cache row = %d bytes at %d, want cleared with a stamp", len(pl.StateJson), pl.StateAt)
 	}
-	if ids := p.backlog[74]; len(ids) != 0 {
+	if ids := p.cur(74).backlog; len(ids) != 0 {
 		t.Fatalf("backlog after the mop-up = %v, want empty", ids)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -162,27 +163,89 @@ var azureRegions = map[string]bool{
 	"israelcentral": true, "uaenorth": true, "qatarcentral": true, "southafricanorth": true,
 }
 
+// upstreamURL 解析供应商粘贴的上游地址，只放行"host 可被白名单精确约束"
+// 的输入。能把文本走私过 host 匹配的语法——锚点（#）、查询（?）、账号
+// （user@）、显式端口、反斜杠——在这些端点上没有正当用途，一律拒绝：
+// `bedrock-runtime.attacker.com#.amazonaws.com`、`127.0.0.1/?.amazonaws.com`
+// 这类经典绕过全部骑在这些语法上。回环/内网/链路本地地址也在此拒绝——
+// 这是"操作员没有选择的地址"入口（中继代理入口另有 ForbiddenProxyHost，
+// 两者共用同一把尺）。反斜杠单独拒绝：url.Parse 对它处理含糊，不值得依赖。
+func upstreamURL(raw string) (*url.URL, error) {
+	s := strings.TrimSpace(raw)
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+	if strings.Contains(s, `\`) {
+		return nil, errors.New("地址不允许包含反斜杠")
+	}
+	u, perr := url.Parse(s)
+	if perr != nil || u.Host == "" {
+		return nil, errors.New("地址无法解析")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, errors.New("地址只支持 http(s)")
+	}
+	if u.Fragment != "" || u.RawQuery != "" || u.User != nil {
+		return nil, errors.New("地址不允许携带锚点、查询或账号信息")
+	}
+	if u.Port() != "" {
+		return nil, errors.New("地址不允许携带端口")
+	}
+	host := strings.ToLower(u.Hostname())
+	if why, bad := ForbiddenProxyHost(host); bad {
+		return nil, fmt.Errorf("内网地址不可用（%s）", why)
+	}
+	return u, nil
+}
+
+// hostOnSuffixes 报告 host 是否恰好是后缀之一或其真子域——"." 边界把
+// evilazure.com 这类假后缀挡在外面。
+func hostOnSuffixes(host string, suffixes []string) bool {
+	for _, s := range suffixes {
+		if host == s || strings.HasSuffix(host, "."+s) {
+			return true
+		}
+	}
+	return false
+}
+
+// azureEndpointHosts 是 Azure 官方资源域后缀：供应商资源段（三段式密钥的
+// 第一段）落在其中之一才放行——"官方地址"红线在这里收口。商用云与政府云
+// （azure.us）都在微软控制的域内。模板地址不走这里：那是操作员选择的地址，
+// 信任前提不同（ValidURL）。
+var azureEndpointHosts = []string{
+	"openai.azure.com", "services.ai.azure.com", "cognitiveservices.azure.com",
+	"api.cognitive.microsoft.com",
+	"openai.azure.us", "services.ai.azure.us", "cognitiveservices.azure.us",
+}
+
 // azureEndpoint resolves the first key segment into the channel's upstream
 // address, the three accepted spellings of the 三段式 key:
-//   - a full address (with or without the scheme) is used as pasted —
-//     openai.azure.com / services.ai.azure.com / cognitiveservices.azure.com
-//     all work, the supplier knows their own resource;
+//   - a full address (with or without the scheme) is used as pasted — but the
+//     host must land on the Azure official domains (azureEndpointHosts):
+//     the supplier knows their own resource, the platform still refuses to
+//     relay to anything else (SSRF 红线)；
 //   - a dotted host gets https prepended (docs-xxx.openai.azure.com);
 //   - a bare word is a region on the list or, failing that, a resource name.
 func azureEndpoint(seg string) (string, error) {
-	if strings.Contains(seg, "://") {
-		if !strings.HasPrefix(seg, "http://") && !strings.HasPrefix(seg, "https://") {
-			return "", errors.New("地址只支持 http(s)")
+	s := strings.TrimRight(strings.TrimSpace(seg), "/")
+	if !strings.Contains(s, "://") && strings.Contains(s, ".") {
+		s = "https://" + s // 省了协议的主机名，与 extra.base_url 的旧口径一致
+	}
+	if strings.Contains(s, "://") {
+		u, err := upstreamURL(s)
+		if err != nil {
+			return "", err
 		}
-		return strings.TrimRight(seg, "/"), nil
+		if !hostOnSuffixes(strings.ToLower(u.Hostname()), azureEndpointHosts) {
+			return "", errors.New("地址不在 Azure 官方域内（openai.azure.com / services.ai.azure.com / cognitiveservices.azure.com / api.cognitive.microsoft.com 及 azure.us 对应域）")
+		}
+		return s, nil
 	}
-	if strings.Contains(seg, ".") { // 省了协议的主机名，与 extra.base_url 的旧口径一致
-		return "https://" + seg, nil
+	if azureRegions[strings.ToLower(s)] {
+		return fmt.Sprintf("https://%s.api.cognitive.microsoft.com", strings.ToLower(s)), nil
 	}
-	if azureRegions[strings.ToLower(seg)] {
-		return fmt.Sprintf("https://%s.api.cognitive.microsoft.com", strings.ToLower(seg)), nil
-	}
-	return fmt.Sprintf("https://%s.openai.azure.com", seg), nil
+	return fmt.Sprintf("https://%s.openai.azure.com", s), nil
 }
 
 // parseAzureKey splits the 三段式 Azure onboarding key 「资源段|密钥|API版本」:
@@ -218,29 +281,29 @@ func parseAzureKey(raw string) (key, baseURL, apiVersion string, err error) {
 	return strings.Join(pure, "\n"), baseURL, apiVersion, nil
 }
 
-// awsClaudeProxyBaseHosts 是 Claude 代理 (api.aws) 形态的 Base URL 白名单：
-// 三个 AWS 官方地址格式（{region} 填 AWS 地区，任意非空），其余网址一律拒收。
-var awsClaudeProxyBaseHosts = []struct{ prefix, suffix string }{
-	{prefix: "bedrock-mantle.", suffix: ".api.aws"},
-	{prefix: "bedrock-runtime.", suffix: ".amazonaws.com"},
-	{prefix: "aws-external-anthropic.", suffix: ".api.aws"},
-}
+// awsClaudeProxyBaseHostRe 是 Claude 代理 (api.aws) 形态 Base URL 的白名单：
+// 三个 AWS 官方地址格式，{region} 限 AWS 地区字符集，域名必须落在 AWS 控
+// 制的 api.aws / amazonaws.com 之下。匹配对象是 url.Parse 取出的 host
+// （upstreamURL）——`#`/`?`/userinfo/端口等走私语法在解析层就已拒绝，
+// 旧的字符串前后缀匹配（`bedrock-runtime.attacker.com#.amazonaws.com` 可
+// 绕过）不能再用。
+var awsClaudeProxyBaseHostRe = regexp.MustCompile(
+	`^(bedrock-mantle|bedrock-runtime|aws-external-anthropic)\.[a-z0-9-]{1,32}\.(api\.aws|amazonaws\.com)$`)
 
 // awsClaudeProxyBaseOK reports whether a Base URL lands on the whitelist.
-// The scheme is optional (https prepended), the trailing slash is ignored,
-// and the region between the fixed parts just has to be non-empty.
+// The scheme is optional (https prepended), the trailing slash and any path
+// are ignored for the channel value but a non-root path refuses: these
+// endpoints live at the domain root, a path is either a paste gone wrong or
+// an attempt to smuggle something past the host check.
 func awsClaudeProxyBaseOK(base string) bool {
-	u := strings.TrimRight(strings.TrimSpace(base), "/")
-	u = strings.TrimPrefix(strings.TrimPrefix(u, "https://"), "http://")
-	u = strings.ToLower(u)
-	for _, h := range awsClaudeProxyBaseHosts {
-		rest, ok := strings.CutPrefix(u, h.prefix)
-		// 剩余部分 = region + 后缀：region 非空（比后缀长）才算命中
-		if ok && len(rest) > len(h.suffix) && strings.HasSuffix(rest, h.suffix) {
-			return true
-		}
+	u, err := upstreamURL(strings.TrimRight(strings.TrimSpace(base), "/"))
+	if err != nil {
+		return false
 	}
-	return false
+	if p := strings.TrimRight(u.Path, "/"); p != "" {
+		return false
+	}
+	return awsClaudeProxyBaseHostRe.MatchString(strings.ToLower(u.Hostname()))
 }
 
 // parseAwsClaudeProxyKey splits the AWS Claude 代理 (api.aws) key lines
@@ -1131,6 +1194,12 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 					return
 				}
 				rid, found, lerr := looker.FindChannelByName(p.pctx, prepared[i].name)
+				if lerr != nil {
+					// 读回失败多为瞬时（列表读超时/限流）：立即重试一次，仍
+					// 失败才交「结果未知」——盲删可能删掉活渠道，不删则重复
+					// 提交会再建一条，重试是两头代价最小的那一头。
+					rid, found, lerr = looker.FindChannelByName(p.pctx, prepared[i].name)
+				}
 				switch {
 				case lerr != nil:
 					results[i] = pushedResult{msg: results[i].msg + "（结果未知，请上站点按名核对）"}

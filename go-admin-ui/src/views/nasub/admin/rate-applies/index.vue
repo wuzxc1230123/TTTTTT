@@ -37,7 +37,7 @@
           </el-table-column>
           <el-table-column :label="$t('nasub.rates.applyRate')" width="90">
             <template #default="{ row }">
-              <span>{{ row.rate }}</span>
+              <span>{{ formatRate(row.rate) }}</span>
               <!-- 管理员直调行：来源标记（通过记录的来路，供应商没发起过） -->
               <el-tooltip v-if="row.source === 2" :content="$t('nasub.rates.adminSetTip')" placement="top">
                 <el-tag size="small" type="warning" disable-transitions class="src-tag">{{ $t('nasub.rates.adminSet') }}</el-tag>
@@ -45,7 +45,7 @@
             </template>
           </el-table-column>
           <el-table-column :label="$t('nasub.rates.effective')" width="90">
-            <template #default="{ row }">{{ row.effectiveRate }}</template>
+            <template #default="{ row }">{{ formatRate(row.effectiveRate) }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.rates.status')" width="95">
             <template #default="{ row }">
@@ -71,10 +71,22 @@
 
           <template #actions="{ row }">
             <template v-if="row.status === 1">
-              <el-button v-permisaction="['nasub:rates:review']" link type="primary" @click="reviewRow(row, true)">
+              <el-button
+                v-permisaction="['nasub:rates:review']"
+                link
+                type="primary"
+                :loading="review.loading && review.id === row.id"
+                @click="reviewRow(row, true)"
+              >
                 {{ $t('nasub.rates.approve') }}
               </el-button>
-              <el-button v-permisaction="['nasub:rates:review']" link type="danger" @click="reviewRow(row, false)">
+              <el-button
+                v-permisaction="['nasub:rates:review']"
+                link
+                type="danger"
+                :loading="review.loading && review.id === row.id"
+                @click="reviewRow(row, false)"
+              >
                 {{ $t('nasub.rates.reject') }}
               </el-button>
             </template>
@@ -96,7 +108,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
 import { useTable } from '@/composables'
-import { fmtMinute } from '@/utils/format'
+import { fmtMinute, formatRate } from '@/utils/format'
 import { rateApplyStatusKey, rateApplyStatusTag } from '@/constants/rateApplyStatus'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
 import { listRateApplies, reviewRateApply, listChannelGroups, type RateApplyView, type ChannelGroupItem } from '@/api/nasub'

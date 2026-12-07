@@ -153,6 +153,18 @@
     <div class="bar"></div>
     <div class="tip">正在加载系统资源</div>
   </div>
+  <script>
+    // 首屏 loader 的语言:与 src/lang/locales.ts 同键同判(localStorage 的
+    // 'locale'),在模块脚本加载前就把品牌名与提示语换成访客上次选的语言。
+    // 判不出 en-US 的一律保持中文原文;存储不可用时静默放弃。
+    try {
+      if (localStorage.getItem('locale') === 'en-US') {
+        document.title = 'AI Supplier System'
+        document.querySelector('#loader-wrapper .brand').innerHTML = '<em>AI</em> Supplier System'
+        document.querySelector('#loader-wrapper .tip').textContent = 'Loading system resources'
+      }
+    } catch (e) { /* 保持中文 */ }
+  </script>
   <script type="module" src="/src/main.js"></script>
 </body>
 

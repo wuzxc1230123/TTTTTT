@@ -72,9 +72,13 @@
           <!-- 渠道分类：启用模板跨站点聚合出的类型卡片（该类型有启用模板才
                出现）；推送目标（站点/分组/地址）由后端按交集在这些模板里挑 -->
           <CategoryPicker
+            v-if="types.length > 0"
             v-model:type-id="pickedType"
             :types="types"
           />
+          <el-empty v-else-if="typesLoadFailed" :description="$t('nasub.upload.typeLoadFail')" :image-size="60">
+            <el-button size="small" @click="loadOnce">{{ $t('common.refresh') }}</el-button>
+          </el-empty>
           <div v-if="typeTouched && pickedType === 0" class="form-hint type-required">
             {{ $t('nasub.upload.typeRequired') }}
           </div>
@@ -370,10 +374,18 @@ const { t } = useI18n()
 
 // ---- 可选方案（各取一次，失败可重试）----
 const types = ref<ChannelTypeView[]>([])
+// 首屏加载失败的可见兜底：本页是供应商的主入口，keep-alive 下组件不销毁，
+// 一次瞬时失败曾让分类选择器整场空白且无任何重试入口。
+const typesLoadFailed = ref(false)
 
 async function loadOnce() {
-  const typesRes = await listChannelTypes()
-  types.value = (typesRes as unknown as { data: ChannelTypeView[] }).data ?? []
+  typesLoadFailed.value = false
+  try {
+    const typesRes = await listChannelTypes()
+    types.value = (typesRes as unknown as { data: ChannelTypeView[] }).data ?? []
+  } catch {
+    typesLoadFailed.value = true
+  }
 }
 void loadOnce().then(() => applyRetryPrefill())
 

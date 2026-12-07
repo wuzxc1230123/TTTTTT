@@ -48,8 +48,13 @@ func TestParseAzureKey(t *testing.T) {
 			wantKey: "abcd", wantBase: "https://eastus2.api.cognitive.microsoft.com", wantVer: "v"},
 		{name: "非地区的裸词按资源名", raw: "myres|abcd|v",
 			wantKey: "abcd", wantBase: "https://myres.openai.azure.com", wantVer: "v"},
-		{name: "http 地址照收（模板地址同口径）", raw: "http://localhost:3000|abcd|v",
-			wantKey: "abcd", wantBase: "http://localhost:3000", wantVer: "v"},
+		// SSRF 收口（原"照收 localhost"口径已废）：供应商粘的资源段只许落
+		// 在 Azure 官方域，内网/回环地址在 upstreamURL 处拒绝——本用例钉住
+		// 这条红线不再回潮。
+		{name: "内网地址 → 报错（SSRF 红线）", raw: "http://localhost|abcd|v",
+			wantError: "内网地址不可用"},
+		{name: "非官方域 → 报错", raw: "https://res.evil.example|abcd|v",
+			wantError: "不在 Azure 官方域内"},
 		{name: "只给两段 → 报错点名", raw: "citoai-xxx|abcd", wantError: "资源|密钥|API版本"},
 		{name: "四段 → 报错点名", raw: "a|b|c|d", wantError: "资源|密钥|API版本"},
 		{name: "资源段为空 → 报错", raw: "|abcd|v", wantError: "不能为空"},

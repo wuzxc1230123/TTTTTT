@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strings"
 	"time"
@@ -142,11 +143,15 @@ func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.Suppliers
 		if q.Level > 0 {
 			db = db.Where("p.level = ?", q.Level)
 		}
+		// 状态筛选："2" 正常 / "1" 停用；空 = 全部（页面默认只看正常账号）。
+		if q.Status != "" {
+			db = db.Where("u.status = ?", q.Status)
+		}
 		if u := strings.TrimSpace(q.Username); u != "" {
-			db = db.Where("u.username LIKE ?", "%"+u+"%")
+			db = db.Where("u.username LIKE ? ESCAPE '\\'", "%"+channels.EscapeLike(u)+"%")
 		}
 		if n := strings.TrimSpace(q.NickName); n != "" {
-			db = db.Where("u.nick_name LIKE ?", "%"+n+"%")
+			db = db.Where("u.nick_name LIKE ? ESCAPE '\\'", "%"+channels.EscapeLike(n)+"%")
 		}
 		return db
 	}
@@ -183,7 +188,7 @@ func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.Suppliers
 			CreateBy: r.CreateBy, Level: r.Level, MadeAt: r.MadeAt.Unix(), Channels: r.Channels,
 		})
 	}
-	// 总代行 = 家族合计：名下渠道（批次数）把名下子供应商加总。
+	// 总代行 = 家族合计：名下渠道（批次数）与总消耗把名下子供应商加总。
 	if len(*list) > 0 {
 		ids := make([]int, len(*list))
 		for i, r := range *list {
@@ -196,6 +201,8 @@ func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.Suppliers
 			counted = append(counted, kids...)
 		}
 		counts := batchCountsOf(ctx, e.Orm, counted)
+		quotas := usedQuotaOf(ctx, e.Orm, counted)
+		unit := homeUnitUsd()
 		for parent, kids := range children {
 			for i := range *list {
 				if (*list)[i].UserId != parent {
@@ -205,6 +212,13 @@ func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.Suppliers
 					(*list)[i].Channels += counts[cid]
 				}
 			}
+		}
+		for i := range *list {
+			sum := quotas[(*list)[i].UserId]
+			for _, cid := range children[(*list)[i].UserId] {
+				sum += quotas[cid]
+			}
+			(*list)[i].UsedUsd = sum * unit
 		}
 	}
 	return nil
@@ -222,11 +236,15 @@ func (e *Suppliers) ListSubSuppliers(ctx context.Context, caller int64, q dto.Su
 		db := e.Orm.Table("sys_user u").
 			Joins("JOIN nasub_portal_profile p ON p.user_id = u.user_id AND p.level = ?", models.LevelSub).
 			Where("u.create_by = ?", caller)
+		// 状态筛选（页面默认只看正常账号）；空 = 全部。
+		if q.Status != "" {
+			db = db.Where("u.status = ?", q.Status)
+		}
 		if u := strings.TrimSpace(q.Username); u != "" {
-			db = db.Where("u.username LIKE ?", "%"+u+"%")
+			db = db.Where("u.username LIKE ? ESCAPE '\\'", "%"+channels.EscapeLike(u)+"%")
 		}
 		if n := strings.TrimSpace(q.NickName); n != "" {
-			db = db.Where("u.nick_name LIKE ?", "%"+n+"%")
+			db = db.Where("u.nick_name LIKE ? ESCAPE '\\'", "%"+channels.EscapeLike(n)+"%")
 		}
 		return db
 	}
@@ -243,7 +261,7 @@ func (e *Suppliers) ListSubSuppliers(ctx context.Context, caller int64, q dto.Su
 		MadeAt   time.Time
 	}
 	if err := base().
-		Select("u.user_id AS user_id, u.username, u.nick_name, u.status, u.create_by, " +
+		Select("u.user_id AS user_id, u.username, u.nick_name, u.status AS status, u.create_by, " +
 			"p.created_at AS made_at").
 		Order("u.user_id").
 		Limit(q.GetPageSize()).
@@ -258,15 +276,19 @@ func (e *Suppliers) ListSubSuppliers(ctx context.Context, caller int64, q dto.Su
 			CreateBy: r.CreateBy, Level: models.LevelSub, MadeAt: r.MadeAt.Unix(),
 		})
 	}
-	// 批次数（名下渠道列口径）。
+	// 批次数（名下渠道列口径）与总消耗（子供应商自己的用量读数，家族归属
+	// 其总代，不在这里展开）。
 	if len(*list) > 0 {
 		ids := make([]int, len(*list))
 		for i, r := range *list {
 			ids[i] = r.UserId
 		}
 		counts := batchCountsOf(ctx, e.Orm, ids)
+		quotas := usedQuotaOf(ctx, e.Orm, ids)
+		unit := homeUnitUsd()
 		for i := range *list {
 			(*list)[i].Channels = counts[(*list)[i].UserId]
+			(*list)[i].UsedUsd = quotas[(*list)[i].UserId] * unit
 		}
 	}
 	return nil
@@ -312,6 +334,30 @@ func batchCountsOf(ctx context.Context, orm *gorm.DB, userIDs []int) map[int]int
 	return out
 }
 
+// usedQuotaOf answers each owner's cached usage quota in RAW quota units for a
+// whole page of owners in ONE query — the same column reconciliationOf reads
+// for its 全周期已用; callers turn it into dollars with homeUnitUsd() (0 =
+// unknown unit, the figure stays 0 rather than lie). Soft-deleted channels
+// stay in: their usage still owes, exactly like the statement's 全周期已用.
+func usedQuotaOf(ctx context.Context, orm *gorm.DB, userIDs []int) map[int]float64 {
+	out := map[int]float64{}
+	if len(userIDs) == 0 {
+		return out
+	}
+	var rows []struct {
+		Owner int
+		Quota float64
+	}
+	_ = orm.WithContext(ctx).Unscoped().Model(&models.Channel{}).
+		Where("owner_user_id IN ?", userIDs).
+		Select("owner_user_id AS owner, COALESCE(SUM(cached_used_quota), 0) AS quota").
+		Group("owner_user_id").Scan(&rows).Error
+	for _, r := range rows {
+		out[r.Owner] = r.Quota
+	}
+	return out
+}
+
 // settledOf answers the family's 已结（美元）: the face sum of the family's
 // settled daily bills — 已结算覆盖的消耗累计（面额口径），NOT the payments'
 // money sum. What was actually paid stays visible in the payment rows.
@@ -330,6 +376,11 @@ func settledOf(ctx context.Context, orm *gorm.DB, ownerIDs []int64) (usd float64
 // 期末读数。待结 = 未结算账单的应付合计；已结 = 已结算账单的面额合计。旧
 // 口径的渠道级水位只在口径切换的迁移里读过一次（初始化批次水位），运行时
 // 不再需要。
+
+// 流水明细的分页粒度：对账单（Statement）与结账明细（reconciliationOf）
+// 同一套。只定单页大小，不定总量——id 游标翻到空页必停，行数就是窗口的
+// 真实流水数，任何一行都不许被 Limit 静默丢掉。
+var statementPaymentPage = 500
 
 // gateSupplier is the creator-chain gate the per-supplier reads share: the
 // account must be a supplier, and a non-allData caller may only read the ones
@@ -403,12 +454,28 @@ func (e *Suppliers) Statement(ctx context.Context, c channels.Caller, userID int
 	out.UsedUsd, out.SettledUsd, out.PendingUsd = rec.UsedUsd, rec.SettledUsd, rec.PendingUsd
 	out.LastSettledAt, out.AsOf = rec.LastSettledAt, rec.AsOf
 
+	// 流水分页读完（statementPaymentPage 一页，id 游标翻到空页为止）：期间
+	// 已结 = 页内实付合计，Limit 的静默截断会让长流水供应商的合计永远差一
+	// 截且无人知道。不设总量上限——游标在主键上必停，行数就是窗口的真实
+	// 流水数；单页内存有界，累计结果集随真实量级走。
 	var pays []models.Settlement
-	if err := e.Orm.WithContext(ctx).Where("user_id = ?", userID).
-		Where("COALESCE(paid_at, created_at) >= ?", time.Unix(start, 0)).
-		Where("COALESCE(paid_at, created_at) < ?", time.Unix(end, 0)).
-		Order("id DESC").Limit(1000).Find(&pays).Error; err != nil {
-		return err
+	lastID := 0
+	for {
+		var page []models.Settlement
+		q := e.Orm.WithContext(ctx).Where("user_id = ?", userID).
+			Where("COALESCE(paid_at, created_at) >= ?", time.Unix(start, 0)).
+			Where("COALESCE(paid_at, created_at) < ?", time.Unix(end, 0))
+		if lastID > 0 {
+			q = q.Where("id < ?", lastID)
+		}
+		if err := q.Order("id DESC").Limit(statementPaymentPage).Find(&page).Error; err != nil {
+			return err
+		}
+		if len(page) == 0 {
+			break
+		}
+		pays = append(pays, page...)
+		lastID = page[len(page)-1].Id
 	}
 	out.Payments = make([]dto.StatementPayment, 0, len(pays))
 	for _, p := range pays {
@@ -498,7 +565,7 @@ func (e *Suppliers) SettleItems(ctx context.Context, c channels.Caller, userID i
 		db := e.Orm.WithContext(ctx).Model(&models.SettleBill{}).
 			Where("supply_id > 0 AND owner_user_id IN ? AND status = ?", family, models.BillUnsettled)
 		if label := strings.TrimSpace(q.Label); label != "" {
-			db = db.Where("supply_label LIKE ?", "%"+label+"%")
+			db = db.Where("supply_label LIKE ? ESCAPE '\\'", "%"+channels.EscapeLike(label)+"%")
 		}
 		if q.Type > 0 {
 			db = db.Where("type = ?", q.Type)
@@ -541,7 +608,7 @@ func (e *Suppliers) SettleItems(ctx context.Context, c channels.Caller, userID i
 func billRow(b models.SettleBill) dto.SettleBillRow {
 	return dto.SettleBillRow{BillId: b.Id, BillDate: b.BillDate, SupplyId: b.SupplyId,
 		Label: b.SupplyLabel, Type: b.Type, GroupId: b.GroupId, Group: b.GroupName,
-		FaceUsd: b.FaceUsd, Rate: b.Rate, PayableUsd: b.PayableUsd}
+		FaceUsd: b.FaceUsd, Rate: b.Rate, PayableUsd: b.PayableUsd, RatePending: b.RatePending}
 }
 
 // SettleBillChannels answers one bill's per-channel consumption rows (the
@@ -570,9 +637,18 @@ func (e *Suppliers) SettleBillChannels(ctx context.Context, c channels.Caller, u
 		Order("face_usd DESC, channel_id").Scan(&rows).Error; err != nil {
 		return err
 	}
-	for i := range rows { // 折扣与结算金额随账单冻结：行合计 = 账单应付
+	// 折扣与结算金额随账单冻结。各行应付 = 行面额 × 折扣，先各自量化到存储
+	// 网格，残差并进面额最大的行——Σ(行应付) = 账单应付逐位成立，弹窗里逐
+	// 行核对不再差出分位以下的零头。
+	payables := make([]float64, len(rows))
+	for i := range rows {
 		rows[i].Rate = bill.Rate
-		rows[i].PayableUsd = rows[i].FaceUsd * bill.Rate
+		rows[i].PayableUsd = quantize6(rows[i].FaceUsd * bill.Rate)
+		payables[i] = rows[i].PayableUsd
+	}
+	absorbResidual(payables, bill.PayableUsd)
+	for i := range rows {
+		rows[i].PayableUsd = payables[i]
 	}
 	*out = rows
 	return nil
@@ -1047,6 +1123,12 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 	if req.AmountUsd > 1e12 || req.AmountUsd < -1e12 {
 		return ValidationError{errors.New("金额须在 -10^12 至 10^12 之间")}
 	}
+	// 汇率随流水冻结，是自动支付金额的换算依据：量级上的手滑会把折算永久
+	// 带歪且无法修正。0 = 未填（沿用旧口径），其余限 0.1–100——美元兑人民
+	// 币的现实区间留足波动余地。
+	if req.ExchangeRate != 0 && (req.ExchangeRate < 0.1 || req.ExchangeRate > 100) {
+		return ValidationError{errors.New("汇率须在 0.1 至 100 之间（0 表示未填）")}
+	}
 	if len([]rune(strings.TrimSpace(req.Note))) > 200 {
 		return ValidationError{errors.New("备注不超过 200 个字符")}
 	}
@@ -1093,6 +1175,10 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 	var row models.Settlement
 	var orig *models.Settlement
 	var reopened []int
+	// 勾选账单时的冻结值合计（审计与偏差守卫用）：面额、应付都由服务端从
+	// 账单算出，实付金额（req.AmountUsd）是管理员录入的另一回事——两者的
+	// 差有多少，这里必须留下可对账的数字。
+	var billFace, billPayable float64
 	err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 并发结账串行化：锁住该供应商的用户行，两个管理员同时登记时
 		// 不会把同一批账单结算两次。SQLite（测试基座）无 FOR UPDATE，
@@ -1135,12 +1221,13 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 			if int(sums.N) != len(billIds) {
 				return ValidationError{errors.New("勾选的账单不存在、不属于该供应商或已结算")}
 			}
-			used, face = sums.Face, sums.Payable
+			used, face = quantize6(sums.Face), quantize6(sums.Payable)
+			billFace, billPayable = used, face
 			req.BillIds = billIds
 		} else {
 			req.BillIds = nil
 		}
-		row = models.Settlement{UserId: int(settleUserId), AmountUsd: req.AmountUsd,
+		row = models.Settlement{UserId: int(settleUserId), AmountUsd: quantize6(req.AmountUsd),
 			UsedUsd: used, SettleUsd: face, ExchangeRate: req.ExchangeRate,
 			Note: strings.TrimSpace(req.Note), PaidAt: paidAt, ReversesId: req.ReversesId}
 		row.CreateBy = by
@@ -1175,6 +1262,17 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 	}
 	detail := audit.Detail{"user_id": req.Id, "settle_user_id": settleUserId, "amount_usd": req.AmountUsd,
 		"paid_at": req.PaidAt, "reverses_id": req.ReversesId, "bills": req.BillIds}
+	// 偏差守卫（软）：实付金额是录入值，与勾选账单的冻结应付可能差出录入
+	// 误差或折扣调整，超过 1% + 1 分就在服务端日志里留下标记——审计行里有
+	// 账单面额与应付，事后可对；不拒绝登记（实付与面额本就可以不同）。
+	if len(req.BillIds) > 0 {
+		detail["bill_face"] = billFace
+		detail["bill_payable"] = billPayable
+		if dev := math.Abs(req.AmountUsd - billPayable); dev > 0.01*math.Abs(billPayable)+0.01 {
+			log.Printf("WARN nasub settlement: amount %.6f deviates from the bills' payable %.6f by %.6f (user %d, by %d)",
+				req.AmountUsd, billPayable, dev, settleUserId, by)
+		}
+	}
 	if len(reopened) > 0 {
 		detail["reopened_bills"] = reopened
 	}
@@ -1213,8 +1311,9 @@ func reversalTarget(tx *gorm.DB, reversesID int, settleUserID int64, amount floa
 	}
 	// 全额冲销必须精确可行：req 的金额经 JSON 浮点、remaining 经 DECIMAL
 	// 读回，两条路径的同一十进制值可能差一个 ulp，严格 > 会把全额冲销误判
-	// 为超额。容差 1e-9 美元（远小于任何记账单位）只吸收表示误差。
-	if remaining := orig.AmountUsd + reversed; -amount > remaining+1e-9 {
+	// 为超额。容差按相对尺度取（reopenSettledBills 同款）：固定 1e-9 在
+	// 10^12 量级连一个 ulp 都盖不住，大额全额冲销会被"超过可冲销余额"误拒。
+	if remaining := orig.AmountUsd + reversed; -amount > remaining+1e-9*math.Max(1, math.Abs(orig.AmountUsd)) {
 		return nil, ValidationError{fmt.Errorf("冲销金额超过原记录可冲销余额（剩 %.2f）", remaining)}
 	}
 	return &orig, nil
@@ -1272,6 +1371,83 @@ func uniqueIDs(ids []int) []int {
 		}
 	}
 	return out
+}
+
+// ── 供应商/子供应商账号启停 ────────────────────────────────────────
+//
+// 状态落在 sys_user.status（"2" 启用 / "1" 停用）：框架登录按
+// status = '2' 取账号（common/middleware/handler/login.go），停用即登录被
+// 拒；已签发的 JWT 由工作台路由上的 ActiveGuard 每请求复核（JWT 无吊销，
+// 滑续期会让旧令牌一直活着）。只翻账号状态：角色、档案、账单与结算一律
+// 不动——启停是入场券，不是账务操作。停用供应商不级联子供应商（各自独立
+// 管理），停用子供应商不动总代。
+
+// SetSupplierStatus 管理员启停一个供应商/总代账号（创建链可达 + AllData 调
+// 用者不得停自己）。
+func (e *Suppliers) SetSupplierStatus(ctx context.Context, c channels.Caller, userID int, enabled bool, by int, byName string) error {
+	if err := e.gateSupplier(ctx, c, userID); err != nil {
+		return err
+	}
+	if userID == int(c.UserID) {
+		return ValidationError{errors.New("不能停用当前登录账号")}
+	}
+	return setAccountStatus(ctx, e.Orm, userID, enabled, by, byName, "supplier.status")
+}
+
+// SetSubSupplierStatus 总代启停一名名下子供应商（层级 + create_by 双校验，
+// 与 CreateSubSupplier 的可达口径一致）。
+func (e *Suppliers) SetSubSupplierStatus(ctx context.Context, caller int64, userID int, enabled bool, byName string) error {
+	if profileLevelOf(ctx, e.Orm, caller) != models.LevelMaster {
+		return ValidationError{errors.New("仅总供应商可以管理子供应商")}
+	}
+	var row struct {
+		N int64
+	}
+	if err := e.Orm.Raw(`SELECT COUNT(*) AS n FROM nasub_portal_profile p
+		JOIN sys_user u2 ON u2.user_id = p.user_id
+		WHERE p.user_id = ? AND p.level = ? AND u2.create_by = ?`,
+		userID, models.LevelSub, caller).Scan(&row).Error; err != nil {
+		return err
+	}
+	if row.N == 0 {
+		return ValidationError{errors.New("子供应商不存在或不归属本总代")}
+	}
+	return setAccountStatus(ctx, e.Orm, userID, enabled, int(caller), byName, "sub.supplier_status")
+}
+
+// setAccountStatus 翻 sys_user.status 一行并审计。先读后写：MySQL 的
+// UPDATE 对同值行置 RowsAffected=0，直接写会把「幂等重放」（开关双击/前端
+// 重试）误判成「用户不存在」——sqlite 恰好相反，测试基座抓不到这个分叉。
+// 状态已等于目标即幂等成功；真正翻转才落审计。
+func setAccountStatus(ctx context.Context, orm *gorm.DB, userID int, enabled bool, by int, byName, action string) error {
+	status := "1"
+	if enabled {
+		status = "2"
+	}
+	var n int64
+	if err := orm.WithContext(ctx).Raw(`SELECT COUNT(*) FROM sys_user WHERE user_id = ?`, userID).Scan(&n).Error; err != nil {
+		return err
+	}
+	if n == 0 {
+		return ValidationError{errors.New("用户不存在")}
+	}
+	var cur struct {
+		Status string
+	}
+	if err := orm.WithContext(ctx).Raw(`SELECT status FROM sys_user WHERE user_id = ?`, userID).Scan(&cur).Error; err != nil {
+		return err
+	}
+	if cur.Status == status {
+		return nil
+	}
+	if res := orm.WithContext(ctx).Model(&adminmodels.SysUser{}).
+		Where("user_id = ?", userID).Update("status", status); res.Error != nil {
+		return res.Error
+	}
+	_ = audit.Write(ctx, orm, audit.Record{ActorID: by, ActorName: byName, Action: action,
+		Target: "user", TargetID: fmt.Sprint(userID), Success: true,
+		Detail: audit.Detail{"enabled": enabled}})
+	return nil
 }
 
 // ListSettlements answers one page of a supplier's payments, newest first,
@@ -1419,10 +1595,10 @@ func (e *Suppliers) ListAllSettlements(ctx context.Context, c channels.Caller, q
 			db = db.Where("s.create_by = ?", c.UserID)
 		}
 		if u := strings.TrimSpace(q.Username); u != "" {
-			db = db.Where("u.username LIKE ?", "%"+u+"%")
+			db = db.Where("u.username LIKE ? ESCAPE '\\'", "%"+channels.EscapeLike(u)+"%")
 		}
 		if n := strings.TrimSpace(q.NickName); n != "" {
-			db = db.Where("u.nick_name LIKE ?", "%"+n+"%")
+			db = db.Where("u.nick_name LIKE ? ESCAPE '\\'", "%"+channels.EscapeLike(n)+"%")
 		}
 		if q.Start > 0 {
 			db = db.Where("COALESCE(s.paid_at, s.created_at) >= ?", time.Unix(q.Start, 0))

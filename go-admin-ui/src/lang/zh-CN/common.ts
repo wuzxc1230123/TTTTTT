@@ -23,6 +23,12 @@ export default {
   selectPlaceholder: '请选择',
   loading: '加载中',
 
+  // The product name as a message rather than a hardcoded string. The three
+  // render sites (sidebar logo, login page, browser tab title) fall back to it
+  // when sys_config carries no name; the Chinese value is byte-identical to the
+  // string those sites hardcoded before.
+  appName: 'AI 供应商系统',
+
   // The toolbar and row actions every list page repeats, and the column every
   // one of them ends with. All five admin pages migrated so far carry each of
   // these; sys-role and sys-config carry 导出 as well.

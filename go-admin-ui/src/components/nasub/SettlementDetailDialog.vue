@@ -61,7 +61,7 @@
             <template #default="{ row: r }">{{ Number(r.faceUsd ?? 0).toFixed(5) }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.channels.rateCol')" width="70">
-            <template #default="{ row: r }">{{ r.rate }}</template>
+            <template #default="{ row: r }">{{ formatRate(r.rate) }}</template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.remaining')" width="105">
             <template #default="{ row: r }">{{ Number(r.payableUsd ?? 0).toFixed(5) }}</template>
@@ -95,7 +95,7 @@ import { useI18n } from 'vue-i18n'
 
 import Pagination from '@/components/Pagination/index.vue'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
-import { fmtMinute } from '@/utils/format'
+import { fmtMinute, formatRate } from '@/utils/format'
 import type { SettlementDetailLike, SettlementItemRow } from '@/api/nasub'
 
 /**

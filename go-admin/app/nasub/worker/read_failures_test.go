@@ -184,7 +184,7 @@ func TestBacklogNoLongerHoldsThePoolOnOneChannel(t *testing.T) {
 	p, pool := flakyPusher(t, api)
 	seedPlacement(t, p.DB, 9107, 87, "created", idPtr(7))
 	seedPlacement(t, p.DB, 9109, 87, "created", idPtr(9))
-	p.backlog[87] = []int{9, 7} // 坏渠道排在前面
+	p.cur(87).backlog = []int{9, 7} // 坏渠道排在前面
 	ctx := context.Background()
 
 	if _, err := p.refreshPool(ctx, pool, time.Minute); err != nil {
@@ -202,10 +202,10 @@ func TestBacklogNoLongerHoldsThePoolOnOneChannel(t *testing.T) {
 	}
 
 	rounds := 1
-	for len(p.backlog[87]) > 0 {
+	for len(p.cur(87).backlog) > 0 {
 		rounds++
 		if rounds > pointGiveUp+1 {
-			t.Fatalf("backlog = %v after %d rounds: the channel the site cannot serve must be given up", p.backlog[87], rounds)
+			t.Fatalf("backlog = %v after %d rounds: the channel the site cannot serve must be given up", p.cur(87).backlog, rounds)
 		}
 		if _, err := p.refreshPool(ctx, pool, time.Minute); err != nil {
 			t.Fatalf("round %d: %v", rounds, err)
@@ -248,14 +248,14 @@ func TestFullPassReadsOnPastAPageThatKeepsFailing(t *testing.T) {
 	seedPlacement(t, p.DB, 9301, 87, "created", idPtr(301))
 	ctx := context.Background()
 	pass := &fullPass{started: time.Now(), page: 1, seen: map[int]bool{}}
-	p.pass[87] = pass
+	p.cur(87).pass = pass
 
 	for round := 1; round < passPageGiveUp; round++ {
 		if _, err := p.passRound(ctx, pool); err == nil {
 			t.Fatalf("round %d: the failing page must be reported", round)
 		}
-		if pass.page != 2 || p.pass[87] != pass {
-			t.Fatalf("round %d: pass = page %d / %v, want still held before the failing page", round, pass.page, p.pass[87] != pass)
+		if pass.page != 2 || p.cur(87).pass != pass {
+			t.Fatalf("round %d: pass = page %d / %v, want still held before the failing page", round, pass.page, p.cur(87).pass != pass)
 		}
 	}
 
@@ -263,11 +263,11 @@ func TestFullPassReadsOnPastAPageThatKeepsFailing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the round that gives the page up: %v", err)
 	}
-	if p.pass[87] != nil {
+	if p.cur(87).pass != nil {
 		t.Fatal("the pass did not complete: it is still held on the failing page")
 	}
-	if left != 1 || len(p.backlog[87]) != 1 || p.backlog[87][0] != 201 {
-		t.Fatalf("backlog = %v (left %d), want the skipped page's channel handed to the one-by-one reads", p.backlog[87], left)
+	if left != 1 || len(p.cur(87).backlog) != 1 || p.cur(87).backlog[0] != 201 {
+		t.Fatalf("backlog = %v (left %d), want the skipped page's channel handed to the one-by-one reads", p.cur(87).backlog, left)
 	}
 	if _, ok := pass.seen[301]; !ok {
 		t.Fatal("the pages after the failing one were not read")

@@ -108,6 +108,9 @@ func seedOpenBillChecks(ctx context.Context, orm *gorm.DB, q *syncinfra.Queue) {
 			PoolID: r.PoolId, ChannelID: r.ChannelId, NewAPIID: r.NewApiId,
 		}, delay); err == nil {
 			seeded++
+		} else {
+			// Redis 故障：行还在 MySQL（到期由 DB 侧兜底认领），调度缺口可见。
+			log.Printf("nasub worker: seed bill check channel %d into Asynq: %v", r.ChannelId, err)
 		}
 	}
 	if seeded > 0 {

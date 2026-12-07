@@ -82,12 +82,12 @@ func TestBulkFlagOnlyOnDefinitiveRefusal(t *testing.T) {
 			}
 			if c.cooling {
 				// 限速和熔断是对整条读路的：降级与否都无从读，对账挂起等降温。
-				if p.pass[96] == nil {
+				if p.cur(96).pass == nil {
 					t.Fatal("a rate-limited site must leave the pass pending, not report it as reconciled")
 				}
 			} else {
 				// 无论降不降级，这一轮都靠列表页读完整站：150 号的用量已经落库。
-				if p.pass[96] != nil {
+				if p.cur(96).pass != nil {
 					t.Fatal("the pass should have completed through the paged fallback")
 				}
 				if ch.CachedUsedQuota == nil || *ch.CachedUsedQuota != 150 {
@@ -97,7 +97,7 @@ func TestBulkFlagOnlyOnDefinitiveRefusal(t *testing.T) {
 
 			// 再对账一轮：没降级的池子重新试批量口；降级的不再问；降温未过
 			// 的整条读路都还没恢复——探测自己就被预算挡下，批量口问不到。
-			p.lastFull[96] = time.Now().Add(-2 * time.Hour)
+			p.cur(96).lastFull = time.Now().Add(-2 * time.Hour)
 			_, err := p.refreshPool(context.Background(), pool, time.Minute)
 			if c.cooling {
 				if err == nil || !strings.Contains(err.Error(), "rate-limited") {

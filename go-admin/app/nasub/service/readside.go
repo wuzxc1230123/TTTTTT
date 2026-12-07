@@ -56,9 +56,26 @@ func reconciliationOf(ctx context.Context, orm *gorm.DB, userID int64, out *dto.
 			"OR EXISTS (SELECT 1 FROM nasub_settlement_item i JOIN nasub_channel c ON c.id = i.channel_id WHERE i.settlement_id = nasub_settlement.id AND c.owner_user_id = ?))",
 			settle, userID, userID)
 	}
+	// 结账行流水分页读完（statementPaymentPage，与对账单流水同一套）：
+	// 明细喂给查看方，Limit 的静默截断会让「结账记录」悄悄丢掉更早的行
+	// ——合计是 SQL 聚合本就正确，明细也必须完整。id 游标翻到空页必停，
+	// 不设总量上限。
 	var payments []models.Settlement
-	if err := pq.Order("id DESC").Limit(200).Find(&payments).Error; err != nil {
-		return err
+	lastID := 0
+	for {
+		var page []models.Settlement
+		q := pq
+		if lastID > 0 {
+			q = q.Where("id < ?", lastID)
+		}
+		if err := q.Order("id DESC").Limit(statementPaymentPage).Find(&page).Error; err != nil {
+			return err
+		}
+		if len(page) == 0 {
+			break
+		}
+		payments = append(payments, page...)
+		lastID = page[len(page)-1].Id
 	}
 	// 冲销行与原行同属一个账号，按归属人读。
 	revs := reversalSums(ctx, orm, settle)

@@ -1,0 +1,38 @@
+/*
+ * remixicon 子集 —— 只保留全仓模板里实际出现的 9 个类。
+ *
+ * 全量 `remixicon/fonts/remixicon.css` 约 110KB raw / 2000+ 个类,经
+ * src/styles/index.scss 汇入首屏 CSS;真正用到的只有下面这些(用法盘点见
+ * 各组件内的 <i class="ri-*">)。菜单图标走的是 SVG 精灵(svg-icon),与
+ * 本字体无关,所以这里的清单是封闭的:用到新图标时,先来这一行
+ * `.ri-xxx:before { content: "\\exxx"; }`(码点查 node_modules/remixicon/
+ * fonts/remixicon.css),再在模板里使用。
+ *
+ * 字体文件仍指向包内原文件,由 Vite 按 url() 解析并随构建哈希分发;
+ * woff2 覆盖 browserslist 全部目标,不再带 eot/ttf/svg 兼容格式。
+ */
+@font-face {
+  font-family: 'remixicon';
+  src:
+    url('remixicon/fonts/remixicon.woff2?t=1590207869815') format('woff2'),
+    url('remixicon/fonts/remixicon.woff?t=1590207869815') format('woff');
+  font-display: swap;
+}
+
+[class^='ri-'],
+[class*=' ri-'] {
+  font-family: 'remixicon' !important;
+  font-style: normal;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.ri-arrow-down-s-fill:before { content: '\ea4d'; }
+.ri-arrow-up-s-fill:before { content: '\ea77'; }
+.ri-close-line:before { content: '\eb99'; }
+.ri-delete-bin-line:before { content: '\ec2a'; }
+.ri-question-line:before { content: '\f045'; }
+.ri-search-line:before { content: '\f0d1'; }
+.ri-settings-3-line:before { content: '\f0e6'; }
+.ri-translate-2:before { content: '\f226'; }
+.ri-upload-line:before { content: '\f250'; }

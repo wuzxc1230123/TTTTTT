@@ -28,7 +28,9 @@ describe('with the interface in English', () => {
   afterAll(async() => { await setLocale('zh-CN') })
 
   it('translates a menu by its menu_name', () => {
-    expect(translateMenuTitle('SysUserManage', '用户管理')).toBe('User Management')
+    // 'Users', not 'User Management': menu.ts deliberately renders product
+    // words the way an English-speaking operator looks for them.
+    expect(translateMenuTitle('SysUserManage', '用户管理')).toBe('Users')
     expect(translateMenuTitle('SysApiManage', '接口管理')).toBe('API Management')
   })
 
@@ -79,11 +81,11 @@ describe('routeTitle', () => {
     // migration bug and should warn -- the opposite of a database title.
     await setLocale('en-US')
     expect(routeTitle({ name: 'Dashboard', meta: { title: '首页', titleKey: 'route.dashboard' }}))
-      .toBe('Home')
+      .toBe('Console')
 
     await setLocale('zh-CN')
     expect(routeTitle({ name: 'Dashboard', meta: { title: '首页', titleKey: 'route.dashboard' }}))
-      .toBe('首页')
+      .toBe('控制台')
   })
 
   it('sends a menu route through its menu_name', async() => {

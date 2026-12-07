@@ -1,6 +1,8 @@
 import { defineConfig, loadEnv } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
+import Components from 'unplugin-vue-components/vite'
+import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
 import { svgSprite } from './build/svg-sprite.mjs'
 import { compression } from 'vite-plugin-compression2'
 import { readdirSync } from 'node:fs'
@@ -111,6 +113,11 @@ export default defineConfig(({ mode }) => {
     plugins: [
       googleAnalytics(env.VUE_APP_GA_ID),
       vue(),
+      // Element Plus 按需引入:模板里出现的 el-* 由解析器在编译期换成具名导入,
+      // 组件样式随之注入。命令式 API(ElMessage/ElMessageBox)不在模板里,其样式
+      // 与 v-loading 指令在 src/main.js 手工接入。仅此管线生效;vitest 不挂这个
+      // 插件,单测里的 el-* 仍按未知元素处理,与全量引入时代的测试行为一致。
+      Components({ resolvers: [ElementPlusResolver()] }),
       // Tailwind v4 needs no config file; source scanning is automatic.
       // Layer setup lives in src/styles/tailwind.css.
       tailwindcss(),
@@ -194,15 +201,9 @@ export default defineConfig(({ mode }) => {
            */
           manualChunks(id) {
             if (!id.includes('node_modules')) return
-            if (/[\\/]element-plus[\\/]/.test(id)) {
-              // Except its locale packs. Naming a module here assigns it to a
-              // chunk the entry loads, so every language Element Plus ships
-              // would be downloaded by every visitor -- exactly the bug this
-              // manualChunks was rewritten to fix, one level down. src/lang
-              // imports them dynamically and needs them to stay split.
-              if (/[\\/]locale[\\/]lang[\\/]/.test(id)) return
-              return 'chunk-elementPlus'
-            }
+            // element-plus 不再整组命名:全量引入时代它必须进首屏,按需引入后
+            // 让打包器自行把各组件放进用到它的(异步)chunk——命名会把它拖回
+            // 首屏,正是当年 chunk-libs 的教训。语言包本来就保持分包。
             if (/[\\/](vue|vue-router|vue-demi|pinia|@vue)[\\/]/.test(id)) return 'chunk-vue'
             return
           },

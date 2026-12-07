@@ -3,6 +3,7 @@ package channels
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/audit"
+	"go-admin/app/nasub/service/syncinfra"
 )
 
 // SuppliesQuery narrows the 上传主表 list: Label a fuzzy 标识 match（一次
@@ -142,7 +144,7 @@ func (s Service) ListSupplies(ctx context.Context, c Caller, q SuppliesQuery) ([
 			db = db.Where("admin_id = ?", scope.AdminID)
 		}
 		if label := strings.TrimSpace(q.Label); label != "" {
-			db = db.Where("label LIKE ?", "%"+label+"%")
+			db = db.Where("label LIKE ? ESCAPE '\\'", "%"+EscapeLike(label)+"%")
 		}
 		if q.Type > 0 {
 			db = db.Where("type = ?", q.Type)
@@ -578,10 +580,12 @@ func SyncAllSupplyStatuses(ctx context.Context, orm *gorm.DB) {
 // 还没读过（state_at=0）、带未落地的改动（脏标志）。已建但点读确认站点已
 // 无此行（读过之后 state_json 落空）与创建失败（方案 B 不存密钥，重试无钥
 // 可用，终态——ResubmitKeyHint 的口径）都不承载任何东西：渠道在这些站点
-// 上已不存在。
+// 上已不存在。停泊放弃（abandoned=1）的投放其脏标志是"与站点不一致"的
+// 历史事实而非在途投递——不排除它，一个停泊渠道就永远撑住「仍承载」，
+// 批次状态与快照双双卡死（模型层 Abandoned 注释）。
 const livePlacementCond = `(p.state IN ('pending', 'pushing')
 	OR (p.state = 'created' AND (p.state_json IS NOT NULL OR COALESCE(p.state_at, 0) = 0))
-	OR p.status_dirty = 1 OR p.config_dirty = 1 OR p.keys_dirty = 1)`
+	OR ((p.status_dirty = 1 OR p.config_dirty = 1 OR p.keys_dirty = 1) AND p.abandoned = 0))`
 
 // DemoteGoneStatuses 把「幽灵启用」的渠道快照按实况降为停用：渠道的远端
 // 归属全部落空（有投放，但没有任何一个投放仍承载渠道——站点已删或创建
@@ -599,27 +603,43 @@ const livePlacementCond = `(p.state IN ('pending', 'pushing')
 //
 // 只写渠道快照两列，不动 want——意图仍是人工的领地，失联页的对账与裁决
 // 照常（远端已删的渠道以 remote_expr ≠ want 进失联页）。幂等（同值
-// no-op），best-effort，失败等下一轮。随批次状态兜底轮分钟级调用。
-func DemoteGoneStatuses(ctx context.Context, orm *gorm.DB) {
+// no-op），best-effort，失败等下一轮。随批次状态兜底轮分钟级调用。fence 是
+// 写者的围栏租约：降级写者迟到时这一轮整条放弃，下一轮自然重来（nil = 无
+// 租约的调用方，同旧行为）。
+func DemoteGoneStatuses(ctx context.Context, orm *gorm.DB, fence *syncinfra.LeaseGuard) {
 	if orm == nil {
 		return
+	}
+	run := func(db *gorm.DB) error {
+		return db.Exec(`UPDATE nasub_channel
+			SET cached_status = 2, cached_updated_at = ?
+			WHERE deleted_at = 0
+			  AND (CASE WHEN COALESCE(cached_status, 0) = 0 THEN want_status
+				WHEN cached_status IN (2, 3) THEN 2
+				ELSE cached_status END) = 1
+			  AND EXISTS (SELECT 1 FROM nasub_channel_placement p
+				WHERE p.channel_id = nasub_channel.id AND p.deleted_at = 0)
+			  AND NOT EXISTS (SELECT 1 FROM nasub_channel_placement p
+				WHERE p.channel_id = nasub_channel.id AND p.deleted_at = 0 AND ` + livePlacementCond + `)`,
+			time.Now().Unix()).Error
 	}
 	// 目标表只有 nasub_channel；子查询只碰投放表，MySQL 的 1093 不沾边。
 	// CASE 与 remoteStatusExpr 同尺（快照优先、意图兜底），只是 UPDATE 目标
 	// 表的列在两种方言下都得裸写（带别名 sqlite 不认）。
-	db := orm.WithContext(ctx).Exec(`UPDATE nasub_channel
-		SET cached_status = 2, cached_updated_at = ?
-		WHERE deleted_at = 0
-		  AND (CASE WHEN COALESCE(cached_status, 0) = 0 THEN want_status
-			WHEN cached_status IN (2, 3) THEN 2
-			ELSE cached_status END) = 1
-		  AND EXISTS (SELECT 1 FROM nasub_channel_placement p
-			WHERE p.channel_id = nasub_channel.id AND p.deleted_at = 0)
-		  AND NOT EXISTS (SELECT 1 FROM nasub_channel_placement p
-			WHERE p.channel_id = nasub_channel.id AND p.deleted_at = 0 AND ` + livePlacementCond + `)`,
-		time.Now().Unix())
-	if db.Error != nil {
-		logf("demote gone statuses: %v", db.Error)
+	var err error
+	if fence == nil {
+		err = run(orm.WithContext(ctx))
+	} else {
+		err = orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			// 续约是事务的第一条语句：围栏丢失即整条不落。
+			if !fence.FenceOn(ctx, tx) {
+				return syncinfra.ErrLeaseLost
+			}
+			return run(tx)
+		})
+	}
+	if err != nil && !errors.Is(err, syncinfra.ErrLeaseLost) {
+		logf("demote gone statuses: %v", err)
 	}
 }
 
@@ -648,7 +668,7 @@ func syncSupplyStatusRollup(ctx context.Context, orm *gorm.DB, extra string, arg
 		COALESCE(SUM(CASE WHEN (` + remoteStatusExpr + `) = 1 AND c.want_status = 1 THEN 1 ELSE 0 END), 0) AS on_intent,
 		COALESCE(MAX(CASE WHEN EXISTS (SELECT 1 FROM nasub_channel_placement p
 			WHERE p.channel_id = c.id AND p.deleted_at = 0
-			  AND (p.status_dirty = 1 OR p.state IN ('pending', 'pushing')))
+			  AND ((p.status_dirty = 1 AND p.abandoned = 0) OR p.state IN ('pending', 'pushing')))
 			THEN 1 ELSE 0 END), 0) AS inflight
 		FROM nasub_supply s
 		LEFT JOIN nasub_channel c ON c.supply_id = s.id AND c.deleted_at = 0

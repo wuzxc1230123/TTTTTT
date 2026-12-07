@@ -62,14 +62,14 @@
           </template>
         </el-table-column>
         <el-table-column :label="$t('nasub.portal.colModels')" prop="model_name" min-width="180" show-overflow-tooltip />
-        <el-table-column :label="$t('nasub.requestLogs.tokensInOut')" min-width="140" align="right">
+        <el-table-column :label="$t('nasub.requestLogs.tokensInOut')" min-width="140">
           <template #default="{ row }">{{ num(row.prompt_tokens) }} / {{ num(row.completion_tokens) }}</template>
         </el-table-column>
         <!-- 额度 5 位小数，与渠道消耗列同口径 -->
-        <el-table-column :label="$t('nasub.requestLogs.used')" min-width="120" align="right">
+        <el-table-column :label="$t('nasub.requestLogs.used')" min-width="120">
           <template #default="{ row }">${{ money(row.used) }}</template>
         </el-table-column>
-        <el-table-column :label="$t('nasub.requestLogs.useTime')" prop="use_time" width="90" align="right" />
+        <el-table-column :label="$t('nasub.requestLogs.useTime')" prop="use_time" width="90" />
         <el-table-column :label="$t('nasub.channels.owner')" min-width="110">
           <template #default="{ row }">{{ row.owner_name || ('#' + row.owner_user_id) }}</template>
         </el-table-column>
@@ -109,7 +109,7 @@ import { ElMessage } from 'element-plus'
 
 import ProTable from '@/components/ProTable/index.vue'
 import { useTable } from '@/composables'
-import { fmtMinute } from '@/utils/format'
+import { fmtSecond } from '@/utils/format'
 import {
   listRequestLogs, listOwnRequestLogs,
   type RequestLogRow, type RequestLogCursor
@@ -150,7 +150,8 @@ const disabledDate = (d: Date) => d.getTime() < (nowSec() - KEEP_DAYS * day) * 1
 
 const num = (v: unknown) => Number(v ?? 0).toLocaleString()
 const money = (v: unknown) => Number(v ?? 0).toFixed(5)
-const fmtTime = (sec?: number) => (sec ? fmtMinute(sec * 1000) : '—')
+// 逐请求行：时间到秒——同一分钟内多条请求此前无法分辨（审计页同款 fmtSecond）。
+const fmtTime = (sec?: number) => (sec ? fmtSecond(sec * 1000) : '—')
 
 // ---- 游标状态（api 闭包持有；useTable 只管 loading/rows/并发去序） ----
 const pageSize = ref(20)

@@ -177,12 +177,12 @@ func TestRealtimeRollbackIsBounded(t *testing.T) {
 				Budget: syncinfra.NewStrictBudget(50, time.Hour), Egress: syncinfra.NewEgressPool(nil)}
 			p.ensureMaps() // 线上入口 RealtimeTick 先建表；这里直接驱动单池
 			low := time.Now().Unix() - c.age
-			p.realtimeAt[pool.ID] = low
+			p.cur(pool.ID).realtimeAt = low
 			p.realtimePool(context.Background(), pool, api)
 			if api.exportCalls != 1 {
 				t.Fatalf("export called %d times, want 1", api.exportCalls)
 			}
-			got := p.realtimeAt[pool.ID]
+			got := p.cur(pool.ID).realtimeAt
 			if c.back && got != low {
 				t.Fatalf("cursor = %d, want the window's lower bound %d put back for a re-read", got, low)
 			}
@@ -212,12 +212,12 @@ func TestAuditRollbackIsBounded(t *testing.T) {
 				Budget: syncinfra.NewStrictBudget(50, time.Hour), Egress: syncinfra.NewEgressPool(nil)}
 			p.ensureMaps() // 同上：直接驱动单池
 			low := time.Now().Unix() - c.age
-			p.auditAt[pool.ID] = low
+			p.cur(pool.ID).auditAt = low
 			p.auditPool(context.Background(), pool, api)
 			if api.auditCalls != 1 {
 				t.Fatalf("audit events called %d times, want 1", api.auditCalls)
 			}
-			got := p.auditAt[pool.ID]
+			got := p.cur(pool.ID).auditAt
 			if c.back && got != low {
 				t.Fatalf("cursor = %d, want the window's lower bound %d put back for a re-read", got, low)
 			}
@@ -258,7 +258,7 @@ func TestRollbackLandsOnTheFirstWindowLowerBound(t *testing.T) {
 		pool := &connection.Pool{ID: 96, Name: "p96", QuotaPerUnit: 500000, API: api}
 		p := firstWindowPusher(t, pool)
 		p.realtimePool(context.Background(), pool, api)
-		assertFirstWindow(t, before, p.realtimeAt[pool.ID])
+		assertFirstWindow(t, before, p.cur(pool.ID).realtimeAt)
 	})
 	t.Run("audit", func(t *testing.T) {
 		api := &fastPoolAPI{multiPageAPI: &multiPageAPI{},
@@ -266,7 +266,7 @@ func TestRollbackLandsOnTheFirstWindowLowerBound(t *testing.T) {
 		pool := &connection.Pool{ID: 97, Name: "p97", QuotaPerUnit: 500000, API: api}
 		p := firstWindowPusher(t, pool)
 		p.auditPool(context.Background(), pool, api)
-		assertFirstWindow(t, before, p.auditAt[pool.ID])
+		assertFirstWindow(t, before, p.cur(pool.ID).auditAt)
 	})
 }
 

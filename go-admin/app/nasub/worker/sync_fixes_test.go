@@ -93,8 +93,8 @@ func TestInFlightPassDoesNotResetOnDrift(t *testing.T) {
 	if _, err := p.refreshPool(context.Background(), pool, time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if p.pass[91] == nil || p.pass[91].page != 2 {
-		t.Fatalf("after round 1 pass = %+v, want page=2", p.pass[91])
+	if p.cur(91).pass == nil || p.cur(91).pass.page != 2 {
+		t.Fatalf("after round 1 pass = %+v, want page=2", p.cur(91).pass)
 	}
 
 	// Simulate churn on the site (drift!) before round 2.
@@ -112,8 +112,8 @@ func TestInFlightPassDoesNotResetOnDrift(t *testing.T) {
 	if ch.CachedUsedQuota == nil || *ch.CachedUsedQuota != 999 {
 		t.Fatalf("tail channel 601 quota = %v, want 999 (must not starve on drift)", ch.CachedUsedQuota)
 	}
-	if p.pass[91] == nil || p.pass[91].page != 1 {
-		t.Fatalf("dirtyAgain should chain a fresh pass at page 1, got %+v", p.pass[91])
+	if p.cur(91).pass == nil || p.cur(91).pass.page != 1 {
+		t.Fatalf("dirtyAgain should chain a fresh pass at page 1, got %+v", p.cur(91).pass)
 	}
 }
 
@@ -225,9 +225,9 @@ func TestLogTailRawCountAndCostBreaker(t *testing.T) {
 		Egress: syncinfra.NewEgressPool(nil),
 	}
 	p.ensureMaps()
-	p.probeCount[93] = probeCounts{enabled: 200}
-	p.tail[93] = 1000
-	p.tailTop[93] = 1100
+	p.cur(93).probeCount = probeCounts{enabled: 200}
+	p.cur(93).tail = 1000
+	p.cur(93).tailTop = 1100
 
 	ids, _, complete, fallback, err := p.tailActive(context.Background(), pool, 1000, 1100, 2)
 	if err != nil || !complete || fallback {
@@ -269,7 +269,7 @@ func TestMassDisableUsesBulkRecentDisabled(t *testing.T) {
 		Egress: syncinfra.NewEgressPool(nil),
 	}
 	p.ensureMaps()
-	p.probeCount[94] = probeCounts{disabled: 25}
+	p.cur(94).probeCount = probeCounts{disabled: 25}
 	for i, id := range backlog {
 		seedPlacement(t, p.DB, 8000+i, 94, "created", idPtr(id))
 	}
@@ -368,8 +368,8 @@ func TestResumeFullPassPreservesSeenSet(t *testing.T) {
 	if _, err := p.refreshPool(context.Background(), pool, time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if len(p.backlog[95]) != 0 {
-		t.Fatalf("channel 101 from pre-restart page 1 was falsely marked absent: backlog=%v", p.backlog[95])
+	if len(p.cur(95).backlog) != 0 {
+		t.Fatalf("channel 101 from pre-restart page 1 was falsely marked absent: backlog=%v", p.cur(95).backlog)
 	}
 }
 
@@ -453,7 +453,7 @@ func TestRealtimeExportAndUnsupportedFallback(t *testing.T) {
 	// Unsupported deployment -> silently marked disabled, second tick makes 0 calls.
 	api.exportErr = newapi.ErrExportUnsupported
 	api.exportCalls = 0
-	p.realtimeAt[98] = time.Now().Unix() - 30
+	p.cur(98).realtimeAt = time.Now().Unix() - 30
 	p.RealtimeTick(context.Background())
 	p.RealtimeTick(context.Background())
 	if !p.driver.Flag(98, "export") || api.exportCalls != 1 {
@@ -505,7 +505,7 @@ func TestRealtimeAuditDetectsManualDisableAndDowngrades(t *testing.T) {
 	// Unsupported audit endpoint -> silently flagged, second tick makes 0 calls.
 	api.auditErr = newapi.ErrAuditUnsupported
 	api.auditCalls = 0
-	p.auditAt[100] = time.Now().Unix() - 30
+	p.cur(100).auditAt = time.Now().Unix() - 30
 	p.RealtimeTick(context.Background())
 	p.RealtimeTick(context.Background())
 	if !p.driver.Flag(100, "audit") || api.auditCalls != 1 {

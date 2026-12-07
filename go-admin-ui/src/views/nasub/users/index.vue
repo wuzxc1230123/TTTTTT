@@ -17,6 +17,13 @@
                 <el-option :value="3" :label="$t('nasub.users.level3')" />
               </el-select>
             </el-form-item>
+            <!-- 状态筛选：默认只看正常账号（停用的换"停用"或清空看全部） -->
+            <el-form-item :label="$t('nasub.users.statusCol')">
+              <el-select v-model="table.query.status" clearable :placeholder="$t('nasub.users.statusAll')" class="level-select">
+                <el-option value="2" :label="$t('nasub.users.statusNormal')" />
+                <el-option value="1" :label="$t('nasub.users.statusDisable')" />
+              </el-select>
+            </el-form-item>
           </template>
 
           <template #toolbar>
@@ -29,15 +36,31 @@
 
           <el-table-column :label="$t('nasub.users.username')" prop="username" min-width="120" show-overflow-tooltip />
           <el-table-column :label="$t('nasub.users.nickName')" prop="nickName" min-width="120" show-overflow-tooltip />
-          <el-table-column :label="$t('nasub.users.level')" min-width="100">
+          <el-table-column :label="$t('nasub.users.level')" min-width="120">
             <template #default="{ row }">
               <el-tag :type="levelTag(row.level)" size="small" disable-transitions>{{ levelText(row.level) }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.users.channels')" prop="channels" min-width="90" />
+          <!-- 总消耗 = 名下渠道的用量读数合计（美元，含软删——用量仍欠着），
+               与对账单「全周期已用」同源；总代行是家族合计 -->
+          <el-table-column :label="$t('nasub.users.usedCol')" min-width="110">
+            <template #default="{ row }">{{ Number(row.usedUsd ?? 0).toFixed(5) }}</template>
+          </el-table-column>
+          <!-- 启停：翻 sys_user.status——框架登录按 status='2' 过滤，停用即登录
+               被拒；旧 JWT 由后端 ActiveGuard 兜住。确认后调用，失败自动回弹 -->
+          <el-table-column :label="$t('nasub.users.statusCol')" width="80">
+            <template #default="{ row }">
+              <el-switch
+                v-permisaction="['nasub:users:status']"
+                :model-value="row.status === '2'"
+                :before-change="() => toggleSupplierStatus(row)"
+              />
             </template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.madeAt')" min-width="140">
             <template #default="{ row }">{{ fmtMinute(row.madeAt * 1000) }}</template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.users.channels')" prop="channels" min-width="90" />
 
           <template #actions="{ row }">
             <!-- 渠道管理：弹窗看该供应商名下的上号批次（主表，总代由后端按
@@ -183,10 +206,13 @@
           <el-table-column type="selection" width="42" reserve-selection />
           <el-table-column :label="$t('nasub.bills.date')" width="105">
             <template #default="{ row }">
-              <!-- 账单日点开渠道消耗明细（出账时冻结的逐渠道面额与结算金额） -->
-              <el-link type="primary" :underline="false" class="time-link" @click="openBillDetail(row)">
-                {{ row.billDate }}
-              </el-link>
+              <!-- 账单日点开渠道消耗明细（出账时冻结的逐渠道面额与结算金额）；
+                   UTC 日切对供应商不直觉，悬停说明归属口径 -->
+              <el-tooltip :content="$t('nasub.bills.utcHint')" placement="top">
+                <el-link type="primary" :underline="false" class="time-link" @click="openBillDetail(row)">
+                  {{ row.billDate }}
+                </el-link>
+              </el-tooltip>
             </template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.batch')" min-width="170" show-overflow-tooltip>
@@ -202,11 +228,17 @@
           <el-table-column :label="$t('nasub.users.face')" width="110">
             <template #default="{ row }">{{ Number(row.faceUsd ?? 0).toFixed(5) }}</template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.channels.rateCol')" width="90">
-            <template #default="{ row }">{{ row.rate }}</template>
+          <el-table-column :label="$t('nasub.channels.rateCol')" width="130">
+            <template #default="{ row }">
+              {{ formatRate(row.rate) }}
+              <!-- 冻结时点该分组有待审批折扣申请：本张按现价冻结，审批后自下一张账才变 -->
+              <el-tag v-if="row.ratePending" size="small" type="warning" disable-transitions>
+                {{ $t('nasub.users.ratePendingTag') }}
+              </el-tag>
+            </template>
           </el-table-column>
           <el-table-column :label="$t('nasub.users.remaining')" width="120">
-            <template #default="{ row }">{{ row.payableUsd.toFixed(5) }}</template>
+            <template #default="{ row }">{{ Number(row.payableUsd ?? 0).toFixed(5) }}</template>
           </el-table-column>
         </el-table>
         <!-- 服务端分页常驻显示：与各列表页一致，勾选跨页保留 -->
@@ -239,13 +271,17 @@
         <el-descriptions-item :label="$t('nasub.users.settleBills')">
           {{ settleConfirm.billCount }}
         </el-descriptions-item>
-        <el-descriptions-item :label="$t('nasub.channels.usedQuota')">
+        <el-descriptions-item :label="$t('nasub.users.face')">
           {{ checkedFace.toFixed(5) }}
         </el-descriptions-item>
-        <el-descriptions-item :label="$t('nasub.users.face')" :span="2">
+        <!-- 结算金额 = 勾选应付合计（自动支付金额由它 ÷ 汇率算得）：与账单表的
+             「结算金额」列同一口径、同一键——曾错标成「面额」，两步之间同一
+             数字换名字，财务核对时无从对起 -->
+        <el-descriptions-item :label="$t('nasub.users.remaining')" :span="2">
           {{ settleConfirm.autoAmount.toFixed(5) }}
         </el-descriptions-item>
       </el-descriptions>
+      <div class="form-hint">{{ $t('nasub.users.amountHint') }}</div>
       <!-- 子行发起的登记：流水落在其总代名下，确认时说明去向 -->
       <div v-if="settle.level === 3" class="form-hint">{{ $t('nasub.users.settledByMasterHint') }}</div>
       <el-form :model="settle.model" label-width="auto">
@@ -368,7 +404,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
@@ -378,11 +414,11 @@ import SettlementDetailDialog from '@/components/nasub/SettlementDetailDialog.vu
 import SettleBillChannelsDialog from '@/components/nasub/SettleBillChannelsDialog.vue'
 import UserRatesDialog, { type UserRatesTarget } from '@/components/nasub/UserRatesDialog.vue'
 import { useTable } from '@/composables'
-import { fmtMinute } from '@/utils/format'
+import { fmtMinute, formatRate } from '@/utils/format'
 import { CHANNEL_TYPE_CATALOG, channelTypeOf } from '@/constants/nasubChannelTypes'
 import {
   listSuppliers, createSupplier, updateSupplier, recordSettlement, listSettlements,
-  listSettleItems, listChannelGroups,
+  listSettleItems, listChannelGroups, setSupplierStatus,
   type SettlementRow, type SettlementItemRow, type SupplierView,
   type SettleBillRow, type SettleBillsResp, type ChannelGroupItem
 } from '@/api/nasub'
@@ -391,22 +427,47 @@ defineOptions({ name: 'NaSubUsers' })
 
 const { t } = useI18n()
 
-// ── The list（服务端分页；账号/昵称模糊匹配 + 类型筛选） ────────────
-const table = useTable<SupplierView, { username?: string; nickName?: string; level?: number }>({
+// ── The list（服务端分页；账号/昵称模糊匹配 + 类型/状态筛选，默认只看正常）──
+const table = useTable<SupplierView, { username?: string; nickName?: string; level?: number; status?: string }>({
   api: q => listSuppliers({
     username: q.username || undefined,
     nick_name: q.nickName || undefined,
     level: q.level || undefined,
+    status: q.status || undefined,
     pageIndex: q.pageIndex, pageSize: q.pageSize
   }),
   idKey: 'userId',
-  defaultQuery: () => ({ username: undefined, nickName: undefined, level: undefined })
+  defaultQuery: () => ({ username: undefined, nickName: undefined, level: undefined, status: '2' })
 })
 
 // ── 供应商类型：1 供应商 / 2 总代 / 3 子供应商（0 = 旧数据按供应商读）──
 const levelText = (level: number) =>
   t(level === 2 ? 'nasub.users.level2' : level === 3 ? 'nasub.users.level3' : 'nasub.users.level1')
 const levelTag = (level: number) => (level === 2 ? 'warning' : level === 3 ? 'info' : 'primary')
+
+// ── 账号启停：翻 sys_user.status——框架登录按 status='2' 过滤，停用即登录
+//    被拒；旧 JWT 由后端 ActiveGuard 兜住。before-change 里确认后调用，
+//    resolve 才翻开关；失败/取消自动回弹（停自己由后端拒绝，文案见报错）。
+const toggleSupplierStatus = async(row: SupplierView) => {
+  const enable = row.status !== '2'
+  const verb = enable ? t('nasub.users.statusEnable') : t('nasub.users.statusDisable')
+  try {
+    await ElMessageBox.confirm(
+      t('nasub.users.statusConfirm', { name: row.username, verb }),
+      verb, { type: 'warning' }
+    )
+  } catch {
+    return false
+  }
+  try {
+    await setSupplierStatus(row.userId, enable)
+    ElMessage.success(enable ? t('nasub.users.statusOn') : t('nasub.users.statusOff'))
+    table.getList()
+    return true
+  } catch {
+    return false
+  }
+}
 
 // ── 创建供应商（建号+角色+档案一步；类型 1 供应商 / 2 总代） ────────
 const make = reactive({
@@ -602,11 +663,19 @@ const applyAutoPayment = () => {
 // 汇率是自动金额的一部分：改汇率即按当前汇率重算（仍可手动再改）
 watch(() => settle.model.exchangeRate, applyAutoPayment)
 
+// 上次登记用的汇率（localStorage）：6.7 的默认值曾与真实汇率脱节且无人记得
+// 改过——同一管理员第二次登记时带出上次的值。
+const EXCHANGE_RATE_KEY = 'nasub.exchangeRate'
+const lastExchangeRate = (): number => {
+  const saved = Number(localStorage.getItem(EXCHANGE_RATE_KEY))
+  return saved > 0 ? saved : 6.7
+}
+
 const openSettleConfirm = () => {
   settleConfirm.billCount = checkedRows.value.length
   // 应付合计 = 所选账单的面额×折扣之和（结算金额合计，5 位精度）
   settleConfirm.autoAmount = Number(checkedRemaining.value.toFixed(5))
-  settle.model.exchangeRate = 6.7
+  settle.model.exchangeRate = lastExchangeRate()
   applyAutoPayment()
   settleConfirm.visible = true
 }
@@ -614,10 +683,12 @@ const openSettleConfirm = () => {
 const settleRun = async() => {
   settle.loading = true
   try {
+    const rate = Number(settle.model.exchangeRate) || 6.7
+    localStorage.setItem(EXCHANGE_RATE_KEY, String(rate))
     // 消耗与面额不传：服务端从勾选账单的冻结值算出并随流水冻结
     await recordSettlement(settle.userId, {
       amountUsd: settle.model.amountUsd,
-      exchangeRate: Number(settle.model.exchangeRate) || 6.7,
+      exchangeRate: rate,
       note: settle.model.note,
       paidAt: settle.model.paidAt ? Number(settle.model.paidAt) : undefined,
       billIds: checkedRows.value.map(r => r.billId)
@@ -732,6 +803,16 @@ const openDetailItem = (item: SettlementItemRow) => {
 
 // 汇率框不占整行（el-form-item 内默认会被 input-number 撑开）
 .rate-input { width: 180px; }
+
+// 金额两行小栈（净额 + 标记）：与 settlement-log 同款，flex 子项不吃
+// td 的 text-align 居中，必须自己 justify
+.amt-stack {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
 
 // 冲销行金额与标签
 .amt-reversal { color: var(--el-color-danger); }

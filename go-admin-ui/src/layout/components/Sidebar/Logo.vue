@@ -27,6 +27,7 @@
 
 import { mapState } from 'pinia'
 import { useSystemStore } from '@/stores/system'
+import { translateAppName } from '@/lang/backend'
 
 export default {
   name: 'SidebarLogo',
@@ -42,7 +43,10 @@ export default {
   computed: {
     ...mapState(useSystemStore, { appInfo: 'info' }),
     appName() {
-      return (this.appInfo && this.appInfo.sys_app_name) || 'AI 供应商系统'
+      // The name is deployment configuration; translateAppName maps the known
+      // default into the current language and leaves a custom rename as-is.
+      // Without any configuration at all, common.appName is the fallback.
+      return translateAppName(this.appInfo && this.appInfo.sys_app_name) || this.$t('common.appName')
     },
     monogram() {
       return this.appName.trim().charAt(0).toUpperCase()

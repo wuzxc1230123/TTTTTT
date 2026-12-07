@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/go-admin-team/go-admin-core/v2/sdk/pkg"
 	"github.com/pkg/errors"
@@ -94,10 +96,13 @@ func (e *SysMenu) Get(d *dto.SysMenuGetReq, model *models.SysMenu) *SysMenu {
 
 // Insert 创建SysMenu对象
 func (e *SysMenu) Insert(c *dto.SysMenuInsertReq) *SysMenu {
+	// 菜单是 menurole 缓存的数据源,任何写尝试(即便事务最终回滚)都先失效;
+	// 回滚后多失效一次只是重建一次树,漏失效则是改完菜单看不到新菜单。
+	InvalidateMenuRoleCache()
 	var err error
 	var data models.SysMenu
 	c.Generate(&data)
-	tx := e.Orm.Debug().Begin()
+	tx := e.Orm.Begin()
 	defer func() {
 		if err != nil {
 			tx.Rollback()
@@ -151,8 +156,9 @@ func (e *SysMenu) initPaths(tx *gorm.DB, menu *models.SysMenu) error {
 
 // Update 修改SysMenu对象
 func (e *SysMenu) Update(c *dto.SysMenuUpdateReq) *SysMenu {
+	InvalidateMenuRoleCache()
 	var err error
-	tx := e.Orm.Debug().Begin()
+	tx := e.Orm.Begin()
 	defer func() {
 		if err != nil {
 			tx.Rollback()
@@ -173,7 +179,7 @@ func (e *SysMenu) Update(c *dto.SysMenuUpdateReq) *SysMenu {
 	}
 	c.Generate(&model)
 	model.SysApi = alist
-	db := tx.Model(&model).Session(&gorm.Session{FullSaveAssociations: true}).Debug().Save(&model)
+	db := tx.Model(&model).Session(&gorm.Session{FullSaveAssociations: true}).Save(&model)
 	if err = db.Error; err != nil {
 		e.Log.Errorf("db error:%s", err)
 		_ = e.AddError(err)
@@ -194,6 +200,7 @@ func (e *SysMenu) Update(c *dto.SysMenuUpdateReq) *SysMenu {
 
 // Remove 删除SysMenu
 func (e *SysMenu) Remove(d *dto.SysMenuDeleteReq) *SysMenu {
+	InvalidateMenuRoleCache()
 	var err error
 	var data models.SysMenu
 
@@ -350,6 +357,13 @@ func recursiveSetMenu(orm *gorm.DB, mIds []int, menus *[]models.SysMenu) error {
 }
 
 // SetMenuRole 获取左侧菜单树使用
+//
+// 结果按 (host, 角色名) 缓存 menuRoleCacheTTL:每次登录/刷新菜单都要走
+// getByRoleName——角色预载 + 逐深度 recursiveSetMenu,一组往返只为了几乎
+// 不变的树。缓存的是最终树,返回后仅被 JSON 序列化,并发读安全。
+// 菜单与角色-菜单关联的全部写路径(Insert/Update/Remove × SysMenu/SysRole)
+// 进门即失效整表:菜单写操作是罕见的管理动作,宁可整表重建也不能让改完
+// 菜单的会话看到旧树;多实例部署下由 TTL 兜底陈旧上界。
 func (e *SysMenu) SetMenuRole(roleName string) (m []models.SysMenu, err error) {
 	menus, err := e.getByRoleName(roleName)
 	m = make([]models.SysMenu, 0)
@@ -361,6 +375,49 @@ func (e *SysMenu) SetMenuRole(roleName string) (m []models.SysMenu, err error) {
 		m = append(m, menusInfo)
 	}
 	return
+}
+
+// ── menurole 缓存 ──────────────────────────────────────────────────────
+
+const menuRoleCacheTTL = time.Minute
+
+type menuRoleCacheEntry struct {
+	menus []models.SysMenu
+	at    time.Time
+}
+
+var (
+	menuRoleCacheMu  sync.RWMutex
+	menuRoleCacheMap = make(map[string]menuRoleCacheEntry)
+)
+
+// MenuRoleCacheGet 返回 (host, roleKey) 的菜单树;未命中或过期时用 fetch 回源。
+// host 进键是因为多租户按 host 分库,同名角色在不同库里是不同的树。
+func MenuRoleCacheGet(host, roleKey string, fetch func() ([]models.SysMenu, error)) ([]models.SysMenu, error) {
+	key := host + "\x00" + roleKey
+
+	menuRoleCacheMu.RLock()
+	entry, ok := menuRoleCacheMap[key]
+	menuRoleCacheMu.RUnlock()
+	if ok && time.Since(entry.at) < menuRoleCacheTTL {
+		return entry.menus, nil
+	}
+
+	menus, err := fetch()
+	if err != nil {
+		return nil, err
+	}
+	menuRoleCacheMu.Lock()
+	menuRoleCacheMap[key] = menuRoleCacheEntry{menus: menus, at: time.Now()}
+	menuRoleCacheMu.Unlock()
+	return menus, nil
+}
+
+// InvalidateMenuRoleCache 清空整个缓存。
+func InvalidateMenuRoleCache() {
+	menuRoleCacheMu.Lock()
+	menuRoleCacheMap = make(map[string]menuRoleCacheEntry)
+	menuRoleCacheMu.Unlock()
 }
 
 func (e *SysMenu) getByRoleName(roleName string) ([]models.SysMenu, error) {

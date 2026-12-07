@@ -46,6 +46,7 @@ export default {
     name: '名称',
     madeAt: '成为供应商',
     channels: '名下渠道',
+    usedCol: '总消耗',
     make: '设为供应商',
     createTitle: '创建供应商',
     createHint: '创建后自动赋予供应商工作台角色并建立档案；密码 6–128 个字符。',
@@ -84,6 +85,15 @@ export default {
     level1: '供应商',
     level2: '总供应商',
     level3: '子供应商',
+    statusCol: '状态',
+    ratePendingTag: '折扣审批中',
+    statusNormal: '正常',
+    statusAll: '全部状态',
+    statusEnable: '启用',
+    statusDisable: '停用',
+    statusConfirm: '确认{verb}账号「{name}」？停用后该账号将无法登录工作台（已登录的会话也会被拦下）。',
+    statusOn: '账号已启用',
+    statusOff: '账号已停用',
     levelChangeHint: '改为总供应商将换发总供应商角色（获得子供应商管理），改回供应商则收回；需该供应商重新登录后生效。',
     newPwd: '新密码',
     newPwdHint: '留空则不修改密码',
@@ -155,13 +165,19 @@ export default {
     hint: '生效折扣 = 自己最新通过的申请 > 总供应商家族折扣 > 分组折扣 > 1（与账单同规则）；「待审批」列是该用户待审批申请的折扣。设定/恢复都自下一张账单（每天 UTC 00:05 按批次出账）起生效，历史账已冻结。'
   },
   bills: {
-    date: '账单日期'
+    date: '账单日期',
+    utcHint: '账单按 UTC 日期切分（每日 UTC 00:05 冻结出账；北京时间早 8 小时）'
   },
   subs: {
     createTitle: '创建子供应商',
     createHint: '创建后自动赋予供应商工作台角色并建立档案，归属本总供应商名下；密码 6–128 个字符。',
     familyHint: '子供应商的用量归结到本总供应商统一结算：登记结账时，其渠道会与本方渠道一并出现在结算清单中。',
-    viewChannels: '渠道管理'
+    viewChannels: '渠道管理',
+    statusEnable: '启用',
+    statusDisable: '停用',
+    statusConfirm: '确认{verb}子供应商「{name}」？停用后该账号将无法登录工作台（已登录的会话也会被拦下）。',
+    statusOn: '子供应商已启用',
+    statusOff: '子供应商已停用'
   },
   // 管理端「渠道管理」主表视图（/nasub/admin/channels）：一次提交一行 + 明细弹窗
   supplies: {
@@ -466,6 +482,7 @@ Base URL 只能是以下格式之一（{'{'}region{'}'} 填 AWS 地区）：bedr
     labelPh: '例如：客户A',
     labelHint: '标识必填；批次名称按「标识-日期-时间-随机码」自动生成（每批次唯一）',
     labelRequired: '请填写批次名称',
+    typeLoadFail: '渠道分类加载失败',
     advanced: '高级选项（模型映射 · RPM · 代理）',
     typeNoUrlHint: '无需填写地址，系统按模板自动下发；只需填写 API 密钥。',
     rpmEnable: '启用 RPM 保护',
@@ -669,6 +686,7 @@ Base URL 只能是以下格式之一（{'{'}region{'}'} 填 AWS 地区）：bedr
     batchDisable: '批量停用',
     batchEnableOk: '已启用 {n} 个分组',
     batchDisableOk: '已停用 {n} 个分组',
+    batchPartial: '部分完成：成功 {ok} 条、失败 {fail} 条（失败行未变更，可重试）',
     enableOk: '分组已启用',
     disableOk: '分组已停用（视同未分组）',
     saveOk: '分组已保存',
@@ -872,5 +890,39 @@ Base URL 只能是以下格式之一（{'{'}region{'}'} 填 AWS 地区）：bedr
     batchConflicts: '{count} 个模型改出来的请求名与前面的重复，已跳过',
     batchApply: '添加 {count} 条映射',
     batchCurrentInvalid: '「{name}」当前不是合法的映射对象，请先在编辑器里修好再批量添加'
+  },
+  broadcast: {
+    hint: '播报发布后展示在导航栏下方的播报条，对全部登录用户倒序滚动播放——一条向左滑完自动切下一条，每 5 分钟同步一次最新集合；停用立即撤下，删除不回。',
+    colTitle: '标题',
+    colContent: '内容',
+    colStatus: '状态',
+    colCreatedAt: '创建时间',
+    searchLabel: '关键词',
+    keywordPh: '标题 / 内容模糊匹配',
+    searchStatus: '状态',
+    statusAll: '全部',
+    statusEnabled: '启用',
+    statusDisabled: '停用',
+    addTitle: '发布播报',
+    editTitle: '修改播报',
+    titlePh: '如模型名或主题，会加粗展示',
+    contentPh: '如 每个模型：TPM 200,000,000 ｜ RPM 20,000',
+    contentHint: '可选；标题与正文在播报条一行内展示，超长省略。',
+    rules: {
+      titleRequired: '请填写播报标题',
+      titleMax: '标题最多 64 个字符',
+      contentMax: '内容最多 255 个字符'
+    },
+    saveOk: '已保存',
+    enableOk: '已启用',
+    disableOk: '已停用',
+    deleteOk: '已删除',
+    deleteConfirm: '删除后前台立即不再显示，确认删除「{title}」？',
+    emptyHint: '还没有播报。点击「发布播报」发布第一条。'
+  },
+  broadcastBar: {
+    label: '播报',
+    next: '下一条',
+    clickHint: '点击查看全文'
   }
 }

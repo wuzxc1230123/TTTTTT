@@ -114,12 +114,13 @@ func rows(ms []Mapping, pools *connection.Pools) (map[PoolChannel]newapi.Channel
 // recache keeps the cached row of a placement in step with a change that went
 // through its pool; the push worker reads it again later anyway. The write
 // that called it also updates the channel's snapshot columns (D16), so the
-// list page sees the change at once.
-func recache(ctx context.Context, orm *gorm.DB, pool *connection.Pool, newapiID int, c newapi.Channel, edit func(*newapi.Channel), snapshotFor int) {
+// list page sees the change at once. fence 是写者的围栏（API 路径传 nil——
+// 请求路径不持写者租约，围栏是 worker 专属的活性证明）。
+func recache(ctx context.Context, orm *gorm.DB, pool *connection.Pool, newapiID int, c newapi.Channel, edit func(*newapi.Channel), snapshotFor int, fence *syncinfra.LeaseGuard) {
 	edit(&c)
 	raw, err := json.Marshal(c)
 	if err == nil {
-		_, err = CacheStates(ctx, orm, pool.ID, map[int]*newapi.Channel{newapiID: &c})
+		_, err = CacheStatesFenced(ctx, orm, pool.ID, map[int]*newapi.Channel{newapiID: &c}, fence)
 	}
 	if err != nil {
 		log.Printf("cache channel %d of pool %d: %v", newapiID, pool.ID, err)
@@ -128,27 +129,36 @@ func recache(ctx context.Context, orm *gorm.DB, pool *connection.Pool, newapiID 
 	if snapshotFor > 0 {
 		// The snapshot columns hold the home pool's unit -- what merged() and
 		// the settlements fallback read -- so scale this pool's live figure
-		// before it overwrites the merged one. Units unknown: the figure is
-		// written as is, the next snapshot pass corrects it once they are.
+		// before it overwrites the merged one. Units unknown: skip the quota
+		// (KeepQuota keeps the column) -- a raw site-unit figure is a lie in
+		// the home-unit column, and with the snapshot's only-forward guard it
+		// would also be pinned. WriteWatchedBill refuses for the same reason.
 		used := c.UsedQuota
+		quotaKnown := true
 		if pools := runtime.Pools(); pools != nil {
 			if f, ok := factor(pools, pool); ok {
 				used = scale(used, f)
+			} else {
+				quotaKnown = false
 			}
 		}
 		// Models 一并刷进 models_synced：编辑模型范围后现值当请求落列，
 		// 不等 worker 的下一轮快照。
-		WriteSnapshot(ctx, orm, snapshotFor, Snapshot{Status: c.Status, UsedQuota: used, Models: c.Models})
+		WriteSnapshotsFenced(ctx, orm, []SnapshotRow{{ChannelID: snapshotFor,
+			Snapshot: Snapshot{Status: c.Status, UsedQuota: used, Models: c.Models, KeepQuota: !quotaKnown}}}, fence)
 	}
 }
 
 // Snapshot is the merged view of one channel as the list columns hold it.
 // Models 是模型现值（merged 口径，spec 优先）：空串保留列里的旧值（读失败/
-// 轻量行没有模型可写），与 Status 0 的语义同款。
+// 轻量行没有模型可写），与 Status 0 的语义同款。KeepQuota 保留消耗列（换算
+// 系数未知时 recache 用——落一个未换算的裸值进主站点口径列是谎言，且快照
+// 写是只向前的，落错了会被钉住），与 Status 0/Models 空串同款语义。
 type Snapshot struct {
 	Status    int
 	UsedQuota int64
 	Models    string
+	KeepQuota bool
 }
 
 // SnapshotRow is one channel's snapshot on its way to the columns.
@@ -184,6 +194,19 @@ func WriteSnapshots(ctx context.Context, orm *gorm.DB, rows []SnapshotRow) error
 	return WriteSnapshotsFenced(ctx, orm, rows, nil)
 }
 
+// snapshotQuotaExpr 是快照消耗列的写入臂：只向前——新读数高于存量才覆盖
+// （NULL 视作 0）。站点宕机/轻量读只覆盖部分投放时，merged 合计会短暂偏低，
+// 无条件覆盖曾把更高的金额读数打回去（账单有水位保护不重复计费，但回落窗
+// 口内定型的渠道增量会永久漏计，状态也会被误降级）；真正的站点重置落在本
+// 语义之内——回落不记账，涨回水位以上才再计费。方言分支：sqlite 的两参数
+// MAX 是标量函数，MySQL/PostgreSQL 用 GREATEST。
+func snapshotQuotaExpr(orm *gorm.DB) string {
+	if orm.Dialector.Name() == "sqlite" {
+		return "MAX(COALESCE(cached_used_quota, 0), ?)"
+	}
+	return "GREATEST(COALESCE(cached_used_quota, 0), ?)"
+}
+
 // WriteSnapshotsFenced is WriteSnapshots under the writer's fencing lease:
 // with a guard, each batch's statement runs in a transaction that renews the
 // lease first, on itself (the reasoning is CacheStatesFenced's — a snapshot
@@ -212,10 +235,17 @@ func WriteSnapshotsFenced(ctx context.Context, orm *gorm.DB, rows []SnapshotRow,
 				sb.WriteString("cached_status") // unknown: keep the last known
 			}
 		}
+		quotaExpr := snapshotQuotaExpr(orm)
 		sb.WriteString(" ELSE cached_status END, cached_used_quota = CASE id")
 		for _, r := range batch {
-			sb.WriteString(" WHEN ? THEN ?")
-			args = append(args, r.ChannelID, r.Snapshot.UsedQuota)
+			sb.WriteString(" WHEN ? THEN ")
+			args = append(args, r.ChannelID)
+			if r.Snapshot.KeepQuota {
+				sb.WriteString("cached_used_quota") // 换算系数未知：保留列值
+			} else {
+				sb.WriteString(quotaExpr) // 只向前：高读数不被低读数打回
+				args = append(args, r.Snapshot.UsedQuota)
+			}
 		}
 		// models_synced 只在快照真带了模型（非空）时覆盖：空 = 本次读没有
 		// 模型可记，保留旧值——与 cached_status 的 0 同款语义。
@@ -518,9 +548,9 @@ var ErrNotRead = errNotRead
 
 // Recache is recache for the push worker: after a write that went through a
 // pool, keep that placement's cached row and the channel's snapshot columns
-// in step.
-func Recache(ctx context.Context, orm *gorm.DB, pool *connection.Pool, newapiID int, c newapi.Channel, edit func(*newapi.Channel), snapshotFor int) {
-	recache(ctx, orm, pool, newapiID, c, edit, snapshotFor)
+// in step. fence 是写者的围栏租约（worker 传 p.Fence；无租约的调用方传 nil）。
+func Recache(ctx context.Context, orm *gorm.DB, pool *connection.Pool, newapiID int, c newapi.Channel, edit func(*newapi.Channel), snapshotFor int, fence *syncinfra.LeaseGuard) {
+	recache(ctx, orm, pool, newapiID, c, edit, snapshotFor, fence)
 }
 
 // ParseSpec is parseSpec for the push worker.

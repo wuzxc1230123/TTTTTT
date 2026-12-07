@@ -245,8 +245,13 @@ func openPool(ctx context.Context, orm *gorm.DB, box *secret.Box, row models.Poo
 	}
 	p.QuotaPerUnit = qpu
 	p.API = api
-	if werr := orm.Model(&models.Pool{}).Where("id = ?", row.Id).Update("quota_per_unit", qpu).Error; werr != nil {
-		log.Printf("new-api pool %d: the site's quota unit could not be stored", row.Id)
+	// 只在变化时落库：任意副本（含非写者）启动/重载都会开池，盲写让每个副
+	// 本每次都碰这一列。写换算系数的正规围栏路径在 worker/site.go；这里降到
+	// 「真实变化事件才写」，行值不变时等价 no-op，交叉副本写churn就此消失。
+	if qpu != row.QuotaPerUnit {
+		if werr := orm.Model(&models.Pool{}).Where("id = ?", row.Id).Update("quota_per_unit", qpu).Error; werr != nil {
+			log.Printf("new-api pool %d: the site's quota unit could not be stored", row.Id)
+		}
 	}
 	// 服务身份锚（失联归因）：站点审计行的操作者与它相等 = 我方推送的回声，
 	// 不等 = 站点带外改动。登录模式自带登录名；PAT 模式经 /api/user/self

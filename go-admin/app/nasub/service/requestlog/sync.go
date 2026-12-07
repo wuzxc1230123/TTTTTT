@@ -477,7 +477,7 @@ func (s *Syncer) Commit(ctx context.Context, poolID int64, p Plan, served int64,
 		cols["discarded_from"], cols["discarded_to"] = st.discardFrom, st.discardTo
 		st.discardFrom, st.discardTo = 0, 0
 	}
-	if err := note(ctx, s.DB, poolID, cols); err != nil {
+	if err := note(ctx, s.DB, poolID, cols, s.Fence); err != nil {
 		return 0, fmt.Errorf("note the request log cursor of pool %d: %w", poolID, err)
 	}
 	stored := st.stored
@@ -510,7 +510,7 @@ func (s *Syncer) Note(ctx context.Context, poolID int64, err error) {
 	if quiet {
 		return
 	}
-	if nerr := note(ctx, s.DB, poolID, map[string]any{"last_error": msg, "last_run_at": now}); nerr != nil {
+	if nerr := note(ctx, s.DB, poolID, map[string]any{"last_error": msg, "last_run_at": now}, s.Fence); nerr != nil {
 		log.Printf("request log sync: note the failure of pool %d: %v", poolID, nerr)
 	}
 }

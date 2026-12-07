@@ -23,7 +23,7 @@ func (e *SysUser) GetPage(c *dto.SysUserGetPageReq, p *actions.DataPermission, l
 	var err error
 	var data models.SysUser
 
-	err = e.Orm.Debug().Preload("Dept").
+	err = e.Orm.Preload("Dept").
 		Scopes(
 			cDto.MakeCondition(c.GetNeedSearch()),
 			cDto.Paginate(c.GetPageSize(), c.GetPageIndex()),
@@ -66,7 +66,7 @@ func (e *SysUser) GetSelf(d *dto.SysUserById, model *models.SysUser) error {
 func (e *SysUser) Get(d *dto.SysUserById, p *actions.DataPermission, model *models.SysUser) error {
 	var data models.SysUser
 
-	err := e.Orm.Model(&data).Debug().
+	err := e.Orm.Model(&data).
 		Scopes(
 			actions.Permission(data.TableName(), p),
 		).

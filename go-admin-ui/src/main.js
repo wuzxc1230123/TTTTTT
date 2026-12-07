@@ -1,16 +1,19 @@
 import { createApp } from 'vue'
 
-import Cookies from 'js-cookie'
-
 import 'normalize.css/normalize.css' // a modern alternative to CSS resets
 
-import ElementPlus from 'element-plus'
-import * as ElementPlusIconsVue from '@element-plus/icons-vue'
-import 'element-plus/dist/index.css'
+// Element Plus 按需引入:el-* 组件与样式由 vite.config 的 ElementPlusResolver
+// 在编译期注入,这里只保留模板解析器看不见的三样全局物——
+// 暗色变量(整站级)、v-loading 指令、以及 ElMessage/ElMessageBox 这类命令式
+// API 的样式(它们在 request.ts/message.ts 里直接 import,不经任何模板)。
 // Element Plus keys dark mode off a `dark` class on <html>; this file supplies
 // the variable overrides. src/styles/tokens.css then points those variables at
 // the design tokens, so both themes resolve from one source.
 import 'element-plus/theme-chalk/dark/css-vars.css'
+import { ElLoadingDirective } from 'element-plus'
+import 'element-plus/es/components/loading/style/css'
+import 'element-plus/es/components/message/style/css'
+import 'element-plus/es/components/message-box/style/css'
 
 // Loaded before the project's own styles so both can build on the tokens
 import '@/styles/tokens.css'
@@ -19,6 +22,10 @@ import '@/styles/admin.scss'
 // Loaded last so utility classes sit after the project's own styles.
 // See the file header for why preflight is excluded.
 import '@/styles/tailwind.css'
+
+// remixicon 子集:仅打包模板里实际出现的 9 个类,全量 CSS(约 110KB raw/2000+
+// 个类)不再进首屏。新增图标时在子集里补一行——见文件头说明。
+import '@/styles/remixicon-subset.css'
 
 import { i18n, setupI18n } from '@/lang'
 
@@ -43,8 +50,6 @@ import * as filters from './filters' // global filters
 
 import Pagination from '@/components/Pagination'
 import BasicLayout from '@/layout/BasicLayout'
-
-import 'remixicon/fonts/remixicon.css'
 
 console.info('AI 供应商系统')
 
@@ -74,22 +79,19 @@ app.component('Pagination', Pagination)
 app.component('BasicLayout', BasicLayout)
 app.component('SvgIcon', SvgIcon)
 
-// 全局注册 Element Plus 图标：模板中的 <el-icon><Xxx /></el-icon> 需要
-// 图标组件可被解析，否则会被当作未知 HTML 标签而不渲染任何内容
-for (const [name, comp] of Object.entries(ElementPlusIconsVue)) {
-  app.component(name, comp)
-}
+// v-loading 指令:按需引入后不再随 app.use(ElementPlus) 全量注册,手工补上。
+// 除此之外项目没有用别的 EP 指令(v-infinite-scroll / v-popover)。
+app.directive('loading', ElLoadingDirective)
 
 // 注册插件
 app.use(pinia)
 app.use(router)
 app.use(permission)
 app.use(i18n)
-// No `locale` here on purpose -- the plugin would read it once and never
-// again. App.vue's <el-config-provider> supplies it reactively instead.
-app.use(ElementPlus, {
-  size: Cookies.get('size') || 'default'
-})
+// Element Plus 的 locale 与 size 都由 App.vue 的 <el-config-provider> 反应式
+// 下发——插件方式只读一次选项,语言切换与尺寸调整都会被钉死在启动那一刻。
+// size 的兜底归一化在 App.vue:历史 cookie 里可能存着 ElementUI 时代的
+// 'medium',EP v2 只认 large/default/small。
 
 // 设置错误处理器
 setupErrorHandler(app)

@@ -22,7 +22,7 @@ func init() {
 func registerChannelsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.Channels{}
 	r := v1.Group("/nasub").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.WorkbenchGuard()).Use(nasubmw.Audit())
+		Use(nasubmw.WorkbenchGuard()).Use(nasubmw.ActiveGuard()).Use(nasubmw.Audit())
 	{
 		r.GET("/channels", api.GetChannelsList)
 		// 批次意图与子表/远端状态未收敛的渠道（失联渠道页的对账口径）

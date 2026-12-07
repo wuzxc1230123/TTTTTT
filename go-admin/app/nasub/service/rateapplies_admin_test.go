@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"gorm.io/gorm"
+	contractdto "github.com/go-admin-team/go-admin-core/v2/sdk/contract/dto"
 
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service/channels"
@@ -296,7 +297,7 @@ func TestUserGroupsPagingAndFilter(t *testing.T) {
 	// 分页切片：pageSize=2 的第 2 页只剩一条（id 序最后一组）。
 	var rows []dto.UserRateGroupRow
 	if err := s.UserGroups(ctx, caller, 801,
-		dto.UserRatesGetPageReq{Pagination: dto.Pagination{PageIndex: 2, PageSize: 2}},
+		dto.UserRatesGetPageReq{Pagination: dto.Pagination{Pagination: contractdto.Pagination{PageIndex: 2, PageSize: 2}}},
 		&rows, new(int64)); err != nil {
 		t.Fatalf("user groups page 2: %v", err)
 	}
@@ -325,7 +326,7 @@ func TestUserGroupsPagingAndFilter(t *testing.T) {
 	// 越界页：空列表但 count 不丢，前端空态判断要用总数。
 	var empty []dto.UserRateGroupRow
 	if err := s.UserGroups(ctx, caller, 801,
-		dto.UserRatesGetPageReq{Pagination: dto.Pagination{PageIndex: 9}},
+		dto.UserRatesGetPageReq{Pagination: dto.Pagination{Pagination: contractdto.Pagination{PageIndex: 9}}},
 		&empty, &count); err != nil {
 		t.Fatalf("user groups overflow page: %v", err)
 	}

@@ -79,7 +79,7 @@ func SaveSysApi(message storage.Messager) (err error) {
 				}
 				apiTitle, _ := jsonData.Get("paths").Get(urlPath).Get(strings.ToLower(v.HttpMethod)).Get("summary").String()
 
-				err := d.Debug().Where(SysApi{Path: v.RelativePath, Action: v.HttpMethod}).
+				err := d.Where(SysApi{Path: v.RelativePath, Action: v.HttpMethod}).
 					Attrs(SysApi{Handle: v.Handler, Title: apiTitle}).
 					FirstOrCreate(&SysApi{}).
 					//Update("handle", v.Handler).

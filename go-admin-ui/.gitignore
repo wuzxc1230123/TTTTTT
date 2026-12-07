@@ -4,6 +4,10 @@ node_modules/
 node-corepack-bin/
 dist/
 
+# unplugin-vue-components 每次构建自动生成的全局组件类型清单（含解析到的
+# element-plus 组件），属构建产物；编辑器想要提示时跑一次 dev 即得
+components.d.ts
+
 # Synced application views -- what scripts/sync-apps.mjs writes.
 # The single-level "*" (not "**") is what lets the negation below re-include
 # one child; src/apps/_test-fixture is a committed test fixture, not build

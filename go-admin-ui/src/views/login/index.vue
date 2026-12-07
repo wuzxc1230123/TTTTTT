@@ -5,7 +5,7 @@
     <div class="login-card">
       <div class="brand">
         <div class="brand-logo">AI</div>
-        <h1 class="brand-title">AI 供应商系统</h1>
+        <h1 class="brand-title">{{ appName }}</h1>
         <p class="brand-subtitle">{{ $t('login.subtitle') }}</p>
       </div>
 
@@ -94,6 +94,7 @@
 import { getCodeImg } from '@/api/login'
 import { useSystemStore } from '@/stores/system'
 import { useUserStore } from '@/stores/user'
+import { translateAppName } from '@/lang/backend'
 import { User, Lock, Key, View, Hide } from '@element-plus/icons-vue'
 import LangSelect from '@/components/LangSelect'
 
@@ -120,6 +121,11 @@ export default {
     }
   },
   computed: {
+    // Same rule as the sidebar logo: configured name mapped into the current
+    // language, common.appName when nothing is configured.
+    appName() {
+      return translateAppName(this.sysInfo && this.sysInfo.sys_app_name) || this.$t('common.appName')
+    },
     loginRules() {
       return {
         username: [{ required: true, trigger: 'blur', message: this.$t('login.rules.username') }],
@@ -155,7 +161,8 @@ export default {
     getSystemSetting() {
       useSystemStore().settingDetail().then((ret) => {
         this.sysInfo = ret
-        document.title = ret.sys_app_name
+        // 走 translateAppName:英文界面下浏览器页签也显示映射后的名字
+        document.title = translateAppName(ret.sys_app_name)
       })
     },
     getCode() {

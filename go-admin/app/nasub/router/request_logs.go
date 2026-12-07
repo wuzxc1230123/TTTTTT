@@ -26,7 +26,8 @@ func registerRequestLogsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMi
 		r.GET("/request-logs", admin.List)
 	}
 	own := apis.RequestLogOwn{}
-	p := v1.Group("/nasub/portal/request-logs").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole())
+	p := v1.Group("/nasub/portal/request-logs").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
+		Use(nasubmw.ActiveGuard())
 	{
 		p.GET("", own.OwnList)
 	}

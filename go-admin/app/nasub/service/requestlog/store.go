@@ -93,8 +93,13 @@ func commit(ctx context.Context, orm *gorm.DB, fence *syncinfra.LeaseGuard, pool
 }
 
 // note writes the given cursor columns of a pool, creating its row first.
-func note(ctx context.Context, orm *gorm.DB, poolID int64, cols map[string]any) error {
+// fence 是写者的围栏租约：元数据虽轻，被降级的写者迟到也不得把
+// unsupported/last_error 盖到继任者的成功之上（commit 同一条围栏）。
+func note(ctx context.Context, orm *gorm.DB, poolID int64, cols map[string]any, fence *syncinfra.LeaseGuard) error {
 	return orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if fence != nil && !fence.FenceOn(ctx, tx) {
+			return syncinfra.ErrLeaseLost
+		}
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
 			Create(&models.RequestLogCursor{PoolId: poolID}).Error; err != nil {
 			return err
@@ -105,7 +110,7 @@ func note(ctx context.Context, orm *gorm.DB, poolID int64, cols map[string]any) 
 
 // MarkUnsupported records that a pool has no log export to sync: the worker
 // stops asking, and the cursor row says why the pool has no logs.
-func MarkUnsupported(ctx context.Context, orm *gorm.DB, poolID int64) error {
+func MarkUnsupported(ctx context.Context, orm *gorm.DB, poolID int64, fence *syncinfra.LeaseGuard) error {
 	return note(ctx, orm, poolID, map[string]any{
-		"unsupported": true, "last_error": "站点不支持日志导出（/api/log/export）"})
+		"unsupported": true, "last_error": "站点不支持日志导出（/api/log/export）"}, fence)
 }

@@ -22,11 +22,14 @@ func init() {
 func registerSubsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.Suppliers{}
 	r := v1.Group("/nasub/portal/subs").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.Audit())
+		Use(nasubmw.ActiveGuard()).Use(nasubmw.Audit())
 	{
 		r.GET("", api.ListSubSuppliers)
 		r.POST("", api.CreateSubSupplier)
 		// 修改：昵称/密码（空 = 不改）；仅名下 level=3，类型不可改。
 		r.PUT("/:id", api.UpdateSubSupplier)
+		// 启停：翻 sys_user.status——框架登录按 status='2' 取账号，停用即
+		// 登录被拒；旧 JWT 由本组的 ActiveGuard 每请求拦下。仅名下 level=3。
+		r.POST("/:id/status", api.SetSubSupplierStatus)
 	}
 }

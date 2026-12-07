@@ -3,7 +3,7 @@
        picker, pagination and empty states only follow a language change when
        the app is wrapped like this. Passing `locale` to app.use(ElementPlus)
        fixes it at boot instead. -->
-  <el-config-provider :locale="elementLocale">
+  <el-config-provider :locale="elementLocale" :size="epSize">
     <!-- 根容器不再用 id="app":挂载点(index.html)已占用该 id,这里重复
          会让 DOM 出现两个 #app,任何按 id 的查询(getElementById/
          querySelector('#app'))都只命中外层挂载点。 -->
@@ -14,8 +14,9 @@
 </template>
 
 <script>
-import { watch } from 'vue'
+import { computed, watch } from 'vue'
 import { elementLocale } from '@/lang'
+import { useAppStore } from '@/stores/app'
 import { useUserStore } from '@/stores/user'
 import { applyWatermark, removeWatermark } from '@/utils/watermark'
 
@@ -35,7 +36,16 @@ export default {
       { immediate: true }
     )
 
-    return { elementLocale }
+    // 组件尺寸经 config-provider 下发,接替全量引入时代
+    // app.use(ElementPlus, { size }) 的职责。存量 cookie 里可能存着
+    // ElementUI 时代的 'medium'(store 的缺省),EP v2 只认 large/default/
+    // small,越界的归一回 'default'——与旧插件拿到非法值后的实际渲染一致。
+    const appStore = useAppStore()
+    const epSize = computed(() =>
+      ['large', 'default', 'small'].includes(appStore.size) ? appStore.size : 'default'
+    )
+
+    return { elementLocale, epSize }
   }
 }
 </script>

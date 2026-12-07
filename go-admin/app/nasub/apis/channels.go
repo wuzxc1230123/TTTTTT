@@ -65,9 +65,11 @@ func dataScopeOf(c *gin.Context) string {
 func clientErr(e *api.Api, err error, msg string) {
 	var ce *connection.Error
 	if errors.As(err, &ce) {
+		setErrCodeHeader(e, ce.Msg)
 		e.Error(ce.Status, err, ce.Msg)
 		return
 	}
+	setErrCodeHeader(e, msg)
 	e.Error(500, err, msg)
 }
 

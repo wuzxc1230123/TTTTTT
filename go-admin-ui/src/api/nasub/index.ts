@@ -92,6 +92,8 @@ export interface SupplierView {
   madeAt: number
   /** 名下渠道数（含软删）；总代行 = 家族合计（自己+子供应商）。 */
   channels: number
+  /** 总消耗（美元）= 名下渠道用量读数合计×额度单价（含软删，对账单「全周期已用」同源）；总代行 = 家族合计。 */
+  usedUsd: number
 }
 
 /** Supplier list, server-paged; username and nickname match fuzzily, level 1/2/3 filters the tier. */
@@ -125,6 +127,17 @@ export function createSubSupplier(data: { username: string; password: string; ni
 /** 总代修改自己的子供应商：昵称必填，密码空 = 不改；类型不可改。 */
 export function updateSubSupplier(id: number, data: { nickName: string; password?: string }) {
   return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/portal/subs/${id}`, method: 'put', data })
+}
+
+/** 供应商账号启停（管理面）：翻 sys_user.status——框架登录按 status='2' 过滤，
+ *  停用即登录被拒；已签发的旧 JWT 由后端工作台路由的 ActiveGuard 拦下。 */
+export function setSupplierStatus(id: number, enabled: boolean) {
+  return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/users/${id}/status`, method: 'post', data: { enabled }})
+}
+
+/** 总代启停自己的子供应商（工作台面）；停用即登录被拒。 */
+export function setSubSupplierStatus(id: number, enabled: boolean) {
+  return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/portal/subs/${id}/status`, method: 'post', data: { enabled }})
 }
 
 /** 登记一笔结账：billIds 是本次结清的批次账单——服务端置为已结算并指向本笔
@@ -187,6 +200,8 @@ export interface SettleBillRow {
   faceUsd: number
   rate: number
   payableUsd: number
+  /** 冻结时点该分组有待审批的折扣申请——本张按现价冻结，审批通过后自下一张账起才变。 */
+  ratePending?: boolean
 }
 
 /** 一张账单的逐渠道消耗明细（出账时点冻结的面额）：一张账单的明细面额之
@@ -773,7 +788,11 @@ export interface ChannelMatchOutcome {
 export function addChannel(data: Record<string, unknown>) {
   return request<ApiResponse<{ ids: number[]; label?: string;
     supply_id?: number; matches?: ChannelMatchOutcome[]; replayed?: boolean }>>({
-    url: '/api/v1/nasub/channels', method: 'post', data
+    url: '/api/v1/nasub/channels', method: 'post', data,
+    // 提交在请求内同步推送外部站点：批量多模板多站点轻松超全局 10s——
+    // 后端实际成功落库，前端却报超时，用户重试只会收到"回放"弹窗。
+    // 与 testChannel 同口径放宽（服务端最长 90s）。
+    timeout: 100000
   })
 }
 
@@ -1287,5 +1306,59 @@ export function addProxyPool(items: ProxyPoolAddItem[]) {
 export function deleteProxyPool(id: number) {
   return request<ApiResponse<{ migrated: number; cleared: number }>>({
     url: `/api/v1/nasub/proxy-pool/${id}`, method: 'delete'
+  })
+}
+
+// ---- 播报（「配置与运维 · 播报管理」+ 导航栏播报条）----
+
+/** 一行播报：导航栏下方的播报条按 id 倒序轮播（最新在前），enabled=false 即撤下。 */
+export interface BroadcastItem {
+  id: number
+  title: string
+  content: string
+  enabled: boolean
+  /** unix 秒 */
+  createdAt: number
+}
+
+/** 播报管理列表（服务端分页，含停用）；keyword 对标题/正文模糊匹配，status 取 enabled / disabled。 */
+export function listBroadcasts(params?: { keyword?: string; status?: string; pageIndex?: number; pageSize?: number }) {
+  return request<ApiResponse<{ list: BroadcastItem[]; count: number }>>({
+    url: '/api/v1/nasub/broadcasts', method: 'get', params
+  })
+}
+
+/** 生效播报（播报条数据源，登录即可调）：启用的全部，倒序，截前 50 条。 */
+export function listActiveBroadcasts() {
+  return request<ApiResponse<{ list: BroadcastItem[] }>>({
+    url: '/api/v1/nasub/broadcasts/active', method: 'get'
+  })
+}
+
+/** 发布播报：标题必填（≤64 字），正文可选（≤255 字）；发布即进播报条队首。 */
+export function addBroadcast(data: { title: string; content?: string }) {
+  return request<ApiResponse<BroadcastItem>>({
+    url: '/api/v1/nasub/broadcasts', method: 'post', data
+  })
+}
+
+/** 修改播报的标题与正文（启停走 setStatus）。 */
+export function updateBroadcast(id: number, data: { title: string; content?: string }) {
+  return request<ApiResponse<unknown>>({
+    url: `/api/v1/nasub/broadcasts/${id}`, method: 'put', data
+  })
+}
+
+/** 启停：停用立即从播报条撤下；启用回到倒序队列原位。 */
+export function setBroadcastStatus(id: number, enabled: boolean) {
+  return request<ApiResponse<unknown>>({
+    url: `/api/v1/nasub/broadcasts/${id}/status`, method: 'post', data: { enabled }
+  })
+}
+
+/** 删除播报（软删，审计留档）；播报条下一轮取用即不再出现。 */
+export function deleteBroadcast(id: number) {
+  return request<ApiResponse<unknown>>({
+    url: `/api/v1/nasub/broadcasts/${id}`, method: 'delete'
   })
 }

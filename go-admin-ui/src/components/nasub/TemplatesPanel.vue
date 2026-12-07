@@ -299,7 +299,7 @@
     </el-form>
     <template #footer>
       <el-button @click="form.visible = false">{{ $t('common.dialogCancel') }}</el-button>
-      <el-button type="primary" :disabled="!ready" @click="save">{{ $t('nasub.templates.saveTpl') }}</el-button>
+      <el-button type="primary" :loading="saving" :disabled="!ready" @click="save">{{ $t('nasub.templates.saveTpl') }}</el-button>
     </template>
   </el-dialog>
 </template>

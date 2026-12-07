@@ -414,7 +414,7 @@ func (e Suppliers) ListSettlements(c *gin.Context) {
 //
 //	@Summary      子供应商列表（总代工作台，分页）
 //	@Description  仅总供应商可访问：名下（create_by 链）level=3 的子供应商，
-//	@Description  带名下渠道（主表批次数）/已用/已结/待结（水位按总代的结账行，与结算弹窗同口径）
+//	@Description  带名下渠道（主表批次数）与总消耗（usedUsd，自己的用量读数；家族归结到总代结算）
 //	@Tags         nasub-subs
 //	@Param        username   query  string  false  "账号模糊匹配"
 //	@Param        nick_name  query  string  false  "昵称模糊匹配"
@@ -505,4 +505,73 @@ func (e Suppliers) UpdateSubSupplier(c *gin.Context) {
 		return
 	}
 	e.OK(nil, "子供应商已修改")
+}
+
+// SetSupplierStatus
+//
+//	@Summary      供应商账号启停
+//	@Description  翻 sys_user.status（"2" 启用 / "1" 停用）。框架登录按 status='2'
+//	@Description  过滤，停用即登录被拒；供应商可达的接口挂 ActiveGuard 兜住旧 JWT。
+//	@Tags         nasub-users
+//	@Param        id    path  int                    true  "sys_user id"
+//	@Param        body  body  dto.SupplierStatusReq  true  "enabled"
+//	@Security    Bearer
+//	@Success     200  {object} response.Response
+//	@Router       /api/v1/nasub/users/{id}/status [post]
+func (e Suppliers) SetSupplierStatus(c *gin.Context) {
+	s := service.Suppliers{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	req := dto.SupplierStatusReq{}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	if err := s.SetSupplierStatus(c.Request.Context(), supplierCaller(c), id, req.Enabled,
+		user.GetUserId(c), user.GetUserName(c)); err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(nil, map[bool]string{true: "账号已启用", false: "账号已停用"}[req.Enabled])
+}
+
+// SetSubSupplierStatus
+//
+//	@Summary      子供应商账号启停
+//	@Description  总代启停一名名下子供应商（层级 + create_by 双校验）；停用即登录被拒
+//	@Tags         nasub-subs
+//	@Param        id    path  int                    true  "sys_user id"
+//	@Param        body  body  dto.SupplierStatusReq  true  "enabled"
+//	@Security    Bearer
+//	@Success     200  {object} response.Response
+//	@Router       /api/v1/nasub/portal/subs/{id}/status [post]
+func (e Suppliers) SetSubSupplierStatus(c *gin.Context) {
+	s := service.Suppliers{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	req := dto.SupplierStatusReq{}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	caller := supplierCaller(c)
+	if err := s.SetSubSupplierStatus(c.Request.Context(), caller.UserID, id, req.Enabled, caller.Username); err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(nil, map[bool]string{true: "子供应商已启用", false: "子供应商已停用"}[req.Enabled])
 }

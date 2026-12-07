@@ -1,6 +1,8 @@
 <template>
   <div :class="{'show':show}" class="header-search">
-    <svg-icon class-name="search-icon" icon-class="search" @click.stop="click" />
+    <span class="search-btn" @click.stop="click">
+      <svg-icon class-name="search-icon" icon-class="search" />
+    </span>
     <el-select
       ref="headerSearchSelect"
       v-model="search"
@@ -161,12 +163,39 @@ export default {
 
 <style lang="scss" scoped>
 .header-search {
+  // 右侧图标排统一走 36px 圆钮(见 Navbar 的 .right-menu-item.hover-effect)。
+  // 根节点只负责把圆钮和展开后的搜索框横向排开,自身不吃满头部高度,
+  // 由 .right-menu 的 flex 负责垂直居中,展开的 210px 输入框也不会撑圆钮。
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
   font-size: 0 !important;
 
-  .search-icon {
+  // 圆钮配方与 Navbar 的 hover-effect 保持一致。圆套在图标这一半上而不是
+  // 根节点上:search 是"图标 + 展开输入框"的复合体,输入框展开时不能把
+  // 圆一起撑大。
+  .search-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 36px;
+    height: 36px;
+    font-size: 16px;
+    color: var(--ga-text-2);
+    border: 1px solid var(--ga-border-light);
+    border-radius: 50%;
+    background: var(--ga-bg-container);
     cursor: pointer;
-    font-size: 18px;
-    vertical-align: middle;
+    transition: background var(--ga-dur) var(--ga-ease),
+      color var(--ga-dur) var(--ga-ease),
+      border-color var(--ga-dur) var(--ga-ease);
+
+    &:hover {
+      background: var(--el-color-primary-light-9);
+      border-color: var(--el-color-primary-light-5);
+      color: var(--ga-brand);
+    }
   }
 
   .header-search-select {

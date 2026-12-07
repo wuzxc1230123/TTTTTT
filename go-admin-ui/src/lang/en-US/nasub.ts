@@ -43,6 +43,7 @@ export default {
     name: 'Name',
     madeAt: 'Supplier since',
     channels: 'Channels',
+    usedCol: 'Total used',
     make: 'Make supplier',
     createTitle: 'Create supplier',
     createHint: 'The account is created with the supplier workspace role and its profile in one step; password 6–128 characters.',
@@ -81,6 +82,15 @@ export default {
     level1: 'Supplier',
     level2: 'Master supplier',
     level3: 'Sub-supplier',
+    statusCol: 'Status',
+    ratePendingTag: 'Rate pending',
+    statusNormal: 'Active',
+    statusAll: 'All statuses',
+    statusEnable: 'Enable',
+    statusDisable: 'Disable',
+    statusConfirm: 'Confirm to {verb} the account "{name}"? A disabled account can no longer sign in (existing sessions are blocked too).',
+    statusOn: 'Account enabled',
+    statusOff: 'Account disabled',
     levelChangeHint: 'Promoting swaps in the master-supplier role (sub-supplier management); demoting takes it back. The supplier must sign in again for it to apply.',
     newPwd: 'New password',
     newPwdHint: 'Leave empty to keep the current one',
@@ -152,13 +162,19 @@ export default {
     hint: 'Effective rate = own latest approved application > master-supplier family rate > group rate > 1 (same rule as billing); the Pending column shows the user\'s pending application rate. Setting and resetting take effect from the next bill (cut per batch daily at UTC 00:05); frozen bills stay as they were.'
   },
   bills: {
-    date: 'Bill date'
+    date: 'Bill date',
+    utcHint: 'Bill days are UTC days (frozen at 00:05 UTC — 8 hours ahead of Beijing time)'
   },
   subs: {
     createTitle: 'Create sub-supplier',
     createHint: 'Creates the account with the workspace role and a tier-3 profile under this master supplier; password 6–128 chars.',
     familyHint: 'Sub-supplier usage rolls up to this master supplier for settlement: their channels appear in the settle dialog alongside your own.',
-    viewChannels: 'Manage channels'
+    viewChannels: 'Manage channels',
+    statusEnable: 'Enable',
+    statusDisable: 'Disable',
+    statusConfirm: 'Confirm to {verb} the sub-supplier "{name}"? A disabled account can no longer sign in (existing sessions are blocked too).',
+    statusOn: 'Sub-supplier enabled',
+    statusOff: 'Sub-supplier disabled'
   },
   // Admin channels page, supply (main-table) view: one row per submission
   supplies: {
@@ -462,6 +478,7 @@ Example: https://bedrock-mantle.us-east-1.api.aws`,
     labelPh: 'e.g. Customer A',
     labelHint: 'Required; the batch name is generated as "label-date-time-nonce" (unique per batch)',
     labelRequired: 'Please fill in the batch name',
+    typeLoadFail: 'Failed to load channel types',
     advanced: 'Advanced (model mapping · RPM · proxy)',
     typeNoUrlHint: 'No address needed — the platform pushes it from the plan. Just paste your API key.',
     rpmEnable: 'Enable RPM protection',
@@ -664,6 +681,7 @@ Example: https://bedrock-mantle.us-east-1.api.aws`,
     batchDisable: 'Disable selected',
     batchEnableOk: '{n} group(s) enabled',
     batchDisableOk: '{n} group(s) disabled',
+    batchPartial: 'Partially done: {ok} succeeded, {fail} failed (unchanged rows can be retried)',
     enableOk: 'Group enabled',
     disableOk: 'Group disabled (counts as ungrouped)',
     saveOk: 'Group saved',
@@ -868,5 +886,39 @@ Example: https://bedrock-mantle.us-east-1.api.aws`,
     batchConflicts: '{count} model(s) skipped because another model derives the same request name',
     batchApply: 'Add {count} mapping(s)',
     batchCurrentInvalid: '{name} is not a valid mapping object right now — fix it in the editor before batch adding'
+  },
+  broadcast: {
+    hint: 'Broadcasts show in the strip under the navbar for every signed-in user, newest first — each one scrolls across and the next starts when it finishes; the list refreshes every 5 minutes. Disabling pulls one at once, deleting is final.',
+    colTitle: 'Title',
+    colContent: 'Content',
+    colStatus: 'Status',
+    colCreatedAt: 'Created',
+    searchLabel: 'Keyword',
+    keywordPh: 'Fuzzy match on title / content',
+    searchStatus: 'Status',
+    statusAll: 'All',
+    statusEnabled: 'Enabled',
+    statusDisabled: 'Disabled',
+    addTitle: 'New broadcast',
+    editTitle: 'Edit broadcast',
+    titlePh: 'A model name or topic — shown in bold',
+    contentPh: 'e.g. Per model: TPM 200,000,000 | RPM 20,000',
+    contentHint: 'Optional; title and content render on one line in the strip, long text is ellipsized.',
+    rules: {
+      titleRequired: 'Title is required',
+      titleMax: 'Title is limited to 64 characters',
+      contentMax: 'Content is limited to 255 characters'
+    },
+    saveOk: 'Saved',
+    enableOk: 'Enabled',
+    disableOk: 'Disabled',
+    deleteOk: 'Deleted',
+    deleteConfirm: 'It leaves the strip at once. Delete "{title}"?',
+    emptyHint: 'No broadcasts yet. Publish the first one with "New broadcast".'
+  },
+  broadcastBar: {
+    label: 'Broadcast',
+    next: 'Next',
+    clickHint: 'Click to read the full text'
   }
 }

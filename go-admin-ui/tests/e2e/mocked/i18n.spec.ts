@@ -38,14 +38,14 @@ test.describe('switching language', () => {
 
     await openList(page)
     const sidebar = page.locator('.sidebar-container')
-    // The fixture's title is 'User'; the language pack's is 'User Management'.
+    // The fixture's title is 'User'; the language pack's is 'Users'.
     // Two different strings is what makes this assertion mean anything.
     await expect(sidebar).toContainText('User')
 
     reloaded = false
     await switchTo(page, 'English')
 
-    await expect(sidebar).toContainText('User Management')
+    await expect(sidebar).toContainText('Users')
     expect(reloaded, 'the page reloaded instead of re-rendering').toBe(false)
   })
 
@@ -58,7 +58,7 @@ test.describe('switching language', () => {
     await expect(breadcrumb).toContainText('User')
 
     await switchTo(page, 'English')
-    await expect(breadcrumb).toContainText('User Management')
+    await expect(breadcrumb).toContainText('Users')
   })
 
   test('translates tabs that were already open', async({ page }) => {
@@ -69,7 +69,7 @@ test.describe('switching language', () => {
     await expect(tabs).toContainText('User')
 
     await switchTo(page, 'English')
-    await expect(tabs).toContainText('User Management')
+    await expect(tabs).toContainText('Users')
   })
 
   test('translates dictionary labels on a page already on screen', async({ page }) => {
@@ -142,10 +142,10 @@ test.describe('switching language', () => {
   test('keeps the language across a reload', async({ page }) => {
     await openList(page)
     await switchTo(page, 'English')
-    await expect(page.locator('.sidebar-container')).toContainText('User Management')
+    await expect(page.locator('.sidebar-container')).toContainText('Users')
 
     await page.reload()
-    await expect(page.locator('.sidebar-container')).toContainText('User Management', { timeout: 15000 })
+    await expect(page.locator('.sidebar-container')).toContainText('Users', { timeout: 15000 })
   })
 
   test('leaves a menu with no translation showing its own title', async({ page }) => {
@@ -211,7 +211,7 @@ test.describe('switching language', () => {
     await expect(input).toBeVisible()
     await input.pressSequentially('User')
     // Same query, rebuilt index: now the translated title.
-    await expect(results.first()).toHaveText('Admin > User Management')
+    await expect(results.first()).toHaveText('Admin > Users')
   })
 
   test('follows the language in the browser tab', async({ page }) => {
@@ -223,7 +223,7 @@ test.describe('switching language', () => {
     await expect(page).toHaveTitle(/User/)
 
     await switchTo(page, 'English')
-    await expect(page).toHaveTitle(/User Management/)
+    await expect(page).toHaveTitle(/Users/)
   })
 
   test('says so when the language pack cannot be loaded', async({ page }) => {
@@ -243,7 +243,7 @@ test.describe('switching language', () => {
     await expect(page.locator('.el-message--error')).toBeVisible()
     // And the interface is still the language it was, rather than half-switched.
     await expect(page.locator('.sidebar-container')).toContainText('User')
-    await expect(page.locator('.sidebar-container')).not.toContainText('User Management')
+    await expect(page.locator('.sidebar-container')).not.toContainText('Users')
   })
 
   /**
@@ -506,11 +506,11 @@ test.describe('switching language', () => {
     // Going one way can pass on a stale-but-correct-looking first render.
     await openList(page)
     await switchTo(page, 'English')
-    await expect(page.locator('.sidebar-container')).toContainText('User Management')
+    await expect(page.locator('.sidebar-container')).toContainText('Users')
 
     await switchTo(page, '简体中文')
     await expect(page.locator('#tags-view-container')).toContainText('User')
-    await expect(page.locator('#breadcrumb-container')).not.toContainText('User Management')
+    await expect(page.locator('#breadcrumb-container')).not.toContainText('Users')
   })
 })
 
@@ -590,7 +590,7 @@ test.describe('a visitor who has not picked a language', () => {
       // en-GB, not en-US: the match is on the language subtag, so every English
       // region has to reach the one English pack we ship.
       await openList(page)
-      await expect(page.locator('.sidebar-container')).toContainText('User Management')
+      await expect(page.locator('.sidebar-container')).toContainText('Users')
     })
   })
 
@@ -601,7 +601,7 @@ test.describe('a visitor who has not picked a language', () => {
       await openList(page)
       const sidebar = page.locator('.sidebar-container')
       await expect(sidebar).toContainText('User')
-      await expect(sidebar).not.toContainText('User Management')
+      await expect(sidebar).not.toContainText('Users')
     })
   })
 })

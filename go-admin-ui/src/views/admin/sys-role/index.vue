@@ -199,7 +199,7 @@ const { sys_normal_disable } = useDict('sys_normal_disable')
 const table = useTable<SysRole, SysRoleQuery>({
   api: listRole,
   idKey: 'roleId',
-  defaultQuery: () => ({ roleName: undefined, roleKey: undefined, status: '1' })
+  defaultQuery: () => ({ roleName: undefined, roleKey: undefined, status: STATUS_NORMAL })
 })
 
 // ── Menu tree, shared by create and edit ──────────────────────────

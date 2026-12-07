@@ -135,8 +135,10 @@ func TestWriteSnapshotsBatchAndStatusZeroKeepsColumn(t *testing.T) {
 	if ch.CachedStatus == nil || *ch.CachedStatus != 1 {
 		t.Fatalf("channel 1: status = %v, want the kept 1 (status 0 is unknown, not disabled)", ch.CachedStatus)
 	}
-	if ch.CachedUsedQuota == nil || *ch.CachedUsedQuota != 7 {
-		t.Fatalf("channel 1: quota = %v, want 7", ch.CachedUsedQuota)
+	if ch.CachedUsedQuota == nil || *ch.CachedUsedQuota != 100 {
+		// 只向前：存量 100 高于本轮读数 7（轻量/部分读的合计会短暂偏低），
+		// 低读数不得打回高金额读数。
+		t.Fatalf("channel 1: quota = %v, want the kept 100 (only-forward)", ch.CachedUsedQuota)
 	}
 	if ch.ModelsSynced != "keep-me" {
 		t.Fatalf("channel 1: models_synced = %q, want the kept keep-me (empty models is unknown, not clear)", ch.ModelsSynced)
@@ -149,8 +151,14 @@ func TestWriteSnapshotsBatchAndStatusZeroKeepsColumn(t *testing.T) {
 		if ch.CachedStatus == nil || *ch.CachedStatus != 2 {
 			t.Fatalf("channel %d: status = %v, want 2", id, ch.CachedStatus)
 		}
-		if ch.CachedUsedQuota == nil || *ch.CachedUsedQuota != float64(7*id) {
-			t.Fatalf("channel %d: quota = %v, want %d", id, ch.CachedUsedQuota, 7*id)
+		// 只向前：存量 100 与本轮读数 7*id 取大——id=2 的读数 14 低于存量，
+		// 保持 100；id≥250 的读数高于存量，正常覆盖。
+		want := float64(7 * id)
+		if want < 100 {
+			want = 100
+		}
+		if ch.CachedUsedQuota == nil || *ch.CachedUsedQuota != want {
+			t.Fatalf("channel %d: quota = %v, want %v", id, ch.CachedUsedQuota, want)
 		}
 		if id == 2 { // the one row that carried its own models this round
 			if ch.ModelsSynced != "m-x" {
@@ -165,7 +173,8 @@ func TestWriteSnapshotsBatchAndStatusZeroKeepsColumn(t *testing.T) {
 			t.Fatalf("channel %d: updated_at not stamped", id)
 		}
 	}
-	// And the single-row form the write paths use keeps its behavior.
+	// And the single-row form the write paths use keeps its behavior（消耗列
+	// 仍只向前：99 低于存量 100，状态正常覆盖、金额保持）。
 	if err := WriteSnapshots(context.Background(), db, []SnapshotRow{{ChannelID: 3, Snapshot: Snapshot{Status: 1, UsedQuota: 99}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -173,8 +182,8 @@ func TestWriteSnapshotsBatchAndStatusZeroKeepsColumn(t *testing.T) {
 	if err := db.First(&ch, "id = ?", 3).Error; err != nil {
 		t.Fatal(err)
 	}
-	if ch.CachedStatus == nil || *ch.CachedStatus != 1 || *ch.CachedUsedQuota != 99 {
-		t.Fatalf("channel 3: %v/%v, want 1/99", ch.CachedStatus, ch.CachedUsedQuota)
+	if ch.CachedStatus == nil || *ch.CachedStatus != 1 || *ch.CachedUsedQuota != 100 {
+		t.Fatalf("channel 3: %v/%v, want 1/100 (only-forward)", ch.CachedStatus, ch.CachedUsedQuota)
 	}
 }
 

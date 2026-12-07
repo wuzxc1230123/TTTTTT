@@ -81,10 +81,19 @@ func (s *singleWriter) release(ctx context.Context) {
 	s.conn.Close()
 }
 
+// lockPingTimeout bounds one liveness ping: the monitor pings and renews the
+// fencing lease on the same goroutine, so an unbounded ping on a hung
+// connection deferred the renewal past the lease TTL — the successor claimed
+// while this writer still believed itself the writer. A ping that cannot
+// answer in 5s IS a lost connection.
+const lockPingTimeout = 5 * time.Second
+
 // held pings the connection: a lost connection lost the lock with it. true
 // while the lock is this process's.
 func (s *singleWriter) held(ctx context.Context) bool {
-	return s.conn.PingContext(ctx) == nil
+	pctx, cancel := context.WithTimeout(ctx, lockPingTimeout)
+	defer cancel()
+	return s.conn.PingContext(pctx) == nil
 }
 
 var _ = pkg.GenerateMsgIDFromContext

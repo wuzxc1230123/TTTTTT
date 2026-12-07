@@ -44,7 +44,7 @@ func (e *RateApplies) List(ctx context.Context, c channels.Caller, q dto.RateApp
 			db = db.Where("ra.channel_group_id = ?", q.ChannelGroupId)
 		}
 		if u := strings.TrimSpace(q.Username); u != "" {
-			db = db.Where("ra.owner_user_id IN (SELECT u3.user_id FROM sys_user u3 WHERE u3.username LIKE ?)", "%"+u+"%")
+			db = db.Where("ra.owner_user_id IN (SELECT u3.user_id FROM sys_user u3 WHERE u3.username LIKE ? ESCAPE '\\')", "%"+channels.EscapeLike(u)+"%")
 		}
 		return db
 	}

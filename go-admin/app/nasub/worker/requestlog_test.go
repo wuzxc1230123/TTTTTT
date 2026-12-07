@@ -181,8 +181,8 @@ func TestRequestLogTickStoresTheOwnedConsumeRows(t *testing.T) {
 	if c := cursorRow(t, p, 98); c.CursorAt < now-30 || c.CursorAt > ask[1] || c.LastError != "" {
 		t.Fatalf("cursor = %+v, want it at the window's end %d", c, ask[1])
 	}
-	if p.realtimeAt[98] != 0 {
-		t.Fatalf("the sync moved the realtime cursor to %d", p.realtimeAt[98])
+	if p.cur(98).realtimeAt != 0 {
+		t.Fatalf("the sync moved the realtime cursor to %d", p.cur(98).realtimeAt)
 	}
 
 	// 下一轮（十分钟后）：窗口从上一轮游标回退一个重叠期起，重读的那一行被键挡掉。
@@ -396,8 +396,8 @@ func TestRequestLogTickKeepsAMiscountedStreamsRows(t *testing.T) {
 	if c := cursorRow(t, p, 98); c.CursorAt != now-60-1 {
 		t.Fatalf("cursor = %+v, want the checkpoint at the oldest read second − 1 (%d)", c, now-61)
 	}
-	if p.realtimeAt[98] != 0 {
-		t.Fatalf("the sync moved the realtime cursor to %d", p.realtimeAt[98])
+	if p.cur(98).realtimeAt != 0 {
+		t.Fatalf("the sync moved the realtime cursor to %d", p.cur(98).realtimeAt)
 	}
 
 	// 下一轮重读，站点还是这么报：读到的都在旧游标之前，流却已经从它们上面

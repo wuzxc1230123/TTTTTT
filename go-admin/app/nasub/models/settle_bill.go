@@ -34,11 +34,21 @@ type SettleBill struct {
 	ChannelCount int     // 出账时批次下的渠道数（含软删）
 	QuotaStart   float64 `gorm:"type:decimal(18,6);not null;default:0"` // 期初：出账时批次的已出账读数
 	QuotaEnd     float64 `gorm:"type:decimal(18,6);not null;default:0"` // 期末：批次合计读数
+	// QuotaStartStr 是水位 CAS 的精确参数（不入库）：DECIMAL 列经 float64 读
+	// 取在高位有效数字（quota ≳16 位）下丢末位，等值比较从此处回不去——冻结
+	// 时把 billed_quota 以 CAST(... AS CHAR) 带出，CAS 用 CAST(? AS DECIMAL)
+	// 与列逐位比较，浮点不再参与等值判断。空则按 QuotaStart 六位小数回退
+	// （测试直填浮点的场景）。
+	QuotaStartStr string `gorm:"-"`
 	WindowStart  int64   // 窗口起点（上次出账时刻，Unix 秒；首次为 0）
 	WindowEnd    int64   // 窗口终点（出账时刻，Unix 秒）
 	FaceUsd      float64 `gorm:"type:decimal(18,6)"` // 面额 = (end−start) × 单位
 	Rate         float64 `gorm:"type:decimal(18,6)"` // 记账时点的生效折扣
 	PayableUsd   float64 `gorm:"type:decimal(18,6)"` // 应付 = 面额 × 折扣
+	// RatePending：冻结时点该分组的归属人或其总代有待审批的折扣申请——本张
+	// 账单按现价冻结，审批通过后自下一张账起才变化。标记给结算弹窗：供应商
+	// 核对时知道「这张的折扣会变」，而不是把旧价当成定论。
+	RatePending bool
 	Status       int     `gorm:"index:idx_bill_owner_status,priority:2"`
 	SettlementId int     `gorm:"index"` // 结算后指向 nasub_settlement.id
 	SettledAt    *int64  // 置为已结算的时刻（Unix 秒）

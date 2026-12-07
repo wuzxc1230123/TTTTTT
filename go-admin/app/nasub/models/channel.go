@@ -104,6 +104,13 @@ type ChannelPlacement struct {
 	StatusDirty      bool
 	ConfigDirty      bool
 	KeysDirty        bool
+	// Abandoned 是补推放弃的终态标记（GiveUpDirty 置位，MarkDirty 清零）：
+	// 停泊投放的脏标志保留的是"与站点不一致"的事实，但不再代表一次在途
+	// 的投递——派生口径（批次在途判据、承载判据、快照降级）必须把它排除，
+	// 否则一个停泊渠道会永久钉死批次状态与快照（派生 SQL 把它当在途，批次
+	// 翻不到终态、DemoteGoneStatuses 也不敢降级）。失联页照常展示
+	// （LastError 与脏标志还在），运营 MarkDirty（重新编辑/启停）即清零再入队。
+	Abandoned bool
 	// ExternalNote 是最近一次站点带外改动的归因 JSON（操作人/动作/时间）：
 	// 失联渠道页「来源」列的数据源；空 = 无带外改动记录。我方自己的推送
 	// （审计操作者 == 池的 service_identity）不落此列。

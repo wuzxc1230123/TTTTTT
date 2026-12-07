@@ -21,6 +21,9 @@ export default {
     // Kept distinct from layout.settings.title ('页面设置' / 'Page Settings'):
     // the two headings are different strings in Chinese and translating them
     // to the same English would hide that.
-    title: 'System Layout Settings'
+    title: 'System Layout Settings',
+    // The check mark in the corner of the selected theme preview -- screen
+    // readers only; visually the icon is its own meaning.
+    checkIcon: 'Icon: check'
   }
 }

@@ -52,12 +52,26 @@ var (
 	settleDeadlineHits = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "nasub_settle_deadline_hits_total", Help: "daily billing rounds cut at their 00:30 UTC wall",
 	})
+	// 读数-账面漂移对账（service.BillDrift）：合并读数跌破出账水位的批次与
+	// 其未计费缺口——站点重置属业务决定，系数漂移/sweep 漏读是补偿路径没
+	// 接住；持续为正或增长就是需要人看的信号。
+	billDriftBatches = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "nasub_bill_drift_below_batches", Help: "batches whose merged reading sits below their billing watermark",
+	})
+	billDriftQuota = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "nasub_bill_drift_below_quota", Help: "quota units of merged reading below the billing watermark (unbilled pending recovery)",
+	})
+	// 后台循环的 panic 计数（loopGuard）：非零 = 有任务崩溃重启过——护栏把
+	// 爆炸半径压到单个任务，但反复非零说明那段代码或数据有病。
+	loopPanics = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "nasub_worker_loop_panics_total", Help: "worker job rounds ended in a panic (restarted after backoff), by loop",
+	}, []string{"loop"})
 )
 
 func init() {
 	prometheus.MustRegister(placementPending, pushFailures, poolUp, requestLogSynced, requestLogLag,
 		upstreamCalls, upstreamLimited, refreshAge, refreshChanged, budgetRemaining, billSweepLeft,
-		settleDeadlineHits)
+		settleDeadlineHits, billDriftBatches, billDriftQuota, loopPanics)
 }
 
 // setPlacementCounts is the Pusher's once-a-round queue depth.

@@ -258,6 +258,7 @@
 
 <script setup lang="ts" generic="TRow extends object, TQuery extends object">
 import { ref, computed, watch, useSlots, type Ref } from 'vue'
+import { ElCard } from 'element-plus'
 import { ArrowDown, Plus, Refresh, Search } from '@element-plus/icons-vue'
 import Pagination from '@/components/Pagination/index.vue'
 import ActionsCell from './ActionsCell'
@@ -424,7 +425,10 @@ watch(asCards, () => {
 const cols = computed(() => colsFor(panelWidth.value))
 
 // Both halves are drawn the same way, so what a panel is gets said once.
-const panelTag = computed(() => (props.panels ? 'el-card' : 'div'))
+// 用组件对象而非 'el-card' 字符串:字符串在运行时按全局注册解析,按需引入
+// 后 el-card 不再全局注册,面板会退化成无名标签、间距塌成 0(这一坑由
+// protable-layout e2e 抓到)。:is 接受组件对象,与解析器无关。
+const panelTag = computed(() => (props.panels ? ElCard : 'div'))
 const panelProps = computed(() => (props.panels ? { shadow: 'never' } : {}))
 
 // 默认展开：筛选条件全部直接可见（用户无需点「展开」找条件）；

@@ -23,8 +23,11 @@ const flatten = (value: unknown, prefix = ''): string[] => {
  * Chinese falls through to the database value. Including them would report the
  * design as 57 missing keys. Their keys are checked against the backend's own
  * seed data instead -- scripts/check-i18n-data.mjs.
+ *
+ * brand is excluded for the same reason: it maps the configured product name
+ * (sys_config.sys_app_name), and zh-CN renders that configuration as-is.
  */
-const DATABASE_BACKED = ['menu', 'dict']
+const DATABASE_BACKED = ['menu', 'dict', 'brand']
 
 const keysOf = (pack: Record<string, unknown>) =>
   Object.entries(pack)

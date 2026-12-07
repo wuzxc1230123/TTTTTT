@@ -33,9 +33,16 @@ func sysStaticFileRouter(r *gin.RouterGroup) {
 	// /static 含用户上传目录(uploadfile):以 CSP sandbox 服务,上传文件内
 	// 即便混入 html/svg/脚本也不会在站内执行 —— 掐断存储型 XSS 的执行端。
 	// nosniff 防止浏览器嗅探改判类型。图片作为 <img> 引用不受影响。
+	//
+	// 缓存头在 handler 里下发(middleware.NoCache 已放行 /static/):文件名是
+	// UUID、写定不变,public+max-age 让头像等反复引用的资源吃到浏览器缓存;
+	// Expires 显式清掉,NoCache 中间件历史上盖的 1970 不应再出现。c.File 底层
+	// 的 http.ServeContent 仍按文件修改时间答复 If-Modified-Since(304)。
 	staticHandler := func(c *gin.Context) {
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Header("Content-Security-Policy", "sandbox")
+		c.Header("Cache-Control", "public, max-age=86400")
+		c.Header("Expires", "")
 		c.File("./static" + c.Param("filepath"))
 	}
 	r.GET("/static/*filepath", staticHandler)

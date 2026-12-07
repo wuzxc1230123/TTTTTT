@@ -55,10 +55,12 @@ func GroupRateByTemplate(ctx context.Context, orm *gorm.DB) (map[int64]float64, 
 // agent's > the group's rate > 1), keyed by the batch's group instead of a
 // template's. Unlike EffectiveRates, a display read that falls back to the
 // face rate when a query fails, a failure here is returned: a bill priced at
-// a fallback rate is a wrong bill.
+// a fallback rate is a wrong bill. pending 记录冻结时点待审批的申请（owner
+// 或其总代）——本张账单按现价冻结但现价可能变，结算弹窗据此标记。
 type RateIndex struct {
 	groups   map[int]models.ChannelGroup
 	approved map[[2]int]float64
+	pending  map[[2]int]bool
 }
 
 // LoadRateIndex reads the index a round resolves its rates against.
@@ -67,7 +69,7 @@ func LoadRateIndex(ctx context.Context, orm *gorm.DB) (*RateIndex, error) {
 	if err := orm.WithContext(ctx).Where("enabled = ?", true).Find(&groups).Error; err != nil {
 		return nil, err
 	}
-	idx := &RateIndex{groups: make(map[int]models.ChannelGroup, len(groups)), approved: map[[2]int]float64{}}
+	idx := &RateIndex{groups: make(map[int]models.ChannelGroup, len(groups)), approved: map[[2]int]float64{}, pending: map[[2]int]bool{}}
 	for _, g := range groups {
 		idx.groups[g.Id] = g
 	}
@@ -82,6 +84,17 @@ func LoadRateIndex(ctx context.Context, orm *gorm.DB) (*RateIndex, error) {
 	}
 	for _, r := range rows { // id 序：后写覆盖 = 最新通过的申请生效
 		idx.approved[[2]int{r.Owner, r.Group}] = r.Rate
+	}
+	var prows []struct {
+		Owner int
+		Group int `gorm:"column:c_group"`
+	}
+	if err := orm.WithContext(ctx).Raw(`SELECT owner_user_id AS owner, channel_group_id AS c_group
+		FROM nasub_rate_apply WHERE status = ?`, models.RateApplyPending).Scan(&prows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range prows {
+		idx.pending[[2]int{r.Owner, r.Group}] = true
 	}
 	return idx, nil
 }
@@ -104,6 +117,27 @@ func (x *RateIndex) Of(owner, admin, groupID int) (rate float64, name string) {
 		}
 	}
 	return g.SettleRate, g.Name
+}
+
+// HasPending answers whether the group groupID carried a pending rate
+// application (owner's or its master agent's) at freeze time: the bill above
+// was priced at the then-current rate, and an approval changes the NEXT bill,
+// not this one — the settle dialog marks the row so nobody reads the old rate
+// as final.
+func (x *RateIndex) HasPending(owner, admin, groupID int) bool {
+	if x == nil {
+		return false
+	}
+	if _, ok := x.groups[groupID]; !ok {
+		return false // 停用/悬空分组视同未分组：面价 1，其上的申请一并失效
+	}
+	if x.pending[[2]int{owner, groupID}] {
+		return true
+	}
+	if admin > 0 && admin != owner {
+		return x.pending[[2]int{admin, groupID}]
+	}
+	return false
 }
 
 // EffectiveRates answers each mapping's channel's effective settle rate.

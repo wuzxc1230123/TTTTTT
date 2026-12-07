@@ -317,6 +317,7 @@ defineExpose({ refresh })
 .addr {
   display: flex;
   align-items: center;
+  justify-content: center;
   flex-wrap: wrap;
   gap: 6px;
 }

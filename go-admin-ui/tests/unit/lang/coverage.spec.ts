@@ -18,7 +18,7 @@ import { join } from 'node:path'
 const SOURCE_DIRS = ['src']
 
 /** Language packs are Chinese by definition; so is the seed data they check. */
-const EXCLUDED = [/^src\/lang\//]
+const EXCLUDED = [/^src\/lang\//, /^src\/utils\/errorI18n\.ts$/]
 
 /**
  * Files that still hold Chinese, and how many lines of it.
@@ -41,7 +41,6 @@ const KNOWN: Record<string, number> = {
 
   // The application title, which ends up in the browser tab.
   'src/settings.js': 1,
-  'src/utils/get-page-title.js': 1,
 
   // Fallback titles for the fixed routes. Both already carry a titleKey, so
   // these render only when the pack is missing the key.
@@ -51,7 +50,6 @@ const KNOWN: Record<string, number> = {
   // Trailing `//` comments after code -- the stripper only removes whole-line
   // comments, and these lines are code first, note second.
   'src/components/nasub/ChannelsPanel.vue': 2,
-  'src/layout/components/Sidebar/Logo.vue': 1,
   // The template management moved wholesale into this shared panel (the route
   // page became a thin wrapper); the two trailing `//` notes came with it.
   'src/components/nasub/TemplatesPanel.vue': 3,
@@ -66,9 +64,7 @@ const KNOWN: Record<string, number> = {
   // Trailing `//` comments, mostly: SCSS design notes on the login page and
   // Chinese notes after code elsewhere. Overcounted rather than missed, which
   // is the safe direction for a ratchet.
-  'src/views/login/index.vue': 1,
   'src/views/profile/userAvatar.vue': 5,
-  'src/layout/components/Settings/index.vue': 2,
   'src/components/Share/DropdownMenu.vue': 1,
 
   // The frozen dictionary seed labels (正常/停用, 显示/隐藏). They are data,

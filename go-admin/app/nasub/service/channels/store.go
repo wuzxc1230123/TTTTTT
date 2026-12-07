@@ -284,11 +284,34 @@ func MarkCreated(ctx context.Context, orm *gorm.DB, channelID int, poolID int64,
 	return nil
 }
 
+// PlacementClaimAlive reports whether the claim lease a create was recorded
+// under is still the row's. MarkCreated's ErrNotFound covers both "the
+// placement was adjudicated away" and "a second claim took over after the job
+// lease expired" — the second flipped next_attempt_at to its own lease. The
+// compensating delete of a freshly created site channel may only run for the
+// first; for the second the site channel belongs to the new claim. false also
+// answers when the row is gone entirely.
+func PlacementClaimAlive(ctx context.Context, orm *gorm.DB, channelID int, poolID int64, lease int64) (bool, error) {
+	var row struct {
+		NextAttemptAt int64 `gorm:"column:next_attempt_at"`
+	}
+	err := orm.WithContext(ctx).Table("nasub_channel_placement").
+		Select("next_attempt_at").
+		Where("channel_id = ? AND pool_id = ? AND deleted_at = 0", channelID, poolID).
+		Scan(&row).Error
+	if err != nil {
+		return false, err
+	}
+	return row.NextAttemptAt == lease, nil
+}
+
 // FailPush gives up on a create: new-api refused it, or it failed too often.
-// msg is a fixed text or new-api's masked refusal. Only a retry starts it again.
-func FailPush(ctx context.Context, orm *gorm.DB, channelID int, poolID int64, msg string) error {
+// msg is a fixed text or new-api's masked refusal. Only a retry starts it
+// again. lease 是认领时锁下的 next_attempt_at：过期认领迟到落库不得覆盖别
+// 个认领刚写下的新状态（与 ClearDirty/GiveUpDirty 同一条 CAS）。
+func FailPush(ctx context.Context, orm *gorm.DB, channelID int, poolID int64, lease int64, msg string) error {
 	db := orm.WithContext(ctx).Model(&models.ChannelPlacement{}).
-		Where("channel_id = ? AND pool_id = ? AND state = 'pushing'", channelID, poolID).
+		Where("channel_id = ? AND pool_id = ? AND state = 'pushing' AND next_attempt_at = ?", channelID, poolID, lease).
 		Updates(map[string]any{"state": "failed", "last_error": msg, "attempts": gorm.Expr("attempts + 1")})
 	if db.Error != nil {
 		return db.Error
@@ -300,15 +323,17 @@ func FailPush(ctx context.Context, orm *gorm.DB, channelID int, poolID int64, ms
 }
 
 // Backoff puts a job off by after: a create goes back to pending, dirty work
-// stays dirty. counted is false for what is not the pool's fault, a rate limit.
-func Backoff(ctx context.Context, orm *gorm.DB, channelID int, poolID int64, after time.Duration, msg string, counted bool) error {
+// stays dirty. counted is false for what is not the pool's fault, a rate
+// limit. lease 是认领时锁下的 next_attempt_at：过期认领迟到落库不得把
+// MarkDirty 拉回的行推到未来（与 ClearDirty/GiveUpDirty 同一条 CAS）。
+func Backoff(ctx context.Context, orm *gorm.DB, channelID int, poolID int64, lease int64, after time.Duration, msg string, counted bool) error {
 	return orm.WithContext(ctx).Exec(`
 		UPDATE nasub_channel_placement SET
 		  state = CASE WHEN state = 'pushing' THEN 'pending' ELSE state END,
 		  next_attempt_at = ?, last_error = ?,
 		  attempts = attempts + CASE WHEN ? THEN 1 ELSE 0 END, updated_at = CURRENT_TIMESTAMP
-		WHERE channel_id = ? AND pool_id = ? AND state IN ('pushing', 'created')`,
-		time.Now().Add(after).Unix(), msg, counted, channelID, poolID).Error
+		WHERE channel_id = ? AND pool_id = ? AND state IN ('pushing', 'created') AND next_attempt_at = ?`,
+		time.Now().Add(after).Unix(), msg, counted, channelID, poolID, lease).Error
 }
 
 // ClearDirty clears what a job carried out. ErrNotFound: the placement was
@@ -334,14 +359,17 @@ func ClearDirty(ctx context.Context, orm *gorm.DB, j Job) error {
 // GiveUpDirty 停掉一条补推：连续 pushMaxAttempts 次没送达站点（或站点明确
 // 拒绝）后，定时重试到此为止——脏标记原样保留（渠道在站点上的实际状态与
 // want_status 仍不一致，这个事实不能被冲掉），last_error 留给页面与对账；
-// next_attempt_at 停到 park 之后，不再按节奏空转。运营侧下一次 MarkDirty
-// （重新编辑/启停该渠道）把 next_attempt_at 拉回当下，自然再试一轮。
+// next_attempt_at 停到 park 之后，不再按节奏空转。abandoned 同步置位：
+// 停泊的投放不再是一次在途的投递，派生口径（批次在途/承载判据、快照降级）
+// 据此排除——否则脏标志会永久钉死批次状态（模型层 Abandoned 注释）。运营
+// 侧下一次 MarkDirty（重新编辑/启停该渠道）清零 abandoned 并把
+// next_attempt_at 拉回当下，自然再试一轮。
 // ErrNotFound：该投放已被新一轮标脏（lease 变了），本轮放弃作废，交给新
 // 任务正常退避。
 func GiveUpDirty(ctx context.Context, orm *gorm.DB, j Job, park time.Duration, msg string) error {
 	db := orm.WithContext(ctx).Exec(`
 		UPDATE nasub_channel_placement SET
-		  next_attempt_at = ?, last_error = ?, attempts = attempts + 1, updated_at = CURRENT_TIMESTAMP
+		  next_attempt_at = ?, last_error = ?, attempts = attempts + 1, abandoned = TRUE, updated_at = CURRENT_TIMESTAMP
 		WHERE channel_id = ? AND pool_id = ? AND next_attempt_at = ?`,
 		time.Now().Add(park).Unix(), msg, j.ChannelID, j.PoolID, j.Lease)
 	if db.Error != nil {
@@ -354,7 +382,9 @@ func GiveUpDirty(ctx context.Context, orm *gorm.DB, j Job, park time.Duration, m
 }
 
 // MarkDirty flags placements of a channel for the worker to bring in line:
-// those in poolIDs, or all for none. Created ones are due at once.
+// those in poolIDs, or all for none. Created ones are due at once. 任何重新
+// 标脏都把 abandoned 清零——人工介入（重新编辑/启停/换钥）即撤销放弃，
+// 投放回到正常补推节奏。
 func MarkDirty(ctx context.Context, orm *gorm.DB, channelID int, poolIDs []int64, status, config, keys bool) error {
 	args := []any{status, config, keys, time.Now().Unix(), channelID}
 	cond := ""
@@ -365,6 +395,7 @@ func MarkDirty(ctx context.Context, orm *gorm.DB, channelID int, poolIDs []int64
 	return orm.WithContext(ctx).Exec(`
 		UPDATE nasub_channel_placement SET
 		  status_dirty = (status_dirty OR ?), config_dirty = (config_dirty OR ?), keys_dirty = (keys_dirty OR ?),
+		  abandoned = FALSE,
 		  next_attempt_at = CASE WHEN state = 'created' THEN ? ELSE next_attempt_at END, updated_at = CURRENT_TIMESTAMP
 		WHERE channel_id = ?`+cond, args...).Error
 }

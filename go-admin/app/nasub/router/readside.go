@@ -24,7 +24,7 @@ func init() {
 func registerReadSideRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.ReadSide{}
 	r := v1.Group("/nasub").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.Audit())
+		Use(nasubmw.ActiveGuard()).Use(nasubmw.Audit())
 	{
 		r.GET("/settlements/all", api.AllSettlements)
 		r.GET("/board", api.Board)

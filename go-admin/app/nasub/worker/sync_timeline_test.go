@@ -89,8 +89,8 @@ func TestPushedChannelSyncTimeline(t *testing.T) {
 	api.tail = nil
 	api.rows[11] = &newapi.Channel{ID: 11, Status: 2, UsedQuota: 900} // 禁用前最后冲刺消耗
 	round(t, p, pool)                                                // 漂移全量：11 缺席 → backlog
-	if ids := p.backlog[91]; len(ids) != 1 || ids[0] != 11 {
-		t.Fatalf("缺席渠道未进 backlog: %v", p.backlog[91])
+	if ids := p.cur(91).backlog; len(ids) != 1 || ids[0] != 11 {
+		t.Fatalf("缺席渠道未进 backlog: %v", p.cur(91).backlog)
 	}
 	round(t, p, pool) // mop-up：点读确认禁用
 	ch = models.Channel{}

@@ -1,16 +1,24 @@
 package dto
 
 // SupplierView 是名下供应商列表的一行：账号本身与 nasub 侧的计数。
-// 已用/已结/待结（美元）不随行下发（金额三列不落库、列表不再聚合）。
+// 已结/待结（美元）不随行下发（不落库、列表不再聚合）；只带总消耗一列。
 type SupplierView struct {
-	UserId   int    `json:"userId"`
-	Username string `json:"username"`
-	NickName string `json:"nickName"`
-	Status   string `json:"status"`
-	CreateBy int    `json:"createBy"`
-	Level    int    `json:"level"`    // 1 供应商 / 2 总代 / 3 子供应商（0 = 旧数据，按供应商读）
-	MadeAt   int64  `json:"madeAt"`   // 成为供应商的时间（profile.CreatedAt，Unix 秒）
-	Channels int64  `json:"channels"` // 名下渠道数 = 渠道主表（nasub_supply）批次活行数；总代行 = 家族合计
+	UserId   int     `json:"userId"`
+	Username string  `json:"username"`
+	NickName string  `json:"nickName"`
+	Status   string  `json:"status"`
+	CreateBy int     `json:"createBy"`
+	Level    int     `json:"level"`    // 1 供应商 / 2 总代 / 3 子供应商（0 = 旧数据，按供应商读）
+	MadeAt   int64   `json:"madeAt"`   // 成为供应商的时间（profile.CreatedAt，Unix 秒）
+	Channels int64   `json:"channels"` // 名下渠道数 = 渠道主表（nasub_supply）批次活行数；总代行 = 家族合计
+	UsedUsd  float64 `json:"usedUsd"`  // 总消耗（美元）= 名下渠道用量读数合计（含软删）× 额度单价；总代行 = 家族合计
+}
+
+// SupplierStatusReq 供应商/子供应商账号启停：翻 sys_user.status（"2" 启用 /
+// "1" 停用）。框架登录按 status='2' 过滤——停用即登录被拒；旧 JWT 由工作台
+// 路由的 ActiveGuard 每请求拦下。
+type SupplierStatusReq struct {
+	Enabled bool `json:"enabled"`
 }
 
 // SuppliersGetPageReq 供应商列表搜索（服务端分页，账号/昵称模糊匹配）。
@@ -19,6 +27,7 @@ type SuppliersGetPageReq struct {
 	Username   string `form:"username"`  // 账号模糊匹配
 	NickName   string `form:"nick_name"` // 昵称模糊匹配
 	Level      int    `form:"level"`     // 类型筛选：1/2/3；0 = 全部
+	Status     string `form:"status"`    // 账号状态筛选："2" 正常 / "1" 停用；空 = 全部（前端默认只看正常）
 }
 
 // MakeSupplierReq 设为供应商。
@@ -60,11 +69,13 @@ type SubUpdateReq struct {
 	Password string `json:"password"`
 }
 
-// SubSuppliersGetPageReq 总代的子供应商列表搜索（分页，账号/昵称模糊）。
+// SubSuppliersGetPageReq 总代的子供应商列表搜索（分页，账号/昵称模糊；状态
+// "2" 正常 / "1" 停用，空 = 全部）。
 type SubSuppliersGetPageReq struct {
 	Pagination `search:"-"`
 	Username   string `form:"username"`
 	NickName   string `form:"nick_name"`
+	Status     string `form:"status"`
 }
 
 // SettlementReq 登记一笔结账。
@@ -97,6 +108,9 @@ type SettleBillRow struct {
 	FaceUsd    float64 `json:"faceUsd"`
 	Rate       float64 `json:"rate"`
 	PayableUsd float64 `json:"payableUsd"`
+	// RatePending：冻结时点该分组有待审批的折扣申请——现价可能随审批变化，
+	// 供应商核对账单时值得知道「这张账单的折扣会变」。
+	RatePending bool `json:"ratePending"`
 }
 
 // SettleBillChannelRow 一张账单的逐渠道消耗明细（出账时点冻结的面额，

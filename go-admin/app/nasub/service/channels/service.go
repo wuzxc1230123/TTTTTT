@@ -1179,7 +1179,7 @@ func applyStatus(ctx context.Context, orm *gorm.DB, l live, status int, snapshot
 	if !changed && l.c.Status != status {
 		return errf(http.StatusConflict, "渠道刚创建，new-api 尚未同步，请稍后再试")
 	}
-	recache(ctx, orm, l.pool, l.p.NewAPIID, l.c, func(c *newapi.Channel) { c.Status = status }, snapshotFor)
+	recache(ctx, orm, l.pool, l.p.NewAPIID, l.c, func(c *newapi.Channel) { c.Status = status }, snapshotFor, nil)
 	// 同步禁用 / 软删除成功后立即登记 20 分钟账单核对：同步路径不会置位
 	// status_dirty，reconcile 不会触发；若不在此登记，最后几分钟延迟入账的
 	// 消耗可能在下次全量扫描前就被 StaleDisabledIDs 压制而永久丢失。

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"runtime/debug"
 	"time"
 
 	"gorm.io/gorm"
@@ -20,35 +21,61 @@ import (
 // runs the pusher, the log syncer and the pool-retry pass. A replica that
 // does not get the lock only serves reads, and tries again every retryUntil
 // — the jobs are not lost, the writer owns them. Call once, on its own
-// goroutine; it returns only when ctx ends.
-func Start(ctx context.Context) {
+// goroutine; the body returns only when ctx ends.
+//
+// The returned stop cancels the jobs and waits (bounded by stopWait) for the
+// writer to hand over: advisory lock released, fencing lease released, the
+// Asynq server shut down. Registering it on the process shutdown sequence
+// turns SIGTERM from a hard exit into an ordered handover — without it the
+// writer died mid-flight and the next one waited out a full lease TTL before
+// it dared write again.
+func Start(ctx context.Context) (stop func()) {
 	orm := runtime.Orm()
 	box := runtime.Box()
 	if orm == nil || box == nil {
-		return // Setup never ran (tests, or the module disabled by D17)
+		return func() {} // Setup never ran (tests, or the module disabled by D17)
 	}
-	for ctx.Err() == nil {
-		lock, err := acquire(ctx, 10*time.Second)
-		if err != nil {
-			if ctx.Err() == nil {
-				log.Printf("nasub worker: lock: %v", err)
+	jobs, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for jobs.Err() == nil {
+			lock, err := acquire(jobs, 10*time.Second)
+			if err != nil {
+				if jobs.Err() == nil {
+					log.Printf("nasub worker: lock: %v", err)
+				}
+				sleepCtx(jobs, retryUntil)
+				continue
 			}
-			sleepCtx(ctx, retryUntil)
-			continue
+			if lock == nil { // another replica writes
+				sleepCtx(jobs, retryUntil)
+				continue
+			}
+			log.Print("nasub worker: this replica is the writer")
+			runJobs(jobs, orm, box, lock)
+			lock.release(jobs)
+			if jobs.Err() == nil {
+				log.Print("nasub worker: lost the lock or lease, trying again")
+				sleepCtx(jobs, retryUntil)
+			}
 		}
-		if lock == nil { // another replica writes
-			sleepCtx(ctx, retryUntil)
-			continue
-		}
-		log.Print("nasub worker: this replica is the writer")
-		runJobs(ctx, orm, box, lock)
-		lock.release(ctx)
-		if ctx.Err() == nil {
-			log.Print("nasub worker: lost the lock or lease, trying again")
-			sleepCtx(ctx, retryUntil)
+	}()
+	return func() {
+		cancel()
+		// 有界等待：交接链（锁/租约/Asynq）都是 ctx 驱动的收尾，正常秒级。
+		// 超时即放弃等待——DB 侧租约 TTL 兜底，接管方最多等一个 TTL，进程
+		// 退出本身不再被卡住。
+		select {
+		case <-done:
+		case <-time.After(stopWait):
+			log.Printf("nasub worker: stop wait timed out after %s; the lease TTL covers the handover", stopWait)
 		}
 	}
 }
+
+// stopWait bounds one ordered handover on shutdown.
+const stopWait = 10 * time.Second
 
 // retryUntil is how long a non-writer waits before trying the lock again
 // (design doc §4.6: 30s, the source system's pool-retry rhythm).
@@ -79,6 +106,16 @@ func runJobs(ctx context.Context, orm *gorm.DB, box *secret.Box, lock *singleWri
 	}
 	monitor := make(chan struct{})
 	go func() {
+		// 管家协程死了 runJobs 会在 <-monitor 上永远等下去：panic 也要把
+		// 这一班交接完（停表、关门、交锁）。
+		defer func() {
+			if r := recover(); r != nil {
+				loopPanics.WithLabelValues("monitor").Inc()
+				log.Printf("PANIC nasub worker monitor: %v\n%s", r, debug.Stack())
+				stop()
+				close(monitor)
+			}
+		}()
 		tick := time.NewTicker(lockCheck)
 		defer tick.Stop()
 		leaseTick := time.NewTicker(leaseCheck)
@@ -133,33 +170,83 @@ func runJobs(ctx context.Context, orm *gorm.DB, box *secret.Box, lock *singleWri
 	if err := channels.WipeStoredKeys(jobs, orm); err != nil {
 		log.Printf("nasub worker: wipe stored keys: %v", err)
 	}
+	// 每个后台任务都过 loopGuard：worker 与 API 同进程，裸 goroutine 的
+	// panic 会带走整个服务——一轮出错只烧掉那一轮，退避后重启该任务。
 	if q != nil {
-		go runAsynq(jobs, orm, q, pusher)
+		go loopGuard(jobs, "asynq", func() { runAsynq(jobs, orm, q, pusher) })
 	}
-	go pusher.Run(jobs, drainEvery)
+	go loopGuard(jobs, "pusher", func() { pusher.Run(jobs, drainEvery) })
 
-	go sessionRenewLoop(jobs, orm)
+	go loopGuard(jobs, "session-renew", func() { sessionRenewLoop(jobs, orm) })
 
-	go supplyStatusLoop(jobs, orm)
+	go loopGuard(jobs, "supply-status", func() { supplyStatusLoop(jobs, orm, lease) })
 
-	go retryLoop(jobs, orm, box)
+	go loopGuard(jobs, "pool-retry", func() { retryLoop(jobs, orm, box) })
 
-	go siteLoop(jobs, orm, lease)
+	go loopGuard(jobs, "site", func() { siteLoop(jobs, orm, lease) })
 
-	go boardLoop(jobs, orm)
+	go loopGuard(jobs, "board", func() { boardLoop(jobs, orm) })
 
-	go proxyPoolLoop(jobs, orm)
+	go loopGuard(jobs, "proxy-pool", func() { proxyPoolLoop(jobs, orm) })
 
-	go resyncLoop(jobs, orm, pusher)
+	go loopGuard(jobs, "resync", func() { resyncLoop(jobs, orm, pusher) })
 
-	go auditPurgeLoop(jobs, orm)
+	go loopGuard(jobs, "audit-purge", func() { auditPurgeLoop(jobs, orm) })
 
-	go requestLogMaintainLoop(jobs, orm)
+	go loopGuard(jobs, "request-log-maintain", func() { requestLogMaintainLoop(jobs, orm) })
 
-	go dailyLoop(jobs, orm, pusher)
+	go loopGuard(jobs, "daily-bills", func() { dailyLoop(jobs, orm, pusher) })
 
 	updateRuntimeMetrics(jobs, orm)
 	<-monitor
+}
+
+// loopRestartBackoff 是循环异常退出后的重启间隔：任务本身都是分钟级节奏，
+// 30 秒的喘息给罪魁数据/下游留时间，也防 panic 循环打满日志。var 是测试
+// 接缝：护栏测试用毫秒级退避走完 panic→重启→退市的全过程。
+var loopRestartBackoff = 30 * time.Second
+
+// loopGuard runs one worker job under a panic guard. The worker shares the
+// API's process, so a bare goroutine's panic used to take the whole service
+// down; now a round that panics burns only itself — the counter and the log
+// name the loop, and the job restarts after a backoff. A normal return is
+// treated the same way: every job here is `for ctx.Err() == nil`, so
+// returning before ctx ends means something went wrong too.
+func loopGuard(ctx context.Context, name string, fn func()) {
+	for ctx.Err() == nil {
+		func() {
+			defer guardPanic(name)
+			fn()
+		}()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(loopRestartBackoff):
+		}
+	}
+}
+
+// guardPanic 用作 defer：recover 当前协程的 panic 并计入 loopPanics。
+// 入口循环（loopGuard）与嵌套协程（goGuarded、errgroup 槽位）共用同一
+// 计数与日志口径。
+func guardPanic(name string) {
+	if r := recover(); r != nil {
+		loopPanics.WithLabelValues(name).Inc()
+		log.Printf("PANIC nasub worker goroutine %s: %v\n%s", name, r, debug.Stack())
+	}
+}
+
+// goGuarded 起一个带 panic 护栏的协程。loopGuard 只守住它自己栈上的
+// fn()——fn 内部再 go 出去的协程 panic 会直接贯穿带走整个服务（worker
+// 与 API 同进程），一次坏数据/坏响应就是进程级死亡，且 loopPanics 走不
+// 到 recover 处漏计。本函数不重启：协程是一次性的，所属循环的下一轮
+// 自然接续；errgroup 槽位不走这里（errgroup 的 Wait 需要真实的错误返
+// 回），那些闭包内直接 defer guardPanic。
+func goGuarded(name string, fn func()) {
+	go func() {
+		defer guardPanic(name)
+		fn()
+	}()
 }
 
 // lockCheck is how often the lock's connection is pinged.
@@ -190,7 +277,7 @@ const deriveEvery = time.Minute
 // the real all-off and flips the batch to 停用. Runs only in the writer;
 // both steps are idempotent (same-value no-op), so overlaps with the chain's
 // own calls are harmless.
-func supplyStatusLoop(ctx context.Context, orm *gorm.DB) {
+func supplyStatusLoop(ctx context.Context, orm *gorm.DB, lease *syncinfra.LeaseGuard) {
 	tick := time.NewTicker(deriveEvery)
 	defer tick.Stop()
 	for {
@@ -199,7 +286,7 @@ func supplyStatusLoop(ctx context.Context, orm *gorm.DB) {
 			return
 		case <-tick.C:
 		}
-		channels.DemoteGoneStatuses(ctx, orm)
+		channels.DemoteGoneStatuses(ctx, orm, lease)
 		channels.SyncAllSupplyStatuses(ctx, orm)
 	}
 }
@@ -291,7 +378,7 @@ func sessionRenewLoop(ctx context.Context, orm *gorm.DB) {
 // updateRuntimeMetrics refreshes the pool-up gauge once a round; the pusher
 // updates its own queue depth.
 func updateRuntimeMetrics(ctx context.Context, orm *gorm.DB) {
-	go func() {
+	go loopGuard(ctx, "metrics", func() {
 		tick := time.NewTicker(time.Minute)
 		defer tick.Stop()
 		for {
@@ -310,7 +397,7 @@ func updateRuntimeMetrics(ctx context.Context, orm *gorm.DB) {
 				}
 			}
 		}
-	}()
+	})
 }
 
 func poolLabel(id int64) string {

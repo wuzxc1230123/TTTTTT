@@ -56,11 +56,17 @@ func Write(parent context.Context, orm *gorm.DB, r Record) error {
 	if err != nil {
 		detail = []byte("{}")
 	}
-	return orm.WithContext(ctx).Create(&models.AuditLog{
+	if err := orm.WithContext(ctx).Create(&models.AuditLog{
 		ActorId: r.ActorID, ActorName: clip(r.ActorName, maxActorName), Action: clip(r.Action, maxAction),
 		TargetType: clip(r.Target, maxTarget), TargetId: clip(r.TargetID, maxTargetID), Success: r.Success,
 		Detail: detail,
-	}).Error
+	}).Error; err != nil {
+		// 丢行的唯一信号：调用方都按 best effort 忽略返回值，计数不增就没人
+		// 会知道审计在漏（metrics.go）。
+		auditWriteFailures.Inc()
+		return err
+	}
+	return nil
 }
 
 // clip cuts a text to at most max characters; shorter text comes back as is.

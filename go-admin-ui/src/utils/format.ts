@@ -19,3 +19,15 @@ export function fmtSecond(v: number | string | Date): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
 }
 
+/** 折扣/汇率的统一展示：最多四位小数、去掉尾零（0.3000 → 0.3），1 原样。
+ *  此前 admin 侧多处直接渲染裸 float（0.30000000000000004 会漏到界面上）。 */
+export function formatRate(v: number | null | undefined): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return '—'
+  return String(Number(Number(v).toFixed(4)))
+}
+
+/** 金额的统一展示：固定五位小数（nasub 资金列的存储口径），空值 '—'。 */
+export function money(v: number | null | undefined): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return '—'
+  return Number(v).toFixed(5)
+}

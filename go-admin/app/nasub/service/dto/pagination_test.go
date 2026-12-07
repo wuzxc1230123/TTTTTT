@@ -1,6 +1,12 @@
 package dto
 
-import "testing"
+import (
+	"net/http/httptest"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	contractdto "github.com/go-admin-team/go-admin-core/v2/sdk/contract/dto"
+)
 
 // page is how the services read a list request's pagination.
 type page interface {
@@ -18,13 +24,36 @@ func TestPaginationCapsThePageSize(t *testing.T) {
 		{0, 10}, {-5, 10}, {20, 20}, {100, 100}, {MaxPageSize, MaxPageSize},
 		{MaxPageSize + 1, MaxPageSize}, {1_000_000, MaxPageSize},
 	} {
-		p := Pagination{PageIndex: 3, PageSize: tc.asked}
+		p := Pagination{Pagination: contractdto.Pagination{PageIndex: 3, PageSize: tc.asked}}
 		if got := p.GetPageSize(); got != tc.want {
 			t.Errorf("GetPageSize() with pageSize=%d = %d, want %d", tc.asked, got, tc.want)
 		}
 	}
 	if got := (&Pagination{}).GetPageIndex(); got != 1 {
 		t.Errorf("GetPageIndex() on zero value = %d, want 1", got)
+	}
+}
+
+// Pagination 内嵌核心分页后,query 里的 pageIndex/pageSize 要能穿透两层
+// 匿名嵌套(DTO → Pagination → contractdto.Pagination)落进字段——gin 的
+// 表单绑定按匿名结构体下钻,这里钉住它,防止谁把字段搬回顶层或改成
+// 命名嵌套时没人发现绑定断了。
+func TestPaginationBindsFromTwoNestedLevels(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "/?pageIndex=2&pageSize=999999", nil)
+
+	var req BroadcastGetPageReq
+	if err := c.ShouldBindQuery(&req); err != nil {
+		t.Fatalf("bind query: %v", err)
+	}
+	if got := req.GetPageIndex(); got != 2 {
+		t.Errorf("GetPageIndex() = %d, want 2", got)
+	}
+	if got := req.GetPageSize(); got != MaxPageSize {
+		t.Errorf("GetPageSize() = %d, want the cap %d", got, MaxPageSize)
 	}
 }
 

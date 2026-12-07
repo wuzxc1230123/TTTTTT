@@ -13,22 +13,46 @@ import (
 func TestNoCache(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
+	t.Run("api paths stay uncachable", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/menurole", nil)
 
-	NoCache(c)
+		NoCache(c)
 
-	if got := w.Header().Get("Cache-Control"); got != "no-cache, no-store, max-age=0, must-revalidate" {
-		t.Errorf("Cache-Control = %q", got)
-	}
-	if got := w.Header().Get("Expires"); got != "Thu, 01 Jan 1970 00:00:00 GMT" {
-		t.Errorf("Expires = %q", got)
-	}
-	if got := w.Header().Get("Last-Modified"); got == "" {
-		t.Error("Last-Modified should not be empty")
-	} else if _, err := time.Parse(http.TimeFormat, got); err != nil {
-		t.Errorf("Last-Modified = %q is not a valid HTTP time: %v", got, err)
-	}
+		if got := w.Header().Get("Cache-Control"); got != "no-cache, no-store, max-age=0, must-revalidate" {
+			t.Errorf("Cache-Control = %q", got)
+		}
+		if got := w.Header().Get("Expires"); got != "Thu, 01 Jan 1970 00:00:00 GMT" {
+			t.Errorf("Expires = %q", got)
+		}
+		if got := w.Header().Get("Last-Modified"); got == "" {
+			t.Error("Last-Modified should not be empty")
+		} else if _, err := time.Parse(http.TimeFormat, got); err != nil {
+			t.Errorf("Last-Modified = %q is not a valid HTTP time: %v", got, err)
+		}
+	})
+
+	t.Run("static uploads are exempt", func(t *testing.T) {
+		// 上传文件名是 UUID、写定不变:NoCache 不再盖 no-store,缓存头由
+		// staticHandler 下发(见 sys_router.go)。这里钉住"一个头都不写"——
+		// 写任何不缓存头都会压掉 handler 的 public, max-age。
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/static/uploadfile/uuid.jpg", nil)
+
+		NoCache(c)
+
+		if got := w.Header().Get("Cache-Control"); got != "" {
+			t.Errorf("Cache-Control = %q, want empty (handler decides)", got)
+		}
+		if got := w.Header().Get("Expires"); got != "" {
+			t.Errorf("Expires = %q, want empty", got)
+		}
+		if got := w.Header().Get("Last-Modified"); got != "" {
+			t.Errorf("Last-Modified = %q, want empty (http.ServeContent sets the real one)", got)
+		}
+	})
 }
 
 func TestOptions(t *testing.T) {

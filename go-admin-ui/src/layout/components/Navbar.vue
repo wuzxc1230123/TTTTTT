@@ -7,7 +7,7 @@
 
     <div class="right-menu">
       <template v-if="device!=='mobile'">
-        <header-search id="header-search" class="right-menu-item" />
+        <header-search id="header-search" />
 
         <screenfull id="screenfull" class="right-menu-item hover-effect" />
 
@@ -22,7 +22,7 @@
 
       <lang-select id="lang-select" class="right-menu-item hover-effect" />
 
-      <el-dropdown class="avatar-container right-menu-item hover-effect" trigger="hover">
+      <el-dropdown class="avatar-container" trigger="hover">
         <div class="avatar-wrapper">
           <user-avatar :size="32" class="user-avatar" />
           <i class="ri-arrow-down-s-fill" />
@@ -44,6 +44,7 @@
 
 <script>
 import { mapState } from 'pinia'
+import { ElMessageBox } from 'element-plus'
 import { useSettingsStore } from '@/stores/settings'
 import { useAppStore } from '@/stores/app'
 import { useUserStore } from '@/stores/user'
@@ -86,7 +87,9 @@ export default {
       useAppStore().toggleSideBar()
     },
     async logout() {
-      this.$confirm(this.$t('layout.logoutConfirm'), this.$t('common.notice'), {
+      // $confirm 曾由 app.use(ElementPlus) 挂到全局;按需引入后不再全量注册,
+      // 与 request.ts 同款:直接 import,显式优于隐式。
+      ElMessageBox.confirm(this.$t('layout.logoutConfirm'), this.$t('common.notice'), {
         confirmButtonText: this.$t('common.confirm'),
         cancelButtonText: this.$t('common.cancel'),
         type: 'warning'
@@ -196,6 +199,14 @@ export default {
     }
 
     .avatar-container {
+      // 头像区是"头像 + 箭头"的胶囊,不是 36px 圆钮:圆钮的定宽边框只圈得
+      // 住头像,箭头会溢出圆外,悬停变色也会按圆而不是按胶囊发生(此前挂
+      // hover-effect 就是这个效果)。这里只负责在行内居中并留出右边距,
+      // 悬停反馈交给下方 avatar-wrapper 的胶囊底色。
+      display: inline-flex;
+      align-items: center;
+      height: 100%;
+      margin-left: 8px;
       margin-right: 20px;
 
       // The user area is one quiet capsule: avatar + caret inside a single

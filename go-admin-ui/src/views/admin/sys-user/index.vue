@@ -282,7 +282,7 @@ const table = useTable<SysUser, SysUserQuery>({
   idKey: 'userId',
   defaultQuery: () => ({
     username: undefined,
-    status: '1'
+    status: STATUS_NORMAL
   })
 })
 

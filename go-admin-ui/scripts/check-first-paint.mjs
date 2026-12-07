@@ -32,17 +32,22 @@ if (!existsSync(indexHtml)) {
 const html = readFileSync(indexHtml, 'utf8')
 
 // Both the entry (`src`) and everything it preloads (`href`), since the browser
-// fetches all of them before the app renders.
-const scripts = [...new Set(
-  [...html.matchAll(/(?:src|href)="(\/js\/[^"]+\.js)"/g)].map(match => match[1])
+// fetches all of them before the app renders. Stylesheets count too: before
+// this check learned about /css/, 69 kB of gzipped first-paint CSS -- half of
+// it the full Element Plus stylesheet -- sat outside the budget entirely.
+const assets = [...new Set(
+  [
+    ...[...html.matchAll(/(?:src|href)="(\/js\/[^"]+\.js)"/g)].map(match => match[1]),
+    ...[...html.matchAll(/href="(\/css\/[^"]+\.css)"/g)].map(match => match[1])
+  ]
 )]
 
-if (scripts.length === 0) {
-  console.error('No scripts found in dist/index.html -- the check would pass vacuously.')
+if (assets.length === 0) {
+  console.error('No scripts or stylesheets found in dist/index.html -- the check would pass vacuously.')
   process.exit(1)
 }
 
-const sizes = scripts.map(path => {
+const sizes = assets.map(path => {
   const file = join(dist, path.replace(/^\//, ''))
   const kb = gzipSync(readFileSync(file)).length / 1024
   return { path, kb }
@@ -54,7 +59,7 @@ for (const { path, kb } of sizes) {
   console.log(`  ${kb.toFixed(2).padStart(8)} kB  ${path}`)
 }
 console.log(`  ${'-'.repeat(8)}`)
-console.log(`  ${total.toFixed(2).padStart(8)} kB  first paint, gzipped (budget ${BUDGET_KB} kB)`)
+console.log(`  ${total.toFixed(2).padStart(8)} kB  first paint (js + css), gzipped (budget ${BUDGET_KB} kB)`)
 
 if (total > BUDGET_KB) {
   console.error(`\nFirst paint is ${(total - BUDGET_KB).toFixed(2)} kB over budget.`)

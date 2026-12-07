@@ -39,11 +39,18 @@ beforeAll(async() => {
 const id = (path: string) => `/repo/node_modules/${path}`
 
 describe('what goes into the first paint', () => {
-  it('names element-plus itself', () => {
+  it('does not name element-plus any more', () => {
     // The premise of the rest: if this stopped matching, every assertion below
     // would pass while checking nothing.
+    //
+    // Since the on-demand migration (unplugin-vue-components +
+    // ElementPlusResolver) the rule names element-plus NOT at all. Naming it --
+    // as the full-import era's chunk-elementPlus did -- assigns every module to
+    // a chunk the entry loads, which is how 339 kB of gzipped library reached
+    // every visitor before the login form. The bundler now places each
+    // component with the pages that import it.
     expect(manualChunks(id('element-plus/es/components/button/index.mjs')))
-      .toBe('chunk-elementPlus')
+      .toBeUndefined()
   })
 
   it('leaves element-plus locale packs out of it', () => {

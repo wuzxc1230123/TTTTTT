@@ -24,7 +24,7 @@ func (e *SysApi) GetPage(c *dto.SysApiGetPageReq, p *actions.DataPermission, lis
 	var err error
 	var data models.SysApi
 
-	orm := e.Orm.Debug().Model(&data).
+	orm := e.Orm.Model(&data).
 		Scopes(
 			cDto.MakeCondition(c.GetNeedSearch()),
 			cDto.Paginate(c.GetPageSize(), c.GetPageIndex()),
@@ -120,7 +120,7 @@ func (e *SysApi) Remove(d *dto.SysApiDeleteReq, p *actions.DataPermission) error
 // CheckStorageSysApi 创建SysApi对象
 func (e *SysApi) CheckStorageSysApi(c *[]runtime.Router) error {
 	for _, v := range *c {
-		err := e.Orm.Debug().Where(models.SysApi{Path: v.RelativePath, Action: v.HttpMethod}).
+		err := e.Orm.Where(models.SysApi{Path: v.RelativePath, Action: v.HttpMethod}).
 			Attrs(models.SysApi{Handle: v.Handler}).
 			FirstOrCreate(&models.SysApi{}).Error
 		if err != nil {

@@ -174,9 +174,9 @@ const load = async() => {
     rows.value = res.data?.list ?? []
     total.value = res.data?.count ?? 0
   } catch {
+    // 拦截器已对失败弹过一次提示——这里不再叠第二条（双 toast），只清空行集。
     rows.value = []
     total.value = 0
-    ElMessage.error(t('nasub.userRates.loadFail'))
   } finally {
     loading.value = false
   }

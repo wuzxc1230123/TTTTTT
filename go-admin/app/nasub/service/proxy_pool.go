@@ -37,8 +37,8 @@ type ProxyPool struct {
 func (e *ProxyPool) List(ctx context.Context, c dto.ProxyPoolGetPageReq, list *[]dto.ProxyPoolView, count *int64) error {
 	q := e.Orm.WithContext(ctx).Model(&models.ProxyPoolItem{})
 	if kw := strings.TrimSpace(c.Label); kw != "" {
-		like := "%" + kw + "%"
-		q = q.Where("label LIKE ? OR host LIKE ?", like, like)
+		like := "%" + channels.EscapeLike(kw) + "%"
+		q = q.Where("label LIKE ? ESCAPE '\\' OR host LIKE ? ESCAPE '\\'", like, like)
 	}
 	switch c.Status {
 	case "alive":

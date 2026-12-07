@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -265,12 +266,22 @@ func chunkBills(ctx context.Context, orm *gorm.DB, agg []struct {
 	for i, a := range agg {
 		ids[i] = a.SupplyId
 	}
-	var supplies []models.Supply
-	// 软删的批次照常出账：消耗事实不随删除消失（与渠道同一口径）。
-	if err = orm.WithContext(ctx).Unscoped().Where("id IN ?", ids).Order("id").Find(&supplies).Error; err != nil {
+	var supplies []struct {
+		models.Supply
+		BilledQuotaStr string `gorm:"column:billed_quota_str"`
+	}
+	// 软删的批次照常出账：消耗事实不随删除消失（与渠道同一口径）。水位以
+	// CAST(... AS CHAR) 原样带出——float64 读取在高位有效数字下丢末位，水位
+	// CAS（advanceWatermarks）要的是与列逐位相等的字符串。
+	if err = orm.WithContext(ctx).Unscoped().
+		Select("*, CAST(billed_quota AS CHAR) AS billed_quota_str").
+		Where("id IN ?", ids).Order("id").Find(&supplies).Error; err != nil {
 		return nil, nil, 0, err
 	}
-	byID := make(map[int]models.Supply, len(supplies))
+	byID := make(map[int]struct {
+		models.Supply
+		BilledQuotaStr string `gorm:"column:billed_quota_str"`
+	}, len(supplies))
 	for _, s := range supplies {
 		byID[s.Id] = s
 	}
@@ -289,15 +300,20 @@ func chunkBills(ctx context.Context, orm *gorm.DB, agg []struct {
 			continue
 		}
 		rate, group := idx.Of(s.OwnerUserId, s.AdminId, s.GroupID)
-		face := (a.Used - s.BilledQuota) * unit
+		// 期末与金额先量化再落账：Go 值 = 存储值，明细行的合计（见
+		// billChannelDetails 的末行吸收）才能与这里的面额逐位相等。
+		quotaEnd := quantize6(a.Used)
+		face := quantize6((quotaEnd - s.BilledQuota) * unit)
 		rows = append(rows, models.SettleBill{
 			OwnerUserId: s.OwnerUserId, SupplyId: s.Id, BillDate: day,
 			SupplyLabel: s.Label, Type: s.Type, GroupId: int64(s.GroupID), GroupName: group,
 			ChannelCount: int(a.N),
-			QuotaStart:   s.BilledQuota, QuotaEnd: a.Used,
-			WindowStart: s.BilledAt, WindowEnd: now.Unix(),
-			FaceUsd: face, Rate: rate, PayableUsd: face * rate,
-			Status: models.BillUnsettled, RunId: runID,
+			QuotaStart:   s.BilledQuota, QuotaEnd: quotaEnd,
+			QuotaStartStr: s.BilledQuotaStr,
+			WindowStart:   s.BilledAt, WindowEnd: now.Unix(),
+			FaceUsd: face, Rate: rate, PayableUsd: quantize6(face * rate),
+			RatePending: idx.HasPending(s.OwnerUserId, s.AdminId, s.GroupID),
+			Status:      models.BillUnsettled, RunId: runID,
 		})
 	}
 	if len(rows) == 0 {
@@ -358,14 +374,15 @@ func billChannelDetails(ctx context.Context, orm *gorm.DB, rows []models.SettleB
 	out := make(map[int][]models.SettleBillChannel, len(rows))
 	for _, c := range chs {
 		start := prev[[2]int{c.SupplyId, c.Id}]
-		delta := c.Used - start
+		end := quantize6(c.Used)
+		delta := end - start
 		if delta == 0 {
 			continue // 静默渠道不落行：下次账的期初仍是这个期末，跨度累计
 		}
 		deltas[c.SupplyId] += delta
 		out[c.SupplyId] = append(out[c.SupplyId], models.SettleBillChannel{
 			ChannelId: c.Id, ChannelName: c.Name, Label: c.Label,
-			QuotaStart: start, QuotaEnd: c.Used,
+			QuotaStart: start, QuotaEnd: end,
 		})
 	}
 	for _, r := range rows {
@@ -378,8 +395,16 @@ func billChannelDetails(ctx context.Context, orm *gorm.DB, rows []models.SettleB
 		if d := deltas[r.SupplyId]; d > 0 {
 			factor = (r.QuotaEnd - r.QuotaStart) / d
 		}
+		// 各行面额量化后把残差并进绝对值最大的行：Σ(明细面额) = 账单面额
+		// 在存储值上逐位成立（quantize6 把「各自舍入」的漂移收进网格）。
+		faces := make([]float64, len(crs))
 		for i := range crs {
-			crs[i].FaceUsd = (crs[i].QuotaEnd - crs[i].QuotaStart) * unit * factor
+			crs[i].FaceUsd = quantize6((crs[i].QuotaEnd - crs[i].QuotaStart) * unit * factor)
+			faces[i] = crs[i].FaceUsd
+		}
+		absorbResidual(faces, r.FaceUsd)
+		for i := range crs {
+			crs[i].FaceUsd = faces[i]
 		}
 	}
 	return out, nil
@@ -458,7 +483,10 @@ func commitBills(ctx context.Context, orm *gorm.DB, rows []models.SettleBill,
 // started at to the one it ended at, in one statement — and only where the
 // stored watermark still equals that start (the compare-and-set: a
 // concurrent round that already moved a batch makes the row miss, the
-// affected count fall short and the chunk roll back).
+// affected count fall short and the chunk roll back). 等值按 DECIMAL 逐位：
+// CAS 的右侧用 QuotaStartStr（冻结时 CAST(billed_quota AS CHAR) 原样带出，
+// CAST(? AS DECIMAL) 与列逐位相等——float64 读取在高位有效数字下丢末位，
+// 等值判断从浮点挪回十进制）；测试直填浮点时按六位小数回退。
 func advanceWatermarks(tx *gorm.DB, rows []models.SettleBill, at int64) error {
 	var sb strings.Builder
 	args := make([]any, 0, 5*len(rows)+1)
@@ -476,12 +504,12 @@ func advanceWatermarks(tx *gorm.DB, rows []models.SettleBill, at int64) error {
 		sb.WriteByte('?')
 		args = append(args, r.SupplyId)
 	}
-	sb.WriteString(") AND billed_quota = CASE id")
+	sb.WriteString(") AND billed_quota = CAST(CASE id")
 	for _, r := range rows {
 		sb.WriteString(" WHEN ? THEN ?")
-		args = append(args, r.SupplyId, r.QuotaStart)
+		args = append(args, r.SupplyId, quotaStartLiteral(r))
 	}
-	sb.WriteString(" ELSE NULL END")
+	sb.WriteString(" END AS DECIMAL(18,6))")
 	q := tx.Exec(sb.String(), args...)
 	if q.Error != nil {
 		return q.Error
@@ -490,4 +518,14 @@ func advanceWatermarks(tx *gorm.DB, rows []models.SettleBill, at int64) error {
 		return fmt.Errorf("%w：水位推进 %d/%d", errBillConflict, q.RowsAffected, len(rows))
 	}
 	return nil
+}
+
+// quotaStartLiteral answers the CAS's right-hand operand: the exact DECIMAL
+// string the freeze read the watermark as, or the float quantized to the
+// column's six decimals when only the float is around (direct test use).
+func quotaStartLiteral(r models.SettleBill) string {
+	if r.QuotaStartStr != "" {
+		return r.QuotaStartStr
+	}
+	return strconv.FormatFloat(r.QuotaStart, 'f', 6, 64)
 }

@@ -32,7 +32,9 @@ func AuthCheckRole() gin.HandlerFunc {
 			log.Errorf("AuthCheckRole: %s", err)
 		}
 		if casbinExclude {
-			log.Infof("Casbin exclusion, no validation method:%s path:%s", c.Request.Method, c.Request.URL.Path)
+			// 每请求都要经过这里,放行是常态不是事件:Info 会在正常流量下
+			// 每请求一行,降为 Debug,排查时把日志级别调上去就能看到。
+			log.Debugf("Casbin exclusion, no validation method:%s path:%s", c.Request.Method, c.Request.URL.Path)
 			c.Next()
 			return
 		}
@@ -44,7 +46,7 @@ func AuthCheckRole() gin.HandlerFunc {
 		}
 
 		if res {
-			log.Infof("isTrue: %v role: %s method: %s path: %s", res, v["rolekey"], c.Request.Method, c.Request.URL.Path)
+			log.Debugf("isTrue: %v role: %s method: %s path: %s", res, v["rolekey"], c.Request.Method, c.Request.URL.Path)
 			c.Next()
 		} else {
 			log.Warnf("isTrue: %v role: %s method: %s path: %s message: %s", res, v["rolekey"], c.Request.Method, c.Request.URL.Path, "当前request无权限，请管理员确认！")

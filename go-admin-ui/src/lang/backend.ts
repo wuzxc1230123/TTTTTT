@@ -65,6 +65,18 @@ export const translateDictLabel = (
 }
 
 /**
+ * The configured product name (sys_config.sys_app_name) in the current
+ * language, keyed by exact match against `brand` -- the same deal as the menu
+ * titles, for a string that lives in configuration instead of the menu table.
+ * An unmatched name is a deployment the operator renamed, so it renders as-is
+ * in every language; the empty-in/empty-out contract lets callers chain their
+ * own final fallback (common.appName) behind it.
+ */
+export const translateAppName = (appName: unknown): string =>
+  asString(at(messages().brand, typeof appName === 'string' ? appName : undefined)) ??
+  (typeof appName === 'string' ? appName : '')
+
+/**
  * The title to render for a route, whether it came from the menu API or from
  * the static route table.
  *

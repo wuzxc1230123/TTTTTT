@@ -159,6 +159,10 @@ func (p *Pusher) Resync(ctx context.Context, job models.ResyncJob) {
 	g.SetLimit(min(len(live), resyncPoolsInFlight))
 	for _, pool := range live {
 		g.Go(func() error {
+			// errgroup 槽位不走 goGuarded：Wait 需要真实的错误返回，护栏
+			// 放在闭包内——panic 只烧这一池的复刻，其余池与 g.Wait() 不受
+			// 牵连（否则 panic 会穿透 Wait 带走进程）。
+			defer guardPanic("resync-pool")
 			p.resyncPool(gctx, pool, st)
 			return nil
 		})

@@ -96,16 +96,34 @@ func Index[T, S any, PT record[T], PS searchReq[S]]() gin.HandlerFunc {
 		list := make([]T, 0)
 		var count int64
 		p := GetPermissionFromContext(c)
+		// 分页数据与总数拆开:总数走 3s TTL 缓存(count_cache.go),轮询类
+		// 列表在数据未变时不再每次全表 COUNT。
 		err := db.WithContext(c.Request.Context()).Model(&object).
 			Scopes(
 				dto.MakeCondition(PS(&req).GetNeedSearch()),
 				dto.Paginate(PS(&req).GetPageSize(), PS(&req).GetPageIndex()),
 				Permission(PT(&object).TableName(), p),
 			).
-			Find(&list).Limit(-1).Offset(-1).
-			Count(&count).Error
+			Find(&list).Error
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			log.Errorf("MsgID[%s] Index error: %s", msgID, err)
+			response.Error(c, 500, err, "查询失败")
+			return
+		}
+		count, err = cachedCount(
+			countCacheKey(PT(&object).TableName(), p, c.Request.URL.RawQuery),
+			func() (int64, error) {
+				var n int64
+				e := db.WithContext(c.Request.Context()).Model(&object).
+					Scopes(
+						dto.MakeCondition(PS(&req).GetNeedSearch()),
+						Permission(PT(&object).TableName(), p),
+					).
+					Count(&n).Error
+				return n, e
+			})
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			log.Errorf("MsgID[%s] Index count error: %s", msgID, err)
 			response.Error(c, 500, err, "查询失败")
 			return
 		}

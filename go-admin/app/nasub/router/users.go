@@ -27,6 +27,10 @@ func registerUsersRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddlewa
 		r.PUT("/:id", api.UpdateSupplier)
 		r.POST("/:id/supplier", api.MakeSupplier)
 		r.DELETE("/:id/supplier", api.UnmakeSupplier)
+		// 启停：翻 sys_user.status（"2" 启用 / "1" 停用）。框架登录按
+		// status='2' 过滤，停用即登录被拒；供应商可达的接口挂 ActiveGuard
+		// 兜住已签发的旧 JWT。
+		r.POST("/:id/status", api.SetSupplierStatus)
 		// 登记结账动的是钱：敏感操作、审计留痕（结算分析 P1④）。
 		r.POST("/:id/settlements", api.RecordSettlement)
 		r.GET("/:id/settlements", api.ListSettlements)

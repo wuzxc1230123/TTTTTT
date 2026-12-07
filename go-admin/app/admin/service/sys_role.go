@@ -63,6 +63,9 @@ func (e *SysRole) Get(d *dto.SysRoleGetReq, model *models.SysRole) error {
 
 // Insert 创建SysRole对象
 func (e *SysRole) Insert(c *dto.SysRoleInsertReq, cb *casbin.SyncedEnforcer) error {
+	// 角色写路径改的是 sys_role_menu(menurole 缓存的数据源),进门即失效;
+	// 回滚后多重建一次树,漏失效则是改完授权看不到新菜单。
+	InvalidateMenuRoleCache()
 	var err error
 	var data models.SysRole
 	var dataMenu []models.SysMenu
@@ -129,6 +132,7 @@ func (e *SysRole) Insert(c *dto.SysRoleInsertReq, cb *casbin.SyncedEnforcer) err
 
 // Update 修改SysRole对象
 func (e *SysRole) Update(c *dto.SysRoleUpdateReq, cb *casbin.SyncedEnforcer) error {
+	InvalidateMenuRoleCache()
 	var err error
 	tx := e.Orm
 	if config.DatabaseConfig.Driver != "sqlite3" {
@@ -153,7 +157,7 @@ func (e *SysRole) Update(c *dto.SysRoleUpdateReq, cb *casbin.SyncedEnforcer) err
 	c.Generate(&model)
 	model.SysMenu = &mlist
 	// 更新关联的数据，使用 FullSaveAssociations 模式
-	db := tx.Session(&gorm.Session{FullSaveAssociations: true}).Debug().Save(&model)
+	db := tx.Session(&gorm.Session{FullSaveAssociations: true}).Save(&model)
 
 	if err = db.Error; err != nil {
 		e.Log.Errorf("db error:%s", err)
@@ -194,6 +198,7 @@ func (e *SysRole) Update(c *dto.SysRoleUpdateReq, cb *casbin.SyncedEnforcer) err
 
 // Remove 删除SysRole
 func (e *SysRole) Remove(c *dto.SysRoleDeleteReq, cb *casbin.SyncedEnforcer) error {
+	InvalidateMenuRoleCache()
 	var err error
 	tx := e.Orm
 	if config.DatabaseConfig.Driver != "sqlite3" {
@@ -267,7 +272,7 @@ func (e *SysRole) UpdateDataScope(c *dto.RoleDataScopeReq) *SysRole {
 	c.Generate(&model)
 	model.SysDept = dlist
 	// 更新关联的数据，使用 FullSaveAssociations 模式
-	db := tx.Model(&model).Session(&gorm.Session{FullSaveAssociations: true}).Debug().Save(&model)
+	db := tx.Model(&model).Session(&gorm.Session{FullSaveAssociations: true}).Save(&model)
 	if err = db.Error; err != nil {
 		e.Log.Errorf("db error:%s", err)
 		_ = e.AddError(err)
@@ -298,7 +303,7 @@ func (e *SysRole) UpdateStatus(c *dto.UpdateStatusReq) error {
 	tx.First(&model, c.GetId())
 	c.Generate(&model)
 	// 更新关联的数据，使用 FullSaveAssociations 模式
-	db := tx.Session(&gorm.Session{FullSaveAssociations: true}).Debug().Save(&model)
+	db := tx.Session(&gorm.Session{FullSaveAssociations: true}).Save(&model)
 	if err = db.Error; err != nil {
 		e.Log.Errorf("db error:%s", err)
 		return err

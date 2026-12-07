@@ -23,11 +23,13 @@ func registerRatesRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddlewa
 		Use(nasubmw.SupplierGuard()).Use(nasubmw.Audit())
 	{
 		admin.GET("", api.ListRateApplies)
-		// 审批动的是计价：与登记结账同一道密码二次验证（新 purpose 白名单）
+		// 审批动的是计价：服务端校验待审批状态与创建链可达（Reachable），
+		// 前端审批前弹窗二次确认。曾计划做密码二次验证（purpose 白名单），
+		// 未落地、已放弃——注释不再声称它存在。
 		admin.POST("/:id/review", api.ReviewRateApply)
 	}
 	portal := v1.Group("/nasub/portal/rate-applies").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.Audit())
+		Use(nasubmw.ActiveGuard()).Use(nasubmw.Audit())
 	{
 		portal.GET("", api.ListOwnRateApplies)
 		// 折扣信息：名下渠道绑定的启用分组一行一条（分组折扣/生效折扣/待审批）

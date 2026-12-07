@@ -11,6 +11,7 @@ import (
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/audit"
+	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/dto"
 )
@@ -55,7 +56,7 @@ func (e *Pools) GetPage(c *dto.PoolsGetPageReq, list *[]dto.PoolView, count *int
 	var rows []models.Pool
 	q := e.Orm.Model(&models.Pool{}).Order("id")
 	if c.Name != "" {
-		q = q.Where("name LIKE ?", "%"+c.Name+"%")
+		q = q.Where("name LIKE ? ESCAPE '\\'", "%"+channels.EscapeLike(c.Name)+"%")
 	}
 	switch c.All {
 	case "", "enabled":

@@ -60,6 +60,11 @@
             @clear="table.search()"
           />
         </el-form-item>
+        <!-- 筛选下拉的数据源加载失败时给一条重试入口（此前静默为空，过滤不
+             可用直到组件重挂载） -->
+        <el-form-item v-if="filtersFailed" label-width="0">
+          <el-button link type="danger" @click="loadFilters">{{ $t('common.refresh') }}</el-button>
+        </el-form-item>
         <el-form-item :label="$t('nasub.portal.colType')">
           <el-select v-model="table.query.type" clearable :placeholder="$t('nasub.portal.filterType')" @change="table.search()">
             <el-option v-for="tp in typeOptions" :key="tp.value" :label="tp.label" :value="tp.value" />
@@ -400,7 +405,11 @@ function refresh() {
   void table.getList()
 }
 
-onMounted(async() => {
+// 筛选下拉的数据源（类型/站点/归属）：失败置 filtersFailed，搜索面板出现
+// 重试入口——静默空下拉曾让过滤直到组件重挂载都不可用。
+const filtersFailed = ref(false)
+async function loadFilters() {
+  filtersFailed.value = false
   const asks: Promise<unknown>[] = [listChannelTypes(), listPoolNames()]
   // 归属下拉（后台侧）：一页拉足，供应商数量远超百个再分页也不迟
   if (props.admin) asks.push(listSuppliers({ pageIndex: 1, pageSize: 100 }))
@@ -420,7 +429,10 @@ onMounted(async() => {
   if (suppliersRes) {
     suppliers.value = (suppliersRes as unknown as { data: { list?: SupplierView[] }}).data?.list ?? []
   }
-})
+  filtersFailed.value = !typesRes || !poolsRes || (props.admin && !suppliersRes)
+}
+
+onMounted(loadFilters)
 
 // ---- 禁用失败（远端平台管控拒绝）的持久警示：跨刷新记录，直到禁用成功
 //      或渠道消失（后台与工作台同一份 localStorage 键） ────────────────

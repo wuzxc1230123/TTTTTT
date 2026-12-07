@@ -34,7 +34,7 @@ func TestAbsentDisabledRegistersBillWatch(t *testing.T) {
 	}
 	api.listTotal = 2
 	round(t, p, pool)
-	if ids := p.backlog[81]; len(ids) != 0 {
+	if ids := p.cur(81).backlog; len(ids) != 0 {
 		t.Fatalf("round 1 left a backlog: %v", ids)
 	}
 
@@ -61,7 +61,7 @@ func TestAbsentDisabledRegistersBillWatch(t *testing.T) {
 	if row.Done || row.NewApiId != 12 || row.PoolId != 81 {
 		t.Fatalf("watch row = %+v, want an open watch of pool 81 / api 12", row)
 	}
-	if ids := p.backlog[81]; len(ids) != 0 {
+	if ids := p.cur(81).backlog; len(ids) != 0 {
 		t.Fatalf("a confirmed disable must leave the backlog, got %v", ids)
 	}
 }
@@ -89,7 +89,7 @@ func TestFailedPointReadStaysInBacklog(t *testing.T) {
 	api.rows[12] = &newapi.Channel{ID: 12, Status: 2, UsedQuota: 300} // a spend: keeps mergeLogQuota out
 	api.readErr = errors.New("HTTP 429: limited")
 	round(t, p, pool) // the failed point read: nothing lands, 12 stays queued
-	if ids := p.backlog[82]; len(ids) != 1 || ids[0] != 12 {
+	if ids := p.cur(82).backlog; len(ids) != 1 || ids[0] != 12 {
 		t.Fatalf("backlog after a failed point read = %v, want [12] still queued", ids)
 	}
 	// Now the read goes through: the disable is confirmed, the watch opens.
@@ -99,7 +99,7 @@ func TestFailedPointReadStaysInBacklog(t *testing.T) {
 	if err := p.DB.Where("channel_id = ?", 501).First(&row).Error; err != nil {
 		t.Fatalf("the retried read must confirm the disable and open the watch: %v", err)
 	}
-	if ids := p.backlog[82]; len(ids) != 0 {
+	if ids := p.cur(82).backlog; len(ids) != 0 {
 		t.Fatalf("backlog = %v, want the confirmed id gone", ids)
 	}
 }
@@ -120,7 +120,7 @@ func TestLongConfirmedDisableIsSuppressed(t *testing.T) {
 	api.listTotal = 1
 
 	round(t, p, pool) // the pass: 12 absent, but its stale confirmation suppresses the read
-	if ids := p.backlog[83]; len(ids) != 0 {
+	if ids := p.cur(83).backlog; len(ids) != 0 {
 		t.Fatalf("a long-confirmed disable was queued again: %v", ids)
 	}
 	if api.idCalls != 0 {
@@ -223,20 +223,20 @@ func TestBillCheckWritesUnitConvertedAndYieldsUnknownUnit(t *testing.T) {
 	db.Model(&models.Channel{}).Where("id = ?", 500).Updates(map[string]any{"cached_used_quota": 10.0})
 
 	// Pool 2, quota 500_000 of its own unit = 1_000_000 of the home unit = $2.
-	channels.WriteWatchedBill(context.Background(), db, pools, 2, 500, 500_000)
+	channels.WriteWatchedBill(context.Background(), db, pools, 2, 500, 500_000, nil)
 	var ch models.Channel
 	db.First(&ch, "id = ?", 500)
 	if ch.CachedUsedQuota == nil || *ch.CachedUsedQuota != 1_000_000 {
 		t.Fatalf("converted quota = %v, want 1000000", ch.CachedUsedQuota)
 	}
 	// A smaller read changes nothing.
-	channels.WriteWatchedBill(context.Background(), db, pools, 2, 500, 100_000)
+	channels.WriteWatchedBill(context.Background(), db, pools, 2, 500, 100_000, nil)
 	db.First(&ch, "id = ?", 500)
 	if *ch.CachedUsedQuota != 1_000_000 {
 		t.Fatalf("a smaller read moved the stored figure: %v", *ch.CachedUsedQuota)
 	}
 	// Unknown unit: nothing lands, the caller keeps the row open.
-	if channels.WriteWatchedBill(context.Background(), db, pools, 3, 500, 999_999) {
+	if channels.WriteWatchedBill(context.Background(), db, pools, 3, 500, 999_999, nil) {
 		t.Fatalf("a unit-unknown pool landed a figure")
 	}
 }
@@ -254,8 +254,8 @@ func TestTailWindowResumesWithoutSkipping(t *testing.T) {
 	p.ensureMaps()
 	low := time.Now().Add(-time.Hour).Unix()
 	top := time.Now().Unix()
-	p.tail[85] = low
-	p.tailTop[85] = top
+	p.cur(85).tail = low
+	p.cur(85).tailTop = top
 
 	// A full page (100 ids) reads as incomplete: the cap cut the window.
 	full := make([]int, 100)
@@ -271,8 +271,8 @@ func TestTailWindowResumesWithoutSkipping(t *testing.T) {
 	if left != 0 {
 		t.Fatalf("the targeted round reported work left: %d", left)
 	}
-	if p.tail[85] != low || p.tailTop[85] != top {
-		t.Fatalf("a cut-short window moved its cursors: low=%d top=%d", p.tail[85], p.tailTop[85])
+	if p.cur(85).tail != low || p.cur(85).tailTop != top {
+		t.Fatalf("a cut-short window moved its cursors: low=%d top=%d", p.cur(85).tail, p.cur(85).tailTop)
 	}
 
 	// The budget recovers and the window reads empty: it closes, the low
@@ -282,10 +282,10 @@ func TestTailWindowResumesWithoutSkipping(t *testing.T) {
 	if _, err := p.targeted(context.Background(), pool, time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if p.tail[85] != top {
-		t.Fatalf("a completed window left the low cursor at %d, want %d", p.tail[85], top)
+	if p.cur(85).tail != top {
+		t.Fatalf("a completed window left the low cursor at %d, want %d", p.cur(85).tail, top)
 	}
-	if p.tailTop[85] != 0 {
-		t.Fatalf("a completed window kept its top stamp: %d", p.tailTop[85])
+	if p.cur(85).tailTop != 0 {
+		t.Fatalf("a completed window kept its top stamp: %d", p.cur(85).tailTop)
 	}
 }

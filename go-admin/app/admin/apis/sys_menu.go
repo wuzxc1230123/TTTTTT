@@ -192,7 +192,13 @@ func (e SysMenu) GetMenuRole(c *gin.Context) {
 		return
 	}
 
-	result, err := s.SetMenuRole(user.GetRoleName(c))
+	// 菜单树按 (host, 角色) 缓存 service.menuRoleCacheTTL——每次登录/刷新都
+	// 重建这棵树是一组逐深度查询,数据只在菜单/角色写路径后才会变(那些路径
+	// 已进门即失效)。host 进键:多租户按 host 分库。
+	roleName := user.GetRoleName(c)
+	result, err := service.MenuRoleCacheGet(c.Request.Host, roleName, func() ([]models.SysMenu, error) {
+		return s.SetMenuRole(roleName)
+	})
 
 	if err != nil {
 		e.Error(500, err, "查询失败")

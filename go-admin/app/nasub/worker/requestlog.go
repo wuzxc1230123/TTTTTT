@@ -12,12 +12,15 @@ import (
 )
 
 // The request log's retention rhythm. The sync itself runs on the pusher's
-// ten-minute pass; this loop only keeps the tables inside the retention, once
-// an hour — whether or not the sync is on, since data written before it was
-// switched off still has to age out. One round is bounded, so a stuck
-// database cannot hold the writer's other jobs.
+// ten-minute pass; this loop keeps the tables inside the retention AND the
+// day partitions ahead of the first row — every ten minutes, whether or not
+// the sync is on. The hourly rhythm it replaced left a long downtime's
+// missing partitions unfixed for up to an hour after the writer came back
+// (the tenure-start prepare covers day one only), and every flush into a
+// missing day failed until the loop got there. One round is bounded, so a
+// stuck database cannot hold the writer's other jobs.
 const (
-	requestLogMaintainEvery = time.Hour
+	requestLogMaintainEvery = 10 * time.Minute
 	requestLogTaskTimeout   = 2 * time.Minute
 )
 

@@ -341,7 +341,7 @@ func TestCommitClearsAnUnsupportedMark(t *testing.T) {
 	db := testDB(t)
 	ctx := context.Background()
 	const now = 1_800_000_000
-	if err := MarkUnsupported(ctx, db, 7); err != nil {
+	if err := MarkUnsupported(ctx, db, 7, nil); err != nil {
 		t.Fatalf("mark: %v", err)
 	}
 	// 站点后来有了导出（重启后重新探明）：一次成功的提交撤掉这个标记，游标行
