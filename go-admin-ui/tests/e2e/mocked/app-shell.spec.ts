@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { authenticate, enableLayoutSettings, installApiMocks } from './fixtures'
+import { authenticate, enableLayoutSettings, enableTagsView, installApiMocks } from './fixtures'
 
 /**
  * Safety net for the app shell: session guard, dynamic route generation from the
@@ -151,6 +151,8 @@ test.describe('app shell', () => {
   test('caches a visited page instead of refetching it', async({ page, context }) => {
     await authenticate(context)
     const { calls } = await installApiMocks(page)
+    // 拿标签当返回导航的捷径：出厂配置关了标签栏，这条要翻回 true
+    await enableTagsView(page)
 
     await page.goto('/#/admin/sys-role')
     await page.waitForSelector('.el-table')
@@ -191,6 +193,7 @@ test.describe('app shell', () => {
   test('caches a page whose menu name differs from the component name', async({ page, context }) => {
     await authenticate(context)
     const { calls } = await installApiMocks(page)
+    await enableTagsView(page)
 
     await page.goto('/#/admin/renamed-role')
     await page.waitForSelector('.el-table')
@@ -250,6 +253,7 @@ test.describe('app shell', () => {
   test('opens a tab per visited page', async({ page, context }) => {
     await authenticate(context)
     await installApiMocks(page)
+    await enableTagsView(page)
 
     await page.goto('/#/admin/sys-role')
     await page.waitForSelector('.el-table')

@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { authenticate, installApiMocks } from './fixtures'
+import { authenticate, enableTagsView, installApiMocks } from './fixtures'
 
 /**
  * A colour the browser will not paint, however it chose to serialise it.
@@ -28,6 +28,7 @@ test.describe('the page header', () => {
   test.beforeEach(async({ page, context }) => {
     await authenticate(context)
     await installApiMocks(page)
+    await enableTagsView(page)
     await page.setViewportSize({ width: 1280, height: 800 })
     await page.goto('/#/admin/sys-api')
     await page.waitForSelector('.el-tabs__item')

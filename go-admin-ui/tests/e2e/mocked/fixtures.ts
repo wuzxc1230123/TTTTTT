@@ -327,6 +327,22 @@ export async function authenticate(context: BrowserContext) {
  * Rewriting the one flag where Vite serves the module gives the page exactly
  * what a `showSettings: true` build runs, with no test hook in the app.
  */
+/**
+ * Turns the tab strip back on for a spec.
+ *
+ * 出厂配置把标签栏关了（settings.js `tagsView: false`，与 showSettings 同
+ * 口径）。断言标签栏本身或拿标签当导航捷径的 spec 用它把模块里的开关翻回
+ * true——同 enableLayoutSettings 的机制。注意两者拦同一个模块、各自拿的是
+ * route.fetch 的原始响应，需要两个开关同开的 spec 得合并成一个拦截。
+ */
+export async function enableTagsView(page: Page) {
+  await page.route('**/src/settings.js*', async route => {
+    const response = await route.fetch()
+    const body = (await response.text()).replace(/tagsView:\s*false/, 'tagsView: true')
+    await route.fulfill({ response, body })
+  })
+}
+
 export async function enableLayoutSettings(page: Page) {
   await page.route('**/src/settings.js*', async route => {
     const response = await route.fetch()

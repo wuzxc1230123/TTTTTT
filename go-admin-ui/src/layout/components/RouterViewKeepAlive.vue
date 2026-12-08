@@ -43,6 +43,22 @@ export default {
   computed: {
     ...mapState(useTagsViewStore, ['cachedViews'])
   },
+  watch: {
+    // 缓存白名单的原喂养点是 TagsView 组件的路由 watch——标签栏一关
+    // （settings.js tagsView: false），cachedViews 就再也没有人喂，
+    // keep-alive 整体失效，回访页面全部重新拉接口。喂养点收编到这里：
+    // keep-alive 自己养自己的白名单，与标签栏开或关无关。
+    // addView 幂等（visitedViews 按 path、cachedViews 按 name 去重），
+    // TagsView 开着时的重复投喂无害；noCache 由 addCachedView 自己看。
+    $route: {
+      immediate: true,
+      handler() {
+        if (this.$route.name) {
+          useTagsViewStore().addView(this.$route)
+        }
+      }
+    }
+  },
   methods: {
     /**
      * The key for the component THIS router-view renders.

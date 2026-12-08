@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
-import { authenticate, installApiMocks } from './fixtures'
+import { authenticate, enableTagsView, installApiMocks } from './fixtures'
 import { json } from './support/crud'
 
 const PHONE = { width: 375, height: 812 }
@@ -85,6 +85,8 @@ test.describe('the phone layout', () => {
   })
 
   test('the tab strip is gone and takes its reserved space with it', async({ page }) => {
+    // 翻开出厂关掉的标签栏，这条断言才算在验证"手机端隐藏"而不是验证功能关着
+    await enableTagsView(page)
     await openList(page)
 
     await expect(page.locator('#tags-view-container')).toHaveCount(0)
@@ -273,6 +275,7 @@ test.describe('the desktop layout is untouched', () => {
   })
 
   test('keeps its table, toolbar, inline filters and pager', async({ page }) => {
+    await enableTagsView(page)
     await page.goto('/#/admin/sys-user')
     await expect(page.locator('.el-table').first()).toBeVisible({ timeout: 15000 })
 

@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
-import { authenticate, installApiMocks, userInfo } from './fixtures'
+import { authenticate, enableTagsView, installApiMocks, userInfo } from './fixtures'
 import { readWorkbook, values } from './support/workbook'
 
 /**
@@ -64,6 +64,7 @@ test.describe('switching language', () => {
   test('translates tabs that were already open', async({ page }) => {
     // tagsView copies meta.title into visitedViews when a tab opens. A tab
     // opened before the switch holds a string made in the old language.
+    await enableTagsView(page)
     await openList(page)
     const tabs = page.locator('#tags-view-container')
     await expect(tabs).toContainText('User')
@@ -504,6 +505,7 @@ test.describe('switching language', () => {
 
   test('switches back', async({ page }) => {
     // Going one way can pass on a stale-but-correct-looking first render.
+    await enableTagsView(page)
     await openList(page)
     await switchTo(page, 'English')
     await expect(page.locator('.sidebar-container')).toContainText('Users')

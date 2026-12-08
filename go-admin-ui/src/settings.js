@@ -16,8 +16,12 @@ export default {
   /**
    * @type {boolean} true | false
    * @description Whether need tagsView
+   *
+   * 出厂关闭（与 showSettings 同口径）：多开页签是管理台老手的习惯，新用户
+   * 看到的只是一条挤占首屏的横条。需要时在设置抽屉里打开——依赖标签栏的
+   * e2e 用 fixtures.enableTagsView 走同款路由拦截翻回 true。
    */
-  tagsView: true,
+  tagsView: false,
 
   /**
    * @type {boolean} true | false

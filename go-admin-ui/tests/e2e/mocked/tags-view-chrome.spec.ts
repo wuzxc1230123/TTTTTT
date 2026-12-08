@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { authenticate, installApiMocks } from './fixtures'
+import { authenticate, enableTagsView, installApiMocks } from './fixtures'
 
 /**
  * The tab strip's own geometry.
@@ -15,6 +15,7 @@ test.describe('the tab strip', () => {
   test.beforeEach(async({ page, context }) => {
     await authenticate(context)
     await installApiMocks(page)
+    await enableTagsView(page)
     await page.setViewportSize({ width: 1280, height: 720 })
     await page.goto('/#/admin/sys-menu')
     await page.waitForSelector('.el-tabs__item')
