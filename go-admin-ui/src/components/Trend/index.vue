@@ -12,15 +12,14 @@
 export default {
   name: 'TrendIndicator',
   props: {
+    // 有 default 就不该再 required：缺省时回落空串，父组件没传也不报错
     rate: {
       type: String,
-      default: '',
-      required: true
+      default: ''
     },
     flag: {
       type: String,
-      default: '',
-      required: true
+      default: ''
     }
   }
 }

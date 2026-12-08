@@ -24,12 +24,10 @@
       </span>
     </div>
 
-    <!-- 批量页 = 常驻多行（一行一把）；单个 = 密文 + 眼睛（对齐 TokenRIO） -->
+    <!-- 批量页 = 常驻多行（一行一把）；单个 = 明文单行（密钥就地可见，便于核对） -->
     <el-input
       v-if="!batchOnly && mode === 'single' && !multiline"
       :model-value="content"
-      type="password"
-      show-password
       clearable
       :placeholder="keyPlaceholder"
       @update:model-value="emit('update:content', $event)"
@@ -83,7 +81,7 @@ import { scanKeys, vertexJsonBadAt } from '@/constants/channelKeyMode'
 import type { UploadMode } from '@/constants/channelKeyMode'
 
 /**
- * 上号密钥输入：模式分段（单个 / 批量 / 多密钥聚合）+ 密文单行 / 多行
+ * 上号密钥输入：模式分段（单个 / 批量 / 多密钥聚合）+ 明文单行 / 多行
  * 文本框切换 + 实时行数与去重计数 + Vertex JSON 凭据上传。聚合密钥的
  * 分流策略不在这里（固定 random，页面层决定）。模式本身可被页面按粘贴
  * 内容自动切换（autoMode）；用户手动点选后由页面停止自动切换

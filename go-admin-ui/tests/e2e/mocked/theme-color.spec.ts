@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
-import { authenticate, installApiMocks } from './fixtures'
+import { authenticate, enableLayoutSettings, installApiMocks } from './fixtures'
 
 /**
  * Calls the real module in the page.
@@ -27,6 +27,9 @@ test.describe('the theme colour', () => {
   test.beforeEach(async({ page, context }) => {
     await authenticate(context)
     await installApiMocks(page)
+    // The picker lives in the settings drawer, whose navbar entry the shipped
+    // config keeps off; the spec needs it back.
+    await enableLayoutSettings(page)
   })
 
   test('repaints the components, and asks the network for nothing', async({ page }) => {

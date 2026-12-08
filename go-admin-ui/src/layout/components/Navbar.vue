@@ -25,19 +25,24 @@
       <el-dropdown class="avatar-container" trigger="hover">
         <div class="avatar-wrapper">
           <user-avatar :size="32" class="user-avatar" />
+          <!-- 只亮登录账号（昵称/角色不再展示）；窄屏收起只留头像 -->
+          <span v-if="device!=='mobile'" class="user-account">{{ account }}</span>
           <i class="ri-arrow-down-s-fill" />
         </div>
         <template #dropdown>
           <el-dropdown-menu>
-            <router-link to="/profile/index">
-              <el-dropdown-item>{{ $t('route.profile') }}</el-dropdown-item>
-            </router-link>
+            <el-dropdown-item>
+              <span style="display:block;" @click="openResetPwd">{{ $t('layout.resetPwd') }}</span>
+            </el-dropdown-item>
             <el-dropdown-item divided>
               <span style="display:block;" @click="logout">{{ $t('layout.logout') }}</span>
             </el-dropdown-item>
           </el-dropdown-menu>
         </template>
       </el-dropdown>
+
+      <!-- 与其余共享弹窗同款：defineModel('visible') 的具名 v-model -->
+      <reset-pwd-dialog v-model:visible="resetPwdVisible" />
     </div>
   </div>
 </template>
@@ -56,6 +61,7 @@ import HeaderSearch from '@/components/HeaderSearch'
 import SettingsTrigger from '@/components/SettingsTrigger'
 import LangSelect from '@/components/LangSelect'
 import UserAvatar from '@/components/UserAvatar.vue'
+import ResetPwdDialog from '@/components/ResetPwdDialog.vue'
 
 export default {
   components: {
@@ -66,13 +72,24 @@ export default {
     HeaderSearch,
     SettingsTrigger,
     LangSelect,
-    UserAvatar
+    UserAvatar,
+    ResetPwdDialog
   },
   // The layout owns the drawer's open state; the navbar only asks for it
   emits: ['open-settings'],
+  data() {
+    return {
+      resetPwdVisible: false
+    }
+  },
   computed: {
     ...mapState(useAppStore, ['sidebar', 'device']),
     ...mapState(useSettingsStore, ['topNav', 'showSettings']),
+    ...mapState(useUserStore, ['userName', 'name']),
+    // 头像旁亮的是登录账号；旧部署 getinfo 缺 userName 时 store 已回落到昵称
+    account() {
+      return this.userName || this.name || ''
+    },
     setting: {
       get() {
         return useSettingsStore().showSettings
@@ -85,6 +102,9 @@ export default {
   methods: {
     toggleSideBar() {
       useAppStore().toggleSideBar()
+    },
+    openResetPwd() {
+      this.resetPwdVisible = true
     },
     async logout() {
       // $confirm 曾由 app.use(ElementPlus) 挂到全局;按需引入后不再全量注册,
@@ -229,6 +249,18 @@ export default {
 
         .user-avatar {
           cursor: pointer;
+        }
+
+        // 头像右侧只亮登录账号：窄屏由模板上的 device 判断收起，宽窗里
+        // 超长账号截断省略，别把图标行挤跑。
+        .user-account {
+          max-width: 160px;
+          font-size: 14px;
+          font-weight: 600;
+          color: var(--ga-text-1);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
         }
 
         .ri-arrow-down-s-fill {

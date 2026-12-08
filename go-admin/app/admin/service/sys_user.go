@@ -262,11 +262,13 @@ func (e *SysUser) UpdatePwd(id int, oldPassword, newPassword string, p *actions.
 	var ok bool
 	ok, err = pkg.CompareHashAndPassword(c.Password, oldPassword)
 	if err != nil {
+		// 哈希比对出错对用户只有一个含义：旧密码不对。原文（bcrypt 的英文
+		// 报错或库内哈希损坏细节）只进日志，不出响应。
 		e.Log.Errorf("CompareHashAndPassword error, %s", err.Error())
-		return err
+		return errors.New("旧密码不正确")
 	}
 	if !ok {
-		err = errors.New("incorrect Password")
+		err = errors.New("旧密码不正确")
 		e.Log.Warnf("user[%d] %s", id, err.Error())
 		return err
 	}

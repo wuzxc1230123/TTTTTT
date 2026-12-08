@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { authenticate, installApiMocks } from './fixtures'
+import { authenticate, enableLayoutSettings, installApiMocks } from './fixtures'
 
 /**
  * Safety net for the app shell: session guard, dynamic route generation from the
@@ -210,8 +210,11 @@ test.describe('app shell', () => {
 
   // The trigger used to be a tile fixed to the right edge of the viewport, which
   // covered whatever the page had there -- on a list page, the pinned action
-  // column. It lives in the navbar icon row now.
-  test('the settings drawer opens from the navbar, not from a floating tile', async({ page, context }) => {
+  // column. It lives in the navbar icon row now -- and the shipped config turns
+  // the entry off entirely (settings.js showSettings: false), so what a user
+  // gets by default is no button at all. Both states are pinned here: the
+  // shipped one, and the drawer opening from the navbar once the flag is on.
+  test('the settings entry is hidden by default and the drawer opens from the navbar when enabled', async({ page, context }) => {
     await authenticate(context)
     await installApiMocks(page)
 
@@ -221,8 +224,21 @@ test.describe('app shell', () => {
     // Nothing floating over the content any more
     await expect(page.locator('.handle-button')).toHaveCount(0)
 
+    // The shipped config ships no entry, so the drawer never mounts either
+    await expect(page.locator('#layout-settings')).toHaveCount(0)
+    await expect(page.locator('.rightPanel-container')).toHaveCount(0)
+
+    // With the flag on, the trigger renders in the navbar icon row and the
+    // drawer opens from it -- not from a floating tile.
+    await enableLayoutSettings(page)
+    await page.reload()
+    await page.waitForSelector('.el-table')
+
     const drawer = page.locator('.rightPanel-container')
+    await expect(drawer).toHaveCount(1)
     await expect(drawer).not.toHaveClass(/show/)
+
+    await expect(page.locator('.right-menu #layout-settings')).toHaveCount(1)
 
     await page.locator('#layout-settings').click()
     await expect(drawer).toHaveClass(/show/)

@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test'
 import type { Page } from '@playwright/test'
-import { authenticate, installApiMocks } from './fixtures'
+import { authenticate, enableLayoutSettings, installApiMocks } from './fixtures'
 
 /**
  * The light/dark switch, and the two places that have to agree about it.
@@ -47,6 +47,9 @@ test.describe('colour scheme', () => {
   test.beforeEach(async({ page, context }) => {
     await authenticate(context)
     await installApiMocks(page)
+    // The drawer switch lives behind the navbar entry, which the shipped
+    // config keeps off; the spec needs it back.
+    await enableLayoutSettings(page)
   })
 
   test('a stored dark preference is applied before anything renders', async({ page }) => {

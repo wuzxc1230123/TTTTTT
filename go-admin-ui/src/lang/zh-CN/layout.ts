@@ -12,6 +12,9 @@ export default {
   languageFailed: '语言切换失败，请检查网络后重试',
   logout: '退出登录',
   logoutConfirm: '确定注销并退出系统吗？',
+  // 头像下拉里的修改密码入口、弹窗标题与成功提示；落在 layout 因为入口在导航栏
+  resetPwd: '修改密码',
+  resetPwdSuccess: '密码修改成功',
   settings: {
     title: '页面设置',
     theme: '主题设置',

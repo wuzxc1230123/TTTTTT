@@ -3,6 +3,8 @@ export default {
   languageFailed: 'Could not switch language. Check your connection and try again.',
   logout: 'Log out',
   logoutConfirm: 'Are you sure you want to log out?',
+  resetPwd: 'Change Password',
+  resetPwdSuccess: 'Password changed',
   settings: {
     title: 'Page Settings',
     theme: 'Theme',

@@ -1,0 +1,15 @@
+diff --git a/dist-node/index.js b/dist-node/index.js
+index 563b966fe2b4dce9583c6d90ceb996215c1104bc..d12f672f1602fd8e2fa4e9dd946c570a561d7b8e 100644
+--- a/dist-node/index.js
++++ b/dist-node/index.js
+@@ -1330,4 +1330,10 @@ Schema.messages = messages;
+ Schema.validators = validators;
+ 
+ exports["default"] = Schema;
++// vitest/vite-node 以 Node 原生 require 加载本包：pika 构建只把 Schema 类挂在
++// exports["default"] 上、没有回写 module.exports，default 导入拿到的是命名空间
++// 对象而非类。element-plus 里的 new AsyncValidator(...) 在单元测试里因此同步
++// 抛错，又被 el-form 静默吞掉，validate() 从此永远"通过"。补上与常见 CJS 包
++// 一致的一行。
++module.exports = exports["default"];
+ //# sourceMappingURL=index.js.map

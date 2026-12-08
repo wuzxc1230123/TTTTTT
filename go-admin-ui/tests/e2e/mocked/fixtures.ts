@@ -21,6 +21,7 @@ export const userInfo = {
   code: 200,
   data: {
     roles: ['admin'],
+    userName: 'e2e-admin',
     name: 'e2e-admin',
     avatar: 'http://localhost/avatar.png',
     introduction: 'end to end test user',
@@ -317,6 +318,24 @@ export async function authenticate(context: BrowserContext) {
 }
 
 /**
+ * Turns the layout-settings entry back on for a spec.
+ *
+ * The shipped config keeps the drawer's navbar trigger off (settings.js
+ * `showSettings: false`), so neither the trigger nor the drawer renders. The
+ * drawer itself is still shipped code with real behaviour -- rail surface,
+ * theme colour, colour scheme -- and the specs covering it need the entry.
+ * Rewriting the one flag where Vite serves the module gives the page exactly
+ * what a `showSettings: true` build runs, with no test hook in the app.
+ */
+export async function enableLayoutSettings(page: Page) {
+  await page.route('**/src/settings.js*', async route => {
+    const response = await route.fetch()
+    const body = (await response.text()).replace(/showSettings:\s*false/, 'showSettings: true')
+    await route.fulfill({ response, body })
+  })
+}
+
+/**
  * Stubs every backend call the app shell makes, plus one mock per resource.
  *
  * Resources are composed from mockCrud rather than written out here, so adding a
@@ -357,7 +376,7 @@ async function installSessionMocks(page: Page, counters: { getinfo: number, menu
 }
 
 export async function installApiMocks(page: Page) {
-  const extra = { getinfo: 0, menurole: 0, passwordReset: 0, setConfigSaves: 0, setConfigBody: '' }
+  const extra = { getinfo: 0, menurole: 0, passwordReset: 0, pwdSet: 0, pwdSetBody: '', setConfigSaves: 0, setConfigBody: '' }
 
   /** Milliseconds to hold a write open, so a test can submit again mid-flight. */
   const delays = { userWrite: 0, passwordReset: 0 }
@@ -460,6 +479,13 @@ export async function installApiMocks(page: Page) {
       await new Promise(resolve => setTimeout(resolve, delays.passwordReset))
     }
     await route.fulfill(json({ code: 200, msg: 'ok' }))
+  })
+
+  // 自己改密码（导航栏修改密码弹窗）；后注册者赢过上面的 catch-all
+  await page.route('**/api/v1/user/pwd/set*', async route => {
+    extra.pwdSet++
+    extra.pwdSetBody = route.request().postData() ?? ''
+    await route.fulfill(json({ code: 200, msg: '密码修改成功', data: null }))
   })
 
   const calls = {

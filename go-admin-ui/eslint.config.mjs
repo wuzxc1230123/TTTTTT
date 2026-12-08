@@ -67,7 +67,10 @@ export default [
       'vue/multiline-html-element-content-newline': 'off',
       'vue/no-v-html': 'off',
       'vue/no-deprecated-slot-attribute': 'warn',
-      'vue/multi-word-component-names': 'warn',
+      // 路由组件与通用组件大量沿用 index.vue / 单词名（Navbar、Layout、
+      // Pagination……vue-element-admin 血统的既定命名）。改名要连着 router
+      // 的动态 import 与引用一起动，纯风格无行为收益，规则关闭。
+      'vue/multi-word-component-names': 'off',
 
       // ── Formatting (@stylistic) ───────────────────────────
       '@stylistic/arrow-spacing': [2, { before: true, after: true }],

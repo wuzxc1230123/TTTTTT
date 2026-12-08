@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test'
 import type { Page } from '@playwright/test'
-import { authenticate, installApiMocks } from './fixtures'
+import { authenticate, enableLayoutSettings, installApiMocks } from './fixtures'
 
 /**
  * Both sidebar surfaces render.
@@ -97,6 +97,9 @@ test.describe('sidebar rail', () => {
   test.beforeEach(async({ page, context }) => {
     await authenticate(context)
     await installApiMocks(page)
+    // The drawer is the feature under test here; its navbar entry is off in the
+    // shipped config, so the spec turns it back on.
+    await enableLayoutSettings(page)
   })
 
   test('a menu row is legible on the default rail', async({ page }) => {

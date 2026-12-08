@@ -224,6 +224,9 @@ export default {
       default: false
     }
   },
+  // 裁剪/上传全链路的事件出口。不声明时这些 emit 会静默落进 $attrs 透传
+  // 到根元素上，事件照发但 lint 与模板类型都看不见它们。
+  emits: ['input', 'close', 'crop-success', 'crop-upload-success', 'crop-upload-fail'],
   data() {
     const { imgFormat, langType, langExt, width, height } = this
     let isSupported = true

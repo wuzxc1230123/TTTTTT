@@ -377,8 +377,10 @@ func (e SysUser) UpdatePwd(c *gin.Context) {
 
 	err = s.UpdatePwd(user.GetUserId(c), req.OldPassword, req.NewPassword, p)
 	if err != nil {
+		// 原因直接作 msg：response.Error 里 SetMsg(err) 会被 SetMsg(msg) 覆盖，
+		// 固定文案 "密码修改失败" 会把原因吞掉——用户只知道失败，不知道为什么。
 		e.Logger.Error(err)
-		e.Error(http.StatusForbidden, err, "密码修改失败")
+		e.Error(http.StatusForbidden, err, err.Error())
 		return
 	}
 

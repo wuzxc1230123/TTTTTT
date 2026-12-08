@@ -65,7 +65,7 @@
     // and .el-menu-item sets overflow: hidden !important below.
 
     .svg-icon {
-      margin-right: 16px;
+      margin-right: 12px;
     }
 
     // A row is a flex container. The icon used to shrink with everything else,
@@ -121,12 +121,7 @@
 
     // One row height throughout: Element Plus 2.x defaults to 56px, which is
     // tall for a dense admin menu. Rows float as rounded slabs inside the rail
-    // (inset 10px) rather than edge-to-edge bands, and the active row wears a
-    // glowing marker on its left edge -- the "which section am I in" light.
-    // Every row -- parent or child -- wears the same slab: the moment parents
-    // stay transparent while children carry the recessed surface, the child
-    // slabs stop 20px short of the parent rows' edges and the rail reads as
-    // misregistered layers instead of one stack.
+    // (inset 10px) rather than edge-to-edge bands.
     .el-menu-item,
     .el-sub-menu__title,
     .el-submenu__title {
@@ -141,6 +136,8 @@
       background-color: var(--rail-bg-sub) !important;
     }
 
+    // ── TokenRio 对齐（展开态）：见 .sidebar-container 块之后的独立段落 ──
+
     .el-menu-item-group__title {
       padding: 12px 20px 4px;
       font-size: 12px;
@@ -148,8 +145,9 @@
       opacity: 0.6;
     }
 
-    // Top-level rows sit on the same recessed slab as every other row; the
-    // rail itself only shows through the 10px frame and the 2px gutters.
+    // Top-level rows sit on the rail surface itself; the rail only shows
+    // through the 10px frame and the 2px gutters. The active row alone wears
+    // brand colour -- a clean pill, no extra ornament.
     .el-menu-item {
       &:hover {
         background-color: var(--rail-hover) !important;
@@ -158,30 +156,15 @@
       &.is-active {
         background-color: var(--rail-active-bg) !important;
         color: var(--rail-active-text) !important;
-
-        // The glowing edge marker. Coloured by the rail's own active-text so
-        // the dark rail gets a white blade and the light rail a brand one.
-        &::before {
-          content: '';
-          position: absolute;
-          left: 0;
-          top: 50%;
-          transform: translateY(-50%);
-          width: 3px;
-          height: 16px;
-          border-radius: var(--ga-radius-pill);
-          background: var(--rail-active-text);
-          box-shadow: var(--ga-glow);
-        }
       }
     }
 
-    // Rows inside an expanded submenu sit on the recessed surface. The
-    // min-width tracks the row inset so the recessed surface stays inside
-    // the rail instead of pushing 20px past it.
+    // Rows inside an expanded submenu sit on the rail surface too. The
+    // min-width tracks the row inset so the surface stays inside the rail
+    // instead of pushing 20px past it.
     .el-sub-menu .el-menu-item,
     .el-submenu .el-menu-item {
-      background-color: var(--rail-bg-sub) !important;
+      background-color: var(--rail-bg) !important;
       color: var(--rail-text) !important;
       min-width: calc($sideBarWidth - 20px) !important;
 
@@ -192,32 +175,16 @@
       &.is-active {
         background-color: var(--rail-active-bg) !important;
         color: var(--rail-active-text) !important;
-
-        &::before {
-          content: '';
-          position: absolute;
-          left: 0;
-          top: 50%;
-          transform: translateY(-50%);
-          width: 3px;
-          height: 16px;
-          border-radius: var(--ga-radius-pill);
-          background: var(--rail-active-text);
-          box-shadow: var(--ga-glow);
-        }
       }
     }
 
-    // Nested submenu titles.
+    // Nested submenu titles keep the caption look (handled above in the
+    // expanded block); only their hover and active text stay quiet here.
     .nest-menu .el-sub-menu > .el-sub-menu__title,
     .nest-menu .el-submenu > .el-submenu__title {
-      background-color: var(--rail-bg-sub) !important;
+      background-color: var(--rail-bg) !important;
       color: var(--rail-text) !important;
       min-width: calc($sideBarWidth - 20px) !important;
-
-      &:hover {
-        background-color: var(--rail-hover) !important;
-      }
     }
 
     // Hover on a row that opens a submenu.
@@ -232,6 +199,70 @@
     .is-active > .el-sub-menu__title,
     .is-active > .el-submenu__title {
       color: var(--rail-active-text) !important;
+    }
+  }
+
+  // ── TokenRio 对齐（展开态）────────────────────────────────────────
+  // 目录行退成小节标题：一行 12px 的弱色小字，无图标、无箭头、无底板，
+  // 贴着轨面（与参考图"工作台 / 账户管理"一致）。手风琴机制原样保留——
+  // 标题仍是真正的 el-sub-menu__title，点击照样收起/展开（侧栏测试依赖
+  // 这一手势），只是视觉上不再是可点的行。子项行改成更高的胶囊：44px
+  // 高、与轨同底色、悬停浅色、选中整颗品牌蓝；左侧的发光刀标退场。
+  //
+  // 整块挂在 :not(.hideSidebar) 上：折叠成 54px 窄轨后小节标题没有图标
+  // 可亮，窄轨必须回到"父级图标代表整支"的旧形态（见上方 hideSidebar
+  // 块），两套形态互不渗透。
+  .app-wrapper:not(.hideSidebar) .sidebar-container {
+    .el-sub-menu__title,
+    .el-submenu__title {
+      height: 30px !important;
+      line-height: 30px !important;
+      margin: 16px 12px 4px !important;
+      padding: 0 6px !important;
+      border-radius: 0 !important;
+      background-color: var(--rail-bg) !important;
+      font-size: 12px !important;
+      color: color-mix(in oklab, var(--rail-text), transparent 42%) !important;
+
+      // 无图标、无箭头：标题只剩一行小字
+      .svg-icon {
+        display: none !important;
+      }
+
+      .el-sub-menu__icon-arrow,
+      .el-submenu__icon-arrow {
+        display: none !important;
+      }
+
+      &:hover {
+        background-color: var(--rail-bg) !important;
+      }
+    }
+
+    // 目录里有激活页也不点亮标题：小节标题始终弱色
+    .is-active > .el-sub-menu__title,
+    .is-active > .el-submenu__title {
+      color: color-mix(in oklab, var(--rail-text), transparent 42%) !important;
+    }
+
+    // 菜单行：44px 胶囊，层级缩进退位给参考图的一段式缩进——条目图标统一
+    // 落在轨内 40px 处（10px 内缩 + 30px 内边距）。中性底色只给非选中行：
+    // 本块比上方 .sidebar-container 里的 is-active 规则更晚更具体，若不把
+    // 选中行摘出去，品牌蓝胶囊会被这里的轨面色压掉。
+    .el-menu-item,
+    .el-sub-menu .el-menu-item,
+    .el-submenu .el-menu-item {
+      height: 44px !important;
+      line-height: 44px !important;
+      margin: 2px 10px !important;
+      padding-left: 30px !important;
+      border-radius: var(--ga-radius) !important;
+    }
+
+    .el-menu-item:not(.is-active),
+    .el-sub-menu .el-menu-item:not(.is-active),
+    .el-submenu .el-menu-item:not(.is-active) {
+      background-color: var(--rail-bg) !important;
     }
   }
 

@@ -14,6 +14,8 @@ export interface LoginPayload {
 /** Profile payload returned by GET /api/v1/getinfo */
 export interface UserInfo {
   roles: string[]
+  /** 登录账号（sys_user.username）；name 是昵称（sys_user.nick_name） */
+  userName?: string
   name: string
   avatar: string
   introduction: string
@@ -34,6 +36,7 @@ export interface UserInfo {
 export const useUserStore = defineStore('user', {
   state: () => ({
     token: getToken() || '',
+    userName: '',
     name: '',
     avatar: '',
     introduction: '',
@@ -92,6 +95,9 @@ export const useUserStore = defineStore('user', {
 
       this.permisaction = permissions
       this.roles = roles
+      // 登录账号与昵称是两个字段：修改密码弹窗亮的是账号，导航栏亮的是昵称。
+      // 旧部署的 getinfo 缺 userName 时回落到昵称，别让展示位空着。
+      this.userName = (response.data as UserInfo).userName || name
       this.name = name
       this.setAvatar(avatar)
       this.introduction = introduction
@@ -153,6 +159,7 @@ export const useUserStore = defineStore('user', {
       this.token = ''
       this.roles = []
       this.permisaction = []
+      this.userName = ''
       this.name = ''
       removeToken()
       sessionStorage.removeItem('tabViews') // same hygiene as LogOut
