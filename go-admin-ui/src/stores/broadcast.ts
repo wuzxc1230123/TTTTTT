@@ -3,12 +3,12 @@ import { defineStore } from 'pinia'
 import { listActiveBroadcasts } from '@/api/nasub'
 
 /**
- * 生效播报（导航栏播报条的数据源）。
+ * 生效播报（每日播报弹窗的数据源）。
  *
- * 单独一个 store 而不是组件内状态，因为布局有两处要读同一份事实：
- * layout/index.vue 决定播报条显不显示，AppMain 按「播报条在」补顶部留白
- * （fixed-header 的高度 AppMain 也有一份硬编码口径，两处读不同事实就会
- * 留一条空白——同 tagsView 的既有约定）。条目本身由播报条组件驱动拉取。
+ * 单独一个 store：BroadcastDialog 驱动拉取（挂载首拉 + 5 分钟可见轮询，
+ * 当天新发布的播报就是从这条轮询进来的），管理端 BroadcastPanel 每次增删
+ * 改后也调 fetchActive 让弹窗立即跟上。倒序（最新在前）是后端给的展示
+ * 顺序，原样存，弹窗按它列条目。
  */
 export const useBroadcastStore = defineStore('broadcast', {
   state: () => ({
@@ -23,7 +23,7 @@ export const useBroadcastStore = defineStore('broadcast', {
       this.loading = true
       try {
         const res = await listActiveBroadcasts()
-        // 倒序（最新在前）是后端给的展示顺序，这里原样存，播报条按下标轮播。
+        // 倒序（最新在前）是后端给的展示顺序，原样存，弹窗按它列条目。
         this.items = (res.data?.list || []).map(b => ({ id: b.id, title: b.title, content: b.content }))
         this.loaded = true
       } finally {

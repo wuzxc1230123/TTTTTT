@@ -912,7 +912,7 @@ Example: https://bedrock-mantle.us-east-1.api.aws`,
     batchCurrentInvalid: '{name} is not a valid mapping object right now — fix it in the editor before batch adding'
   },
   broadcast: {
-    hint: 'Broadcasts show in the strip under the navbar for every signed-in user, newest first — each one scrolls across and the next starts when it finishes; the list refreshes every 5 minutes. Disabling pulls one at once, deleting is final.',
+    hint: 'Broadcasts reach every signed-in user as a dialog: each one pops at most once per day — tapping Confirm keeps it quiet until tomorrow. A broadcast published later today still gets its own pop (synced within 5 minutes). Disabling pulls one at once, deleting is final.',
     colTitle: 'Title',
     colContent: 'Content',
     colStatus: 'Status',
@@ -927,7 +927,7 @@ Example: https://bedrock-mantle.us-east-1.api.aws`,
     editTitle: 'Edit broadcast',
     titlePh: 'A model name or topic — shown in bold',
     contentPh: 'e.g. Per model: TPM 200,000,000 | RPM 20,000',
-    contentHint: 'Optional; title and content render on one line in the strip, long text is ellipsized.',
+    contentHint: 'Optional; rendered under the title in the dialog, long text is ellipsized.',
     rules: {
       titleRequired: 'Title is required',
       titleMax: 'Title is limited to 64 characters',
@@ -937,13 +937,12 @@ Example: https://bedrock-mantle.us-east-1.api.aws`,
     enableOk: 'Enabled',
     disableOk: 'Disabled',
     deleteOk: 'Deleted',
-    deleteConfirm: 'It leaves the strip at once. Delete "{title}"?',
+    deleteConfirm: 'It leaves the dialog at once. Delete "{title}"?',
     emptyHint: 'No broadcasts yet. Publish the first one with "New broadcast".'
   },
-  broadcastBar: {
-    label: 'Broadcast',
-    next: 'Next',
-    clickHint: 'Click to read the full text'
+  broadcastDialog: {
+    title: "Today's broadcasts",
+    confirm: 'Confirm'
   },
   // The confirm dialog for disabling a group/template: impact preview plus the optional cascade
   disable: {

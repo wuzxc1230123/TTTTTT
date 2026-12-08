@@ -916,7 +916,7 @@ Base URL 只能是以下格式之一（{'{'}region{'}'} 填 AWS 地区）：bedr
     batchCurrentInvalid: '「{name}」当前不是合法的映射对象，请先在编辑器里修好再批量添加'
   },
   broadcast: {
-    hint: '播报发布后展示在导航栏下方的播报条，对全部登录用户倒序滚动播放——一条向左滑完自动切下一条，每 5 分钟同步一次最新集合；停用立即撤下，删除不回。',
+    hint: '播报发布后以弹窗送达全部登录用户：每条每天至多弹一次，点「确认」当日不再打扰，跨天重弹；当天新发布的播报仍会单独弹一次（5 分钟内同步）。停用立即撤下，删除不回。',
     colTitle: '标题',
     colContent: '内容',
     colStatus: '状态',
@@ -931,7 +931,7 @@ Base URL 只能是以下格式之一（{'{'}region{'}'} 填 AWS 地区）：bedr
     editTitle: '修改播报',
     titlePh: '如模型名或主题，会加粗展示',
     contentPh: '如 每个模型：TPM 200,000,000 ｜ RPM 20,000',
-    contentHint: '可选；标题与正文在播报条一行内展示，超长省略。',
+    contentHint: '可选；正文在弹窗里展示在标题下方，超长省略。',
     rules: {
       titleRequired: '请填写播报标题',
       titleMax: '标题最多 64 个字符',
@@ -944,10 +944,9 @@ Base URL 只能是以下格式之一（{'{'}region{'}'} 填 AWS 地区）：bedr
     deleteConfirm: '删除后前台立即不再显示，确认删除「{title}」？',
     emptyHint: '还没有播报。点击「发布播报」发布第一条。'
   },
-  broadcastBar: {
-    label: '播报',
-    next: '下一条',
-    clickHint: '查看全文'
+  broadcastDialog: {
+    title: '今日播报',
+    confirm: '确认'
   },
   // 停用分组/模板的确认弹窗：影响面预览 + 可选的级联停用（决策点 D1）
   disable: {
