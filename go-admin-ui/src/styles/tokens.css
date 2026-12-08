@@ -120,6 +120,15 @@
    * with a different fallback. */
   --ga-font-mono: 'JetBrains Mono', 'Cascadia Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
 
+  /* ── JSON syntax layer ─────────────────────────────────────────
+   * One palette for every JSON viewer (JsonCodeArea, the audit-log detail,
+   * the model-mapping read-only view). Components keep their local var names
+   * and point them here, so a hue change is one edit, not three copies.
+   * 语义：str 字符串 / num 数字 / lit 字面量(true·false·null) */
+  --ga-json-str: #16833a;
+  --ga-json-num: #b35c00;
+  --ga-json-lit: #953800;
+
   /* ── Elevation ─────────────────────────────────────────────────
    * Deliberately shallow, and tinted with the ink colour rather than pure
    * black so shadows read cold on the cool canvas. The brand shadow is the
@@ -178,6 +187,11 @@
   --ga-warning: #d89614;
   --ga-danger:  #dc4446;
   --ga-info:    #8c8c8c;
+
+  /* JSON syntax layer, dark-ground readable (与浅色同一套语义). */
+  --ga-json-str: #7ee787;
+  --ga-json-num: #f2cc60;
+  --ga-json-lit: #ff7b72;
 
   --ga-grid-line: rgba(255, 255, 255, 0.05);
 

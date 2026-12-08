@@ -39,6 +39,7 @@ export default {
   sessionExpired: 'Your session has expired',
   sessionExpiredPrompt: 'Your session has expired. You can stay on this page, or log in again.',
   networkError: 'Cannot reach the server. Please check that it is running.',
+  requestId: 'Request ID {id}',
 
   menuLoadFailed: 'Could not load the menu',
   appNotInstalled: 'The app behind this feature is not installed.',

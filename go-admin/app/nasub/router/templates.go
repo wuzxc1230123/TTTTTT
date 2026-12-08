@@ -6,8 +6,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	jwt "github.com/go-admin-team/go-admin-core/v2/jwtauth"
-
-	"go-admin/common/middleware"
 )
 
 func init() {
@@ -20,8 +18,7 @@ func init() {
 // 只增不删，不要的模板停用即可（1802200000000 下线删除面）。
 func registerTemplatesRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.Templates{}
-	r := v1.Group("/nasub/templates").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.SupplierGuard()).Use(nasubmw.Audit())
+	r := newGroup(v1, authMiddleware, "/nasub/templates", nasubmw.SupplierGuard(), nasubmw.Audit())
 	{
 		r.GET("", api.GetPage)
 		r.GET("/:id", api.Get)

@@ -1,12 +1,11 @@
 <template>
   <el-dialog
-    :model-value="visible"
+    v-model="visible"
     width="560px"
     top="6vh"
     append-to-body
     class="ga-dlg"
     :title="channel?.name || channel?.label || ''"
-    @update:model-value="emit('update:visible', $event)"
   >
     <template v-if="channel">
       <div class="detail-status">
@@ -46,7 +45,7 @@
     </template>
 
     <template #footer>
-      <el-button @click="emit('update:visible', false)">{{ $t('common.close') }}</el-button>
+      <el-button @click="visible = false">{{ $t('common.close') }}</el-button>
     </template>
   </el-dialog>
 </template>
@@ -65,13 +64,12 @@ import type { ChannelItem } from '@/api/nasub'
  * 密钥及其片段（密文不回显红线）。动作都在列表行内，这里没有操作。
  */
 const props = withDefaults(defineProps<{
-  visible: boolean
   channel: ChannelItem | null
   /** 该渠道最近一次禁用被远端拒绝（页面记忆态，透传给状态列） */
   disableFailed?: boolean
 }>(), { disableFailed: false })
 
-const emit = defineEmits<{ 'update:visible': [value: boolean] }>()
+const visible = defineModel<boolean>('visible')
 
 const typeName = (id: number) => channelTypeOf(id).name
 

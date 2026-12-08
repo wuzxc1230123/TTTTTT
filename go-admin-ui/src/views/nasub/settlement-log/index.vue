@@ -147,8 +147,9 @@ const table = useTable<SettlementLogRow, { username?: string; nickName?: string 
 
 // 净额 = 金额 − 已冲销合计；补记 = 期间时间 ≠ 录入时间
 const netOf = (row: SettlementLogRow) => Number(row.amountUsd || 0) - Number(row.reversed || 0)
-const isBackfilled = (row: SettlementLogRow) =>
-  Number(row.paidAt || 0) > 0 && Math.abs(Number(row.madeAt) - Number(row.createdAt)) >= 60
+// 日志行只带期间口径的 madeAt（= COALESCE(paid_at, created_at)），不带 paidAt：
+// 补记的款 madeAt 是它自己的期间时间，未补记时就是录入时间。
+const isBackfilled = (row: SettlementLogRow) => Math.abs(Number(row.madeAt) - Number(row.createdAt)) >= 60
 
 // ── 结账明细弹窗（点击流水时间打开）：明细表与口径说明在共享组件里 ──────
 const detail = reactive<{ visible: boolean; row: SettlementLogRow | null }>({ visible: false, row: null })
@@ -177,7 +178,6 @@ const openDetailItem = (item: SettlementItemRow) => {
 </script>
 
 <style lang="scss" scoped>
-.time-link { font-weight: 500; }
 
 // 金额两行小栈（净额 + 标记）与窗口合计条；flex 子项不吃 td 的
 // text-align 居中，必须自己 justify 才能跟全站居中口径一致

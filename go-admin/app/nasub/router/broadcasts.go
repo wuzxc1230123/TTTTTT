@@ -6,7 +6,6 @@ import (
 
 	"go-admin/app/nasub/apis"
 	nasubmw "go-admin/app/nasub/middleware"
-	"go-admin/common/middleware"
 )
 
 func init() {
@@ -23,8 +22,7 @@ func init() {
 func registerBroadcastsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.Broadcasts{}
 
-	admin := v1.Group("/nasub/broadcasts").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.SupplierGuard()).Use(nasubmw.Audit())
+	admin := newGroup(v1, authMiddleware, "/nasub/broadcasts", nasubmw.SupplierGuard(), nasubmw.Audit())
 	{
 		admin.GET("", api.List)
 		admin.POST("", api.Create)
@@ -33,8 +31,7 @@ func registerBroadcastsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMid
 		admin.DELETE("/:id", api.Remove)
 	}
 
-	active := v1.Group("/nasub/broadcasts").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.ActiveGuard()).Use(nasubmw.Audit())
+	active := newGroup(v1, authMiddleware, "/nasub/broadcasts", nasubmw.ActiveGuard(), nasubmw.Audit())
 	{
 		active.GET("/active", api.Active)
 	}

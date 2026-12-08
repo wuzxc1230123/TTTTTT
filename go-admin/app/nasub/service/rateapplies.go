@@ -10,6 +10,7 @@ import (
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
 	"gorm.io/gorm"
 
+	"go-admin/app/nasub/dbx"
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service/audit"
 	"go-admin/app/nasub/service/channels"
@@ -75,7 +76,7 @@ func (e *RateApplies) Reachable(ctx context.Context, c channels.Caller, applyID 
 		return err
 	}
 	if mine == 0 {
-		return ValidationError{errors.New("申请不存在")}
+		return verrf("申请不存在")
 	}
 	return nil
 }
@@ -208,7 +209,7 @@ func (e *RateApplies) loadRows(ctx context.Context, base func() *gorm.DB, pageIn
 		CreatedAt        time.Time
 		ReviewedAt       *int64 // Unix 秒列（模型即 *int64），非 datetime
 	}
-	if err := base().
+	if err := dbx.PageScope(base().
 		Joins("JOIN sys_user u ON u.user_id = ra.owner_user_id").
 		Joins("LEFT JOIN nasub_channel_group g ON g.id = ra.channel_group_id").
 		Select("ra.id, ra.channel_group_id AS channel_group_id, g.name AS group_name, g.channel_type AS channel_type, " +
@@ -216,9 +217,7 @@ func (e *RateApplies) loadRows(ctx context.Context, base func() *gorm.DB, pageIn
 			"u.username, u.nick_name, " +
 			"COALESCE((SELECT su.username FROM sys_user su WHERE su.user_id = ra.reviewed_by), '') AS reviewed_by_name, " +
 			"ra.created_at AS created_at, ra.reviewed_at AS reviewed_at").
-		Order("ra.id DESC").
-		Limit(pageSize).
-		Offset((pageIndex - 1) * pageSize).
+		Order("ra.id DESC"), pageIndex, pageSize).
 		Scan(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -325,23 +324,23 @@ func intKeys(set map[int]bool) []int {
 // same group is automatically voided so only the latest one remains for review.
 func (e *RateApplies) Create(ctx context.Context, caller int64, byName string, req dto.RateApplyCreateReq) (int, int64, error) {
 	if profileLevelOf(ctx, e.Orm, caller) == 0 {
-		return 0, 0, ValidationError{errors.New("仅供应商可以申请折扣")}
+		return 0, 0, verrf("仅供应商可以申请折扣")
 	}
 	if req.Rate <= 0 || req.Rate > 1000 {
-		return 0, 0, ValidationError{errors.New("折扣须在 0 至 1000 之间（1 = 按面额结算）")}
+		return 0, 0, verrf("折扣须在 0 至 1000 之间（1 = 按面额结算）")
 	}
 	if len([]rune(strings.TrimSpace(req.Reason))) > 200 {
-		return 0, 0, ValidationError{errors.New("申请说明不超过 200 个字符")}
+		return 0, 0, verrf("申请说明不超过 200 个字符")
 	}
 	var group models.ChannelGroup
 	if err := e.Orm.WithContext(ctx).First(&group, "id = ?", req.ChannelGroupId).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return 0, 0, ValidationError{errors.New("分组不存在")}
+			return 0, 0, verrf("分组不存在")
 		}
 		return 0, 0, err
 	}
 	if !group.Enabled {
-		return 0, 0, ValidationError{errors.New("分组已停用，无法申请其折扣")}
+		return 0, 0, verrf("分组已停用，无法申请其折扣")
 	}
 	row := models.RateApply{ChannelGroupId: req.ChannelGroupId, OwnerUserId: int(caller),
 		Rate: req.Rate, Reason: strings.TrimSpace(req.Reason), Status: models.RateApplyPending}
@@ -374,16 +373,16 @@ func (e *RateApplies) Create(ctx context.Context, caller int64, byName string, r
 func (e *RateApplies) Review(ctx context.Context, id int, approve bool, note string, by int, byName string) error {
 	var row models.RateApply
 	if err := e.Orm.WithContext(ctx).First(&row, "id = ?", id).Error; err != nil {
-		return ValidationError{errors.New("申请不存在")}
+		return verrf("申请不存在")
 	}
 	if row.Status == models.RateApplyVoided {
-		return ValidationError{errors.New("该申请已作废，无法审批")}
+		return verrf("该申请已作废，无法审批")
 	}
 	if row.Status != models.RateApplyPending {
-		return ValidationError{errors.New("该申请已审批，不能重复处理")}
+		return verrf("该申请已审批，不能重复处理")
 	}
 	if n := len([]rune(strings.TrimSpace(note))); n > 200 {
-		return ValidationError{errors.New("审批备注不超过 200 个字符")}
+		return verrf("审批备注不超过 200 个字符")
 	}
 	status := models.RateApplyRejected
 	action := "reject"
@@ -401,7 +400,7 @@ func (e *RateApplies) Review(ctx context.Context, id int, approve bool, note str
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
-		return ValidationError{errors.New("该申请状态已变更，请刷新后重试")}
+		return verrf("该申请状态已变更，请刷新后重试")
 	}
 	_ = audit.Write(ctx, e.Orm, audit.Record{ActorID: by, ActorName: byName, Action: "rate.review",
 		Target: "rate_apply", TargetID: fmt.Sprint(id), Success: true,
@@ -534,21 +533,21 @@ func (e *RateApplies) Grant(ctx context.Context, c channels.Caller, ownerUserID 
 		return err
 	}
 	if req.Rate <= 0 || req.Rate > 1000 {
-		return ValidationError{errors.New("折扣须在 0 至 1000 之间（1 = 按面额结算）")}
+		return verrf("折扣须在 0 至 1000 之间（1 = 按面额结算）")
 	}
 	note := strings.TrimSpace(req.Note)
 	if len([]rune(note)) > 200 {
-		return ValidationError{errors.New("备注不超过 200 个字符")}
+		return verrf("备注不超过 200 个字符")
 	}
 	var group models.ChannelGroup
 	if err := e.Orm.WithContext(ctx).First(&group, "id = ?", req.GroupId).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ValidationError{errors.New("分组不存在")}
+			return verrf("分组不存在")
 		}
 		return err
 	}
 	if !group.Enabled {
-		return ValidationError{errors.New("分组已停用，无法设定折扣")}
+		return verrf("分组已停用，无法设定折扣")
 	}
 	now := time.Now().Unix()
 	row := models.RateApply{ChannelGroupId: req.GroupId, OwnerUserId: ownerUserID,
@@ -594,7 +593,7 @@ func (e *RateApplies) Revoke(ctx context.Context, c channels.Caller, ownerUserID
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
-		return ValidationError{errors.New("该用户在此分组没有自己的特殊折扣（生效值可能是总代家族折扣，请在总代处操作）")}
+		return verrf("该用户在此分组没有自己的特殊折扣（生效值可能是总代家族折扣，请在总代处操作）")
 	}
 	_ = audit.Write(ctx, e.Orm, audit.Record{ActorID: by, ActorName: byName, Action: "rate.revoke",
 		Target: "rate_apply", TargetID: fmt.Sprint(ownerUserID), Success: true,

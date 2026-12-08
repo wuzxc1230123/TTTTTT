@@ -60,6 +60,7 @@ type refreshAPI struct {
 	enabled, disabled int                     // the probe's counts
 	tail              []int                   // the channel ids the consume-log tail answers
 	tailFull          bool                    // the tail answers a FULL page (the cap cuts the window)
+	tailErr           error                   // the tail read fails with this
 	readErr           error                   // the by-id read fails with this
 	rows              map[int]*newapi.Channel // by-id answers; nil = gone
 	list              []newapi.ListedChannel  // the ENABLED pages the rotation walks
@@ -83,6 +84,9 @@ func (f *refreshAPI) ChannelProbe(ctx context.Context, status int) (int, map[str
 
 func (f *refreshAPI) LogTailPage(ctx context.Context, start, end int64, page int) (newapi.LogTailPage, error) {
 	f.tailCalls++
+	if f.tailErr != nil {
+		return newapi.LogTailPage{}, f.tailErr
+	}
 	// tailFull: every page answers a full one — the window reads as capped.
 	if f.tailFull {
 		return newapi.LogTailPage{ChannelIDs: f.tail, Total: int64(len(f.tail))}, nil

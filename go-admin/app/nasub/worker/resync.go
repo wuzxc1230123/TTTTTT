@@ -14,9 +14,11 @@ import (
 	"gorm.io/gorm"
 
 	"go-admin/app/nasub/models"
+	"go-admin/app/nasub/naslog"
 	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/newapi"
+	"go-admin/app/nasub/service/syncinfra"
 )
 
 // 全量复刻执行器：管理员触发的一次性批量回读，按 站点×类（启用/停用）×页
@@ -153,7 +155,7 @@ func (p *Pusher) Resync(ctx context.Context, job models.ResyncJob) {
 	}
 	st := &resyncState{jobID: job.Id, db: p.DB, pools: len(live)}
 	channels.ResyncProgress(ctx, p.DB, job.Id, len(live), 0, 0, 0, 0, 0)
-	log.Printf("resync: job %d over %d pools", job.Id, len(live))
+	log.Printf("resync: start %s", naslog.KV("job", job.Id, "pools", len(live)))
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(min(len(live), resyncPoolsInFlight))
@@ -188,16 +190,16 @@ func (p *Pusher) Resync(ctx context.Context, job models.ResyncJob) {
 		for _, o := range st.orphans {
 			names = append(names, fmt.Sprintf("#%d %s", o.ID, o.Name))
 		}
-		log.Printf("resync: job %d orphans: %s", job.Id, strings.Join(names, "、"))
+		log.Printf("resync: orphans %s: %s", naslog.KV("job", job.Id), strings.Join(names, "、"))
 		if b, err := json.Marshal(st.orphans); err == nil {
 			orphansJSON = string(b)
 		} else {
-			log.Printf("resync: job %d marshal orphans: %v", job.Id, err)
+			log.Printf("resync: marshal orphans %s: %v", naslog.KV("job", job.Id), err)
 		}
 	}
 	channels.FinishResyncJob(ctx, p.DB, job.Id, state, msg, orphansJSON, orphanCount)
-	log.Printf("resync: job %d %s: pages=%d done=%d failed=%d skipped=%d refreshed=%d",
-		job.Id, state, st.pages.Load(), st.done.Load(), st.failed.Load(), st.skips.Load(), st.hits.Load())
+	log.Printf("resync: finish %s: pages=%d done=%d failed=%d skipped=%d refreshed=%d",
+		naslog.KV("job", job.Id, "state", state), st.pages.Load(), st.done.Load(), st.failed.Load(), st.skips.Load(), st.hits.Load())
 }
 
 // resyncPool refreshes one pool: the enabled class in bulk when the site
@@ -269,24 +271,19 @@ func (p *Pusher) resyncClass(ctx context.Context, pool *connection.Pool, st *res
 	}
 	pages := (total + pageSize - 1) / pageSize
 
-	// 剩余页：小并发（预算平滑兜住站点限速），页与页互不依赖。
-	sem := make(chan struct{}, min(p.Egress.Size(), resyncPagesPerPool))
-	var wg sync.WaitGroup
+	// 剩余页：小并发（预算平滑兜住站点限速），页与页互不依赖。停机（ctx
+	// 结束）即停止派发，已起飞的页照常落地。
+	n := min(p.Egress.Size(), resyncPagesPerPool)
+	walker := syncinfra.NewFanout[int64](n, n)
+	walker.OnPanic = func(string) { guardPanic("resync-page") } // 一页 panic 只烧掉这一页
 	for pg := 2; pg <= pages; pg++ {
-		select {
-		case <-ctx.Done():
-			wg.Wait()
-			return true
-		case sem <- struct{}{}:
-		}
-		wg.Add(1)
-		go func(pg int) {
-			defer wg.Done()
-			defer func() { <-sem }()
+		if !walker.Go(ctx, pool.ID, func() {
 			p.resyncPage(ctx, pool, st, fetch, pg)
-		}(pg)
+		}) {
+			break
+		}
 	}
-	wg.Wait()
+	walker.Wait()
 	return true
 }
 
@@ -316,7 +313,7 @@ func (p *Pusher) resyncPage(ctx context.Context, pool *connection.Pool, st *resy
 		p.noteUpstreamErr(pool.ID, slot, err)
 		if attempt == resyncPageRetries {
 			st.note("failed", 0)
-			log.Printf("resync: pool %d %q page %d: %s", pool.ID, pool.Name, page, logged(err))
+			log.Printf("resync: page read %s: %s", naslog.KV("pool", pool.ID, "page", page, "job", st.jobID), logged(err))
 			return nil, 0, false
 		}
 		select {
@@ -337,7 +334,7 @@ func (p *Pusher) resyncPage(ctx context.Context, pool *connection.Pool, st *resy
 	want, merr := channels.PlacementIndexIDs(ctx, p.DB, pool.ID, ids)
 	if merr != nil {
 		st.note("failed", 0)
-		log.Printf("resync: pool %d %q page %d index: %v", pool.ID, pool.Name, page, merr)
+		log.Printf("resync: page index %s: %v", naslog.KV("pool", pool.ID, "page", page, "job", st.jobID), merr)
 		return cs, total, true
 	}
 	rows := make(map[int]*newapi.Channel, len(cs))
@@ -359,7 +356,7 @@ func (p *Pusher) resyncPage(ctx context.Context, pool *connection.Pool, st *resy
 		}
 		if aerr := p.applyRows(ctx, pool, want, rows); aerr != nil {
 			st.note("failed", int64(len(rows)))
-			log.Printf("resync: pool %d %q page %d apply: %v", pool.ID, pool.Name, page, aerr)
+			log.Printf("resync: page apply %s: %v", naslog.KV("pool", pool.ID, "page", page, "job", st.jobID), aerr)
 			return cs, total, true
 		}
 	}

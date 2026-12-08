@@ -6,8 +6,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	jwt "github.com/go-admin-team/go-admin-core/v2/jwtauth"
-
-	"go-admin/common/middleware"
 )
 
 func init() {
@@ -21,8 +19,7 @@ func init() {
 // 期的旧令牌）在这里被拒，拒绝自带一条审计。
 func registerChannelsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.Channels{}
-	r := v1.Group("/nasub").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.WorkbenchGuard()).Use(nasubmw.ActiveGuard()).Use(nasubmw.Audit())
+	r := newGroup(v1, authMiddleware, "/nasub", nasubmw.WorkbenchGuard(), nasubmw.ActiveGuard(), nasubmw.Audit())
 	{
 		r.GET("/channels", api.GetChannelsList)
 		// 批次意图与子表/远端状态未收敛的渠道（失联渠道页的对账口径）
@@ -39,8 +36,6 @@ func registerChannelsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddl
 		// 上号：供应商（工作台自己的账号）与管理员同一入口
 		r.POST("/channels", api.InsertChannel)
 		r.POST("/channels/:id/test", api.TestChannel)
-		// 直接测官方（不经 New API，本地实现；经渠道出口代理验证密钥本身）
-		r.POST("/channels/:id/test-direct", api.TestChannelDirect)
 		// 启停：后台侧的开关（工作台只读）；供应商有 casbin 权限，随上号一并豁免
 		r.POST("/channels/:id/status", api.SetChannelStatus)
 		// 失联渠道页的裁决动作：采纳站点现状 / 以本系统为准（重申意图）

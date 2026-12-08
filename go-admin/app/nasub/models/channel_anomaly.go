@@ -22,8 +22,9 @@ type ChannelAnomaly struct {
 	models.Model
 	ChannelId int `gorm:"index:idx_nasub_anomaly_chan_pool,priority:1"`
 	PoolId    int64
-	// Kind is the anomaly class: quota_drop（消耗变少）or models_mismatch
-	//（站点模型超出配置）。同渠道同站点同类问题按指纹并成一行的历史。
+	// Kind is the anomaly class — the closed set lives in the service
+	// (channels.AnomalyQuotaDrop … AnomalyKeyStale: 消耗变少 / 站点模型超出
+	// 配置 / 远端已删 / 换钥未送达)。同渠道同站点同类问题按指纹并成一行的历史。
 	Kind string `gorm:"size:32;index:idx_nasub_anomaly_chan_pool,priority:2"`
 	// Fingerprint is the dedup key (kind|channel|pool|shape, hashed): the
 	// sync rounds run every few minutes and the same mismatch persists until

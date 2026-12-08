@@ -85,7 +85,7 @@ func (s Scope) owners(ctx context.Context, orm *gorm.DB) ([]int64, error) {
 // channel yet). Callers must answer "nothing" to it — a nil owner set read
 // as "no filter" would hand that caller every row in the table.
 func (s Scope) allowed(ctx context.Context, orm *gorm.DB) (ids []int64, none bool, err error) {
-	if s.restricted() == false {
+	if !s.restricted() {
 		return nil, false, nil
 	}
 	ids, err = s.owners(ctx, orm)

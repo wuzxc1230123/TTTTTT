@@ -19,7 +19,7 @@ func TestAWSClaudeProxyBaseOK(t *testing.T) {
 		"https://Bedrock-Runtime.US-East-1.AmazonAWS.com",
 	}
 	for _, base := range allow {
-		if !awsClaudeProxyBaseOK(base) {
+		if !awsClaudeProxyBaseOK(base, nil) {
 			t.Errorf("awsClaudeProxyBaseOK(%q) = false, want true", base)
 		}
 	}
@@ -44,7 +44,7 @@ func TestAWSClaudeProxyBaseOK(t *testing.T) {
 		"http://127.0.0.1:6379",
 	}
 	for _, base := range bypass {
-		if awsClaudeProxyBaseOK(base) {
+		if awsClaudeProxyBaseOK(base, nil) {
 			t.Errorf("awsClaudeProxyBaseOK(%q) = true, want false", base)
 		}
 	}
@@ -66,7 +66,7 @@ func TestAzureEndpoint(t *testing.T) {
 		"myresource":                                   "https://myresource.openai.azure.com",
 	}
 	for in, want := range allow {
-		got, err := azureEndpoint(in)
+		got, err := azureEndpoint(in, nil)
 		if err != nil {
 			t.Errorf("azureEndpoint(%q) error = %v, want %q", in, err, want)
 		} else if got != want {
@@ -85,7 +85,7 @@ func TestAzureEndpoint(t *testing.T) {
 		"https://myres.openai.azure.com\\@evil.com",
 	}
 	for _, seg := range bypass {
-		got, err := azureEndpoint(seg)
+		got, err := azureEndpoint(seg, nil)
 		if err == nil {
 			t.Errorf("azureEndpoint(%q) = %q, want error", seg, got)
 		}

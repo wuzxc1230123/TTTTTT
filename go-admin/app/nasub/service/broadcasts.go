@@ -2,11 +2,11 @@ package service
 
 import (
 	"context"
-	"errors"
 	"strings"
 
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
 
+	"go-admin/app/nasub/dbx"
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/dto"
@@ -39,19 +39,13 @@ func (e *Broadcasts) List(ctx context.Context, c dto.BroadcastGetPageReq, list *
 		like := "%" + channels.EscapeLike(kw) + "%"
 		q = q.Where("title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\'", like, like)
 	}
-	switch c.Status {
-	case "enabled":
-		q = q.Where("enabled = ?", true)
-	case "disabled":
-		q = q.Where("enabled = ?", false)
-	}
+	q = dbx.ToggleScope(q, "enabled", c.Status)
 	if err := q.Count(count).Error; err != nil {
 		e.Log.Errorf("nasub broadcast count: %s", err)
 		return err
 	}
 	var rows []models.Broadcast
-	if err := q.Order("id DESC").
-		Limit(c.GetPageSize()).Offset((c.GetPageIndex() - 1) * c.GetPageSize()).
+	if err := dbx.PageScope(q.Order("id DESC"), c.GetPageIndex(), c.GetPageSize()).
 		Find(&rows).Error; err != nil {
 		e.Log.Errorf("nasub broadcast page: %s", err)
 		return err
@@ -103,7 +97,7 @@ func (e *Broadcasts) Update(ctx context.Context, id int, req dto.BroadcastContro
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
-		return ValidationError{errors.New("播报不存在或已删除")}
+		return verrf("播报不存在或已删除")
 	}
 	return nil
 }
@@ -118,7 +112,7 @@ func (e *Broadcasts) SetStatus(ctx context.Context, id int, enabled bool, by int
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
-		return ValidationError{errors.New("播报不存在或已删除")}
+		return verrf("播报不存在或已删除")
 	}
 	return nil
 }
@@ -131,7 +125,7 @@ func (e *Broadcasts) Remove(ctx context.Context, id int) error {
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
-		return ValidationError{errors.New("播报不存在或已删除")}
+		return verrf("播报不存在或已删除")
 	}
 	return nil
 }
@@ -140,14 +134,14 @@ func (e *Broadcasts) Remove(ctx context.Context, id int) error {
 func broadcastRow(req dto.BroadcastControl) (*models.Broadcast, error) {
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
-		return nil, ValidationError{errors.New("请填写播报标题")}
+		return nil, verrf("请填写播报标题")
 	}
 	if len([]rune(title)) > broadcastTitleMax {
-		return nil, ValidationError{errors.New("标题最多 64 个字符")}
+		return nil, verrf("标题最多 64 个字符")
 	}
 	content := strings.TrimSpace(req.Content)
 	if len([]rune(content)) > broadcastContentMax {
-		return nil, ValidationError{errors.New("内容最多 255 个字符")}
+		return nil, verrf("内容最多 255 个字符")
 	}
 	return &models.Broadcast{Title: title, Content: content, Enabled: true}, nil
 }

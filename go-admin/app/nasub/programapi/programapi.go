@@ -7,7 +7,6 @@ package programapi
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -291,5 +290,3 @@ func channelModels(c *gin.Context, id Identity) {
 	}
 	ok(c, types)
 }
-
-var _ = json.Marshal

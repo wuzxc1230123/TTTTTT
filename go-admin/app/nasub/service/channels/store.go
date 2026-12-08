@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"gorm.io/gorm/clause"
 
 	"go-admin/app/nasub/models"
+	"go-admin/app/nasub/service/accounts"
 	"go-admin/app/nasub/service/newapi"
 	"go-admin/app/nasub/service/syncinfra"
 )
@@ -114,7 +116,8 @@ func ClaimJob(ctx context.Context, orm *gorm.DB, skip []int64) (Job, error) {
 				SELECT q.channel_id, q.pool_id FROM nasub_channel_placement q
 				JOIN nasub_pool np ON np.id = q.pool_id
 				WHERE q.next_attempt_at <= ? AND q.deleted_at = 0`+skipCond+`
-				  AND ((q.state = 'created' AND (q.status_dirty OR q.config_dirty OR q.keys_dirty))
+				  AND ((q.state = 'created' AND (q.status_dirty OR q.config_dirty OR q.keys_dirty)
+				      AND q.key_stale_stopped = 0)
 				    OR (q.state IN ('pending', 'pushing') AND np.accept_new = 1))
 				ORDER BY q.state = 'created' DESC, q.next_attempt_at, q.channel_id, q.seq
 				LIMIT 1`+rowLock, args...).Scan(&picked).Error; err != nil {
@@ -204,7 +207,7 @@ func ClaimStatusBatch(ctx context.Context, orm *gorm.DB, skip []int64, limit int
 				SELECT q.pool_id, c.want_status FROM nasub_channel_placement q
 				JOIN nasub_channel c ON c.id = q.channel_id
 				WHERE q.next_attempt_at <= ? AND q.deleted_at = 0`+skipCond+`
-				  AND q.state = 'created' AND q.newapi_channel_id > 0
+				  AND q.state = 'created' AND q.newapi_channel_id > 0 AND q.key_stale_stopped = 0
 				  AND q.status_dirty = 1 AND q.config_dirty = 0 AND q.keys_dirty = 0
 				GROUP BY q.pool_id, c.want_status
 				HAVING COUNT(*) >= 2
@@ -231,7 +234,7 @@ func ClaimStatusBatch(ctx context.Context, orm *gorm.DB, skip []int64, limit int
 				FROM nasub_channel_placement q
 				JOIN nasub_channel c ON c.id = q.channel_id
 				WHERE q.pool_id = ? AND c.want_status = ? AND q.next_attempt_at <= ? AND q.deleted_at = 0
-				  AND q.state = 'created' AND q.newapi_channel_id > 0
+				  AND q.state = 'created' AND q.newapi_channel_id > 0 AND q.key_stale_stopped = 0
 				  AND q.status_dirty = 1 AND q.config_dirty = 0 AND q.keys_dirty = 0
 				ORDER BY q.next_attempt_at, q.channel_id
 				LIMIT ?`+rowLock, bucket.PoolId, bucket.WantStatus, now, limit).Scan(&picked).Error; err != nil {
@@ -407,27 +410,66 @@ func MarkDirty(ctx context.Context, orm *gorm.DB, channelID int, poolIDs []int64
 // 用 ClearDirtyPools 撤旗，worker 不重复投递；a create still under way needs
 // no flag either: MarkCreated compares want_status with the status it was
 // sent with and flags itself when they moved apart.
+// intentDBBudget 意图落库段的墙钟预算。落库段是本地事务（行级写，正常
+// 亚秒级），10s 已远超正常余量。
+const intentDBBudget = 10 * time.Second
+
+// intentDB 意图落库（本地消息表提交）专用 context：请求取消不再传导（意图
+// 先行——客户端断开也要把 want/快照落稳），再补一道 DB 墙钟预算——请求
+// 结束后 DB 僵死时 goroutine 至多再挂 intentDBBudget，不无限期占住连接池。
+// 只包纯落库调用；远端推送扇出不走这里（各调用自带分级超时，整段耗时随
+// 在投站点数线性，不设总预算）。
+func intentDB(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), intentDBBudget)
+}
+
+// CommitWantStatus lands one channel's status intent; the rules are
+// CommitWantStatuses'.
 func CommitWantStatus(ctx context.Context, orm *gorm.DB, channelID, status int) error {
+	return CommitWantStatuses(ctx, orm, []int{channelID}, status)
+}
+
+// intentChunk is how many channel ids one statement of a bulk intent commit
+// carries: well inside every driver's parameter budget, however large the
+// group being stopped is.
+const intentChunk = 500
+
+// CommitWantStatuses is the intent-first commit over any number of channels
+// (one, or the whole of a group/template being stopped — DisableCascade):
+// every channel's want_status and the placements' status_dirty land in one
+// commit, all of the intent or none of it. The push worker brings the sites
+// in line afterwards; a process dying between the two loses nothing.
+func CommitWantStatuses(ctx context.Context, orm *gorm.DB, channelIDs []int, status int) error {
+	if len(channelIDs) == 0 {
+		return nil
+	}
+	ctx, cancel := intentDB(ctx)
+	defer cancel()
 	return orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// 存在性由调用方负责（operable 已解析过渠道）：这里不能用 affected()
-		// 判行数——MySQL 同值 UPDATE 影响行数为 0，会把「重复启停」误判成
-		// 404/500（clientFoundRows 未开）。
-		if err := tx.Model(&models.Channel{}).Where("id = ?", channelID).Update("want_status", status).Error; err != nil {
-			return err
+		// 存在性由调用方负责：这里不能用 affected() 判行数——MySQL 同值
+		// UPDATE 影响行数为 0，会把「重复启停」误判成 404/500（clientFoundRows
+		// 未开）。
+		for ids := range slices.Chunk(channelIDs, intentChunk) {
+			if err := tx.Model(&models.Channel{}).Where("id IN ?", ids).Update("want_status", status).Error; err != nil {
+				return err
+			}
+			// 只标 created 投放：它们才有站点上的渠道可送 status；在途的创建
+			// （pending/pushing）由 MarkCreated 按 want_status 自查，failed 由
+			// RetryPlacement 管理重启。置脏按状态比较而非无条件：want 刚改、或
+			// 远端快照（cached_status）与目标不一致——含同值重提修复站点漂移
+			// ——的才标；已收敛的重复启停保持安静，不产生站点写入。
+			if err := tx.Exec(`
+				UPDATE nasub_channel_placement SET status_dirty = 1,
+				  next_attempt_at = ?, updated_at = CURRENT_TIMESTAMP
+				WHERE channel_id IN ? AND state = 'created'
+				  AND (status_dirty = 1 OR EXISTS (SELECT 1 FROM nasub_channel c
+				    WHERE c.id = nasub_channel_placement.channel_id
+				      AND COALESCE(c.cached_status, 0) <> ?))`,
+				time.Now().Unix(), ids, status).Error; err != nil {
+				return err
+			}
 		}
-		// 只标 created 投放：它们才有站点上的渠道可送 status；在途的创建
-		// （pending/pushing）由 MarkCreated 按 want_status 自查，failed 由
-		// RetryPlacement 管理重启。置脏按状态比较而非无条件：want 刚改、或
-		// 远端快照（cached_status）与目标不一致——含同值重提修复站点漂移
-		// ——的才标；已收敛的重复启停保持安静，不产生站点写入。
-		return tx.Exec(`
-			UPDATE nasub_channel_placement SET status_dirty = 1,
-			  next_attempt_at = ?, updated_at = CURRENT_TIMESTAMP
-			WHERE channel_id = ? AND state = 'created'
-			  AND (status_dirty = 1 OR EXISTS (SELECT 1 FROM nasub_channel c
-			    WHERE c.id = nasub_channel_placement.channel_id
-			      AND COALESCE(c.cached_status, 0) <> ?))`,
-			time.Now().Unix(), channelID, status).Error
+		return nil
 	})
 }
 
@@ -442,6 +484,8 @@ func CommitWantStatus(ctx context.Context, orm *gorm.DB, channelID, status int) 
 // sqlite，生产是 MySQL）。这是人工意图的入口；同步链路的自动回写走
 // SyncSupplyStatuses（只改主表行，不级联），两者互不越界。
 func CommitSupplyStatus(ctx context.Context, orm *gorm.DB, supplyID, status int) (int, error) {
+	ctx, cancel := intentDB(ctx)
+	defer cancel()
 	n := 0
 	err := orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 存在性由 SetSupplyStatus 先行 Count 校验：同值 UPDATE 在 MySQL 影响行
@@ -505,6 +549,93 @@ func ClearDirtyPools(ctx context.Context, orm *gorm.DB, channelID int, poolIDs [
 		status, config, keys, status, config, keys, status, status, channelID, poolIDs).Error
 }
 
+// MarkKeyRotation records what a key-carrying edit left behind. 方案 B keeps
+// no key, so nothing can deliver it to a site later (the push worker's
+// catch-up patch carries no key field): stale are the pools that did not take
+// the new key and keep running the previous one, marked with when they were
+// left behind — the first such time stays, a second rotation the site missed
+// too makes its key no newer; fresh are the pools that took it, whose mark
+// goes off. A placement that is already gone is simply not hit.
+//
+// A fresh pool whose placement the recovery round had stopped (方案决策点
+// D3C: the site must not serve the old key) also has its stop cleared, and
+// the placement re-enters reconciliation: status_dirty + a wake-up so the
+// worker pushes want_status (usually re-enable) with the new key in place.
+func MarkKeyRotation(ctx context.Context, orm *gorm.DB, channelID int, fresh, stale []int64, at int64) error {
+	return orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if len(fresh) > 0 {
+			// 停过的才要恢复收敛：先记下哪些 fresh 池真的带着停标记。
+			var stopped []int64
+			if err := tx.Raw(`SELECT pool_id FROM nasub_channel_placement
+				WHERE channel_id = ? AND pool_id IN ? AND key_stale_at <> 0 AND key_stale_stopped <> 0`,
+				channelID, fresh).Scan(&stopped).Error; err != nil {
+				return err
+			}
+			if err := tx.Exec(`UPDATE nasub_channel_placement SET key_stale_at = 0, key_stale_stopped = 0
+				WHERE channel_id = ? AND pool_id IN ? AND key_stale_at <> 0`, channelID, fresh).Error; err != nil {
+				return err
+			}
+			if len(stopped) > 0 {
+				// 重新提交密钥后恢复：按 want_status 重新收敛启停。置脏不限
+				// 状态快照——停投把站点压在禁用上，无论 want 是几都要补推
+				// 一轮（want=1 解禁，want=2 幂等落同值）。
+				if err := tx.Exec(`UPDATE nasub_channel_placement SET status_dirty = 1,
+					next_attempt_at = ?, updated_at = CURRENT_TIMESTAMP
+					WHERE channel_id = ? AND pool_id IN ?`, time.Now().Unix(), channelID, stopped).Error; err != nil {
+					return err
+				}
+			}
+		}
+		if len(stale) > 0 {
+			return tx.Exec(`UPDATE nasub_channel_placement SET
+				key_stale_at = CASE WHEN key_stale_at = 0 THEN ? ELSE key_stale_at END
+				WHERE channel_id = ? AND pool_id IN ?`, at, channelID, stale).Error
+		}
+		return nil
+	})
+}
+
+// StaleKeyStop is one placement the recovery round must stop: the site took
+// its channel back but is still running the key the last rotation left there
+// (方案决策点 D3C).
+type StaleKeyStop struct {
+	ChannelID int
+	PoolID    int64
+	NewAPIID  int
+	Name      string
+	Since     int64 // the key_stale_at: when the site was left behind
+}
+
+// StaleKeyStops answers the pool's created placements that carry the stale
+// key and are not stopped yet: the site is up (the caller checks Reason),
+// so serving with the old key starts the moment it opens. Only channels
+// whose want is enabled are returned — a disabled channel does not serve,
+// and its own dirty status push will disable it in the usual way.
+func StaleKeyStops(ctx context.Context, orm *gorm.DB, poolID int64) ([]StaleKeyStop, error) {
+	var rows []StaleKeyStop
+	err := orm.WithContext(ctx).Raw(`SELECT p.channel_id AS channel_id, p.pool_id AS pool_id,
+			p.newapi_channel_id AS new_api_id, c.name AS name, p.key_stale_at AS since
+		FROM nasub_channel_placement p
+		JOIN nasub_channel c ON c.id = p.channel_id
+		WHERE p.pool_id = ? AND p.deleted_at = 0 AND p.state = 'created'
+		  AND p.key_stale_at > 0 AND p.key_stale_stopped = 0
+		  AND c.deleted_at = 0 AND c.want_status = 1 AND p.newapi_channel_id > 0`, poolID).Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// MarkKeyStaleStopped records that the recovery round stopped this placement
+// (worker pushes disable to the site first, then marks). Idempotent: the
+// first stop time stays, a re-stop never refreshes it.
+func MarkKeyStaleStopped(ctx context.Context, orm *gorm.DB, channelID int, poolID int64, at int64) error {
+	return orm.WithContext(ctx).Exec(`UPDATE nasub_channel_placement SET
+		key_stale_stopped = CASE WHEN key_stale_stopped = 0 THEN ? ELSE key_stale_stopped END,
+		updated_at = CURRENT_TIMESTAMP
+		WHERE channel_id = ? AND pool_id = ? AND key_stale_at > 0`, at, channelID, poolID).Error
+}
+
 // NoteExternalChange records the newest out-of-band change attribution on a
 // channel's placement of one pool — the 失联渠道页「来源」列 reads it. Only
 // the latest note is kept: the page cares about what diverged the channel
@@ -526,6 +657,8 @@ func NoteExternalChange(ctx context.Context, orm *gorm.DB, channelID int, poolID
 // ReassertWantStatus 把渠道已建投放重新置脏并立即唤醒——失联渠道页「以本
 // 系统为准」的动作：want 不动，worker 把站点拉回意图。
 func ReassertWantStatus(ctx context.Context, orm *gorm.DB, channelID int) error {
+	ctx, cancel := intentDB(ctx)
+	defer cancel()
 	return orm.WithContext(ctx).Exec(`
 		UPDATE nasub_channel_placement SET status_dirty = 1,
 		  next_attempt_at = ?, updated_at = CURRENT_TIMESTAMP
@@ -536,6 +669,8 @@ func ReassertWantStatus(ctx context.Context, orm *gorm.DB, channelID int) error 
 // 快照实值，状态旗与外部归因一并撤下——站点现状成为新意图，worker 不会
 // 再把它改回去。同一事务落库。
 func AdoptRemoteStatus(ctx context.Context, orm *gorm.DB, channelID, target int) error {
+	ctx, cancel := intentDB(ctx)
+	defer cancel()
 	return orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&models.Channel{}).Where("id = ?", channelID).Update("want_status", target).Error; err != nil {
 			return err
@@ -907,6 +1042,12 @@ type Placement struct {
 	// CachedPublication 是 last cached_publication 的读影（models.ChannelPlacement）：
 	// 站点行被删后失联页明细仍能显示最后一次上架状态。
 	CachedPublication string `json:"cached_publication"`
+	// KeyStaleAt 是换钥未送达的读影（models.ChannelPlacement.KeyStaleAt）：
+	// 带新密钥的修改没送到这个站点，它仍在跑上一把密钥。
+	KeyStaleAt int64 `json:"key_stale_at"`
+	// KeyStaleStopped 是「旧钥投放已停」的读影（方案决策点 D3C）：站点恢复
+	// 后恢复轮把该投放停了，重新提交密钥才恢复。
+	KeyStaleStopped int64 `json:"key_stale_stopped"`
 }
 
 // Filter selects mappings; zero fields mean "any".
@@ -960,8 +1101,8 @@ func (f Filter) scope(db *gorm.DB) *gorm.DB {
 	if f.OwnerLike != "" {
 		// 归属 as the pages show it: the supplier, else the admin who
 		// self-onboarded -- either name matching counts.
-		db = db.Where("EXISTS (SELECT 1 FROM sys_user u WHERE (u.user_id = nasub_channel.owner_user_id OR u.user_id = nasub_channel.admin_id) AND u.username LIKE ?)",
-			"%"+f.OwnerLike+"%")
+		db = db.Where("EXISTS (SELECT 1 FROM sys_user u WHERE (u.user_id = nasub_channel.owner_user_id OR u.user_id = nasub_channel.admin_id) AND u.username LIKE ? ESCAPE '\\')",
+			"%"+EscapeLike(f.OwnerLike)+"%")
 	}
 	if f.ChannelID > 0 {
 		db = db.Where("id = ?", f.ChannelID)
@@ -978,9 +1119,10 @@ func (f Filter) scope(db *gorm.DB) *gorm.DB {
 		// 按主表（批次）的名字查数据：渠道挂 supply_id，关键字命中批次的
 		// 名称即命中其全部子表渠道——主表是查询口径（渠道名是「标识-日期-
 		// 时间-随机码」，改名只改主表）。渠道名本身也顺带匹配：按时间/随机
-		// 段搜单条渠道仍走得通。
-		db = db.Where("(name LIKE ? OR EXISTS (SELECT 1 FROM nasub_supply s WHERE s.id = nasub_channel.supply_id AND s.deleted_at = 0 AND s.label LIKE ?))",
-			"%"+f.Name+"%", "%"+f.Name+"%")
+		// 段搜单条渠道仍走得通。关键字走 EscapeLike（% _ 是字面，不是通配）。
+		like := "%" + EscapeLike(f.Name) + "%"
+		db = db.Where("(name LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM nasub_supply s WHERE s.id = nasub_channel.supply_id AND s.deleted_at = 0 AND s.label LIKE ? ESCAPE '\\'))",
+			like, like)
 	}
 	if f.PoolID > 0 {
 		db = db.Where("EXISTS (SELECT 1 FROM nasub_channel_placement p WHERE p.channel_id = nasub_channel.id AND p.pool_id = ? AND p.deleted_at = 0)", f.PoolID)
@@ -1019,6 +1161,37 @@ func (f Filter) scope(db *gorm.DB) *gorm.DB {
 		db = db.Where("deleted_at > 0")
 	}
 	return db
+}
+
+// PlacedPoolIDs answers the pools the caller's channels sit on, under the
+// same scope a Mappings read of that filter would list (方案决策点 D2): the
+// site filter of a supplier's channel list and the sites their board shows.
+// A placement counts until it is deleted — a parked (abandoned) one too, the
+// channel still sits on that site — and a deleted channel is out like in the
+// list, unless the filter asks for deleted rows (IncludeDeleted).
+func PlacedPoolIDs(ctx context.Context, orm *gorm.DB, f Filter) (map[int64]struct{}, error) {
+	// The scope rides in a subquery, not a join: its predicates name bare
+	// columns (deleted_at, id, ...) that a joined placement table shares.
+	channels := orm.WithContext(ctx).Model(&models.Channel{}).Select("id")
+	if f.IncludeDeleted {
+		channels = channels.Unscoped()
+	} else {
+		channels = channels.Where("nasub_channel.deleted_at = 0")
+	}
+	channels = f.scope(channels)
+	var ids []int64
+	err := orm.WithContext(ctx).Table("nasub_channel_placement p").
+		Where("p.deleted_at = 0").
+		Where("p.channel_id IN (?)", channels).
+		Distinct("p.pool_id").Pluck("p.pool_id", &ids).Error
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		out[id] = struct{}{}
+	}
+	return out, nil
 }
 
 // Mappings is the only source of a caller's channel scope. Limit/Offset page
@@ -1061,7 +1234,7 @@ func Mappings(ctx context.Context, orm *gorm.DB, f Filter) ([]Mapping, error) {
 	var ps []models.ChannelPlacement
 	pq := orm.WithContext(ctx).Where("channel_id IN ?", ids).Order("seq, pool_id")
 	if f.Lean {
-		pq = pq.Select("channel_id, pool_id, seq, newapi_channel_id, state, remark, attempts, last_error, status_dirty, config_dirty, keys_dirty, state_at, deleted_at, created_at, updated_at, create_by, update_by")
+		pq = pq.Select("channel_id, pool_id, seq, newapi_channel_id, state, remark, attempts, last_error, status_dirty, config_dirty, keys_dirty, key_stale_at, key_stale_stopped, state_at, deleted_at, created_at, updated_at, create_by, update_by")
 	}
 	if err := pq.Find(&ps).Error; err != nil {
 		return nil, err
@@ -1075,7 +1248,8 @@ func Mappings(ctx context.Context, orm *gorm.DB, f Filter) ([]Mapping, error) {
 		m.Placements = append(m.Placements, Placement{PoolID: p.PoolId, Seq: p.Seq, NewAPIID: newapiID,
 			State: p.State, Remark: p.Remark, Attempts: p.Attempts, Error: p.LastError,
 			StatusDirty: p.StatusDirty, ConfigDirty: p.ConfigDirty, KeysDirty: p.KeysDirty,
-			Cached: p.StateJson, CachedAt: p.StateAt, CachedPublication: p.CachedPublication})
+			Cached: p.StateJson, CachedAt: p.StateAt, CachedPublication: p.CachedPublication,
+			KeyStaleAt: p.KeyStaleAt, KeyStaleStopped: p.KeyStaleStopped})
 	}
 	fillNames(ctx, orm, out)
 	return out, nil
@@ -1151,25 +1325,11 @@ func intVal(p *int) int {
 // fillNames looks up the user names of the owners and admins in one query,
 // best effort: a deleted account shows an empty name, not an error.
 func fillNames(ctx context.Context, orm *gorm.DB, ms []Mapping) {
-	ids := map[int64]bool{}
+	ids := make([]int64, 0, 2*len(ms))
 	for _, m := range ms {
-		ids[m.OwnerUserID], ids[m.AdminID] = true, true
+		ids = append(ids, m.OwnerUserID, m.AdminID)
 	}
-	keys := make([]int64, 0, len(ids))
-	for id := range ids {
-		keys = append(keys, id)
-	}
-	var rows []struct {
-		Id       int
-		Username string
-	}
-	if err := orm.WithContext(ctx).Table("sys_user").Select("user_id AS id, username").Where("user_id IN ?", keys).Find(&rows).Error; err != nil {
-		return
-	}
-	names := map[int64]string{}
-	for _, r := range rows {
-		names[int64(r.Id)] = r.Username
-	}
+	names := accounts.Names(ctx, orm, ids)
 	for i := range ms {
 		ms[i].OwnerUsername = names[ms[i].OwnerUserID]
 		ms[i].AdminUsername = names[ms[i].AdminID]
@@ -1277,6 +1437,8 @@ func createChannels(ctx context.Context, orm *gorm.DB, chs []NewChannel, supply 
 		return nil, ErrNoBatch
 	}
 	ids := make([]int, len(chs))
+	ctx, cancel := intentDB(ctx)
+	defer cancel()
 	err := orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		supply.CreateBy = int(supply.OwnerUserId)
 		if err := tx.Create(supply).Error; err != nil {
@@ -1285,46 +1447,7 @@ func createChannels(ctx context.Context, orm *gorm.DB, chs []NewChannel, supply 
 		for i := range chs {
 			chs[i].SupplyID = supply.Id
 		}
-		// The pool's accept_new is checked once per submission, not once per
-		// key: a 50-key batch used to run the same indexed COUNT 50 times
-		// inside this transaction. The row lock the COUNT shares with the
-		// pool update keeps a stop-taking-channels from racing the batch.
-		takesNew := map[int64]bool{}
-		for _, c := range chs {
-			if c.NewAPIID == 0 && !takesNew[c.PoolID] {
-				var n int64
-				if err := tx.Model(&models.Pool{}).Where("id = ? AND accept_new = ?", c.PoolID, true).Count(&n).Error; err != nil {
-					return err
-				}
-				if n == 0 {
-					return ErrNoPool
-				}
-				takesNew[c.PoolID] = true
-			}
-		}
-		for i, c := range chs {
-			row := models.Channel{OwnerUserId: int(c.OwnerUserID), AdminId: int(c.AdminID),
-				TemplateId: tplPtr(c.TemplateID), SupplyId: intPtr(c.SupplyID),
-				Label: c.Label, Name: c.Name, Spec: c.Spec, ModelsUpload: c.ModelsUpload, WantStatus: 1}
-			row.CreateBy, row.UpdateBy = int(c.OwnerUserID), int(c.OwnerUserID)
-			if err := tx.Create(&row).Error; err != nil {
-				return err
-			}
-			ids[i] = row.Id
-			pl := models.ChannelPlacement{ChannelId: row.Id, PoolId: c.PoolID,
-				Remark: cmp.Or(c.Remark, newRemark(c.OwnerUserID, c.AdminID))}
-			if c.NewAPIID > 0 {
-				pl.State, pl.NewapiChannelId = models.PlacementCreated, &c.NewAPIID
-				pl.NextAttemptAt = time.Now().Unix()
-			} else {
-				pl.State = models.PlacementPending
-			}
-			pl.CreateBy = int(c.OwnerUserID)
-			if err := tx.Create(&pl).Error; err != nil {
-				return err
-			}
-		}
-		return nil
+		return insertChannelBatch(tx, chs, 1, ids)
 	})
 	if err != nil {
 		return nil, err
@@ -1341,57 +1464,70 @@ func createChannels(ctx context.Context, orm *gorm.DB, chs []NewChannel, supply 
 // — it counts keys of one submission, not channels).
 func attachChannels(ctx context.Context, orm *gorm.DB, chs []NewChannel, supplyID int) ([]int, error) {
 	ids := make([]int, len(chs))
+	ctx, cancel := intentDB(ctx)
+	defer cancel()
 	err := orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var status int
 		if err := tx.Model(&models.Supply{}).Select("status").Where("id = ?", supplyID).
 			Scan(&status).Error; err != nil {
 			return err
 		}
-		want := cmp.Or(status, 1)
 		for i := range chs {
 			chs[i].SupplyID = supplyID
 		}
-		takesNew := map[int64]bool{}
-		for _, c := range chs {
-			if c.NewAPIID == 0 && !takesNew[c.PoolID] {
-				var n int64
-				if err := tx.Model(&models.Pool{}).Where("id = ? AND accept_new = ?", c.PoolID, true).Count(&n).Error; err != nil {
-					return err
-				}
-				if n == 0 {
-					return ErrNoPool
-				}
-				takesNew[c.PoolID] = true
-			}
-		}
-		for i, c := range chs {
-			row := models.Channel{OwnerUserId: int(c.OwnerUserID), AdminId: int(c.AdminID),
-				TemplateId: tplPtr(c.TemplateID), SupplyId: intPtr(c.SupplyID),
-				Label: c.Label, Name: c.Name, Spec: c.Spec, ModelsUpload: c.ModelsUpload, WantStatus: want}
-			row.CreateBy, row.UpdateBy = int(c.OwnerUserID), int(c.OwnerUserID)
-			if err := tx.Create(&row).Error; err != nil {
-				return err
-			}
-			ids[i] = row.Id
-			pl := models.ChannelPlacement{ChannelId: row.Id, PoolId: c.PoolID,
-				Remark: cmp.Or(c.Remark, newRemark(c.OwnerUserID, c.AdminID))}
-			if c.NewAPIID > 0 {
-				pl.State, pl.NewapiChannelId = models.PlacementCreated, &c.NewAPIID
-				pl.NextAttemptAt = time.Now().Unix()
-			} else {
-				pl.State = models.PlacementPending
-			}
-			pl.CreateBy = int(c.OwnerUserID)
-			if err := tx.Create(&pl).Error; err != nil {
-				return err
-			}
-		}
-		return nil
+		// 新渠道沿批次现值作 want（停用批次补齐的渠道保持停用，批次/渠道
+		// 在出生时就不分叉）；新建批次恒为启用。
+		return insertChannelBatch(tx, chs, cmp.Or(status, 1), ids)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return ids, nil
+}
+
+// insertChannelBatch 是 createChannels/attachChannels 共用的落库体：accept_new
+// 每池只查一次，逐渠道一行主表 + 一行投放。want 是渠道出生时的启停意图。
+// The pool's accept_new is checked once per submission, not once per
+// key: a 50-key batch used to run the same indexed COUNT 50 times
+// inside this transaction. The row lock the COUNT shares with the
+// pool update keeps a stop-taking-channels from racing the batch.
+func insertChannelBatch(tx *gorm.DB, chs []NewChannel, want int, ids []int) error {
+	takesNew := map[int64]bool{}
+	for _, c := range chs {
+		if c.NewAPIID == 0 && !takesNew[c.PoolID] {
+			var n int64
+			if err := tx.Model(&models.Pool{}).Where("id = ? AND accept_new = ?", c.PoolID, true).Count(&n).Error; err != nil {
+				return err
+			}
+			if n == 0 {
+				return ErrNoPool
+			}
+			takesNew[c.PoolID] = true
+		}
+	}
+	for i, c := range chs {
+		row := models.Channel{OwnerUserId: int(c.OwnerUserID), AdminId: int(c.AdminID),
+			TemplateId: tplPtr(c.TemplateID), SupplyId: intPtr(c.SupplyID),
+			Label: c.Label, Name: c.Name, Spec: c.Spec, ModelsUpload: c.ModelsUpload, WantStatus: want}
+		row.CreateBy, row.UpdateBy = int(c.OwnerUserID), int(c.OwnerUserID)
+		if err := tx.Create(&row).Error; err != nil {
+			return err
+		}
+		ids[i] = row.Id
+		pl := models.ChannelPlacement{ChannelId: row.Id, PoolId: c.PoolID,
+			Remark: cmp.Or(c.Remark, newRemark(c.OwnerUserID, c.AdminID))}
+		if c.NewAPIID > 0 {
+			pl.State, pl.NewapiChannelId = models.PlacementCreated, &c.NewAPIID
+			pl.NextAttemptAt = time.Now().Unix()
+		} else {
+			pl.State = models.PlacementPending
+		}
+		pl.CreateBy = int(c.OwnerUserID)
+		if err := tx.Create(&pl).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // WipeStoredKeys nulls whatever key material still sits in channel rows (方案

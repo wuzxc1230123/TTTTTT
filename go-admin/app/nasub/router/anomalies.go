@@ -6,8 +6,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	jwt "github.com/go-admin-team/go-admin-core/v2/jwtauth"
-
-	"go-admin/common/middleware"
 )
 
 func init() {
@@ -19,8 +17,7 @@ func init() {
 // 写操作，不挂 Audit。
 func registerAnomaliesRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.Anomalies{}
-	r := v1.Group("/nasub").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.SupplierGuard())
+	r := newGroup(v1, authMiddleware, "/nasub", nasubmw.SupplierGuard())
 	{
 		r.GET("/channel-anomalies", api.List)
 	}

@@ -6,7 +6,7 @@
     <div class="board-header">
       <h2 class="board-title">{{ $t('dashboard.board.title') }}</h2>
       <p class="board-desc">
-        {{ $t('dashboard.board.desc') }}
+        {{ isPortal ? $t('dashboard.board.descPortal') : $t('dashboard.board.desc') }}
       </p>
     </div>
     <BoardPanel />
@@ -15,6 +15,7 @@
 
 <script setup lang="ts">
 import BoardPanel from './board/BoardPanel.vue'
+import { useUserStore } from '@/stores/user'
 
 /**
  * The home page: the platform data board (classic mode). The old welcome
@@ -28,6 +29,11 @@ import BoardPanel from './board/BoardPanel.vue'
  * Casbin 策略授了 GET；轮询不再持续失败。
  */
 defineOptions({ name: 'Dashboard' })
+
+// 供应商（nasub_portal*）的看板是收窄视图：头部说明换成对应文案（与结账
+// 记录页同一角色判断）。管理员仍是全平台口径的原文案。
+const { roles } = useUserStore()
+const isPortal = roles.some(r => r.startsWith('nasub_portal'))
 </script>
 
 <style lang="scss" scoped>

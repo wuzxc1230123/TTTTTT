@@ -220,12 +220,6 @@ function removeRow(row: BroadcastItem) {
 <style lang="scss" scoped>
 .hint { margin-bottom: 12px; }
 
-.form-hint {
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-  line-height: 1.4;
-}
-
 .muted { color: var(--el-text-color-secondary); }
 
 .title-cell { font-weight: 600; }

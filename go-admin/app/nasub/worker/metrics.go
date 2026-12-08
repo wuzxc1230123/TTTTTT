@@ -52,6 +52,11 @@ var (
 	settleDeadlineHits = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "nasub_settle_deadline_hits_total", Help: "daily billing rounds cut at their 00:30 UTC wall",
 	})
+	// 出账失败后重试的轮数：重试不设上限（当天账当天尽力），所以「重试了多少
+	// 轮」得是看得见的数字——一个计费周期内持续增长 = 当天的账一直没冻上。
+	settleRetries = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "nasub_settle_retry_rounds_total", Help: "daily billing rounds that failed and were scheduled again",
+	})
 	// 读数-账面漂移对账（service.BillDrift）：合并读数跌破出账水位的批次与
 	// 其未计费缺口——站点重置属业务决定，系数漂移/sweep 漏读是补偿路径没
 	// 接住；持续为正或增长就是需要人看的信号。
@@ -71,7 +76,7 @@ var (
 func init() {
 	prometheus.MustRegister(placementPending, pushFailures, poolUp, requestLogSynced, requestLogLag,
 		upstreamCalls, upstreamLimited, refreshAge, refreshChanged, budgetRemaining, billSweepLeft,
-		settleDeadlineHits, billDriftBatches, billDriftQuota, loopPanics)
+		settleDeadlineHits, settleRetries, billDriftBatches, billDriftQuota, loopPanics)
 }
 
 // setPlacementCounts is the Pusher's once-a-round queue depth.
@@ -82,7 +87,5 @@ func setPlacementCounts(rows []struct {
 	placementPending.Reset()
 	for _, r := range rows {
 		placementPending.WithLabelValues(r.State).Set(float64(r.N))
-		// pushFailures ticks where a create is given up on (pusher.run).
-
 	}
 }

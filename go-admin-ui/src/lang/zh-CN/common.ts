@@ -65,6 +65,9 @@ export default {
   sessionExpired: '登录状态已过期',
   sessionExpiredPrompt: '登录状态已过期，您可以继续留在该页面，或者重新登录',
   networkError: '服务器连接异常，请检查服务器！',
+  // Shown after a server-side failure: the id the server's access log names the
+  // request by, so a screenshot is enough to find the line.
+  requestId: '请求号 {id}',
 
   // What the router guard reports when the menu cannot be built -- stores/
   // permission.ts throws it, src/permission.js turns it into a toast. Same

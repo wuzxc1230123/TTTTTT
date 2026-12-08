@@ -18,7 +18,6 @@ import (
 	"go-admin/app/nasub/service"
 	"go-admin/app/nasub/service/audit"
 	"go-admin/app/nasub/service/channels"
-	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/dto"
 	"go-admin/app/nasub/service/newapi"
 )
@@ -60,19 +59,6 @@ func dataScopeOf(c *gin.Context) string {
 	return ds
 }
 
-// clientErr answers a connection.Error with its own status and text, and
-// everything else as an internal error that quotes nothing.
-func clientErr(e *api.Api, err error, msg string) {
-	var ce *connection.Error
-	if errors.As(err, &ce) {
-		setErrCodeHeader(e, ce.Msg)
-		e.Error(ce.Status, err, ce.Msg)
-		return
-	}
-	setErrCodeHeader(e, msg)
-	e.Error(500, err, msg)
-}
-
 // fanOutOK answers a change every pool should take: nothing when they all
 // did, else the pools the push worker still brings in line (the old 202).
 func fanOutOK(e *api.Api, pending []int64) {
@@ -81,6 +67,26 @@ func fanOutOK(e *api.Api, pending []int64) {
 		return
 	}
 	e.OK(gin.H{"pending_pools": pending}, "部分站点尚未生效，稍后由推送服务补齐")
+}
+
+// keyEdited answers a 修改 the way its outcome reads. Without a key it is
+// fanOutOK's answer. With one, the pools that missed it are named on their own
+// (key_pending_pools): the push worker's catch-up patch carries no key field,
+// so those pools keep the previous key until a key is submitted again — the
+// old answer promised the push service would finish the job, which for the
+// key it never does（方案 B：密钥不落库，事后补不上去）.
+func keyEdited(e *api.Api, pending []int64, keySubmitted bool) {
+	if len(pending) == 0 {
+		e.OK(nil, "ok")
+		return
+	}
+	data := gin.H{"pending_pools": pending}
+	if keySubmitted {
+		data["key_pending_pools"] = pending
+		e.OK(data, "部分站点未收到新密钥：系统不保存密钥，无法事后补推，站点恢复后请重新提交密钥；其余改动稍后由推送服务补齐")
+		return
+	}
+	e.OK(data, "部分站点尚未生效，稍后由推送服务补齐")
 }
 
 // GetChannelsList
@@ -298,42 +304,6 @@ func (e Channels) TestChannel(c *gin.Context) {
 	e.OK(gin.H{"success": ok, "message": msg, "time": secs}, "ok")
 }
 
-// TestChannelDirect
-//
-//	@Summary      直接测官方（经代理，验证密钥本身）
-//	@Description  不经 New API 的测试端点：本服务按渠道类型构造对上游官方的原始请求，经渠道出口代理、用站点上的原始密钥逐一验证（密钥现读现用，不落存储）；没有可用代理时不发送，结果显示「暂时无法检测」
-//	@Tags         nasub-channels
-//	@Param        id    path  int     true  "渠道本地 id"
-//	@Param        body  body  object  true  "{\"model\":\"\",\"content\":\"\"}（model 留空取清单第一个；content 留空随机友好语）"
-//	@Security    Bearer
-//	@Success      200  {object} response.Response
-//	@Router       /api/v1/nasub/channels/{id}/test-direct [post]
-func (e Channels) TestChannelDirect(c *gin.Context) {
-	id, err := pathID(c)
-	if err != nil {
-		e.Error(400, err, "参数不合法")
-		return
-	}
-	var req struct {
-		Model   string `json:"model"`
-		Content string `json:"content"`
-	}
-	_ = c.ShouldBindJSON(&req) // 参数可选
-	if err := e.MakeContext(c).MakeOrm().Errors; err != nil {
-		e.Errors = err
-		return
-	}
-	cl := nasubCaller(c)
-	s := channels.Service{}
-	results, err := s.TestDirect(c.Request.Context(), cl, id, req.Model, req.Content, int(cl.UserID), cl.Username)
-	if err != nil {
-		e.Logger.Error("nasub channel test-direct: ", err)
-		clientErr(&e.Api, err, "直接测官方失败")
-		return
-	}
-	e.OK(gin.H{"results": results}, "ok")
-}
-
 // AdoptRemote
 //
 //	@Summary      采纳站点现状（失联渠道页「以站点为准」）
@@ -467,8 +437,9 @@ func (e Channels) SetChannelKey(c *gin.Context) {
 		clientErr(&e.Api, err, "修改渠道失败")
 		return
 	}
-	// 未能送达的站点如实上报（旧实现静默 ok，密钥轮换对离线站点未生效时无人知晓）
-	fanOutOK(&e.Api, pending)
+	// 未能送达的站点如实上报（旧实现静默 ok，密钥轮换对离线站点未生效时无人
+	// 知晓）；带了密钥时没送到的站点单列——那一站的旧钥仍在生效，补推补不上。
+	keyEdited(&e.Api, pending, channels.CleanKey(req.Key) != "")
 }
 
 // RetryPlacement
@@ -523,6 +494,7 @@ func (e Channels) ChannelTypes(c *gin.Context) {
 // PoolNames
 //
 //	@Summary      站点名称列表
+//	@Description  渠道列表的站点筛选下拉。管理员得到全部站点；供应商只得到自己渠道所在的站点（方案决策点 D2）。
 //	@Tags         nasub-channels
 //	@Security    Bearer
 //	@Success      200  {object} response.Response
@@ -533,7 +505,12 @@ func (e Channels) PoolNames(c *gin.Context) {
 		e.Errors = err
 		return
 	}
-	e.OK(s.PoolNames(c.Request.Context()), "ok")
+	out, err := s.PoolNames(c.Request.Context(), nasubCaller(c))
+	if err != nil {
+		e.Error(500, err, "获取站点列表失败")
+		return
+	}
+	e.OK(out, "ok")
 }
 
 // Supplies

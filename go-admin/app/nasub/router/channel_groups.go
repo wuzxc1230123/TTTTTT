@@ -6,7 +6,6 @@ import (
 
 	"go-admin/app/nasub/apis"
 	nasubmw "go-admin/app/nasub/middleware"
-	"go-admin/common/middleware"
 )
 
 func init() {
@@ -18,8 +17,7 @@ func init() {
 // 改折扣/范围只影响下一张账。
 func registerChannelGroupsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.ChannelGroups{}
-	r := v1.Group("/nasub/channel-groups").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.SupplierGuard()).Use(nasubmw.Audit())
+	r := newGroup(v1, authMiddleware, "/nasub/channel-groups", nasubmw.SupplierGuard(), nasubmw.Audit())
 	{
 		r.GET("", api.List)
 		r.POST("", api.Create)

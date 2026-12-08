@@ -6,8 +6,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	jwt "github.com/go-admin-team/go-admin-core/v2/jwtauth"
-
-	"go-admin/common/middleware"
 )
 
 func init() {
@@ -20,14 +18,12 @@ func init() {
 // 无写操作，所以不挂 Audit。
 func registerRequestLogsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	admin := apis.RequestLogs{}
-	r := v1.Group("/nasub").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.SupplierGuard())
+	r := newGroup(v1, authMiddleware, "/nasub", nasubmw.SupplierGuard())
 	{
 		r.GET("/request-logs", admin.List)
 	}
 	own := apis.RequestLogOwn{}
-	p := v1.Group("/nasub/portal/request-logs").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.ActiveGuard())
+	p := newGroup(v1, authMiddleware, "/nasub/portal/request-logs", nasubmw.ActiveGuard())
 	{
 		p.GET("", own.OwnList)
 	}

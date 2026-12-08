@@ -208,7 +208,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 
@@ -219,6 +219,7 @@ import SupplyDetailDialog from '@/components/nasub/SupplyDetailDialog.vue'
 import ChannelTestDialog from '@/components/nasub/ChannelTestDialog.vue'
 import { supplySyncIssueCount, supplySyncIssueLines, supplySyncIssueDanger } from '@/constants/channelStatus'
 import { useTable } from '@/composables'
+import { useJobPolling } from '@/composables/useJobPolling'
 import { fmtMinute } from '@/utils/format'
 import { ElMessage } from 'element-plus'
 import { useUserStore } from '@/stores/user'
@@ -303,10 +304,10 @@ const issueDanger = (row: SupplyRow) => supplySyncIssueDanger(row)
 // ---- 全量复刻（lostOnly 失联渠道页专属）：按钮 + 进度轮询 + 孤儿清点 ----
 // 台账 nasub_resync_job 是事实源：running 时每 5s 轮询，orphan 明细在台账
 // 的 JSON 列（[{pool_id,id,name}]），完成后常驻展示直到下一次复刻覆盖。
+// 轮询的启停/跳拍/清理交给 useJobPolling：后台标签页不再空转，卸载即停。
 const resyncJob = ref<ResyncJob | null>(null)
 const resyncRunning = computed(() => resyncJob.value?.state === 'running')
 const orphans = ref<{ pool_id: number; id: number; name: string }[]>([])
-let resyncTimer: ReturnType<typeof setInterval> | undefined
 
 const resyncLabel = computed(() => {
   if (resyncRunning.value && resyncJob.value) {
@@ -315,6 +316,16 @@ const resyncLabel = computed(() => {
   return t('nasub.lost.resync')
 })
 
+async function pollResync() {
+  try {
+    const res = await getResyncStatus()
+    const data = res.data as unknown as { job?: ResyncJob }
+    absorbResyncJob(data?.job ?? null)
+  } catch { /* 拦截器已报错：下一拍继续 */ }
+}
+
+const resyncPolling = useJobPolling(pollResync, 5000)
+
 function absorbResyncJob(job: ResyncJob | null) {
   resyncJob.value = job
   let parsed: { pool_id: number; id: number; name: string }[] = []
@@ -322,20 +333,7 @@ function absorbResyncJob(job: ResyncJob | null) {
     parsed = job?.orphans ? (JSON.parse(job.orphans) as { pool_id: number; id: number; name: string }[]) : []
   } catch { /* 台账列损坏按空处理：展示缺口，不挡列表 */ }
   orphans.value = Array.isArray(parsed) ? parsed : []
-  if (job?.state === 'running') {
-    if (!resyncTimer) resyncTimer = setInterval(pollResync, 5000)
-  } else {
-    stopResyncPolling()
-  }
-}
-
-async function pollResync() {
-  try {
-    const res = await getResyncStatus()
-    const data = res.data as unknown as { job?: ResyncJob }
-    absorbResyncJob(data?.job ?? null)
-    if (!resyncRunning.value) stopResyncPolling()
-  } catch { /* 拦截器已报错：下一拍继续 */ }
+  resyncPolling.sync(job?.state === 'running')
 }
 
 async function startResyncJob() {
@@ -347,23 +345,15 @@ async function startResyncJob() {
   } catch { /* 拦截器已报错（409 = 已有复刻在进行） */ }
 }
 
-function stopResyncPolling() {
-  if (resyncTimer) {
-    clearInterval(resyncTimer)
-    resyncTimer = undefined
-  }
-}
-
 watch(() => props.lostOnly, v => {
   if (!v) {
-    stopResyncPolling()
+    resyncPolling.stop()
     resyncJob.value = null
     orphans.value = []
     return
   }
   void pollResync()
 }, { immediate: true })
-onUnmounted(stopResyncPolling)
 
 // 分类筛选项：全量类型目录（提交时记录的类型号都在其中）
 const typeOptions = CHANNEL_TYPE_CATALOG.map(ct => ({ value: ct.id, label: ct.name }))

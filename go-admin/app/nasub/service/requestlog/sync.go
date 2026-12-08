@@ -12,6 +12,7 @@ import (
 	"gorm.io/gorm"
 
 	"go-admin/app/nasub/models"
+	"go-admin/app/nasub/naslog"
 	"go-admin/app/nasub/service/newapi"
 	"go-admin/app/nasub/service/syncinfra"
 )
@@ -64,7 +65,7 @@ const (
 var ErrWindowFull = errors.New("request log window reached its row cap")
 
 // Syncer copies one export stream at a time into the request-log tables. The
-// worker drives it from its ten-minute pass — one sync group per site, and
+// worker drives it from its per-site pass — one sync group per site, and
 // window after window while a site is behind — with three calls in order per
 // window: Plan, the export with Take as its row callback, then Commit (or
 // Fail). Each site's group runs on its own goroutine, so a backlogged or
@@ -511,7 +512,7 @@ func (s *Syncer) Note(ctx context.Context, poolID int64, err error) {
 		return
 	}
 	if nerr := note(ctx, s.DB, poolID, map[string]any{"last_error": msg, "last_run_at": now}, s.Fence); nerr != nil {
-		log.Printf("request log sync: note the failure of pool %d: %v", poolID, nerr)
+		log.Printf("request log sync: note the failure %s: %v", naslog.KV("pool", poolID), nerr)
 	}
 }
 
@@ -569,7 +570,7 @@ func (st *poolState) debtSpan() (int64, int64) {
 // real id.
 func syntheticID(r newapi.LogRow) int64 {
 	h := fnv.New64a()
-	fmt.Fprintf(h, "%d|%d|%d|%s|%d|%d|%d|%d|%d|%d|%s", r.CreatedAt, r.Type, r.ChannelID, r.ModelName,
+	_, _ = fmt.Fprintf(h, "%d|%d|%d|%s|%d|%d|%d|%d|%d|%d|%s", r.CreatedAt, r.Type, r.ChannelID, r.ModelName,
 		r.Quota, r.PromptTokens, r.CompletionTokens, r.UseTime, r.UserID, r.TokenID, r.RequestID)
 	return -(int64(h.Sum64() & 0x7fffffffffffffff)) - 1
 }

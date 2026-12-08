@@ -46,7 +46,8 @@ beforeAll(() => {
 
 const noGroups = { code: 200, data: [] }
 
-function mountPage() {
+// 额外替身按用例叠加（停用确认弹窗自己的行为见 DisableConfirmDialog.spec）
+function mountPage(extraStubs: Record<string, unknown> = {}) {
   return mount(ChannelGroups, {
     global: {
       plugins: [ElementPlus],
@@ -56,7 +57,8 @@ function mountPage() {
         // 真 el-select 在 jsdom 里递归更新爆栈（导航/尺寸观察链，见
         // TemplatesPanel.spec 同款替身），行为无关本页断言，替身隔离
         'el-select': { template: '<div class="select-stub" />', props: ['modelValue', 'placeholder', 'clearable', 'filterable', 'multiple', 'disabled'] },
-        'el-option': { props: ['label', 'value'], template: '<div class="option-stub">{{ label }}</div>' }
+        'el-option': { props: ['label', 'value'], template: '<div class="option-stub">{{ label }}</div>' },
+        ...extraStubs
       }
     }
   })
@@ -154,5 +156,78 @@ describe('channel-groups 新建分组', () => {
 
     expect(mocks.listChannelGroups.mock.calls.length).toBeGreaterThanOrEqual(2)
     expect(findBtn(wrapper, '新建分组')!.attributes('disabled')).toBeUndefined()
+  })
+})
+
+/**
+ * 停用不再是一步到位：开关关掉先出确认弹窗（名下还有多少渠道在跑、要不要
+ * 一并停），分组自己此刻还没停——弹窗替身只负责把「谁被点名」摆出来。行开
+ * 关在 ProTable 的默认插槽里（替身不渲染），这里直接调页面上的同一入口。
+ */
+const disableStub = {
+  props: ['visible', 'targets'],
+  template: '<div v-if="visible" class="disable-stub">{{ JSON.stringify(targets) }}</div>'
+}
+type GroupRow = { id: number; name: string }
+const pointed = (wrapper: ReturnType<typeof mountPage>) =>
+  JSON.parse(wrapper.find('.disable-stub').text()) as Array<{ kind: string; id: number; name: string }>
+const pageVm = (wrapper: ReturnType<typeof mountPage>) => wrapper.vm as unknown as {
+  toggle(row: GroupRow, enabled: boolean): Promise<void>
+  batchSet(enabled: boolean): void
+  table: { selection: GroupRow[] }
+}
+
+describe('channel-groups 停用确认', () => {
+  const groups = { code: 200, data: [
+    { id: 9, name: '大厂A', channelType: 1, settleRate: 0.8, models: 'gpt-4o', enabled: true },
+    { id: 10, name: '大厂B', channelType: 1, settleRate: 0.9, models: 'gpt-4o', enabled: true },
+    { id: 11, name: '大厂C', channelType: 1, settleRate: 1, models: 'gpt-4o', enabled: false }
+  ] }
+
+  beforeEach(() => {
+    mocks.listChannelGroups.mockReset().mockResolvedValue(groups)
+    mocks.setChannelGroupStatus.mockReset().mockResolvedValue({ code: 200, data: null })
+  })
+
+  it('开关关掉先出确认弹窗：此刻分组没停，弹窗点名的是这一个分组', async() => {
+    const wrapper = mountPage({ DisableConfirmDialog: disableStub })
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.find('.disable-stub').exists()).toBe(false)
+
+    await pageVm(wrapper).toggle(groups.data[0], false)
+    await flushPromises()
+
+    expect(mocks.setChannelGroupStatus).not.toHaveBeenCalled()
+    expect(pointed(wrapper)).toEqual([{ kind: 'group', id: 9, name: '大厂A' }])
+  })
+
+  it('开关打开照旧一步到位（启用没有影响面可看）', async() => {
+    const wrapper = mountPage({ DisableConfirmDialog: disableStub })
+    await flushPromises()
+    await flushPromises()
+
+    await pageVm(wrapper).toggle(groups.data[2], true)
+    await flushPromises()
+
+    expect(mocks.setChannelGroupStatus).toHaveBeenCalledWith(11, true)
+    expect(wrapper.find('.disable-stub').exists()).toBe(false)
+  })
+
+  it('批量停用：勾了几个就点名几个，已是停用态的不在列', async() => {
+    const wrapper = mountPage({ DisableConfirmDialog: disableStub })
+    await flushPromises()
+    await flushPromises()
+    const vm = pageVm(wrapper)
+    vm.table.selection = [groups.data[0], groups.data[1], groups.data[2]]
+
+    vm.batchSet(false)
+    await flushPromises()
+
+    expect(mocks.setChannelGroupStatus).not.toHaveBeenCalled()
+    expect(pointed(wrapper)).toEqual([
+      { kind: 'group', id: 9, name: '大厂A' },
+      { kind: 'group', id: 10, name: '大厂B' }
+    ])
   })
 })

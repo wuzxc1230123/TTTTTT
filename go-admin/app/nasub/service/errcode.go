@@ -166,6 +166,7 @@ var ErrCodes = map[string]string{
 	"channel.not_synced_yet":       "渠道刚创建，new-api 尚未同步，请稍后再试",
 	"channel.test_needs_key_read":  "站点不支持读取渠道密钥，无法直接测官方",
 	"channel.test_no_key_returned": "站点未返回渠道密钥，无法直接测官方",
+	"channel.test_key_guarded":     "该站点的渠道密钥受二次安全验证保护（仅 root 账号过两步验证可读），无法直接测官方，请改用「经 New API 测试」",
 	"channel.test_not_online":      "渠道未在站点上线，无法直接测官方",
 	"channel.adopt_state_unreadable": "站点状态尚不可读（无快照），无法采纳",
 	"channel.remote_blocks_disable": "远端平台不允许自助禁用/删除该渠道（供应商账号权限限制），请联系平台管理员处理",

@@ -42,6 +42,10 @@ const deletedRow: ChannelAnomalyRow = {
   ...quotaRow, id: 3, kind: 'remote_deleted', category: 'lifecycle', occurrences: 1
 }
 
+const staleRow: ChannelAnomalyRow = {
+  ...quotaRow, id: 4, kind: 'key_stale', category: 'lifecycle', occurrences: 12
+}
+
 const t = (key: string, named?: Record<string, string | number>) => i18n.global.t(key, named ?? {})
 
 beforeAll(() => {
@@ -87,9 +91,9 @@ async function mountPanel(rows: ChannelAnomalyRow[]) {
 
 describe('AnomaliesPanel 同步异常台账', () => {
   it('kind 列按类型出文案与配色；类别列按后端派生分组；次数列复现标红', async() => {
-    const wrapper = await mountPanel([quotaRow, modelsRow, deletedRow])
+    const wrapper = await mountPanel([quotaRow, modelsRow, deletedRow, staleRow])
     const rows = wrapper.findAll('.el-table__row')
-    expect(rows).toHaveLength(3)
+    expect(rows).toHaveLength(4)
     expect(rows[0].text()).toContain(t('nasub.anomalies.kindQuota'))
     expect(rows[0].text()).toContain(t('nasub.anomalies.catBilling'))
     expect(rows[0].find('.el-tag--danger').exists()).toBe(true)
@@ -100,10 +104,16 @@ describe('AnomaliesPanel 同步异常台账', () => {
     // 远端已删：danger 标签 + 生命周期类别
     expect(rows[2].text()).toContain(t('nasub.anomalies.kindDeleted'))
     expect(rows[2].text()).toContain(t('nasub.anomalies.catLifecycle'))
-    // 异常类型下拉按类别分组出全部三档
+    // 换钥未送达：同样归生命周期，danger 标签；次数 = 它挂了多少轮
+    expect(rows[3].text()).toContain(t('nasub.anomalies.kindKeyStale'))
+    expect(rows[3].text()).toContain(t('nasub.anomalies.catLifecycle'))
+    expect(rows[3].find('.el-tag--danger').exists()).toBe(true)
+    expect(rows[3].text()).toContain('× 12')
+    // 异常类型下拉按类别分组出全部四档（清单与列文案同源：登记一次就都在）
     const options = wrapper.findAll('.option-stub').map(o => o.text())
     expect(options).toEqual([
-      t('nasub.anomalies.kindQuota'), t('nasub.anomalies.kindModels'), t('nasub.anomalies.kindDeleted')
+      t('nasub.anomalies.kindQuota'), t('nasub.anomalies.kindModels'),
+      t('nasub.anomalies.kindDeleted'), t('nasub.anomalies.kindKeyStale')
     ])
     const groups = wrapper.findAll('.group-label').map(g => g.text())
     expect(groups).toEqual([

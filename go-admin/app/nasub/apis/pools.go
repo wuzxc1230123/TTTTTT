@@ -1,9 +1,6 @@
 package apis
 
 import (
-	"errors"
-	"net/http"
-
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
 	"github.com/go-admin-team/go-admin-core/v2/jwtauth/user"
@@ -16,21 +13,6 @@ import (
 
 type Pools struct {
 	api.Api
-}
-
-// clientErr answers a connection.Error with its own status and text, and
-// everything else as an internal error that quotes nothing.
-func (e Pools) clientErr(c *gin.Context, err error, msg string) {
-	var ce *connection.Error
-	if errors.As(err, &ce) {
-		e.Error(ce.Status, err, ce.Msg)
-		return
-	}
-	if errors.Is(err, connection.ErrConflict) {
-		e.Error(http.StatusConflict, err, "名称或地址已被使用")
-		return
-	}
-	e.Error(500, err, msg)
 }
 
 // GetPage
@@ -128,7 +110,7 @@ func (e Pools) Insert(c *gin.Context) {
 	}
 	id, fields, err := s.Insert(c.Request.Context(), &req, user.GetUserId(c), user.GetUserName(c))
 	if err != nil {
-		e.clientErr(c, err, "新建站点失败")
+		clientErr(&e.Api, err, "新建站点失败")
 		return
 	}
 	e.OK(gin.H{"id": id, "fields": fields}, "新建站点成功")
@@ -155,7 +137,7 @@ func (e Pools) Update(c *gin.Context) {
 	}
 	fields, err := s.Update(c.Request.Context(), &req, user.GetUserId(c), user.GetUserName(c))
 	if err != nil {
-		e.clientErr(c, err, "修改站点失败")
+		clientErr(&e.Api, err, "修改站点失败")
 		return
 	}
 	e.OK(gin.H{"fields": fields}, "修改站点成功")
@@ -182,7 +164,7 @@ func (e Pools) Test(c *gin.Context) {
 	}
 	steps, ok, err := s.Test(c.Request.Context(), &req)
 	if err != nil {
-		e.clientErr(c, err, "测试连接失败")
+		clientErr(&e.Api, err, "测试连接失败")
 		return
 	}
 	e.OK(gin.H{"ok": ok, "steps": steps}, "ok")

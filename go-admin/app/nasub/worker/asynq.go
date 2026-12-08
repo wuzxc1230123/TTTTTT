@@ -9,6 +9,7 @@ import (
 	"github.com/hibiken/asynq"
 	"gorm.io/gorm"
 
+	"go-admin/app/nasub/naslog"
 	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/syncinfra"
 )
@@ -38,7 +39,7 @@ func runAsynq(ctx context.Context, orm *gorm.DB, q *syncinfra.Queue, p *Pusher) 
 		}
 		closed, retryAfter, err := p.CheckOneBill(tctx, payload.PoolID, payload.ChannelID, payload.NewAPIID)
 		if err != nil {
-			log.Printf("asynq bill check channel %d pool %d: %s", payload.ChannelID, payload.PoolID, logged(err))
+			log.Printf("asynq bill check %s: %s", naslog.KV("channel", payload.ChannelID, "pool", payload.PoolID), logged(err))
 		}
 		billCheckFollowUp(tctx, q, payload, closed, retryAfter)
 		return nil
@@ -76,7 +77,7 @@ func billCheckFollowUp(ctx context.Context, q *syncinfra.Queue, payload syncinfr
 		return
 	}
 	if qerr := q.RequeueBillCheck(ctx, payload, nextBillCheckFire(time.Now(), retryAfter)); qerr != nil {
-		log.Printf("asynq bill check re-enqueue channel %d: %v", payload.ChannelID, qerr)
+		log.Printf("asynq bill check re-enqueue %s: %v", naslog.KV("channel", payload.ChannelID), qerr)
 	}
 }
 
@@ -110,7 +111,7 @@ func seedOpenBillChecks(ctx context.Context, orm *gorm.DB, q *syncinfra.Queue) {
 			seeded++
 		} else {
 			// Redis 故障：行还在 MySQL（到期由 DB 侧兜底认领），调度缺口可见。
-			log.Printf("nasub worker: seed bill check channel %d into Asynq: %v", r.ChannelId, err)
+			log.Printf("nasub worker: seed bill check %s into Asynq: %v", naslog.KV("channel", r.ChannelId), err)
 		}
 	}
 	if seeded > 0 {

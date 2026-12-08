@@ -68,19 +68,26 @@ func FreezeDailyBills(ctx context.Context, orm *gorm.DB) (int, error) {
 		return resumed, err
 	}
 	created, err := freezeRound(ctx, orm, run, unit, day, now)
-	// 收尾不跟随已取消的上下文：台账要立刻记下这一轮的结局，而不是等它
-	// 到龄被当成残行。
+	if cerr := closeRun(ctx, orm, run, err); cerr != nil && err == nil {
+		return resumed + created, cerr
+	}
+	return resumed + created, err
+}
+
+// closeRun writes a round's outcome on its ledger row — done, or failed with
+// the error's text — and answers the closing's own error, for the caller to
+// put after the round's. The closing does not follow a cancelled context: the
+// ledger must show the outcome at once, not wait until the row is taken for
+// a dead writer's.
+func closeRun(ctx context.Context, orm *gorm.DB, run *models.SettleRun, err error) error {
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	state, msg := models.RunDone, ""
 	if err != nil {
 		state, msg = models.RunFailed, runError(err)
 	}
-	if cerr := orm.WithContext(fctx).Model(&models.SettleRun{}).Where("id = ?", run.Id).
-		Updates(map[string]any{"status": state, "error": msg, "finished_at": dailyNow().Unix()}).Error; cerr != nil && err == nil {
-		return resumed + created, cerr
-	}
-	return resumed + created, err
+	return orm.WithContext(fctx).Model(&models.SettleRun{}).Where("id = ?", run.Id).
+		Updates(map[string]any{"status": state, "error": msg, "finished_at": dailyNow().Unix()}).Error
 }
 
 // runError keeps a failure text inside the ledger's column.
@@ -171,16 +178,7 @@ func resumeStaleRuns(ctx context.Context, orm *gorm.DB, day string, now time.Tim
 		}
 		stale.Attempts++
 		created, err := freezeRound(ctx, orm, stale, unit, stale.BillDate, now)
-		// 收尾不跟随已取消的上下文：残行的结局要立刻在台账上可见，而不是
-		// 到龄后再被下一轮当成残行。
-		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		state, msg := models.RunDone, ""
-		if err != nil {
-			state, msg = models.RunFailed, runError(err)
-		}
-		cerr := orm.WithContext(fctx).Model(&models.SettleRun{}).Where("id = ?", stale.Id).
-			Updates(map[string]any{"status": state, "error": msg, "finished_at": dailyNow().Unix()}).Error
-		cancel()
+		cerr := closeRun(ctx, orm, stale, err)
 		resumed += created
 		if err != nil {
 			return resumed, err
@@ -212,11 +210,7 @@ func freezeRound(ctx context.Context, orm *gorm.DB, run *models.SettleRun, unit 
 	created, face, payable := run.Created, run.FaceUsd, run.PayableUsd
 	cursor := run.CursorId
 	for ctx.Err() == nil {
-		var agg []struct {
-			SupplyId int
-			Used     float64
-			N        int64
-		}
+		var agg []supplyUsage
 		if err := orm.WithContext(ctx).Raw(`SELECT supply_id, COALESCE(SUM(cached_used_quota), 0) AS used, COUNT(*) AS n
 			FROM nasub_channel WHERE supply_id > ? GROUP BY supply_id ORDER BY supply_id LIMIT ?`,
 			cursor, billChunk).Scan(&agg).Error; err != nil {
@@ -249,6 +243,23 @@ func freezeRound(ctx context.Context, orm *gorm.DB, run *models.SettleRun, unit 
 	return created, ctx.Err()
 }
 
+// supplyUsage is one batch's merged counter as a round's chunk reads it: the
+// sum over the batch's channels (soft-deleted included) and their number.
+type supplyUsage struct {
+	SupplyId int
+	Used     float64
+	N        int64
+}
+
+// supplyWatermark is a batch read with its billing watermark as the exact
+// DECIMAL text the column holds (BilledQuotaStr) — float64 loses the last
+// digit at high significant digits, and the watermark compare-and-set
+// (advanceWatermarks) wants a string equal to the column digit for digit.
+type supplyWatermark struct {
+	models.Supply
+	BilledQuotaStr string `gorm:"column:billed_quota_str"`
+}
+
 // chunkBills answers the bills one chunk of batches owes right now: a batch
 // of a supplier whose merged counter stands above its watermark, priced at
 // its effective rate. below counts the batches whose counter fell under
@@ -256,20 +267,14 @@ func freezeRound(ctx context.Context, orm *gorm.DB, run *models.SettleRun, unit 
 // Alongside each bill it freezes the per-channel breakdown (settle_bill_
 // channel): every channel's reading and the delta since its previous
 // recorded end, priced so the rows of one bill sum to its face.
-func chunkBills(ctx context.Context, orm *gorm.DB, agg []struct {
-	SupplyId int
-	Used     float64
-	N        int64
-}, supplier map[int]bool, idx *channels.RateIndex, unit float64, day string, now time.Time, runID int,
+func chunkBills(ctx context.Context, orm *gorm.DB, agg []supplyUsage, supplier map[int]bool, idx *channels.RateIndex,
+	unit float64, day string, now time.Time, runID int,
 ) (rows []models.SettleBill, details map[int][]models.SettleBillChannel, below int, err error) {
 	ids := make([]int, len(agg))
 	for i, a := range agg {
 		ids[i] = a.SupplyId
 	}
-	var supplies []struct {
-		models.Supply
-		BilledQuotaStr string `gorm:"column:billed_quota_str"`
-	}
+	var supplies []supplyWatermark
 	// 软删的批次照常出账：消耗事实不随删除消失（与渠道同一口径）。水位以
 	// CAST(... AS CHAR) 原样带出——float64 读取在高位有效数字下丢末位，水位
 	// CAS（advanceWatermarks）要的是与列逐位相等的字符串。
@@ -278,10 +283,7 @@ func chunkBills(ctx context.Context, orm *gorm.DB, agg []struct {
 		Where("id IN ?", ids).Order("id").Find(&supplies).Error; err != nil {
 		return nil, nil, 0, err
 	}
-	byID := make(map[int]struct {
-		models.Supply
-		BilledQuotaStr string `gorm:"column:billed_quota_str"`
-	}, len(supplies))
+	byID := make(map[int]supplyWatermark, len(supplies))
 	for _, s := range supplies {
 		byID[s.Id] = s
 	}
@@ -336,19 +338,31 @@ func chunkBills(ctx context.Context, orm *gorm.DB, agg []struct {
 // state) and keeps Σ(face) = bill face on the first bill after the upgrade,
 // where the per-channel past is unknown while the batch watermark is not
 // zero. BillId is attached in commitBills, after the bills land.
+// channelUsage is one channel of a billed batch as the breakdown reads it:
+// its identity and its current reading.
+type channelUsage struct {
+	SupplyId int
+	Id       int
+	Name     string
+	Label    string
+	Used     float64
+}
+
+// detailEnd is the end reading of a batch-channel's last recorded detail row
+// — the next detail row's start.
+type detailEnd struct {
+	SupplyId  int
+	ChannelId int
+	QuotaEnd  float64
+}
+
 func billChannelDetails(ctx context.Context, orm *gorm.DB, rows []models.SettleBill, unit float64,
 ) (map[int][]models.SettleBillChannel, error) {
 	ids := make([]int, len(rows))
 	for i, r := range rows {
 		ids[i] = r.SupplyId
 	}
-	var chs []struct {
-		SupplyId int
-		Id       int
-		Name     string
-		Label    string
-		Used     float64
-	}
+	var chs []channelUsage
 	// 渠道按批次的合并口径含软删：消耗事实不随删除消失。
 	if err := orm.WithContext(ctx).Unscoped().Model(&models.Channel{}).
 		Select("supply_id, id, name, label, COALESCE(cached_used_quota, 0) AS used").
@@ -356,11 +370,7 @@ func billChannelDetails(ctx context.Context, orm *gorm.DB, rows []models.SettleB
 		return nil, err
 	}
 	// 渠道期初 = 它最后一条已记录明细行的期末（按 supply × channel 取末条）。
-	var ends []struct {
-		SupplyId  int
-		ChannelId int
-		QuotaEnd  float64
-	}
+	var ends []detailEnd
 	if err := orm.WithContext(ctx).Raw(`SELECT b.supply_id, d.channel_id, d.quota_end
 		FROM nasub_settle_bill_channel d JOIN nasub_settle_bill b ON b.id = d.bill_id
 		WHERE b.supply_id IN ? ORDER BY d.id`, ids).Scan(&ends).Error; err != nil {

@@ -120,6 +120,18 @@ func Setup(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// 打开站点之前先核对主密钥：换钥部署在这里拒绝启动，而不是等站点一条条
+	// 「打不开」（verifyMasterKey）。应用库还没接上时无从核对。
+	if orm := Orm(); orm != nil {
+		if err := verifyMasterKey(orm, box); err != nil {
+			return err
+		}
+	}
+	if cfg.MasterKeyFromFile {
+		// 值不出现在任何日志里：只说明来源，提醒把文件里的值挪进环境变量
+		// （文件里躺过的密钥应视为已暴露，轮换见方案决策点 D4）
+		log.Printf("nasub: 主密钥取自 settings 文件；建议改用环境变量 %s 并清空文件里的值", ext.MasterKeyEnv)
+	}
 	the.box = box
 	the.tune = Tunables{
 		ChannelEvery:       time.Duration(cfg.ChannelEvery) * time.Second,

@@ -126,25 +126,22 @@ import { useTable } from '@/composables'
 import { fmtMinute } from '@/utils/format'
 import { listChannelAnomalies, type ChannelAnomalyRow } from '@/api/nasub'
 import {
-  anomalyCategories, anomalyKindView, anomalyKindLabel, anomalyCategoryView,
-  type AnomalyCategory
+  anomalyCategories, anomalyKindView, anomalyKindLabel, anomalyCategoryView, anomalyKindsOf
 } from '@/constants/anomalies'
 
 /**
  * 「同步异常」页（供货管理）：同步轮写进台账的问题清单——消耗变少
  * （quota_drop，账务）、站点模型超出配置（models_mismatch，配置）、远端
  * 已删（remote_deleted，生命周期：站点点读确认渠道行已不存在，本地仍是
- * 「启用」幽灵；批次状态由兜底轮自动翻停）。行上的批次/渠道/分组/站点/
+ * 「启用」幽灵；批次状态由兜底轮自动翻停）、换钥未送达（key_stale，生命
+ * 周期：这一站仍在跑上一把密钥，次数就是它挂了多少轮）。行上的批次/渠道/分组/站点/
  * 归属人是发现时刻的快照，渠道改名、迁移、删除后仍能定位问题。只读页。
  */
 const { t } = useI18n()
 
-// 类型按类别分组进异常类型下拉（group 只做展示，筛选值仍是 kind 本身）。
-const kindsOf = (cat: AnomalyCategory) =>
-  Object.keys(kindCategoryOf).filter(kind => kindCategoryOf[kind] === cat)
-const kindCategoryOf: Record<string, AnomalyCategory> = {
-  quota_drop: 'billing', models_mismatch: 'config', remote_deleted: 'lifecycle'
-}
+// 类型按类别分组进异常类型下拉（group 只做展示，筛选值仍是 kind 本身）：
+// 清单取自 constants/anomalies——与列文案、配色同源，新档位只在那里登记一次。
+const kindsOf = anomalyKindsOf
 const categoryView = anomalyCategoryView
 
 // ---- 四个筛选 ----

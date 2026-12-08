@@ -9,6 +9,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"go-admin/app/nasub/naslog"
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/connection"
@@ -120,6 +121,7 @@ func runJobs(ctx context.Context, orm *gorm.DB, box *secret.Box, lock *singleWri
 		defer tick.Stop()
 		leaseTick := time.NewTicker(leaseCheck)
 		defer leaseTick.Stop()
+		beats := leaseBeats{lease: lease}
 		for {
 			select {
 			case <-jobs.Done():
@@ -132,10 +134,8 @@ func runJobs(ctx context.Context, orm *gorm.DB, box *secret.Box, lock *singleWri
 					return
 				}
 			case <-leaseTick.C:
-				// Renew doubles as the fence's heartbeat: a writer that
-				// cannot renew (expired, stolen) is no longer the writer.
-				if ok, rerr := lease.Renew(jobs); rerr != nil || !ok {
-					log.Printf("nasub worker: lease lost: %v", rerr)
+				// 续租兼当围栏的心跳：续不上（过期、被偷）就不再是写者。
+				if !beats.tick(jobs) {
 					stop()
 					close(monitor)
 					return
@@ -182,6 +182,7 @@ func runJobs(ctx context.Context, orm *gorm.DB, box *secret.Box, lock *singleWri
 	go loopGuard(jobs, "supply-status", func() { supplyStatusLoop(jobs, orm, lease) })
 
 	go loopGuard(jobs, "pool-retry", func() { retryLoop(jobs, orm, box) })
+	go loopGuard(jobs, "stale-key-stop", func() { staleKeyStopLoop(jobs, pusher) })
 
 	go loopGuard(jobs, "site", func() { siteLoop(jobs, orm, lease) })
 
@@ -256,6 +257,36 @@ const lockCheck = 30 * time.Second
 // lease TTL (syncinfra.LeaseTTL), so a stalled writer is demoted within one
 // check of losing the lease and a healthy writer never runs out.
 const leaseCheck = 5 * time.Second
+
+// leaseMisses is how many heartbeats in a row may go unconfirmed before the
+// writer steps down. Two ticks are 10s, well inside the TTL, so one failed
+// statement costs a tick instead of the writer's whole shift — it used to
+// stand down on the first, and with it every job it ran. Writes stay safe
+// meanwhile: each one fences for itself.
+const leaseMisses = 2
+
+// leaseBeats is the lease monitor's memory: how many heartbeats went by
+// without the lease being confirmed.
+type leaseBeats struct {
+	lease       *syncinfra.LeaseGuard
+	unconfirmed int
+}
+
+// tick runs one heartbeat; false means the writer must step down.
+func (b *leaseBeats) tick(ctx context.Context) bool {
+	held, err := b.lease.Heartbeat(ctx)
+	if held {
+		b.unconfirmed = 0
+		return true
+	}
+	b.unconfirmed++
+	if b.unconfirmed < leaseMisses {
+		log.Printf("nasub worker: lease heartbeat unconfirmed (%v), asking again in %s", err, leaseCheck)
+		return true
+	}
+	log.Printf("nasub worker: lease lost: %v", err)
+	return false
+}
 
 // drainEvery is the pusher's drain rhythm (design doc §4.6: 5s).
 const drainEvery = 5 * time.Second
@@ -368,7 +399,7 @@ func sessionRenewLoop(ctx context.Context, orm *gorm.DB) {
 			}
 			rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			if err := rc.RenewSession(rctx); err != nil {
-				log.Printf("nasub worker: renew login session of pool %d: %v", p.ID, err)
+				log.Printf("nasub worker: renew login session %s: %v", naslog.KV("pool", p.ID), err)
 			}
 			cancel()
 		}

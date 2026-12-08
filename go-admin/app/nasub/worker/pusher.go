@@ -20,6 +20,7 @@ import (
 	"gorm.io/gorm"
 
 	"go-admin/app/nasub/models"
+	"go-admin/app/nasub/naslog"
 	"go-admin/app/nasub/service/audit"
 	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/connection"
@@ -180,12 +181,12 @@ type Pusher struct {
 	// Legacy fallback limiter kept for tests that inject stateRate directly.
 	stateRate rateWindow
 
-	mu         sync.Mutex
-	cooling    map[int64]time.Time // pool -> until when writes are left alone
-	due        map[int64]time.Time // pool -> when its channels are read next
-	poolLocks  map[int64]*sync.Mutex
-	lastCache  map[int64]map[int]uint64
-	offset     map[int64]time.Duration
+	mu        sync.Mutex
+	cooling   map[int64]time.Time // pool -> until when writes are left alone
+	due       map[int64]time.Time // pool -> when its channels are read next
+	poolLocks map[int64]*sync.Mutex
+	lastCache map[int64]map[int]uint64
+	offset    map[int64]time.Duration
 	// cursors：每站点的同步游标与对账状态（见 poolCursor）。曾是一批共享
 	// map 的不同 key，只靠每池一把的 poolLock 串行化——两个 goroutine 各刷
 	// 各的池时仍会对同一 map 的不同 key 并发写，触发 Go 运行时的
@@ -202,6 +203,9 @@ type Pusher struct {
 	// 节奏与能力降级旗标本体在共享 SyncDriver（driver 字段）上。
 	changedNow map[int64]int
 	freshAt    map[int64]time.Time
+	// beatsMissed：十秒拍（实时读/审计读）没拿到池锁的站点。请求日志的多窗
+	// 追读在两个窗口之间看到它就让出一拍（yieldToBeats）。
+	beatsMissed map[int64]bool
 }
 
 type probeCounts struct {
@@ -245,7 +249,7 @@ type fullPass struct {
 
 // Run splits into the drain loop, the refresh loop, the 10-second
 // near-realtime log-export loop, and (when the request log is synced) its
-// ten-minute loop, until ctx ends.
+// per-site request-log loops, until ctx ends.
 func (p *Pusher) Run(ctx context.Context, every time.Duration) {
 	if p.Budget == nil && p.stateRate.limit <= 0 {
 		limit := p.StateCalls
@@ -281,9 +285,7 @@ func (p *Pusher) Run(ctx context.Context, every time.Duration) {
 func (p *Pusher) poolLock(poolID int64) *sync.Mutex {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.poolLocks == nil {
-		p.poolLocks = map[int64]*sync.Mutex{}
-	}
+	p.initMapsLocked()
 	lk, ok := p.poolLocks[poolID]
 	if !ok {
 		lk = &sync.Mutex{}
@@ -366,24 +368,20 @@ func noteUpstreamLimit(budget *syncinfra.Budget, poolID int64, slot int, err err
 	var bo *newapi.BreakerOpenError
 	if errors.As(err, &bo) {
 		if !budget.IsCooling(poolID, slot) {
-			log.Printf("push worker: pool %d: circuit breaker open (%s), reads back off for %s",
-				poolID, bo.Resource, breakerCooldown)
+			log.Printf("push worker: breaker open %s, reads back off for %s",
+				naslog.KV("pool", poolID, "resource", bo.Resource), breakerCooldown)
 		}
 		budget.Cooldown(poolID, slot, breakerCooldown)
 		return
 	}
-	var rl *newapi.RateLimitedError
-	if errors.As(err, &rl) {
-		d := rl.RetryAfter
-		if d <= 0 {
-			d = 30 * time.Second
+	if newapi.IsStatus(err, http.StatusTooManyRequests) {
+		// The site's own Retry-After when it said one; 30s otherwise.
+		after := 30 * time.Second
+		var rl *newapi.RateLimitedError
+		if errors.As(err, &rl) && rl.RetryAfter > 0 {
+			after = rl.RetryAfter
 		}
-		budget.Cooldown(poolID, slot, d)
-		upstreamLimited.WithLabelValues(poolLabel(poolID)).Inc()
-		return
-	}
-	if strings.Contains(err.Error(), "HTTP 429") {
-		budget.Cooldown(poolID, slot, 30*time.Second)
+		budget.Cooldown(poolID, slot, after)
 		upstreamLimited.WithLabelValues(poolLabel(poolID)).Inc()
 	}
 }
@@ -504,6 +502,7 @@ func (p *Pusher) RealtimeTick(ctx context.Context) {
 func (p *Pusher) auditPool(ctx context.Context, pool *connection.Pool, aud newapi.AuditEventsAPI) {
 	lk := p.poolLock(pool.ID)
 	if !lk.TryLock() {
+		p.beatMissed(pool.ID)
 		return
 	}
 	defer lk.Unlock()
@@ -529,16 +528,6 @@ func (p *Pusher) auditPool(ctx context.Context, pool *connection.Pool, aud newap
 	}
 	c.auditAt = now
 	defer p.persistCursor(ctx, pool.ID)
-	// 窗口读到了却没能落库时，把游标放回窗口下沿——下一拍重读这一窗（读是
-	// 幂等的），带外的改动不至于只能等常规轮。只在窗口还短的时候放回：落库
-	// 持续失败时不能把游标钉死，窗口每拍涨 10 秒，它的重导出会把该池的读
-	// 预算吃光；超过 realtimeRetrySpan 的旧窗口就此放下，交给常规轮。
-	rollBack := func() {
-		if now-low <= int64(realtimeRetrySpan.Seconds()) {
-			c.auditAt = low
-		}
-	}
-
 	if sum.BulkChange {
 		// Batch/tag change occurred on the panel: wake up the pool's regular
 		// sync immediately instead of waiting for the next 5-minute tick.
@@ -556,17 +545,11 @@ func (p *Pusher) auditPool(ctx context.Context, pool *connection.Pool, aud newap
 	if len(sum.ChannelIDs) == 0 {
 		return
 	}
-	idx, err := channels.PoolIndex(ctx, p.DB, pool.ID)
+	own, err := loadOwnership(ctx, p.DB, pool.ID)
 	if err != nil {
 		// 读不到本地归属:这批事件白读,游标退回(与实时路径同一纪律)。
-		rollBack()
+		c.rollBack(&c.auditAt, low, now)
 		return
-	}
-	want := make(map[int]int, len(idx))
-	name := make(map[int]string, len(idx))
-	for _, e := range idx {
-		want[e.NewAPIID] = e.ChannelID
-		name[e.NewAPIID] = e.Name
 	}
 	// 归因：事件的操作者与池的服务身份比对——相等 = 我方推送的回声（只刷
 	// 缓存），不同 = 站点带外改动（照旧刷缓存 + 在投放上留归因，失联渠道
@@ -580,40 +563,21 @@ func (p *Pusher) auditPool(ctx context.Context, pool *connection.Pool, aud newap
 			external[ev.ChannelID] = ev
 		}
 	}
-	var hitIDs []int
-	for _, id := range sum.ChannelIDs {
-		if _, ok := want[id]; ok {
-			hitIDs = append(hitIDs, id)
-		}
-	}
-	if len(hitIDs) == 0 {
-		return
-	}
 	// A script editing channel after channel must not hold the ten-second loop
 	// for minutes, nor live off the pool's read budget: the newest auditReadCap
 	// are read now, the rest wait for the regular round.
-	if len(hitIDs) > auditReadCap {
-		hitIDs = hitIDs[:auditReadCap]
+	hitIDs := own.ours(sum.ChannelIDs)
+	if len(hitIDs) == 0 {
+		return
 	}
-	rows := map[int]*newapi.Channel{}
-	_, _ = p.readStates(ctx, pool, hitIDs, rows)
-	p.mergeLogQuota(ctx, pool, rows)
-	if len(rows) > 0 {
-		for id, c := range rows {
-			if c != nil && c.Status != 1 && want[id] > 0 {
-				channels.RegisterBillCheck(ctx, p.DB, pool.ID, id, want[id], "disabled", name[id])
-			}
-		}
-		if aerr := p.applyRows(ctx, pool, want, rows); aerr != nil {
-			// 缓存写失败(非被顶替)时游标退回窗口起点:事件只在窗口里待
-			// 一次,回退让下一拍重读,这批改动不至于丢给常规轮。
-			if !errors.Is(aerr, errFenceLost) {
-				rollBack()
-			}
-		}
+	hitIDs = hitIDs[:min(len(hitIDs), auditReadCap)]
+	if aerr := p.landSpent(ctx, pool, own, hitIDs); aerr != nil && !errors.Is(aerr, errFenceLost) {
+		// 缓存写失败(非被顶替)时游标退回窗口起点:事件只在窗口里待
+		// 一次,回退让下一拍重读,这批改动不至于丢给常规轮。
+		c.rollBack(&c.auditAt, low, now)
 	}
 	for id, ev := range external {
-		channels.NoteExternalChange(ctx, p.DB, want[id], pool.ID, ev.Username, ev.Action, ev.At)
+		channels.NoteExternalChange(ctx, p.DB, own.ids[id], pool.ID, ev.Username, ev.Action, ev.At)
 	}
 }
 
@@ -685,6 +649,7 @@ func (p *Pusher) readAuditWindow(ctx context.Context, pool *connection.Pool, aud
 func (p *Pusher) realtimePool(ctx context.Context, pool *connection.Pool, exp newapi.LogExportAPI) {
 	lk := p.poolLock(pool.ID)
 	if !lk.TryLock() {
+		p.beatMissed(pool.ID)
 		return // a full pass or refresh round already owns this pool
 	}
 	defer lk.Unlock()
@@ -720,70 +685,69 @@ func (p *Pusher) realtimePool(ctx context.Context, pool *connection.Pool, exp ne
 	if len(deltas) == 0 {
 		return
 	}
-	// 窗口读到了却没能落库时，把游标放回窗口下沿——下一拍重读这一窗（读是
-	// 幂等的），这批消耗不至于只能等常规轮。只在窗口还短的时候放回：落库
-	// 持续失败时不能把游标钉死，窗口每拍涨 10 秒，它的重导出会把该池的读
-	// 预算吃光；超过 realtimeRetrySpan 的旧窗口就此放下，交给常规轮。
-	rollBack := func() {
-		if now-low <= int64(realtimeRetrySpan.Seconds()) {
-			c.realtimeAt = low
-		}
-	}
-	idx, err := channels.PoolIndex(ctx, p.DB, pool.ID)
+	own, err := loadOwnership(ctx, p.DB, pool.ID)
 	if err != nil {
 		// 读不到本地归属:这窗白读,游标退回(与审计路径同一纪律)。
-		rollBack()
+		c.rollBack(&c.realtimeAt, low, now)
 		return
 	}
-	want := make(map[int]int, len(idx))
-	name := make(map[int]string, len(idx))
-	for _, e := range idx {
-		want[e.NewAPIID] = e.ChannelID
-		name[e.NewAPIID] = e.Name
-	}
-	var hitIDs []int
+	spent := make([]int, 0, len(deltas))
 	for _, d := range deltas {
-		if _, ok := want[d.ChannelID]; ok {
-			hitIDs = append(hitIDs, d.ChannelID)
-		}
-	}
-	if len(hitIDs) == 0 {
-		return
+		spent = append(spent, d.ChannelID)
 	}
 	// Point-read the small set of channels that actually spent in the last 10s
 	// (capped to avoid starving rotation on giant bursts; remaining channels
 	// catch up on the next regular round).
-	if len(hitIDs) > 30 {
-		hitIDs = hitIDs[:30]
+	hitIDs := own.ours(spent)
+	hitIDs = hitIDs[:min(len(hitIDs), realtimeReadCap)]
+	if aerr := p.landSpent(ctx, pool, own, hitIDs); aerr != nil && !errors.Is(aerr, errFenceLost) {
+		// 缓存写失败(非被顶替)时游标退回窗口起点:下一拍重读这一窗,
+		// 读是幂等的(hash diff),这批消耗不至于丢给常规轮。
+		c.rollBack(&c.realtimeAt, low, now)
 	}
+}
+
+// realtimeReadCap is how many spent channels the ten-second tick point-reads
+// (see realtimePool): the rest wait for the regular round.
+const realtimeReadCap = 30
+
+// landSpent lands what a window found: the rows read back by id, their spent
+// figure (mergeLogQuota), the bill watch of the ones the site disabled, and
+// the cache write. It answers applyRows' error — the caller decides what a
+// write that did not land means for its cursor.
+func (p *Pusher) landSpent(ctx context.Context, pool *connection.Pool, own PoolOwnership, siteIDs []int) error {
 	rows := map[int]*newapi.Channel{}
-	_, _ = p.readStates(ctx, pool, hitIDs, rows)
+	_, _ = p.readStates(ctx, pool, siteIDs, rows)
 	p.mergeLogQuota(ctx, pool, rows)
-	if len(rows) > 0 {
-		for id, c := range rows {
-			if c != nil && c.Status != 1 && want[id] > 0 {
-				channels.RegisterBillCheck(ctx, p.DB, pool.ID, id, want[id], "disabled", name[id])
-			}
-		}
-		if aerr := p.applyRows(ctx, pool, want, rows); aerr != nil {
-			// 缓存写失败(非被顶替)时游标退回窗口起点:下一拍重读这一窗,
-			// 读是幂等的(hash diff),这批消耗不至于丢给常规轮。
-			if !errors.Is(aerr, errFenceLost) {
-				rollBack()
-			}
-		}
+	if len(rows) == 0 {
+		return nil
+	}
+	own.watchDisabled(ctx, p.DB, pool.ID, rows)
+	return p.applyRows(ctx, pool, own.ids, rows)
+}
+
+// rollBack puts a window's cursor back to the window's lower end when what
+// was read did not land: the next tick re-reads the window (the reads are
+// idempotent), so the window's events are not left to the regular round.
+// Only while the window is still short: a landing that keeps failing must
+// not pin the cursor while the window grows ten seconds a tick and its
+// re-export eats the pool's read budget — past realtimeRetrySpan the window
+// is let go, and the regular round has it.
+func (c *poolCursor) rollBack(at *int64, low, now int64) {
+	if now-low <= int64(realtimeRetrySpan.Seconds()) {
+		*at = low
 	}
 }
 
 // requestLogLoop runs the request-log sync, one sync group per site: every
 // live pool whose client streams the export gets its own goroutine with its
-// own ten-minute rhythm and its own pass budget — a backlogged or slow site
-// spends only its own budget and never pushes the other sites past the
-// rhythm (the serial sweep this replaces spent up to requestLogBudget a
-// pool inside one loop, so a handful of big sites already broke the
-// ten-minute target). The pool set is hot-reloaded: groups for pools that
-// go away or turn unhealthy are stopped, new pools get their group. Nothing
-// runs when the sync is off (LogSync nil).
+// own rhythm (extend.nasub.requestlogevery, two minutes by default) and its
+// own pass budget — a backlogged or slow site spends only its own budget and
+// never pushes the other sites past the rhythm (the serial sweep this
+// replaces spent up to requestLogBudget a pool inside one loop, so a handful
+// of big sites already broke it). The pool set is hot-reloaded: groups for
+// pools that go away or turn unhealthy are stopped, new pools get their
+// group. Nothing runs when the sync is off (LogSync nil).
 func (p *Pusher) requestLogLoop(ctx context.Context) {
 	if p.LogSync == nil {
 		return
@@ -880,7 +844,7 @@ func (p *Pusher) RequestLogSitePass(ctx context.Context, poolID int64) {
 		// 实时刷新（或上一轮）已经探明这个站点没有导出：同一个接口，不再
 		// 问；原因记在游标行上，这个站点为什么没有日志有处可查。
 		if merr := requestlog.MarkUnsupported(ctx, p.DB, pool.ID, p.Fence); merr != nil {
-			log.Printf("request log sync: mark pool %d unsupported: %v", pool.ID, merr)
+			log.Printf("request log sync: mark unsupported %s: %v", naslog.KV("pool", pool.ID), merr)
 		}
 		return
 	}
@@ -892,8 +856,8 @@ func (p *Pusher) RequestLogSitePass(ctx context.Context, poolID int64) {
 // refuses. The pool's lock is taken per window, the way the realtime tick
 // takes it per export: the two never export one pool at once (the site lets
 // a user run a single export), and between two windows the realtime tick
-// gets its turn — a pool it holds right now is left for the next pass, whose
-// window reaches back over this one.
+// gets its turn (yieldToBeats) — a pool it holds right now is left for the
+// next pass, whose window reaches back over this one.
 func (p *Pusher) syncRequestLogs(ctx context.Context, pool *connection.Pool, stream newapi.LogStreamAPI, sync *requestlog.Syncer) {
 	pctx, cancel := context.WithTimeout(ctx, requestLogBudget)
 	defer cancel()
@@ -901,8 +865,49 @@ func (p *Pusher) syncRequestLogs(ctx context.Context, pool *connection.Pool, str
 		if !p.logWindow(pctx, pool, stream, sync) {
 			return
 		}
+		if !p.yieldToBeats(pctx, pool.ID) {
+			return
+		}
 	}
 }
+
+// beatMissed notes that a ten-second beat — the realtime export, the audit
+// poll — found the pool's lock taken and went away.
+func (p *Pusher) beatMissed(poolID int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.beatsMissed == nil {
+		p.beatsMissed = map[int64]bool{}
+	}
+	p.beatsMissed[poolID] = true
+}
+
+// yieldToBeats hands the pool to the ten-second beats when one of them found
+// the lock taken since this pass last looked: the pass waits out one beat
+// with the lock free, so the next tick gets its turn instead of meeting the
+// next window on the lock. Without it the windows ran back to back, the lock
+// came free for a moment between two of them, and a pool that never catches
+// up starved its own realtime and audit reads for most of every pass. It
+// answers whether the pass goes on: false once its budget is spent.
+func (p *Pusher) yieldToBeats(ctx context.Context, poolID int64) bool {
+	p.mu.Lock()
+	missed := p.beatsMissed[poolID]
+	delete(p.beatsMissed, poolID)
+	p.mu.Unlock()
+	if !missed {
+		return true
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(beatWait):
+		return ctx.Err() == nil
+	}
+}
+
+// beatWait is how long a yielding pass waits out: one beat. A var so a test
+// spends milliseconds where the worker spends ten seconds.
+var beatWait = realtimeEvery
 
 // logWindow reads one window under the pool's lock and settles it. It
 // answers whether the pass goes on to the next window: after the row cap,
@@ -918,7 +923,7 @@ func (p *Pusher) logWindow(ctx context.Context, pool *connection.Pool, stream ne
 	now := time.Now().Unix()
 	plan, err := sync.Plan(ctx, pool.ID, now)
 	if err != nil {
-		log.Printf("request log sync: plan pool %d: %v", pool.ID, err)
+		log.Printf("request log sync: plan %s: %v", naslog.KV("pool", pool.ID), err)
 		return false
 	}
 	if plan.Hi <= plan.Lo {
@@ -958,7 +963,7 @@ func (p *Pusher) logWindowDone(ctx context.Context, pool *connection.Pool, slot 
 	if errors.Is(err, newapi.ErrExportUnsupported) {
 		p.exportUnsupported(pool.ID)
 		if merr := requestlog.MarkUnsupported(ctx, p.DB, pool.ID, p.Fence); merr != nil {
-			log.Printf("request log sync: mark pool %d unsupported: %v", pool.ID, merr)
+			log.Printf("request log sync: mark unsupported %s: %v", naslog.KV("pool", pool.ID), merr)
 		}
 		return true
 	}
@@ -968,7 +973,7 @@ func (p *Pusher) logWindowDone(ctx context.Context, pool *connection.Pool, slot 
 	}
 	stored, cerr := sync.Commit(ctx, pool.ID, plan, stat.Served, err == nil && stat.Complete(), broke)
 	if cerr != nil {
-		log.Printf("request log sync: commit pool %d: %v", pool.ID, cerr)
+		log.Printf("request log sync: commit %s: %v", naslog.KV("pool", pool.ID), cerr)
 		// 失租的写者不再动游标行：那一行从此归接替者，迟到的「失败原因」会
 		// 盖在接替者的成功上（与缓存写对 errFenceLost 的处理同一纪律）。
 		if !errors.Is(cerr, syncinfra.ErrLeaseLost) {
@@ -1025,11 +1030,17 @@ func (p *Pusher) drainStatusBatch(ctx context.Context) bool {
 	wantStatus := jobs[0].WantStatus
 	pool := poolOf(p.Pools(), poolID)
 	batchAPI, hasBatch := newapi.BatchStatusAPI(nil), false
-	if pool != nil && pool.Reason == "" && pool.API != nil {
+	// live：站点此刻在活跃集里且可用。只有这时「客户端没有批量接口」才是
+	// 关于站点能力的结论；站点不在（启动时还没装进来、已删除、不可用）时不
+	// 下结论——那会把一次暂时的缺席记成 6 小时的逐条补推。
+	live := pool != nil && pool.Reason == "" && pool.API != nil
+	if live {
 		batchAPI, hasBatch = pool.API.(newapi.BatchStatusAPI)
 	}
 	if !hasBatch {
-		p.driver.SetFlag(poolID, "batchstatus", true)
+		if live {
+			p.driver.SetFlag(poolID, "batchstatus", true)
+		}
 		for _, j := range jobs {
 			p.run(ctx, j)
 		}
@@ -1049,10 +1060,9 @@ func (p *Pusher) drainStatusBatch(ctx context.Context) bool {
 	changed, err := batchAPI.BatchSetStatus(ctx, ids, wantStatus)
 	if err != nil {
 		p.noteUpstreamErr(poolID, 0, err)
-		var rej *newapi.Rejected
 		// 404/405: legacy new-api lacks /status/batch — disable batch mode for
 		// this pool and fall back cleanly to single-channel reconcile.
-		if strings.Contains(err.Error(), "HTTP 404") || strings.Contains(err.Error(), "HTTP 405") || (errors.As(err, &rej) && (rej.Status == 404 || rej.Status == 405)) {
+		if newapi.IsStatus(err, http.StatusNotFound) || newapi.IsStatus(err, http.StatusMethodNotAllowed) {
 			p.driver.SetFlag(poolID, "batchstatus", true)
 			for _, j := range jobs {
 				p.run(ctx, j)
@@ -1065,19 +1075,10 @@ func (p *Pusher) drainStatusBatch(ctx context.Context) bool {
 			// 与单渠道补推同一条上限：站点明确拒绝或失败到次即停，脏标记
 			// 保留（GiveUpDirty 内含本轮尝试计数）；lease 已易主或落库失败
 			// 则按普通退避继续。
-			if !je.limited && (je.rejected || j.Attempts+1 >= pushMaxAttempts) {
-				if gerr := channels.GiveUpDirty(ctx, p.DB, j, dirtyGiveUpPark, je.msg); gerr == nil {
-					p.auditSystem(ctx, "channel.sync", j.ChannelID, false, map[string]any{"error": je.msg, "pool_id": j.PoolID, "attempts": j.Attempts + 1})
-					continue
-				} else if !errors.Is(gerr, channels.ErrNotFound) {
-					log.Printf("push worker: give up dirty channel %d in pool %d: %v", j.ChannelID, j.PoolID, gerr)
-				}
+			if !je.limited && (je.rejected || j.Attempts+1 >= pushMaxAttempts) && p.giveUpDirty(ctx, j, je) {
+				continue
 			}
-			after := min(30*time.Second<<min(j.Attempts, 7), pushBackoffMax)
-			if je.limited {
-				after = pushCooldown
-			}
-			_ = channels.Backoff(ctx, p.DB, j.ChannelID, j.PoolID, j.Lease, after, je.msg, !je.limited)
+			_ = channels.Backoff(ctx, p.DB, j.ChannelID, j.PoolID, j.Lease, backoffAfter(j, je.limited), je.msg, !je.limited)
 		}
 		return true
 	}
@@ -1171,14 +1172,13 @@ func callErr(pool *connection.Pool, err error) *jobErr {
 	if errors.As(err, &rej) {
 		return &jobErr{msg: rej.Message, rejected: true}
 	}
-	log.Printf("push worker: pool %d %q: %s", pool.ID, pool.Name, logged(err))
+	log.Printf("push worker: pool read %s: %s", naslog.KV("pool", pool.ID, "name", pool.Name), logged(err))
 	var bo *newapi.BreakerOpenError
 	if errors.As(err, &bo) {
 		// The breaker refused before anything left: not this job's doing.
 		return &jobErr{msg: "new-api 熔断保护中，稍后继续", limited: true}
 	}
-	var rl *newapi.RateLimitedError
-	if errors.As(err, &rl) || strings.Contains(err.Error(), ": HTTP 429:") {
+	if newapi.IsStatus(err, http.StatusTooManyRequests) {
 		return &jobErr{msg: "new-api 限流", limited: true}
 	}
 	return &jobErr{msg: "new-api 暂时不可用"}
@@ -1213,7 +1213,7 @@ func (p *Pusher) run(ctx context.Context, j channels.Job) {
 	var je *jobErr
 	if err == nil || !errors.As(err, &je) {
 		if err != nil {
-			log.Printf("push worker: channel %d in pool %d: %s", j.ChannelID, j.PoolID, logged(err))
+			log.Printf("push worker: fail %s: %s", naslog.KV("channel", j.ChannelID, "pool", j.PoolID), logged(err))
 		}
 		return
 	}
@@ -1221,9 +1221,10 @@ func (p *Pusher) run(ctx context.Context, j channels.Job) {
 	if !je.limited && (je.rejected || j.Attempts+1 >= pushMaxAttempts) {
 		if j.State == "pushing" {
 			if err := channels.FailPush(ctx, p.DB, j.ChannelID, j.PoolID, j.Lease, je.msg); err != nil {
-				log.Printf("push worker: give up channel %d in pool %d: %v", j.ChannelID, j.PoolID, err)
+				log.Printf("push worker: give up %s: %v", naslog.KV("channel", j.ChannelID, "pool", j.PoolID), err)
 				return
 			}
+			pushFailures.Inc()
 			p.auditSystem(ctx, "channel.push", j.ChannelID, false, map[string]any{"error": je.msg, "pool_id": j.PoolID})
 			return
 		}
@@ -1231,20 +1232,40 @@ func (p *Pusher) run(ctx context.Context, j channels.Job) {
 		// 连续失败到次，就停掉定时重试——脏标记保留，运营侧下一次编辑/
 		// 启停该渠道（MarkDirty）把 next_attempt_at 拉回当下，自然再试。
 		// lease 已易主（新一轮标脏）或落库失败：按下面的普通退避继续。
-		if gerr := channels.GiveUpDirty(ctx, p.DB, j, dirtyGiveUpPark, je.msg); gerr == nil {
-			p.auditSystem(ctx, "channel.sync", j.ChannelID, false, map[string]any{"error": je.msg, "pool_id": j.PoolID, "attempts": j.Attempts + 1})
+		if p.giveUpDirty(ctx, j, je) {
 			return
-		} else if !errors.Is(gerr, channels.ErrNotFound) {
-			log.Printf("push worker: give up dirty channel %d in pool %d: %v", j.ChannelID, j.PoolID, gerr)
 		}
 	}
-	after := min(30*time.Second<<min(j.Attempts, 7), pushBackoffMax)
-	if je.limited {
-		after = pushCooldown
+	if err := channels.Backoff(ctx, p.DB, j.ChannelID, j.PoolID, j.Lease, backoffAfter(j, je.limited), je.msg, !je.limited); err != nil && !errors.Is(err, channels.ErrNotFound) {
+		log.Printf("push worker: put off %s: %v", naslog.KV("channel", j.ChannelID, "pool", j.PoolID), err)
 	}
-	if err := channels.Backoff(ctx, p.DB, j.ChannelID, j.PoolID, j.Lease, after, je.msg, !je.limited); err != nil && !errors.Is(err, channels.ErrNotFound) {
-		log.Printf("push worker: put off channel %d in pool %d: %v", j.ChannelID, j.PoolID, err)
+}
+
+// giveUpDirty parks a dirty job for good (channels.GiveUpDirty) and audits
+// it, the one path the batch and the single-job drains share. It answers
+// whether the job was parked: false when the park did not land — the lease
+// moved on to a newer round, or the row could not be written — and the job
+// goes on to the ordinary backoff instead.
+func (p *Pusher) giveUpDirty(ctx context.Context, j channels.Job, je *jobErr) bool {
+	gerr := channels.GiveUpDirty(ctx, p.DB, j, dirtyGiveUpPark, je.msg)
+	if gerr == nil {
+		p.auditSystem(ctx, "channel.sync", j.ChannelID, false, map[string]any{"error": je.msg, "pool_id": j.PoolID, "attempts": j.Attempts + 1})
+		return true
 	}
+	if !errors.Is(gerr, channels.ErrNotFound) {
+		log.Printf("push worker: give up dirty %s: %v", naslog.KV("channel", j.ChannelID, "pool", j.PoolID), gerr)
+	}
+	return false
+}
+
+// backoffAfter is how long a failed job waits for its next attempt: a whole
+// cooldown when the site asked for time (a rate limit, the breaker, a pool
+// that is down), a doubling delay under pushBackoffMax otherwise.
+func backoffAfter(j channels.Job, limited bool) time.Duration {
+	if limited {
+		return pushCooldown
+	}
+	return min(30*time.Second<<min(j.Attempts, 7), pushBackoffMax)
 }
 
 func (p *Pusher) create(ctx context.Context, pool *connection.Pool, j channels.Job) error {
@@ -1294,7 +1315,7 @@ func (p *Pusher) byRemark(ctx context.Context, pool *connection.Pool, j channels
 		return false, nil
 	}
 	if len(ids) > 1 {
-		log.Printf("ORPHAN new-api channels %v in pool %d share remark=%s: channel %d takes %d", ids[1:], pool.ID, j.Remark, j.ChannelID, ids[0])
+		log.Printf("ORPHAN new-api channels %s: %v share remark=%s, channel %d takes %d", naslog.KV("pool", pool.ID, "channel", j.ChannelID), ids[1:], j.Remark, j.ChannelID, ids[0])
 	}
 	return true, p.record(ctx, pool, j, ids[0])
 }
@@ -1318,7 +1339,7 @@ func (p *Pusher) record(ctx context.Context, pool *connection.Pool, j channels.J
 	// 本认领补偿。
 	if alive, aerr := channels.PlacementClaimAlive(ctx, p.DB, j.ChannelID, j.PoolID, j.Lease); aerr != nil || !alive {
 		if aerr != nil {
-			log.Printf("ORPHAN check of channel %d in pool %d remark=%s: %v", j.ChannelID, pool.ID, j.Remark, aerr)
+			log.Printf("ORPHAN check %s: %v", naslog.KV("channel", j.ChannelID, "pool", pool.ID, "remark", j.Remark), aerr)
 		}
 		p.auditSystem(ctx, "channel.create_compensate_skip", j.ChannelID, true,
 			map[string]any{"pool_id": pool.ID, "newapi_channel_id": newapiID, "remark": j.Remark,
@@ -1328,7 +1349,7 @@ func (p *Pusher) record(ctx context.Context, pool *connection.Pool, j channels.J
 	ok := true
 	if err := pool.API.DeleteChannel(ctx, newapiID); err != nil {
 		ok, detail["error"] = false, callErr(pool, err).msg
-		log.Printf("ORPHAN new-api channel %d in pool %d remark=%s: its channel is gone and the compensating delete failed", newapiID, pool.ID, j.Remark)
+		log.Printf("ORPHAN new-api channel %s: its local channel is gone and the compensating delete failed", naslog.KV("pool", pool.ID, "site_channel", newapiID, "remark", j.Remark))
 	}
 	p.auditSystem(ctx, "channel.create_compensate", j.ChannelID, ok, detail)
 	return nil
@@ -1457,14 +1478,14 @@ func (p *Pusher) Refresh(ctx context.Context) {
 			p.mu.Unlock()
 			if err := p.Queue.EnqueuePoolSync(ctx, pool.ID, 0); err != nil {
 				// 入队失败不该白等一整个周期:到期拉回 1 分钟,下一个 tick 重试。
-				log.Printf("push worker: enqueue pool %d sync: %v", pool.ID, err)
+				log.Printf("push worker: enqueue sync %s: %v", naslog.KV("pool", pool.ID), err)
 				p.mu.Lock()
 				p.due[pool.ID] = time.Now().Add(time.Minute)
 				p.mu.Unlock()
 			}
 			continue
 		}
-		p.RefreshOne(ctx, pool.ID)
+		_ = p.RefreshOne(ctx, pool.ID)
 	}
 }
 
@@ -1516,7 +1537,7 @@ func (p *Pusher) refreshOne(ctx context.Context, poolID int64) error {
 	p.mu.Unlock()
 
 	if err != nil && ctx.Err() == nil {
-		log.Printf("push worker: read the channels of pool %d, those not read stay as last read: %s", pool.ID, logged(err))
+		log.Printf("push worker: read the channels %s, those not read stay as last read: %s", naslog.KV("pool", pool.ID), logged(err))
 	}
 	return err
 }
@@ -1530,9 +1551,21 @@ const idleMax = 30 * time.Minute
 func (p *Pusher) ensureMaps() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.initMapsLocked()
+}
+
+// initMapsLocked builds the shared maps on first use — the one place they are
+// ever assigned. poolLock comes through here too: a lock handed out before
+// the first ensureMaps (an Asynq bill check that won the race against the
+// loops) used to live in a map the next ensureMaps threw away, and everything
+// that took the lock after that got a different one — two readers of one
+// pool's cursor at once, the very thing the lock is for.
+func (p *Pusher) initMapsLocked() {
+	if p.poolLocks == nil {
+		p.poolLocks = map[int64]*sync.Mutex{}
+	}
 	if p.due == nil {
 		p.due, p.offset = map[int64]time.Time{}, map[int64]time.Duration{}
-		p.poolLocks = map[int64]*sync.Mutex{}
 		p.lastCache = map[int64]map[int]uint64{}
 		p.lastSnap = map[int]channels.Snapshot{}
 		p.readFails = map[int64]map[int]int{}
@@ -1700,7 +1733,11 @@ func (p *Pusher) checkOneBill(ctx context.Context, poolID int64, channelID, newA
 	pools := p.Pools()
 	pl := poolOf(pools, poolID)
 	if pl == nil || pl.Reason != "" || pl.API == nil {
-		// 站点不可用：这一行也推后一个周期，常规轮不会在它到点前再起一条链。
+		// 站点不可用：窗口还在就推后一个周期（常规轮不会在它到点前再起一条
+		// 链）；窗口已过就收行——剩余差额归每日对账，不再为它两分钟一拍空转。
+		if channels.ExpireBillCheck(ctx, p.DB, channelID, now.Unix()) {
+			return true, 0, nil
+		}
 		due := now.Add(channels.BillCheckEvery).Truncate(time.Second)
 		channels.DeferBillCheck(ctx, p.DB, channelID, due.Unix())
 		return false, time.Until(due), nil
@@ -1712,7 +1749,11 @@ func (p *Pusher) checkOneBill(ctx context.Context, poolID int64, channelID, newA
 	stat, err := pl.API.LogStat(rctx, newAPIID, newapi.LogQuery{})
 	if err != nil {
 		p.noteUpstreamErr(poolID, slot, err)
-		due := time.Now().Add(channels.BillCheckEvery).Truncate(time.Second)
+		now = time.Now()
+		if channels.ExpireBillCheck(ctx, p.DB, channelID, now.Unix()) {
+			return true, 0, err
+		}
+		due := now.Add(channels.BillCheckEvery).Truncate(time.Second)
 		channels.DeferBillCheck(ctx, p.DB, channelID, due.Unix())
 		return false, time.Until(due), err
 	}
@@ -1724,7 +1765,7 @@ func (p *Pusher) checkOneBill(ctx context.Context, poolID int64, channelID, newA
 	}
 	p.invalidateSnap(channelID)
 	if channels.ReadBillCheck(ctx, p.DB, channelID, stat.Quota, now.Unix()) {
-		log.Printf("bill check: channel %d (%s) settled at %d", channelID, row.TargetName, stat.Quota)
+		log.Printf("bill check: settled %s: %d", naslog.KV("channel", channelID, "pool", poolID, "name", row.TargetName), stat.Quota)
 		return true, 0, nil
 	}
 	return false, time.Until(due), nil
@@ -1748,7 +1789,7 @@ func (p *Pusher) billChecks(ctx context.Context, pool *connection.Pool) {
 			}, 0); qerr != nil {
 				// Redis 故障时行还在 MySQL 里（到期由 DB 侧兜底认领），但调度
 				// 缺口要可见——与其它入队点同一条日志口径。
-				log.Printf("bill check: enqueue channel %d: %v", row.ChannelId, qerr)
+				log.Printf("bill check: enqueue %s: %v", naslog.KV("channel", row.ChannelId, "pool", row.PoolId), qerr)
 			}
 			continue
 		}
@@ -1758,15 +1799,9 @@ func (p *Pusher) billChecks(ctx context.Context, pool *connection.Pool) {
 }
 
 func (p *Pusher) drainBacklog(ctx context.Context, pool *connection.Pool, ids []int) (left int, err error) {
-	idx, err := channels.PoolIndex(ctx, p.DB, pool.ID)
+	own, err := loadOwnership(ctx, p.DB, pool.ID)
 	if err != nil {
 		return len(ids), err
-	}
-	want := make(map[int]int, len(idx))
-	name := make(map[int]string, len(idx))
-	for _, e := range idx {
-		want[e.NewAPIID] = e.ChannelID
-		name[e.NewAPIID] = e.Name
 	}
 
 	rows := map[int]*newapi.Channel{}
@@ -1788,8 +1823,8 @@ func (p *Pusher) drainBacklog(ctx context.Context, pool *connection.Pool, ids []
 			cs, total, berr := pool.API.RecentDisabled(rctx, page)
 			if berr != nil {
 				p.noteUpstreamErr(pool.ID, slot, berr)
-				log.Printf("push worker: pool %d %q: bulk disabled scan page %d failed, falling back to point reads: %s",
-					pool.ID, pool.Name, page, logged(berr))
+				log.Printf("push worker: bulk disabled scan %s: page %d failed, falling back to point reads: %s",
+					naslog.KV("pool", pool.ID, "name", pool.Name), page, logged(berr))
 				break
 			}
 			for _, c := range cs {
@@ -1828,18 +1863,14 @@ func (p *Pusher) drainBacklog(ctx context.Context, pool *connection.Pool, ids []
 	}
 
 	if rerr != nil {
-		log.Printf("push worker: pool %d %q: %d backlog ids left unread, retried next round: %s",
-			pool.ID, pool.Name, left, logged(rerr))
+		log.Printf("push worker: backlog %s: %d ids left unread, retried next round: %s",
+			naslog.KV("pool", pool.ID, "name", pool.Name), left, logged(rerr))
 		rerr = nil
 	}
 	p.mergeLogQuota(ctx, pool, rows)
 	if len(rows) > 0 {
-		for id, c := range rows {
-			if c != nil && c.Status != 1 && want[id] > 0 {
-				channels.RegisterBillCheck(ctx, p.DB, pool.ID, id, want[id], "disabled", name[id])
-			}
-		}
-		if aerr := p.applyRows(ctx, pool, want, rows); aerr != nil {
+		own.watchDisabled(ctx, p.DB, pool.ID, rows)
+		if aerr := p.applyRows(ctx, pool, own.ids, rows); aerr != nil {
 			rerr = errors.Join(rerr, aerr)
 		}
 	}
@@ -1952,229 +1983,245 @@ func (p *Pusher) tryFastBulkPass(ctx context.Context, pool *connection.Pool, wan
 	return true, nil
 }
 
+// pageRes is one page of the channel list as a round read it.
+type pageRes struct {
+	page  int
+	cs    []newapi.ListedChannel
+	total int
+	err   error
+	ran   bool // a read was sent for this page (false: the budget ran out first)
+}
+
+// passRound is one round of a full reconciliation pass of the pool: the
+// fast bulk path when the site has it (tryFastBulkPass), otherwise the
+// enabled pages read in place (pagePass). A round that did not read the
+// list whole answers left=1: the pass resumes from its page cursor on the
+// next round (see fullPass). A whole pass closes here — absence detection,
+// the log tail's reset and the next pass if the list drifted meanwhile.
 func (p *Pusher) passRound(ctx context.Context, pool *connection.Pool) (left int, err error) {
-	idx, err := channels.PoolIndex(ctx, p.DB, pool.ID)
+	own, err := loadOwnership(ctx, p.DB, pool.ID)
 	if err != nil {
 		return 0, err
-	}
-	want := make(map[int]int, len(idx))
-	for _, e := range idx {
-		want[e.NewAPIID] = e.ChannelID
 	}
 	pass := p.cur(pool.ID).pass
 
 	// Fast path: bulk search by type (50x fewer HTTP calls on standard new-api).
 	whole := false
-	if handled, berr := p.tryFastBulkPass(ctx, pool, want, pass); handled {
+	if handled, berr := p.tryFastBulkPass(ctx, pool, own.ids, pass); handled {
 		if berr != nil {
 			return 1, berr
 		}
 		whole = true
+	} else if whole, err = p.pagePass(ctx, pool, own.ids, pass); err != nil {
+		return 1, err
+	}
+	if !whole {
+		return 1, nil
+	}
+	return p.finishPass(ctx, pool, own, pass)
+}
+
+// pagePass reads the pool's enabled pages into the round — one at a time,
+// or in small parallel batches when several egress routes share the read
+// budget — and answers whether the list was read whole. It is false when
+// the round's page cap or the budget ended it first: what was read is
+// flushed and the pass resumes from its page cursor on the next round.
+func (p *Pusher) pagePass(ctx context.Context, pool *connection.Pool, want map[int]int, pass *fullPass) (whole bool, err error) {
+	rows := map[int]*newapi.Channel{}
+	var batchSeen []int
+	flush := func() error {
+		if len(batchSeen) > 0 && p.Cursors != nil {
+			p.Cursors.AddPassSeen(ctx, pool.ID, batchSeen)
+			batchSeen = batchSeen[:0]
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		aerr := p.applyRows(ctx, pool, want, rows)
+		rows = map[int]*newapi.Channel{}
+		return aerr
 	}
 
-	if !whole {
-		rows := map[int]*newapi.Channel{}
-		var batchSeen []int
-		flush := func() error {
-			if len(batchSeen) > 0 && p.Cursors != nil {
-				p.Cursors.AddPassSeen(ctx, pool.ID, batchSeen)
-				batchSeen = batchSeen[:0]
+	pagesRead, pendingFlush := 0, 0
+	knownTotal := -1
+
+	// takePage folds one read page into the round — the cursor, the counters,
+	// the rows of ours and the pass's seen set — for both read rhythms (the
+	// one path the two used to each carry). done says the list ended on this
+	// page; an error is a read the round gives up on (pageFailed refused to
+	// pass the page over), any other failed page is simply skipped.
+	takePage := func(res pageRes) (done bool, err error) {
+		if res.err != nil {
+			if !p.pageFailed(ctx, pool, pass, res.page, res.err) {
+				return false, res.err
 			}
-			if len(rows) == 0 {
-				return nil
-			}
-			aerr := p.applyRows(ctx, pool, want, rows)
-			rows = map[int]*newapi.Channel{}
-			return aerr
+			return false, nil // 这一页放过了：它上面的渠道由积压逐个补读
 		}
-
-		pagesRead := 0
-		pendingFlush := 0
-		knownTotal := -1
-
-		workers := 1
-		if p.Egress != nil && p.Egress.Size() > 1 {
-			workers = min(p.Egress.Size(), 8)
-		}
-
-		for pagesRead < statePages {
-			if workers > 1 && knownTotal > 0 {
-				maxPage := (knownTotal + newapi.ChannelPageSize - 1) / newapi.ChannelPageSize
-				if pass.page > maxPage {
-					whole = true
-					break
-				}
-				batchN := min(workers, statePages-pagesRead)
-				batchN = min(batchN, maxPage-pass.page+1)
-				type pageRes struct {
-					page  int
-					cs    []newapi.ListedChannel
-					total int
-					err   error
-					ran   bool
-				}
-				results := make([]pageRes, batchN)
-				g, gctx := errgroup.WithContext(ctx)
-				for i := 0; i < batchN; i++ {
-					pg := pass.page + i
-					rctx, slot, ok := p.takeReadWait(gctx, pool.ID, smoothWaitCap)
-					if !ok {
-						break
-					}
-					results[i].page = pg
-					results[i].ran = true
-					idxI := i
-					g.Go(func() error {
-						defer guardPanic("passround-page")
-						cs, total, ferr := pool.API.RecentEnabled(rctx, pg)
-						if ferr != nil {
-							p.noteUpstreamErr(pool.ID, slot, ferr)
-						}
-						results[idxI].cs, results[idxI].total, results[idxI].err = cs, total, ferr
-						return nil
-					})
-				}
-				_ = g.Wait()
-
-				ranAny := false
-				for _, res := range results {
-					if !res.ran {
-						break
-					}
-					ranAny = true
-					if res.err != nil {
-						if !p.pageFailed(ctx, pool, pass, res.page, res.err) {
-							_ = flush()
-							return 1, res.err
-						}
-						continue // 这一页放过了：它上面的渠道由积压逐个补读
-					}
-					knownTotal = res.total
-					pass.page = res.page + 1
-					pagesRead++
-					pendingFlush++
-					for _, c := range res.cs {
-						if _, mine := want[c.ID]; mine {
-							row := c.Channel
-							rows[c.ID] = &row
-							pass.seen[c.ID] = true
-							batchSeen = append(batchSeen, c.ID)
-						}
-					}
-					if len(res.cs) == 0 || res.page*newapi.ChannelPageSize >= res.total {
-						whole = true
-						break
-					}
-				}
-				if pendingFlush >= passFlushPages {
-					if ferr := flush(); ferr != nil {
-						return 1, ferr
-					}
-					pendingFlush = 0
-				}
-				if whole || !ranAny {
-					break
-				}
-				continue
+		knownTotal = res.total
+		pass.page = res.page + 1
+		pagesRead++
+		pendingFlush++
+		for _, c := range res.cs {
+			if _, mine := want[c.ID]; mine {
+				row := c.Channel
+				rows[c.ID] = &row
+				pass.seen[c.ID] = true
+				batchSeen = append(batchSeen, c.ID)
 			}
+		}
+		return len(res.cs) == 0 || res.page*newapi.ChannelPageSize >= res.total, nil
+	}
 
-			rctx, slot, ok := p.takeReadWait(ctx, pool.ID, smoothWaitCap)
-			if !ok {
+	workers := 1
+	if p.Egress != nil && p.Egress.Size() > 1 {
+		workers = min(p.Egress.Size(), 8)
+	}
+
+	for pagesRead < statePages {
+		if workers > 1 && knownTotal > 0 {
+			maxPage := (knownTotal + newapi.ChannelPageSize - 1) / newapi.ChannelPageSize
+			if pass.page > maxPage {
+				whole = true
 				break
 			}
-			page := pass.page
-			cs, total, ferr := pool.API.RecentEnabled(rctx, page)
-			if ferr != nil {
-				p.noteUpstreamErr(pool.ID, slot, ferr)
-				if !p.pageFailed(ctx, pool, pass, page, ferr) {
-					_ = flush()
-					return 1, ferr
+			batchN := min(workers, statePages-pagesRead)
+			batchN = min(batchN, maxPage-pass.page+1)
+			results := make([]pageRes, batchN)
+			g, gctx := errgroup.WithContext(ctx)
+			for i := range batchN {
+				rctx, slot, ok := p.takeReadWait(gctx, pool.ID, smoothWaitCap)
+				if !ok {
+					break
 				}
-				continue // 这一页放过了：它上面的渠道由积压逐个补读
+				results[i].page, results[i].ran = pass.page+i, true
+				g.Go(func() error {
+					defer guardPanic("passround-page")
+					cs, total, ferr := pool.API.RecentEnabled(rctx, results[i].page)
+					if ferr != nil {
+						p.noteUpstreamErr(pool.ID, slot, ferr)
+					}
+					results[i].cs, results[i].total, results[i].err = cs, total, ferr
+					return nil
+				})
 			}
-			knownTotal = total
-			pass.page = page + 1
-			pagesRead++
-			pendingFlush++
-			for _, c := range cs {
-				if _, mine := want[c.ID]; mine {
-					row := c.Channel
-					rows[c.ID] = &row
-					pass.seen[c.ID] = true
-					batchSeen = append(batchSeen, c.ID)
+			_ = g.Wait()
+
+			ranAny := false
+			for _, res := range results {
+				if !res.ran {
+					break
+				}
+				ranAny = true
+				done, ferr := takePage(res)
+				if ferr != nil {
+					_ = flush()
+					return false, ferr
+				}
+				if done {
+					whole = true
+					break
 				}
 			}
 			if pendingFlush >= passFlushPages {
 				if ferr := flush(); ferr != nil {
-					return 1, ferr
+					return false, ferr
 				}
 				pendingFlush = 0
 			}
-			if whole = len(cs) == 0 || page*newapi.ChannelPageSize >= total; whole {
+			if whole || !ranAny {
 				break
 			}
+			continue
 		}
 
-		if ferr := flush(); ferr != nil {
-			return 1, ferr
+		rctx, slot, ok := p.takeReadWait(ctx, pool.ID, smoothWaitCap)
+		if !ok {
+			break
 		}
-
-		// 全量对账的可观测性：>300 页（statePages）或读预算用尽时，对账跨
-		// 节拍续跑——稳态消费数字由 10s 实时导出保持新鲜，跨节拍只拉长全
-		// 量对账的完成频率；这条进度日志是它唯一的可见信号（每轮一条）。
-		if !whole && ctx.Err() == nil && knownTotal > 0 {
-			elapsed := time.Since(pass.started).Round(time.Second)
-			log.Printf("full pass: pool %d 跨节拍续跑 page %d/%d (已耗时 %s, 每轮上限 %d 页)",
-				pool.ID, pass.page, (knownTotal+newapi.ChannelPageSize-1)/newapi.ChannelPageSize,
-				elapsed, statePages)
+		res := pageRes{page: pass.page, ran: true}
+		res.cs, res.total, res.err = pool.API.RecentEnabled(rctx, res.page)
+		if res.err != nil {
+			p.noteUpstreamErr(pool.ID, slot, res.err)
+		}
+		done, ferr := takePage(res)
+		if ferr != nil {
+			_ = flush()
+			return false, ferr
+		}
+		if pendingFlush >= passFlushPages {
+			if ferr := flush(); ferr != nil {
+				return false, ferr
+			}
+			pendingFlush = 0
+		}
+		if done {
+			whole = true
+			break
 		}
 	}
 
-	if whole {
-		elapsed := time.Since(pass.started).Round(time.Second)
-		if elapsed > 6*time.Minute { // 节拍默认 5 分钟：超出即对账延迟了，值得一条 WARN
-			log.Printf("WARN full pass: pool %d 对账耗时 %s（跨多个节拍；站点渠道量大且无 /search 大页，考虑升级站点或调 StateCalls——须同步抬高站点 GLOBAL_API_RATE_LIMIT）",
-				pool.ID, elapsed)
-		}
-		dirtyAgain := pass.dirtyAgain
-		resumedPartial := pass.resumedPartial
-		cur := p.cur(pool.ID)
-		cur.pass = nil
-		cur.lastFull = time.Now()
-		cur.tail = pass.started.Unix()
-		cur.tailTop = 0
-		if p.Cursors != nil {
-			p.Cursors.ClearPassSeen(ctx, pool.ID)
-		}
-		p.prunePoolCache(pool.ID, want)
+	if ferr := flush(); ferr != nil {
+		return false, ferr
+	}
 
-		if resumedPartial {
-			// Prior pages' seen set was lost before recovery: skip absence
-			// detection on this half-pass and immediately schedule one clean
-			// full pass so zero channels are falsely marked absent.
-			dirtyAgain = true
-		} else {
-			stale, serr := channels.StaleDisabledIDs(ctx, p.DB, pool.ID,
-				time.Now().Add(-channels.BillWatchWindow).Unix())
-			if serr != nil {
-				return 1, serr
-			}
-			var rest []int
-			for _, e := range idx {
-				if !pass.seen[e.NewAPIID] && !stale[e.NewAPIID] {
-					rest = append(rest, e.NewAPIID)
-				}
-			}
-			cur.backlog = rest
-			if len(rest) > 0 {
-				left = 1
+	// 全量对账的可观测性：>300 页（statePages）或读预算用尽时，对账跨
+	// 节拍续跑——稳态消耗数字由 10s 实时导出保持新鲜，跨节拍只拉长全
+	// 量对账的完成频率；这条进度日志是它唯一的可见信号（每轮一条）。
+	if !whole && ctx.Err() == nil && knownTotal > 0 {
+		elapsed := time.Since(pass.started).Round(time.Second)
+		log.Printf("full pass: %s: 跨节拍续跑 page %d/%d (已耗时 %s, 每轮上限 %d 页)",
+			naslog.KV("pool", pool.ID), pass.page, (knownTotal+newapi.ChannelPageSize-1)/newapi.ChannelPageSize,
+			elapsed, statePages)
+	}
+	return whole, nil
+}
+
+// finishPass closes a pass that read the list whole: the cursor's log tail
+// restarts from the pass's start, the placements the pages never showed and
+// nobody confirmed gone go to the backlog for one-by-one reads, and a list
+// that drifted while the pass ran (dirtyAgain) chains one more pass.
+func (p *Pusher) finishPass(ctx context.Context, pool *connection.Pool, own PoolOwnership, pass *fullPass) (int, error) {
+	elapsed := time.Since(pass.started).Round(time.Second)
+	if elapsed > 6*time.Minute { // 一圈对账本该跨不了几个刷新节拍：超过即对账明显延迟，值得一条 WARN
+		log.Printf("WARN full pass: %s: 对账耗时 %s（跨多个节拍；站点渠道量大且无 /search 大页，考虑升级站点或调 StateCalls——须同步抬高站点 GLOBAL_API_RATE_LIMIT）",
+			naslog.KV("pool", pool.ID), elapsed)
+	}
+	dirtyAgain, resumedPartial := pass.dirtyAgain, pass.resumedPartial
+	c := p.cur(pool.ID)
+	c.pass = nil
+	c.lastFull = time.Now()
+	c.tail = pass.started.Unix()
+	c.tailTop = 0
+	if p.Cursors != nil {
+		p.Cursors.ClearPassSeen(ctx, pool.ID)
+	}
+	p.prunePoolCache(pool.ID, own.ids)
+
+	left := 0
+	if resumedPartial {
+		// Prior pages' seen set was lost before recovery: skip absence
+		// detection on this half-pass and immediately schedule one clean
+		// full pass so zero channels are falsely marked absent.
+		dirtyAgain = true
+	} else {
+		stale, serr := channels.StaleDisabledIDs(ctx, p.DB, pool.ID,
+			time.Now().Add(-channels.BillWatchWindow).Unix())
+		if serr != nil {
+			return 1, serr
+		}
+		var rest []int
+		for _, id := range own.siteIDs {
+			if !pass.seen[id] && !stale[id] {
+				rest = append(rest, id)
 			}
 		}
-		if dirtyAgain {
-			cur.pass = &fullPass{started: time.Now(), page: 1, seen: map[int]bool{}}
+		c.backlog = rest
+		if len(rest) > 0 {
 			left = 1
 		}
-	} else {
+	}
+	if dirtyAgain {
+		c.pass = &fullPass{started: time.Now(), page: 1, seen: map[int]bool{}}
 		left = 1
 	}
 	return left, nil
@@ -2240,8 +2287,13 @@ func (p *Pusher) targeted(ctx context.Context, pool *connection.Pool, every time
 	enabledPages := (c.probeCount.enabled + newapi.ChannelPageSize - 1) / newapi.ChannelPageSize
 	ids, oldest, complete, fallbackFull, terr := p.tailActive(ctx, pool, low, top, enabledPages)
 	if terr != nil {
-		c.pass = &fullPass{started: time.Now(), page: 1, seen: map[int]bool{}}
-		c.tailTop = 0
+		// 限流/熔断是站点要时间，不是对尾部的裁决（与 pageFailed 同一口径）：
+		// 这一轮到此为止，下一轮接着读尾。为一声 429 起一趟全量对账，站点缓
+		// 过来后要白读上百页。
+		if !askedForTime(terr) {
+			c.pass = &fullPass{started: time.Now(), page: 1, seen: map[int]bool{}}
+			c.tailTop = 0
+		}
 		return 1, terr
 	}
 	if fallbackFull {
@@ -2249,14 +2301,11 @@ func (p *Pusher) targeted(ctx context.Context, pool *connection.Pool, every time
 		c.tailTop = 0
 		return 1, nil
 	}
-	idx, err := channels.PoolIndex(ctx, p.DB, pool.ID)
+	own, err := loadOwnership(ctx, p.DB, pool.ID)
 	if err != nil {
 		return 0, err
 	}
-	want := make(map[int]int, len(idx))
-	for _, e := range idx {
-		want[e.NewAPIID] = e.ChannelID
-	}
+	want := own.ids
 	var mine []int
 	inSet := map[int]bool{}
 	for _, id := range ids {
@@ -2348,13 +2397,11 @@ func (p *Pusher) applyRows(ctx context.Context, pool *connection.Pool, want map[
 		return errFenceLost
 	}
 	// 读到的渠道重新获得逐个补读的机会：放弃只对一直读不到的成立。
-	if n := len(p.readFails[pool.ID]); n > 0 {
-		p.mu.Lock()
-		for id := range rows {
-			delete(p.readFails[pool.ID], id)
-		}
-		p.mu.Unlock()
+	resume := make([]int, 0, len(rows))
+	for id := range rows {
+		resume = append(resume, id)
 	}
+	p.pointReadsResume(pool.ID, resume)
 	changed, nextHashes := p.planDiffCache(pool.ID, rows)
 	var err error
 	if len(changed) > 0 {
@@ -2423,7 +2470,7 @@ func (p *Pusher) mergeLogQuota(ctx context.Context, pool *connection.Pool, rows 
 		stat, err := pool.API.LogStat(rctx, id, newapi.LogQuery{})
 		if err != nil {
 			p.noteUpstreamErr(pool.ID, slot, err)
-			log.Printf("push worker: pool %d %q: log stat of channel %d: %s", pool.ID, pool.Name, id, logged(err))
+			log.Printf("push worker: log stat %s: %s", naslog.KV("pool", pool.ID, "name", pool.Name, "site_channel", id), logged(err))
 			return
 		}
 		if stat.Quota > c.UsedQuota {
@@ -2432,35 +2479,57 @@ func (p *Pusher) mergeLogQuota(ctx context.Context, pool *connection.Pool, rows 
 	}
 }
 
+// planDiffCache answers the rows that differ from what the last committed
+// round cached in memory, with their new hashes — the in-memory half of the
+// diff CacheStates takes on the database. Each row is encoded and hashed
+// outside the lock (one JSON document per row); p.mu — the lock every pool's
+// round and the drain loop take — is held only for the comparison.
 func (p *Pusher) planDiffCache(poolID int64, rows map[int]*newapi.Channel) (map[int]*newapi.Channel, map[int]uint64) {
-	p.mu.Lock()
-	prev := p.lastCache[poolID]
+	pre := make(map[int]hashedRow, len(rows))
+	for id, c := range rows {
+		switch {
+		case c == nil:
+			pre[id] = hashedRow{gone: true}
+		default:
+			b, err := json.Marshal(c)
+			if err != nil {
+				pre[id] = hashedRow{c: c} // written unhashed, as it always was
+				continue
+			}
+			// 同一个哈希函数（含 0→1 重映射）必须与 CacheStates 落库的那份一致，
+			// 内存快路径跳过的行在 DB 侧才会同样跳过。
+			pre[id] = hashedRow{c: c, h: channels.CacheRowHash(b), ok: true}
+		}
+	}
 	out := map[int]*newapi.Channel{}
 	updates := map[int]uint64{}
-	for id, c := range rows {
-		if c == nil {
+	p.mu.Lock()
+	prev := p.lastCache[poolID]
+	for id, r := range pre {
+		switch {
+		case r.gone:
 			if v, ok := prev[id]; ok && v == 0 {
 				continue
 			}
-			out[id] = nil
-			updates[id] = 0
-			continue
-		}
-		b, err := json.Marshal(c)
-		if err != nil {
-			out[id] = c
-			continue
-		}
-		// 同一个哈希函数（含 0→1 重映射）必须与 CacheStates 落库的那份一致，
-		// 内存快路径跳过的行在 DB 侧才会同样跳过。
-		h := channels.CacheRowHash(b)
-		if prev[id] != h {
-			out[id] = c
-			updates[id] = h
+			out[id], updates[id] = nil, 0
+		case !r.ok:
+			out[id] = r.c
+		case prev[id] != r.h:
+			out[id], updates[id] = r.c, r.h
 		}
 	}
 	p.mu.Unlock()
 	return out, updates
+}
+
+// hashedRow is one row on its way through planDiffCache: encoded and hashed
+// outside the lock (ok), or a row the encoder refused (written unhashed), or
+// a channel the site no longer has (gone).
+type hashedRow struct {
+	c    *newapi.Channel
+	h    uint64
+	ok   bool
+	gone bool
 }
 
 func (p *Pusher) commitDiffCache(poolID int64, updates map[int]uint64) {
@@ -2497,9 +2566,7 @@ func (p *Pusher) pageFailed(ctx context.Context, pool *connection.Pool, pass *fu
 	if ctx.Err() != nil {
 		return false // stopping: the next round picks the page up
 	}
-	var rl *newapi.RateLimitedError
-	var bo *newapi.BreakerOpenError
-	if errors.As(ferr, &rl) || errors.As(ferr, &bo) {
+	if askedForTime(ferr) {
 		return false
 	}
 	if pass.failPage != page {
@@ -2509,8 +2576,8 @@ func (p *Pusher) pageFailed(ctx context.Context, pool *connection.Pool, pass *fu
 	if pass.failCount < passPageGiveUp {
 		return false
 	}
-	log.Printf("WARN full pass: pool %d %q: page %d failed %d rounds in a row, the pass reads on without it (its channels are read one by one from the backlog): %s",
-		pool.ID, pool.Name, page, pass.failCount, logged(ferr))
+	log.Printf("WARN full pass: %s: page %d failed %d rounds in a row, the pass reads on without it (its channels are read one by one from the backlog): %s",
+		naslog.KV("pool", pool.ID, "name", pool.Name), page, pass.failCount, logged(ferr))
 	pass.failPage, pass.failCount = 0, 0
 	if pass.page <= page {
 		pass.page = page + 1
@@ -2555,8 +2622,8 @@ func (p *Pusher) readStates(ctx context.Context, pool *connection.Pool, ids []in
 				unread = append(unread, id)
 				continue
 			}
-			log.Printf("WARN push worker: pool %d %q: channel %d could not be read %d rounds in a row, left to the list reads: %s",
-				pool.ID, pool.Name, id, pointGiveUp, logged(err))
+			log.Printf("WARN push worker: point read %s: failed %d rounds in a row, left to the list reads: %s",
+				naslog.KV("pool", pool.ID, "name", pool.Name, "site_channel", id), pointGiveUp, logged(err))
 		}
 	}
 	return unread, errors.Join(errs...)
@@ -2576,6 +2643,19 @@ func (p *Pusher) pointReadDone(poolID int64, id int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.readFails[poolID], id)
+}
+
+// pointReadsResume gives the point reads of a read's channels back (放弃只对
+// 一直读不到的成立): the next round may read each of them by id again. Like
+// every other readFails access it takes the lock — another pool's round may be
+// opening the pool's first entry in the same instant, and an unlocked delete
+// racing a map write is a fatal concurrent map write.
+func (p *Pusher) pointReadsResume(poolID int64, ids []int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, id := range ids {
+		delete(p.readFails[poolID], id)
+	}
 }
 
 // pointReadFailed notes a failed point read and answers whether the channel
@@ -2619,21 +2699,30 @@ func (p *Pusher) snapshots(ctx context.Context, ms []channels.Mapping, poolID in
 	// 汇齐后一次落台账（指纹去重，复现只涨次数）。判读在跳过短路之前——
 	// 未变化的行不会误报（DB 值 == merged 值），快照写失败也不丢检测。
 	watch := channels.NewAnomalyWatcher(pools.Get(poolID), poolID, fresh)
-	batch := make([]channels.SnapshotRow, 0, len(ms))
+	// lastSnap 在锁内一次读出、锁外逐渠道比对：解析与合并一轮的渠道（每个
+	// 投放的缓存行都要解一次 JSON）比读一张 map 慢几个数量级，而 p.mu 是
+	// 所有站点的刷新轮与补推循环共用的那把锁。
+	lastSnap := make(map[int]channels.Snapshot, len(ms))
 	p.mu.Lock()
+	for _, m := range ms {
+		if last, ok := p.lastSnap[m.ChannelID]; ok {
+			lastSnap[m.ChannelID] = last
+		}
+	}
+	p.mu.Unlock()
+	batch := make([]channels.SnapshotRow, 0, len(ms))
 	for _, m := range ms {
 		t := channels.ResolveOf(m, found, down, pools)
 		c, _ := channels.MergedOf(pools, t)
 		watch.Watch(m, c.UsedQuota)
 		// Models 进快照：同步轮把模型现值刷进 models_synced（空读由
 		// WriteSnapshots 保留旧值），跳过条件随之带上 Models。
-		if last, ok := p.lastSnap[m.ChannelID]; ok && last.Status == c.Status && last.UsedQuota == c.UsedQuota && last.Models == c.Models {
+		if last, ok := lastSnap[m.ChannelID]; ok && last.Status == c.Status && last.UsedQuota == c.UsedQuota && last.Models == c.Models {
 			continue
 		}
 		batch = append(batch, channels.SnapshotRow{ChannelID: m.ChannelID,
 			Snapshot: channels.Snapshot{Status: c.Status, UsedQuota: c.UsedQuota, Models: c.Models}})
 	}
-	p.mu.Unlock()
 	watch.Record(ctx, p.DB)
 	if len(batch) > 0 {
 		if err := channels.WriteSnapshotsFenced(ctx, p.DB, batch, p.Fence); err != nil {
@@ -2694,7 +2783,7 @@ func (p *Pusher) alignKeys(ctx context.Context, pool *connection.Pool, j channel
 			return err
 		}
 		if rej := (*newapi.Rejected)(nil); errors.As(err, &rej) && rej.Status == 0 {
-			log.Printf("push worker: channel %d: keys of pool %d refused, the next placement leads: %v", j.ChannelID, ref.ID, err)
+			log.Printf("push worker: keys refused %s: the next placement leads: %v", naslog.KV("channel", j.ChannelID, "pool", ref.ID), err)
 			continue
 		}
 		if err != nil {
@@ -2791,6 +2880,6 @@ func (p *Pusher) auditSystem(ctx context.Context, action string, channelID int, 
 	}
 	if err := audit.Write(ctx, p.DB, audit.Record{ActorName: "system", Action: action,
 		Target: "channel", TargetID: strconv.Itoa(channelID), Success: ok, Detail: d}); err != nil {
-		log.Printf("audit %s channel %d: %v", action, channelID, err)
+		log.Printf("audit %s %s: %v", action, naslog.KV("channel", channelID), err)
 	}
 }

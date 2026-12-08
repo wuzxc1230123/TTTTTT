@@ -20,9 +20,10 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"math"
 	"reflect"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service/connection"
+	"go-admin/app/nasub/service/funds"
 	"go-admin/app/nasub/service/newapi"
 )
 
@@ -92,6 +94,27 @@ type Totals struct {
 	Rpm            int64   `json:"rpm"`
 	Tpm            int64   `json:"tpm"`
 	OnlineAccounts int     `json:"online_accounts"`
+}
+
+// TotalsOf sums the sites that are up and not stale — the 所有站点 cards of
+// whatever set of sites a view holds. The worker's package totals and a
+// supplier's narrowed view (View) both come out of here, so they add up the
+// same way: order of sites is the order of the additions.
+func TotalsOf(sites []SiteBoard) Totals {
+	var t Totals
+	for _, s := range sites {
+		if !s.Up || s.Stale {
+			continue
+		}
+		t.Requests += s.Requests
+		t.Tokens += s.Tokens
+		t.QuotaUsd += s.QuotaUsd
+		t.Rpm += s.Rpm
+		t.Tpm += s.Tpm
+		t.OnlineAccounts += s.OnlineAccounts
+	}
+	t.QuotaUsd = roundUsd(t.QuotaUsd)
+	return t
 }
 
 // Package is the whole cached board: one JSON the worker writes and the read
@@ -240,17 +263,10 @@ func RoundWith(ctx context.Context, orm *gorm.DB, live []*connection.Pool, prev 
 
 	for _, s := range results {
 		pkg.Sites = append(pkg.Sites, s)
-		if s.Up && !s.Stale {
-			pkg.Totals.Requests += s.Requests
-			pkg.Totals.Tokens += s.Tokens
-			pkg.Totals.QuotaUsd += s.QuotaUsd
-			pkg.Totals.Rpm += s.Rpm
-			pkg.Totals.Tpm += s.Tpm
-			pkg.Totals.OnlineAccounts += s.OnlineAccounts
-		}
 	}
+	// Summed in fetch order (before the sort), as the totals always were.
+	pkg.Totals = TotalsOf(results)
 	sort.Slice(pkg.Sites, func(i, j int) bool { return pkg.Sites[i].PoolID < pkg.Sites[j].PoolID })
-	pkg.Totals.QuotaUsd = roundUsd(pkg.Totals.QuotaUsd)
 	return pkg
 }
 
@@ -538,6 +554,56 @@ func SameContent(a, b *Package) bool {
 		reflect.DeepEqual(a.Sites, b.Sites) && reflect.DeepEqual(a.Totals, b.Totals)
 }
 
+// View is the board as one supplier reads it (方案决策点 D2): only the sites
+// in allowed — the ones their channels sit on — and Totals summed over those
+// sites alone. The package's own Totals covers every site on the platform,
+// which is not theirs to read; a site's own row keeps its site-wide numbers
+// (the board has no per-supplier cut of a site's usage). allowed nil means
+// the reader is not narrowed and gets the package as stored. The stored
+// package is shared by every reader on a replica and is never modified.
+func View(pkg *Package, allowed map[int64]struct{}) *Package {
+	if pkg == nil || allowed == nil {
+		return pkg
+	}
+	out := &Package{GeneratedAt: pkg.GeneratedAt, WindowHours: pkg.WindowHours, Sites: []SiteBoard{}}
+	for _, s := range pkg.Sites {
+		if _, ok := allowed[s.PoolID]; ok {
+			out.Sites = append(out.Sites, s)
+		}
+	}
+	out.Totals = TotalsOf(out.Sites)
+	return out
+}
+
+// ScopeStamp names a set of sites: the pool ids sorted and comma-joined. The
+// version a reader polls with (GeneratedAt) moves with the platform's
+// content; a supplier's view also moves when their channels reach or leave a
+// site, with the package standing still — so the reader echoes this back
+// with the version and both have to match for an unchanged answer (Settled).
+func ScopeStamp(allowed map[int64]struct{}) string {
+	ids := make([]int64, 0, len(allowed))
+	for id := range allowed {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return strings.Join(parts, ",")
+}
+
+// Settled answers whether a reader already holds the board the server would
+// send now: version must name the package's content stamp and haveScope the
+// reader's site set (ScopeStamp; "" for a reader who is not narrowed).
+func Settled(version, haveScope string, pkg *Package, scope string) bool {
+	if pkg == nil {
+		return false
+	}
+	v, err := strconv.ParseInt(version, 10, 64)
+	return err == nil && v == pkg.GeneratedAt && haveScope == scope
+}
+
 // Save rewrites the single cached package row (id fixed at 1): the read API's
 // whole source, on every replica. Update first, create on miss — a gorm Save
 // with the PK set would write zero created_at over the UPDATE path and MySQL
@@ -590,9 +656,10 @@ func Load(ctx context.Context, orm *gorm.DB) (pkg *Package, beat time.Time, ok b
 	return &p, row.UpdatedAt, true
 }
 
-// roundUsd trims float noise beyond 6 decimals. Two was a display decision
-// that destroyed real money: a 150-quota call on a 500000 unit is $0.0003,
-// and rounding it away made the cards read $0.00 and the chart go flat while
-// the bill page still showed the spend at the same 6 decimals. 6 keeps
-// single-quota granularity ($0.000002) visible.
-func roundUsd(v float64) float64 { return math.Round(v*1e6) / 1e6 }
+// roundUsd trims float noise beyond 6 decimals — the same DECIMAL(18,6)
+// storage grid service/funds owns (量化出账同一张网格). Two was a display
+// decision that destroyed real money: a 150-quota call on a 500000 unit is
+// $0.0003, and rounding it away made the cards read $0.00 and the chart go
+// flat while the bill page still showed the spend at the same 6 decimals.
+// 6 keeps single-quota granularity ($0.000002) visible.
+func roundUsd(v float64) float64 { return funds.Quantize6(v) }

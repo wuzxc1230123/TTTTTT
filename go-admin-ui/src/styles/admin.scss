@@ -28,6 +28,16 @@
   color: var(--ga-text-2);
 }
 
+// ── 表单提示 .form-hint ──────────────────────────────────────────
+// 字段下方的一行说明文字（class="form-hint"）。nasub 的面板与弹窗各留了一份
+// scoped 拷贝（同样三条声明），这里收敛成一条；留白与字重各处按需在自己的
+// scoped 里覆盖（如 .scheme-block .form-hint { margin-top: 10px; }）。
+.form-hint {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 // ── A row action rendered as an icon ─────────────────────────────
 // The third action in a pinned column, where the words would cost width the
 // scrolling columns need. Keeps the icon on the text baseline of the buttons
@@ -279,6 +289,12 @@
   gap: 8px;
   margin-bottom: 12px;
   flex-wrap: wrap;
+}
+
+// 时间列里可点开明细的链接（结账日志 / 供应商结账 / 供应商收款 / 结账明细）：
+// 四个页面各写过一份同款 scoped 规则，收成这一条。
+.el-link.time-link {
+  font-weight: 500;
 }
 
 // ── 弹窗体限高 ────────────────────────────────────────────────

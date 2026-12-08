@@ -152,8 +152,5 @@ const modelUnionCount = computed(() => {
 
 .form-hint {
   margin-top: 10px;
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-  line-height: 1.4;
 }
 </style>

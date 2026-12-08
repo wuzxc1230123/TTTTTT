@@ -81,6 +81,9 @@ extend:
 - ≥32 字节,`openssl rand -hex 32` 生成
 - 派生 TOTP / NewAPI / ChannelKey 三个子密钥(HKDF),密文绑定 AAD
 - **不可轮换**:换钥匙等于丢弃全部已加密的站点凭据与渠道密钥;务必备份
+- **启动自检**:首次启动用主密钥把一句固定话封进 `nasub_master_check`;之后每次
+  启动先解它,解不开(进程拿到的不是原来那一把)直接拒绝启动。库里已有密文却
+  一条都解不开时,首次启动同样拒绝——不会把错的钥匙记成对的
 
 ### cache / queue / locker —— 可选基础设施
 
@@ -105,5 +108,7 @@ extend:
 
 - [ ] `jwt.secret` 已换成 ≥32 字节随机值(或只配 `NASUB_JWT_SECRET`),且 `mode: prod`
 - [ ] `NASUB_MASTER_KEY` 经环境变量注入,未出现在任何文件/仓库/截图里,并有备份
+- [ ] 重新部署前确认执行 `docker-compose up` 的 shell 里 `NASUB_MASTER_KEY` 与 `deploy/.env`
+      一致(Compose 里 shell 变量优先于 `.env`;不一致会换钥启动,库内凭据全部解不开)
 - [ ] 反向代理场景下 `trustedproxies` 只含真实代理网段
 - [ ] `config/settings.yml` 的真实凭据不提交(检查 `git status`)

@@ -88,3 +88,48 @@ func TestDemoteGoneStatusesAndBatchFlip(t *testing.T) {
 		t.Fatalf("重建成功后批次应自愈翻回 1, 得 %d", got)
 	}
 }
+
+// 1807600 之前就有的投放行，库里 abandoned 是 NULL 而不是 0（裸补列不留
+// 缺省值；1807700 才把存量归零）。它带着未落地的改动时照样承载渠道：快照
+// 不被误降级，批次的「投递在途」守卫照样生效——两处判据都把 NULL 读作
+// 「未放弃」。
+func TestARowFromBeforeTheAbandonedColumnStillCarriesItsChannel(t *testing.T) {
+	db := syncSupplyDB(t)
+	ctx := context.Background()
+	seedSyncSupply(t, db, 11, 1)
+	seedSyncChannel(t, db, 61, 11, 1, intPtr(1)) // 启用中：站点行已读空，状态改动还在途
+	seedSyncSupply(t, db, 12, 1)
+	seedSyncChannel(t, db, 62, 12, 1, intPtr(2)) // 人工启用在途：快照还是旧的「关」
+	placements := []models.ChannelPlacement{
+		{ChannelId: 61, PoolId: 7, State: "created", StateAt: 1000, StatusDirty: true},
+		{ChannelId: 62, PoolId: 7, State: "created", StateAt: 1000, StatusDirty: true},
+	}
+	for i := range placements {
+		if err := db.Create(&placements[i]).Error; err != nil {
+			t.Fatalf("seed placement %d: %v", placements[i].ChannelId, err)
+		}
+	}
+	if err := db.Exec("UPDATE nasub_channel_placement SET abandoned = NULL").Error; err != nil {
+		t.Fatalf("age the rows to before 1807600: %v", err)
+	}
+
+	DemoteGoneStatuses(ctx, db, nil)
+	SyncAllSupplyStatuses(ctx, db)
+
+	var row models.Channel
+	if err := db.First(&row, "id = ?", 61).Error; err != nil {
+		t.Fatalf("reload channel 61: %v", err)
+	}
+	if row.CachedStatus == nil || *row.CachedStatus != 1 {
+		t.Fatalf("渠道 61 的改动还在途，快照被降成 %v", row.CachedStatus)
+	}
+	if got := supplyStatus(t, db, 11); got != 1 {
+		t.Fatalf("批次 11 的渠道仍在启用，状态 = %d", got)
+	}
+	if got := supplyStatus(t, db, 12); got != 1 {
+		t.Fatalf("批次 12 的人工启用在途，不得被自动翻停，得 %d", got)
+	}
+	if n := auditCount(t, db, "supply.auto_status"); n != 0 {
+		t.Fatalf("两个批次都不该翻转，却写了 %d 条审计", n)
+	}
+}

@@ -10,9 +10,9 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strings"
-	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -20,9 +20,11 @@ import (
 	"gorm.io/gorm/clause"
 
 	"go-admin/app/nasub/models"
+	"go-admin/app/nasub/naslog"
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/newapi"
+	"go-admin/app/nasub/service/syncinfra"
 )
 
 const (
@@ -227,7 +229,7 @@ var azureEndpointHosts = []string{
 //     relay to anything else (SSRF 红线)；
 //   - a dotted host gets https prepended (docs-xxx.openai.azure.com);
 //   - a bare word is a region on the list or, failing that, a resource name.
-func azureEndpoint(seg string) (string, error) {
+func azureEndpoint(seg string, granted map[string]struct{}) (string, error) {
 	s := strings.TrimRight(strings.TrimSpace(seg), "/")
 	if !strings.Contains(s, "://") && strings.Contains(s, ".") {
 		s = "https://" + s // 省了协议的主机名，与 extra.base_url 的旧口径一致
@@ -237,8 +239,13 @@ func azureEndpoint(seg string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if !hostOnSuffixes(strings.ToLower(u.Hostname()), azureEndpointHosts) {
-			return "", errors.New("地址不在 Azure 官方域内（openai.azure.com / services.ai.azure.com / cognitiveservices.azure.com / api.cognitive.microsoft.com 及 azure.us 对应域）")
+		host := strings.ToLower(u.Hostname())
+		// 特批名单（方案决策点 D5）：官方域之外，管理员逐 host 特批的也能走
+		// ——走私语法与内网检查已在 upstreamURL 全数通过，这里只放宽「官方域」。
+		if !hostOnSuffixes(host, azureEndpointHosts) {
+			if _, ok := granted[host]; !ok {
+				return "", errors.New("地址不在 Azure 官方域内（openai.azure.com / services.ai.azure.com / cognitiveservices.azure.com / api.cognitive.microsoft.com 及 azure.us 对应域）")
+			}
 		}
 		return s, nil
 	}
@@ -255,7 +262,7 @@ func azureEndpoint(seg string) (string, error) {
 // channel carries exactly one of each. The key segment itself holds no pipe
 // (Azure keys are base64-shaped), so anything but exactly three segments is
 // a paste gone wrong and is named as such with the line number.
-func parseAzureKey(raw string) (key, baseURL, apiVersion string, err error) {
+func parseAzureKey(raw string, granted map[string]struct{}) (key, baseURL, apiVersion string, err error) {
 	lines := strings.Split(raw, "\n")
 	pure := make([]string, 0, len(lines))
 	for i, line := range lines {
@@ -267,7 +274,7 @@ func parseAzureKey(raw string) (key, baseURL, apiVersion string, err error) {
 		if seg == "" || k == "" || ver == "" {
 			return "", "", "", errf(http.StatusBadRequest, "Azure 密钥三段（资源|密钥|API版本）都不能为空（第 %d 行）", i+1)
 		}
-		base, eerr := azureEndpoint(seg)
+		base, eerr := azureEndpoint(seg, granted)
 		if eerr != nil {
 			return "", "", "", errf(http.StatusBadRequest, "Azure 密钥资源段不合法（第 %d 行）：%v", i+1, eerr)
 		}
@@ -295,7 +302,7 @@ var awsClaudeProxyBaseHostRe = regexp.MustCompile(
 // are ignored for the channel value but a non-root path refuses: these
 // endpoints live at the domain root, a path is either a paste gone wrong or
 // an attempt to smuggle something past the host check.
-func awsClaudeProxyBaseOK(base string) bool {
+func awsClaudeProxyBaseOK(base string, granted map[string]struct{}) bool {
 	u, err := upstreamURL(strings.TrimRight(strings.TrimSpace(base), "/"))
 	if err != nil {
 		return false
@@ -303,7 +310,18 @@ func awsClaudeProxyBaseOK(base string) bool {
 	if p := strings.TrimRight(u.Path, "/"); p != "" {
 		return false
 	}
-	return awsClaudeProxyBaseHostRe.MatchString(strings.ToLower(u.Hostname()))
+	host := strings.ToLower(u.Hostname())
+	return awsClaudeProxyBaseHostRe.MatchString(host) || hostGranted(host, granted)
+}
+
+// hostGranted answers whether the host sits on the admin-approved list
+// (方案决策点 D5): the official-domain whitelists take it in addition.
+func hostGranted(host string, granted map[string]struct{}) bool {
+	if len(granted) == 0 {
+		return false
+	}
+	_, ok := granted[host]
+	return ok
 }
 
 // parseAwsClaudeProxyKey splits the AWS Claude 代理 (api.aws) key lines
@@ -311,7 +329,7 @@ func awsClaudeProxyBaseOK(base string) bool {
 // channel-level Base URL, which must land on the AWS whitelist
 // (awsClaudeProxyBaseOK). Aggregating lines must share one Base URL — the
 // channel carries exactly one (same constraint as the Azure 三段式).
-func parseAwsClaudeProxyKey(raw string) (key, baseURL string, err error) {
+func parseAwsClaudeProxyKey(raw string, granted map[string]struct{}) (key, baseURL string, err error) {
 	lines := strings.Split(raw, "\n")
 	pure := make([]string, 0, len(lines))
 	for i, line := range lines {
@@ -320,7 +338,7 @@ func parseAwsClaudeProxyKey(raw string) (key, baseURL string, err error) {
 			return "", "", errf(http.StatusBadRequest, "AWS 密钥格式须为 密钥,BaseURL（第 %d 行）", i+1)
 		}
 		k, base := strings.TrimSpace(parts[0]), strings.TrimRight(strings.TrimSpace(parts[1]), "/")
-		if !awsClaudeProxyBaseOK(base) {
+		if !awsClaudeProxyBaseOK(base, granted) {
 			return "", "", errf(http.StatusBadRequest, "第 %d 行渠道 Base URL 不在白名单内（限 bedrock-mantle.{region}.api.aws、bedrock-runtime.{region}.amazonaws.com、aws-external-anthropic.{region}.api.aws）", i+1)
 		}
 		if i == 0 {
@@ -708,9 +726,11 @@ func ForbiddenProxyHost(host string) (string, bool) {
 	return "", false
 }
 
-// composeSetting builds the channel's new-api `setting` JSON — the relay
-// egress proxy and RPM protection, keys matching new-api's ChannelSettings
-// dto. Empty when nothing is configured, so Extra.Setting stays omitted.
+// composeSetting builds the channel's new-api `setting` JSON: the relay egress
+// proxy, a key of new-api's ChannelSettings dto, and the channel-level RPM
+// protection (rpm_limit / rpm_ramp_minutes), which new-api builds that carry
+// that middleware read — upstream new-api has no such keys and keeps them
+// unacted-on. Empty when nothing is configured, so Extra.Setting stays omitted.
 func composeSetting(proxy string, rpmLimit, rpmRampMinutes int) string {
 	if proxy == "" && rpmLimit <= 0 && rpmRampMinutes <= 0 {
 		return ""
@@ -929,45 +949,123 @@ func shapeMatched(req CreateRequest, tpl Template, reqExtra newapi.Extra, want [
 // its pool or push never touches its siblings; the request fails outright
 // only when nothing matched or everything pushed failed.
 func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, key string, owner Owner, attachTo int) (CreateResult, error) {
-	if err := checkMatchMode(req); err != nil {
-		return CreateResult{}, err
-	}
-	want := ModelList(req.Models)
-	if len(want) == 0 {
-		return CreateResult{}, errf(http.StatusBadRequest, "至少选择一个模型")
-	}
-	enabled, err := EnabledTemplates(ctx, orm, req.Type)
+	// 四段流水线：校验与定型准备 → 逐命中定型 → 并行推送 → 落库与回填。
+	// 每段只读上一段的产物（见各类型 doc）；段落边界就是拆分前的注释分界，
+	// 行为与单体版一致。
+	prep, err := prepareMatch(ctx, orm, req, label, key, owner, attachTo)
 	if err != nil {
 		return CreateResult{}, err
 	}
+	hits, pos, matches, err := shapeMatches(ctx, orm, prep)
+	if err != nil {
+		return CreateResult{}, err
+	}
+	done, chs, results, poolPick, err := pushMatches(ctx, orm, prep, owner, hits, pos, matches)
+	if err != nil {
+		return CreateResult{}, err
+	}
+	return recordMatches(ctx, orm, prep, owner, attachTo, hits, matches, done, chs, results, poolPick)
+}
+
+// matchedHit is one template-level hit shaped cleanly onto a live, accepting
+// pool: 逐命中定型阶段的产物，推送阶段的输入。
+type matchedHit struct {
+	tpl    Template
+	ch     newapi.ChannelInput
+	policy relayPolicy
+	pool   *connection.Pool
+}
+
+// pushedOne is a hit the site confirmed created（含按名读回确认的 recovered）。
+type pushedOne struct {
+	pool     *connection.Pool
+	newapiID int
+	pos      int // 在 matches 里的下标（回执顺序 = 模板匹配顺序）
+}
+
+// preparedPush is one hit's push payload: spec/名字/出口上下文先串行定型
+// （无共享写），只有 CreateChannel 并行。
+type preparedPush struct {
+	chIn   newapi.ChannelInput
+	mode   string
+	mkm    string
+	raw    []byte
+	name   string
+	remark string
+	pctx   context.Context
+}
+
+// pushedResult is one hit's push outcome; 未知的（超时/5xx）带读回提示文案。
+type pushedResult struct {
+	ok        bool
+	newapiID  int
+	msg       string
+	recovered bool             // 推送异常后按名读回确认成功——回执要说明这一点
+	pool      *connection.Pool // 实际推送用的站点（推送前复核后可能比定型阶段的新）
+}
+
+// matchPrep is what prepareMatch validates once per submission and the later
+// stages read: the request's own words（req/标识/纯密钥）, the matching scope
+// （模型清单/停用名单/分组范围/定型好的 extra）and the submission-wide
+// fields（代理行/模式/钥匙数/主表名/命中的模板清单）.
+type matchPrep struct {
+	req        CreateRequest
+	label      string
+	key        string // 纯密钥：Azure/AWS 三段式已在 prepareMatch 拆段
+	want       []string
+	disabled   map[string]bool
+	groupScope []string
+	reqExtra   newapi.Extra
+	proxyLines []string
+	mode       string
+	keyCount   int
+	batchLabel string
+	templates  []Template // 分组过滤（与补齐缺漏）后的启用模板，定型阶段遍历
+}
+
+// prepareMatch is stage one of the submission pipeline: 模式/模型/分组/补齐
+// 范围与运行时复核、extra 解析、Azure/AWS 密钥拆段、代理行与聚合参数、
+// 主表名。只读库不碰站点；全部通过后返回 matchPrep，后续阶段不重复检查。
+func prepareMatch(ctx context.Context, orm *gorm.DB, req CreateRequest, label, key string, owner Owner, attachTo int) (*matchPrep, error) {
+	if err := checkMatchMode(req); err != nil {
+		return nil, err
+	}
+	want := ModelList(req.Models)
+	if len(want) == 0 {
+		return nil, errf(http.StatusBadRequest, "至少选择一个模型")
+	}
+	enabled, err := EnabledTemplates(ctx, orm, req.Type)
+	if err != nil {
+		return nil, err
+	}
 	if len(enabled) == 0 {
-		return CreateResult{}, errf(http.StatusBadRequest, "该分类未开放")
+		return nil, errf(http.StatusBadRequest, "该分类未开放")
 	}
 	// 分组限定（上传表单「分类→分组→模型」级联的落点）：只匹配所选渠道
 	// 分组的启用模板——同一分组的模板共享运营口径（结算折扣/模型范围），
 	// 跨组的模板即使模型有交集也不命中。分组必选、须属于该分类且启用。
 	if req.GroupID <= 0 {
-		return CreateResult{}, errf(http.StatusBadRequest, "请选择渠道分组")
+		return nil, errf(http.StatusBadRequest, "请选择渠道分组")
 	}
 	var group models.ChannelGroup
 	if err := orm.WithContext(ctx).First(&group, "id = ? AND enabled = ?", req.GroupID, true).Error; err != nil {
-		return CreateResult{}, errf(http.StatusBadRequest, "所选渠道分组不存在或已停用，请重新选择")
+		return nil, errf(http.StatusBadRequest, "所选渠道分组不存在或已停用，请重新选择")
 	}
 	if group.ChannelType != req.Type {
-		return CreateResult{}, errf(http.StatusBadRequest, "渠道分组 %s 不属于所选分类，请重新选择", group.Name)
+		return nil, errf(http.StatusBadRequest, "渠道分组 %s 不属于所选分类，请重新选择", group.Name)
 	}
 	enabled = templatesOfGroup(enabled, req.GroupID)
 	if len(enabled) == 0 {
-		return CreateResult{}, errf(http.StatusBadRequest, "渠道分组 %s 下没有启用的模板，请联系管理员", group.Name)
+		return nil, errf(http.StatusBadRequest, "渠道分组 %s 下没有启用的模板，请联系管理员", group.Name)
 	}
 	if attachTo > 0 {
 		// 补齐只补缺：见 refillGaps。
 		enabled, err = refillGaps(ctx, orm, enabled, attachTo)
 		if err != nil {
-			return CreateResult{}, err
+			return nil, err
 		}
 		if len(enabled) == 0 {
-			return CreateResult{}, errf(http.StatusBadRequest, "该批次的命中都已在，无需补齐")
+			return nil, errf(http.StatusBadRequest, "该批次的命中都已在，无需补齐")
 		}
 	}
 	// 模型口径运行时复核：类型级停用摘除 + 分组范围交集——模板/分组保存时刻
@@ -976,28 +1074,28 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 	tdisabled, err := typeDisabledByType(ctx, orm)
 	if err != nil {
 		// 停用名单读不到就不提交：当作没停用会把类型级停用的模型重新放出来。
-		return CreateResult{}, errf(http.StatusInternalServerError, "读取停用模型失败，请稍后重试")
+		return nil, errf(http.StatusInternalServerError, "读取停用模型失败，请稍后重试")
 	}
-	disabled := tdisabled[req.Type]
-	groupScope := ModelList(group.Models)
 	reqExtra, err := newapi.ParseExtra(req.Extra)
 	if err != nil {
-		return CreateResult{}, errf(http.StatusBadRequest, "%s", err) // 客户端的 extra 问题，按 400 报
+		return nil, errf(http.StatusBadRequest, "%s", err) // 客户端的 extra 问题，按 400 报
 	}
 	if owner.BySupplier {
 		reqExtra = withoutOperatorExtra(reqExtra)
 	}
 	if reqExtra.Setting != "" {
-		return CreateResult{}, errf(http.StatusBadRequest, "出口代理与 RPM 保护请用上号表单的专用字段（proxy / rpm），不接受 extra.setting")
+		return nil, errf(http.StatusBadRequest, "出口代理与 RPM 保护请用上号表单的专用字段（proxy / rpm），不接受 extra.setting")
 	}
 	// Azure 的密钥是三段式（资源段|密钥|API版本）：拆出纯密钥与渠道级的上游
 	// 地址、API 版本，随 reqExtra 进定型——这两个字段以密钥为准（请求 extra
 	// 里的 base_url/other 是旧表单的入口，密钥在即被覆盖）；聚合多行须全行
 	// 一致（渠道级字段只有一份，parseAzureKey 内把关）。
+	// 特批名单读一次（本渠道类型要用到才真读，空名单零开销）。
+	granted := UpstreamGrantSet(ctx, orm)
 	if req.Type == typeAzure {
-		pure, base, ver, perr := parseAzureKey(key)
+		pure, base, ver, perr := parseAzureKey(key, granted)
 		if perr != nil {
-			return CreateResult{}, perr
+			return nil, perr
 		}
 		key = pure
 		reqExtra.BaseURL = base
@@ -1007,9 +1105,9 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 	// URL（白名单三个 AWS 官方地址，同 Azure 三段式的注入模式，地址随密钥
 	// 走、模板的不算）。枚举与类型已在 Create() 把关。
 	if req.KeyMode == "claude_proxy" {
-		pure, base, perr := parseAwsClaudeProxyKey(key)
+		pure, base, perr := parseAwsClaudeProxyKey(key, granted)
 		if perr != nil {
-			return CreateResult{}, perr
+			return nil, perr
 		}
 		key = pure
 		reqExtra.BaseURL = base
@@ -1018,13 +1116,13 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 	// （不走代理）。逐行对应的用法留在老的单模板路径。
 	proxyLines := splitProxyLines(req.Proxy)
 	if len(proxyLines) > 1 {
-		return CreateResult{}, errf(http.StatusBadRequest, "匹配上号的代理只支持填一行（全部命中共用），留空则直连")
+		return nil, errf(http.StatusBadRequest, "匹配上号的代理只支持填一行（全部命中共用），留空则直连")
 	}
 	// 代理行是整次提交的字段：不合规矩在这里就以 400 直答。放进逐命中的定型
 	// 里会被包成「全部命中推送失败」的 502——其实一个站点都没碰。
 	for _, line := range proxyLines {
 		if err := validRelayProxy(line); err != nil {
-			return CreateResult{}, err
+			return nil, err
 		}
 	}
 	mode := req.Mode
@@ -1038,30 +1136,40 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 	// 批次名称按「标识-日期-时间-随机码」生成（主表自己的名字，一次提交
 	// 一个）；标识是种子。命中的渠道随后各自再调 PushName——同名规则、
 	// 独立的时间与随机码。
-	batchLabel := PushName(label)
+	return &matchPrep{
+		req:        req,
+		label:      label,
+		key:        key,
+		want:       want,
+		disabled:   tdisabled[req.Type],
+		groupScope: ModelList(group.Models),
+		reqExtra:   reqExtra,
+		proxyLines: proxyLines,
+		mode:       mode,
+		keyCount:   keyCount,
+		batchLabel: PushName(label),
+		templates:  enabled,
+	}, nil
+}
 
-	// 第一遍逐命中定型（含站点可达性），全部完成后才开始推送：定型阶段
-	// 不碰站点，推出去的渠道才需要补偿。
+// shapeMatches is stage two: 第一遍逐命中定型（含站点可达性），全部完成后
+// 才开始推送：定型阶段不碰站点，推出去的渠道才需要补偿。单个命中失败只写
+// 自己的 Msg，不影响兄弟命中。
+func shapeMatches(ctx context.Context, orm *gorm.DB, prep *matchPrep) ([]matchedHit, []int, []MatchOutcome, error) {
 	pools := runtime.Pools()
-	type hit struct {
-		tpl    Template
-		ch     newapi.ChannelInput
-		policy relayPolicy
-		pool   *connection.Pool
-	}
-	hits := make([]hit, 0, len(enabled))
-	pos := make([]int, 0, len(enabled)) // hits[i] 的结果写在 matches[pos[i]]
-	matches := make([]MatchOutcome, 0, len(enabled))
-	for _, tpl := range enabled {
-		claims := matchClaims(tpl.Models, disabled, groupScope)
-		inter := intersectModels(claims, want)
+	hits := make([]matchedHit, 0, len(prep.templates))
+	pos := make([]int, 0, len(prep.templates)) // hits[i] 的结果写在 matches[pos[i]]
+	matches := make([]MatchOutcome, 0, len(prep.templates))
+	for _, tpl := range prep.templates {
+		claims := matchClaims(tpl.Models, prep.disabled, prep.groupScope)
+		inter := intersectModels(claims, prep.want)
 		if inter == "" { // 无交集：既非命中也非失败
 			continue
 		}
 		pos = append(pos, len(matches))
 		matches = append(matches, MatchOutcome{TemplateID: tpl.ID, TemplateName: tpl.Name,
 			PoolID: tpl.PoolID, Models: inter})
-		ch, policy, err := shapeMatched(req, tpl, reqExtra, want, claims)
+		ch, policy, err := shapeMatched(prep.req, tpl, prep.reqExtra, prep.want, claims)
 		if err != nil {
 			matches[len(matches)-1].Msg = err.Error()
 			continue
@@ -1073,149 +1181,92 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 		}
 		var takesNew int64
 		if err := orm.WithContext(ctx).Model(&models.Pool{}).Where("id = ? AND accept_new = ?", tpl.PoolID, true).Count(&takesNew).Error; err != nil {
-			return CreateResult{}, err
+			return nil, nil, nil, err
 		}
 		if takesNew == 0 {
 			matches[len(matches)-1].Msg = poolNoNewMsg
 			continue
 		}
-		hits = append(hits, hit{tpl: tpl, ch: ch, policy: policy, pool: pool})
+		hits = append(hits, matchedHit{tpl: tpl, ch: ch, policy: policy, pool: pool})
 	}
 	if len(matches) == 0 {
-		return CreateResult{}, errf(http.StatusBadRequest, "所选模型与该分类的启用模板无交集")
+		return nil, nil, nil, errf(http.StatusBadRequest, "所选模型与该分类的启用模板无交集")
 	}
+	return hits, pos, matches, nil
+}
+
+// pushMatches is stage three: 上号（方案 B）的并行推送。密钥只随请求飞行，
+// 逐命中并行推送、逐命中补偿——一个命中失败只回滚它自己，兄弟命中照常落库。
+// 每个命中恰好一条渠道（聚合模式整把多密钥并成一条），站点上按 remark 幂等。
+// 有界并发：整体 pushMaxParallel、每站点 ≤ pushPerPoolParallel（多命中同
+// 站点时排队，不超发）——一次提交扇出 N 个平台时，时延从 Σ命中 降到 ≈最慢
+// 命中。spec/名字/出口上下文先串行定型（无共享写），只有 CreateChannel 并行；
+// 结果落 results[i] 各自独占一格，汇合后按命中顺序拼装 done/chs。全部命中
+// 失败在这里以 502 直答；成功与部分失败交 recordMatches 落库。
+func pushMatches(ctx context.Context, orm *gorm.DB, prep *matchPrep, owner Owner, hits []matchedHit, pos []int, matches []MatchOutcome) ([]pushedOne, []NewChannel, []pushedResult, []int, error) {
 	// 代理：填一行 = 全部命中共用；留空 = 平台从代理池按最少分配优先分配
 	// （全局负载均衡），池子为空则渠道直连（现行为兜底）。每个命中分到的
 	// 池代理记在 poolPick（0 = 不是池子分的）：命中没成，计数还回去。
 	poolPick := make([]int, len(hits))
 	proxyForHit := func(i int) string {
-		if len(proxyLines) == 1 {
-			return proxyLines[0]
+		if len(prep.proxyLines) == 1 {
+			return prep.proxyLines[0]
 		}
 		id, url := assignPoolProxy(ctx, orm)
 		poolPick[i] = id
 		return url
 	}
 
-	// 上号（方案 B）：密钥只随请求飞行，逐命中并行推送、逐命中补偿——一个
-	// 命中失败只回滚它自己，兄弟命中照常落库。每个命中恰好一条渠道（聚合
-	// 模式整把多密钥并成一条），站点上按 remark 幂等。有界并发：整体
-	// pushMaxParallel、每站点 ≤ pushPerPoolParallel（多命中同站点时排队，
-	// 不超发）——一次提交扇出 N 个平台时，时延从 Σ命中 降到 ≈最慢命中。
-	// spec/名字/出口上下文先串行定型（无共享写），只有 CreateChannel 并行；
-	// 结果落 results[i] 各自独占一格，汇合后按命中顺序拼装 done/chs。
+	// 推送段脱管 ctx：请求断开不影响已飞出的创建（结局由读回确认兜住）。
 	ctx = context.WithoutCancel(ctx)
-	type pushedOne struct {
-		pool     *connection.Pool
-		newapiID int
-		pos      int
-	}
-	type preparedPush struct {
-		chIn   newapi.ChannelInput
-		mode   string
-		mkm    string
-		raw    []byte
-		name   string
-		remark string
-		pctx   context.Context
-	}
+	pools := runtime.Pools()
 	prepared := make([]preparedPush, len(hits))
-	poolSlots := map[int64]chan struct{}{}
 	for i, h := range hits {
-		sp := Spec{ChannelInput: h.ch, Mode: mode, ProxySealed: h.tpl.ProxySealed}
-		if mode == "multi_to_single" {
-			sp.MultiKeyMode = req.MultiKeyMode
+		sp := Spec{ChannelInput: h.ch, Mode: prep.mode, ProxySealed: h.tpl.ProxySealed}
+		if prep.mode == "multi_to_single" {
+			sp.MultiKeyMode = prep.req.MultiKeyMode
 		}
 		// 出口代理：共用行或池子分配，RPM 随 setting 冻进渠道。
 		sp.Extra.Setting = composeSetting(proxyForHit(i), h.policy.rpmLimit, h.policy.rpmRampMinutes)
 		raw, err := json.Marshal(sp)
 		if err != nil {
-			return CreateResult{}, err
+			return nil, nil, nil, nil, err
 		}
 		// 模板出口代理（提交时快照进 spec）：创建请求经它发出；解密失败按
 		// 未配置处理，直连的创建请求会自己说话。
-		pctx := ctx
-		if len(sp.ProxySealed) > 0 && runtime.Box() != nil {
-			if plain, perr := runtime.Box().ChannelKey.Open(ProxyField, sp.ProxySealed); perr == nil {
-				if wctx, werr := newapi.WithProxy(ctx, string(plain)); werr == nil {
-					pctx = wctx
-				}
-			}
-		}
+		pctx := withTemplateProxy(ctx, sp.ProxySealed)
 		chIn := h.ch
-		chIn.Name, chIn.Key, chIn.Remark, chIn.Status = PushName(label), key, newRemark(owner.UserID, owner.AdminID), 1
+		chIn.Name, chIn.Key, chIn.Remark, chIn.Status = PushName(prep.label), prep.key, newRemark(owner.UserID, owner.AdminID), 1
 		prepared[i] = preparedPush{chIn: chIn, mode: sp.Mode, mkm: sp.MultiKeyMode, raw: raw,
 			name: chIn.Name, remark: chIn.Remark, pctx: pctx}
-		if _, ok := poolSlots[h.pool.ID]; !ok {
-			poolSlots[h.pool.ID] = make(chan struct{}, pushPerPoolParallel)
-		}
 	}
-	type pushedResult struct {
-		ok        bool
-		newapiID  int
-		msg       string
-		recovered bool             // 推送异常后按名读回确认成功——回执要说明这一点
-		pool      *connection.Pool // 实际推送用的站点（推送前复核后可能比定型阶段的新）
-	}
+	// 有界并发由 Fanout 统一：整体 pushMaxParallel、每站点 ≤
+	// pushPerPoolParallel（多命中同站点时排队，不超发）。结果落 results[i]
+	// 各自独占一格，汇合后按命中顺序拼装 done/chs。
 	results := make([]pushedResult, len(hits))
-	total := make(chan struct{}, pushMaxParallel)
-	var wg sync.WaitGroup
+	pushes := syncinfra.NewFanout[int64](pushMaxParallel, pushPerPoolParallel)
 	for i, h := range hits {
-		wg.Add(1)
-		go func(i int, h hit, p preparedPush) {
-			defer wg.Done()
-			// 推送前复核站点现状（定型阶段到并行推送之间，有界并发会拉开
-			// 数秒）：被禁/失联的命中转失败，文案与定型阶段同款，不推送。
-			pool, blocked := pushablePool(pools, h.tpl.PoolID)
-			if blocked != "" {
-				results[i] = pushedResult{msg: blocked}
-				return
-			}
-			// 先整体后站点，两条等待顺序对所有命中一致（不会互相等死）；
-			// 释放按登记逆序（站点 → 整体）。
-			total <- struct{}{}
-			defer func() { <-total }()
-			slot := poolSlots[h.pool.ID]
-			slot <- struct{}{}
-			defer func() { <-slot }()
-			newIDs, err := pool.API.CreateChannel(p.pctx, newapi.CreateRequest{Mode: p.mode, MultiKeyMode: p.mkm, Channel: p.chIn})
-			if err != nil {
-				results[i] = pushedResult{pool: pool, msg: UpstreamErr(err).Error()}
-				// 明确拒绝（4xx）= 渠道不可能已建出，直接失败。其余（超时/
-				// 5xx/断连）是**未知**——渠道可能已在站点建出（否则成无主
-				// 孤儿）：按推送名读回确认，查到 = 按成功处理（取远端 id），
-				// 查不到 = 确认失败，读回失败 = 保持未知，回执提示上站点核对。
-				if newapi.IsConfirmedRejection(err) {
-					return
+		// 推送前复核站点现状（定型阶段到并行推送之间，有界并发会拉开
+		// 数秒）：被禁/失联的命中转失败，文案与定型阶段同款，不推送。
+		pool, blocked := pushablePool(pools, h.tpl.PoolID)
+		if blocked != "" {
+			results[i] = pushedResult{msg: blocked}
+			continue
+		}
+		pushes.Go(ctx, pool.ID, func() {
+			defer func() {
+				// 一条命中的推送 panic 只烧掉它自己：渠道服务与 worker 同进程，
+				// 裸协程的 panic 会带走整个服务，其余命中与这次提交一起没了。
+				if r := recover(); r != nil {
+					log.Printf("PANIC nasub create: push hit %s: %v\n%s",
+						naslog.KV("pool", pool.ID, "template", h.tpl.ID), r, debug.Stack())
+					results[i] = pushedResult{pool: pool, msg: "推送异常，请稍后重试"}
 				}
-				looker, canLook := pool.API.(newapi.NameLookupAPI)
-				if !canLook {
-					results[i] = pushedResult{msg: results[i].msg + "（结果未知，请上站点按名核对）"}
-					return
-				}
-				rid, found, lerr := looker.FindChannelByName(p.pctx, prepared[i].name)
-				if lerr != nil {
-					// 读回失败多为瞬时（列表读超时/限流）：立即重试一次，仍
-					// 失败才交「结果未知」——盲删可能删掉活渠道，不删则重复
-					// 提交会再建一条，重试是两头代价最小的那一头。
-					rid, found, lerr = looker.FindChannelByName(p.pctx, prepared[i].name)
-				}
-				switch {
-				case lerr != nil:
-					results[i] = pushedResult{msg: results[i].msg + "（结果未知，请上站点按名核对）"}
-				case found:
-					results[i] = pushedResult{ok: true, newapiID: rid, recovered: true, pool: pool}
-				}
-				return
-			}
-			if len(newIDs) != 1 {
-				results[i] = pushedResult{msg: "new-api 响应缺少渠道 id，请稍后重试"}
-				return
-			}
-			results[i] = pushedResult{ok: true, newapiID: newIDs[0], pool: pool}
-		}(i, h, prepared[i])
+			}()
+			results[i] = pushHit(ctx, pool, prepared[i])
+		})
 	}
-	wg.Wait()
+	pushes.Wait()
 	done := make([]pushedOne, 0, len(hits))
 	chs := make([]NewChannel, 0, len(hits))
 	for i, h := range hits {
@@ -1231,7 +1282,7 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 		}
 		done = append(done, pushedOne{pool: results[i].pool, newapiID: results[i].newapiID, pos: pos[i]})
 		chs = append(chs, NewChannel{OwnerUserID: owner.UserID, AdminID: owner.AdminID,
-			TemplateID: h.tpl.ID, Label: label, Name: prepared[i].name, Spec: prepared[i].raw,
+			TemplateID: h.tpl.ID, Label: prep.label, Name: prepared[i].name, Spec: prepared[i].raw,
 			ModelsUpload: h.ch.Models,
 			PoolID:       h.tpl.PoolID, NewAPIID: results[i].newapiID, Remark: prepared[i].remark})
 	}
@@ -1240,27 +1291,91 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 		for _, m := range matches {
 			msgs = append(msgs, m.TemplateName+"："+m.Msg)
 		}
-		return CreateResult{}, errf(http.StatusBadGateway, "全部命中推送失败：%s", strings.Join(msgs, "；"))
+		return nil, nil, nil, nil, errf(http.StatusBadGateway, "全部命中推送失败：%s", strings.Join(msgs, "；"))
 	}
+	return done, chs, results, poolPick, nil
+}
 
-	// 落库：主表一行（提交的配置：分类/模型/模式/RPM/代理/模型映射），命中
-	// 的渠道挂 supply_id 作子表行。
+// pushHit pushes one hit to its pool and reads its outcome: the site's id
+// when it says which channel it made, the by-name read-back when the outcome
+// is unknown (see below). One hit, one channel — a failure here is this
+// hit's alone; its siblings are pushed by their own units.
+func pushHit(ctx context.Context, pool *connection.Pool, p preparedPush) pushedResult {
+	newIDs, err := pool.API.CreateChannel(p.pctx, newapi.CreateRequest{Mode: p.mode, MultiKeyMode: p.mkm, Channel: p.chIn})
+	if err != nil {
+		res := pushedResult{pool: pool, msg: UpstreamErr(err).Error()}
+		// 明确拒绝（4xx）= 渠道不可能已建出，直接失败。其余（超时/
+		// 5xx/断连）是**未知**——渠道可能已在站点建出（否则成无主
+		// 孤儿）：按推送名读回确认，查到 = 按成功处理（取远端 id），
+		// 查不到 = 确认失败，读回失败 = 保持未知，回执提示上站点核对。
+		if newapi.IsConfirmedRejection(err) {
+			return res
+		}
+		looker, canLook := pool.API.(newapi.NameLookupAPI)
+		if !canLook {
+			res.msg += "（结果未知，请上站点按名核对）"
+			return res
+		}
+		rid, found, lerr := looker.FindChannelByName(p.pctx, p.name)
+		if lerr != nil {
+			// 读回失败多为瞬时（列表读超时/限流）：立即重试一次，仍
+			// 失败才交「结果未知」——盲删可能删掉活渠道，不删则重复
+			// 提交会再建一条，重试是两头代价最小的那一头。
+			rid, found, lerr = looker.FindChannelByName(p.pctx, p.name)
+		}
+		switch {
+		case lerr != nil:
+			res.msg += "（结果未知，请上站点按名核对）"
+		case found:
+			res = pushedResult{ok: true, newapiID: rid, recovered: true, pool: pool}
+		}
+		return res
+	}
+	if len(newIDs) != 1 {
+		return pushedResult{msg: "new-api 响应缺少渠道 id，请稍后重试"}
+	}
+	return pushedResult{ok: true, newapiID: newIDs[0], pool: pool}
+}
+
+// withTemplateProxy routes a call through the template's egress proxy — the
+// sealed address snapshotted into the spec at submission: the create of a
+// channel and the channel test go the way the channel's traffic will. A
+// proxy that cannot be opened or parsed counts as not configured: the call
+// goes direct and its own result says what the route is worth.
+func withTemplateProxy(ctx context.Context, sealed []byte) context.Context {
+	if len(sealed) == 0 || runtime.Box() == nil {
+		return ctx
+	}
+	plain, err := runtime.Box().ChannelKey.Open(ProxyField, sealed)
+	if err != nil {
+		return ctx
+	}
+	if pctx, err := newapi.WithProxy(ctx, string(plain)); err == nil {
+		return pctx
+	}
+	return ctx
+}
+
+// recordMatches is stage four: 落库与回填。主表一行（提交的配置：分类/模型/
+// 模式/RPM/代理/模型映射），命中的渠道挂 supply_id 作子表行；落库失败时
+// 站点上的渠道逐一补偿删除（无主孤儿清零），随后按远端 id 回填投放缓存。
+func recordMatches(ctx context.Context, orm *gorm.DB, prep *matchPrep, owner Owner, attachTo int, hits []matchedHit, matches []MatchOutcome, done []pushedOne, chs []NewChannel, results []pushedResult, poolPick []int) (CreateResult, error) {
 	var proxyLine string
-	if len(proxyLines) == 1 {
-		proxyLine = proxyLines[0]
+	if len(prep.proxyLines) == 1 {
+		proxyLine = prep.proxyLines[0]
 	}
 	var mmOf struct {
 		ModelMapping string `json:"model_mapping"`
 	}
-	_ = json.Unmarshal(req.Extra, &mmOf) // 非 JSON 已被 ParseExtra 拒过；映射显式落主表列
+	_ = json.Unmarshal(prep.req.Extra, &mmOf) // 非 JSON 已被 ParseExtra 拒过；映射显式落主表列
 	supply := models.Supply{OwnerUserId: int(owner.UserID), AdminId: int(owner.AdminID),
-		Label: batchLabel, Type: req.Type, GroupID: req.GroupID, Models: strings.Join(want, ","),
-		Mode: mode, MultiKeyMode: req.MultiKeyMode, Proxy: proxyLine,
-		RpmLimit: req.RpmLimit, RpmRampMinutes: req.RpmRampMinutes,
+		Label: prep.batchLabel, Type: prep.req.Type, GroupID: prep.req.GroupID, Models: strings.Join(prep.want, ","),
+		Mode: prep.mode, MultiKeyMode: prep.req.MultiKeyMode, Proxy: proxyLine,
+		RpmLimit: prep.req.RpmLimit, RpmRampMinutes: prep.req.RpmRampMinutes,
 		ModelMapping: mmOf.ModelMapping,
-		Extra:        req.Extra, KeyCount: keyCount, Status: 1}
-	if req.RequestId != "" {
-		rid := req.RequestId
+		Extra:        prep.req.Extra, KeyCount: prep.keyCount, Status: 1}
+	if prep.req.RequestId != "" {
+		rid := prep.req.RequestId
 		supply.RequestId = &rid
 	}
 	ids, err := func() ([]int, error) {
@@ -1276,7 +1391,7 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 		// 一条都没记下，它们的池代理计数也还回（没成的在上面已还）。
 		for _, d := range done {
 			if derr := d.pool.API.DeleteChannel(ctx, d.newapiID); derr != nil {
-				log.Printf("compensate: delete new-api channel %d after failed record: %v", d.newapiID, derr)
+				log.Printf("compensate: delete %s after failed record: %v", naslog.KV("pool", d.pool.ID, "site_channel", d.newapiID), derr)
 			}
 		}
 		for i := range hits {
@@ -1293,6 +1408,7 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 	// 紧跟着的第一次启停会把渠道当成「站点不可读」（t.down）而不推
 	// 送。新渠道几乎总在站点列表的最新一页——按远端 id 认领，逐站点处理；
 	// 不在页里的按 id 点读兜底。
+	pools := runtime.Pools()
 	byPool := map[int64][]int{}
 	for k, d := range done {
 		byPool[d.pool.ID] = append(byPool[d.pool.ID], k)
@@ -1314,7 +1430,7 @@ func createMatched(ctx context.Context, orm *gorm.DB, req CreateRequest, label, 
 	if supplyID == 0 {
 		supplyID = int(supply.Id)
 	}
-	return CreateResult{Channels: out, Label: batchLabel, SupplyID: supplyID, Matches: matches}, nil
+	return CreateResult{Channels: out, Label: prep.batchLabel, SupplyID: supplyID, Matches: matches}, nil
 }
 
 // backfillFreshCache 回填刚推送成功的渠道：按站点最新一页认领远端 id，把
@@ -1327,7 +1443,7 @@ func backfillFreshCache(ctx context.Context, orm *gorm.DB, pool *connection.Pool
 	}
 	cs, _, err := pool.API.RecentChannels(ctx, 1)
 	if err != nil {
-		log.Printf("list freshly pushed channels of pool %d: %v", pool.ID, err)
+		log.Printf("list freshly pushed channels %s: %v", naslog.KV("pool", pool.ID), err)
 	}
 	byID := map[int]*newapi.Channel{}
 	for i := range cs {
@@ -1340,7 +1456,7 @@ func backfillFreshCache(ctx context.Context, orm *gorm.DB, pool *connection.Pool
 		if row == nil {
 			ch, perr := pool.API.Channel(ctx, newID)
 			if perr != nil {
-				log.Printf("read back freshly pushed channel %d of pool %d: %v", newID, pool.ID, perr)
+				log.Printf("read back freshly pushed %s: %v", naslog.KV("pool", pool.ID, "site_channel", newID), perr)
 				continue
 			}
 			row = &ch
@@ -1351,7 +1467,7 @@ func backfillFreshCache(ctx context.Context, orm *gorm.DB, pool *connection.Pool
 	}
 	if len(cache) > 0 {
 		if _, cerr := CacheStates(ctx, orm, pool.ID, cache); cerr != nil {
-			log.Printf("cache freshly pushed channels of pool %d: %v", pool.ID, cerr)
+			log.Printf("cache freshly pushed channels %s: %v", naslog.KV("pool", pool.ID), cerr)
 		}
 	}
 }

@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"unicode"
@@ -51,7 +50,7 @@ const maxTypeModels = 200
 // models.AllowedChannelTypes（模板校验与迁移同源，别处不要另抄一份）。
 func (e *TypeModels) Save(ctx context.Context, req dto.TypeModelsSaveReq, by int, byName string) error {
 	if !slices.Contains(models.AllowedChannelTypes, req.ChannelType) {
-		return ValidationError{errors.New("不支持的供应商类型（仅 OpenAI/Azure/Anthropic/OpenRouter/Gemini/AWS/VertexAI）")}
+		return verrf("不支持的供应商类型（仅 OpenAI/Azure/Anthropic/OpenRouter/Gemini/AWS/VertexAI）")
 	}
 	names := channels.ModelList(req.Models)
 	for _, n := range names {
@@ -60,10 +59,10 @@ func (e *TypeModels) Save(ctx context.Context, req dto.TypeModelsSaveReq, by int
 		}
 	}
 	if len(names) > maxTypeModels {
-		return ValidationError{fmt.Errorf("模型数超过上限 %d", maxTypeModels)}
+		return verrf("模型数超过上限 %d", maxTypeModels)
 	}
 	if len(names) == 0 {
-		return ValidationError{errors.New("清单不能为空：该类型必须保留可选模型（如需还原名单请重置数据）")}
+		return verrf("清单不能为空：该类型必须保留可选模型（如需还原名单请重置数据）")
 	}
 	// 停用名单 ⊆ 清单：校验过的名字收敛进集合，其余忽略（停用是清单的
 	// 子集状态，不是独立名单——保存永远以全量名单为准）
@@ -83,7 +82,7 @@ func (e *TypeModels) Save(ctx context.Context, req dto.TypeModelsSaveReq, by int
 		}
 	}
 	if len(offList) >= len(names) {
-		return ValidationError{errors.New("至少保留一个启用中的模型：清单不允许全部停用")}
+		return verrf("至少保留一个启用中的模型：清单不允许全部停用")
 	}
 	joined := strings.Join(names, ",")
 	joinedOff := strings.Join(offList, ",")
@@ -117,10 +116,10 @@ func (e *TypeModels) Save(ctx context.Context, req dto.TypeModelsSaveReq, by int
 func validModelName(name string) error {
 	n := utf8.RuneCountInString(name)
 	if n < 1 || n > 128 {
-		return ValidationError{errors.New("模型名须为 1–128 个字符")}
+		return verrf("模型名须为 1–128 个字符")
 	}
 	if strings.ContainsFunc(name, unicode.IsSpace) || strings.ContainsFunc(name, unicode.IsControl) || strings.Contains(name, ",") {
-		return ValidationError{fmt.Errorf("模型名 %s 含逗号、空白或控制字符", name)}
+		return verrf("模型名 %s 含逗号、空白或控制字符", name)
 	}
 	return nil
 }
@@ -142,7 +141,7 @@ func rejectDisabledModels(orm *gorm.DB, channelType int, names []string) error {
 	disabled := channels.ModelList(row.Disabled)
 	for _, m := range names {
 		if slices.Contains(disabled, m) {
-			return ValidationError{fmt.Errorf("模型 %s 已在「可选模型」页停用（如需选用请先到该页启用）", m)}
+			return verrf("模型 %s 已在「可选模型」页停用（如需选用请先到该页启用）", m)
 		}
 	}
 	return nil
@@ -184,9 +183,9 @@ func checkTypeModels(orm *gorm.DB, bound []models.ChannelGroup, claimed string) 
 	for _, m := range channels.ModelList(claimed) {
 		if disabled[m] {
 			if source == "group" {
-				return ValidationError{fmt.Errorf("模型 %s 已在「可选模型」页停用（如需选用请先到该页启用）", m)}
+				return verrf("模型 %s 已在「可选模型」页停用（如需选用请先到该页启用）", m)
 			}
-			return ValidationError{fmt.Errorf("模型 %s 已停用（可在「可选模型」页启用）", m)}
+			return verrf("模型 %s 已停用（可在「可选模型」页启用）", m)
 		}
 		if source == "group" {
 			for _, g := range scoped {
@@ -195,7 +194,7 @@ func checkTypeModels(orm *gorm.DB, bound []models.ChannelGroup, claimed string) 
 				if len(allowed) == 0 || slices.Contains(allowed, m) {
 					continue
 				}
-				return ValidationError{fmt.Errorf("模型 %s 不在渠道分组 %s 的可用模型范围内（可在「渠道分组」页调整）", m, g.Name)}
+				return verrf("模型 %s 不在渠道分组 %s 的可用模型范围内（可在「渠道分组」页调整）", m, g.Name)
 			}
 			continue
 		}
@@ -204,7 +203,7 @@ func checkTypeModels(orm *gorm.DB, bound []models.ChannelGroup, claimed string) 
 		if len(allowed) == 0 || slices.Contains(allowed, m) {
 			continue
 		}
-		return ValidationError{fmt.Errorf("模型 %s 不在该供应商类型的可选模型清单中（可在「可选模型」页调整）", m)}
+		return verrf("模型 %s 不在该供应商类型的可选模型清单中（可在「可选模型」页调整）", m)
 	}
 	return nil
 }

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeAll } from 'vitest'
+import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import ElementPlus from 'element-plus'
@@ -371,5 +371,61 @@ describe('TemplatesPanel 编辑弹窗的渠道分组只读', () => {
     expect((inputs[3].element as HTMLInputElement).value).toBe('gpt-4o')
     expect(wrapper.get('.el-dialog').text()).toContain(t('nasub.templates.channelGroupLocked'))
     wrapper.unmount()
+  })
+})
+
+/**
+ * 停用不再是一步到位：开关关掉先出确认弹窗（名下还有多少渠道在跑、要不要
+ * 一并停），模板自己此刻还没停——弹窗替身只负责把「谁被点名」摆出来。行开
+ * 关在 ProTable 的默认插槽里（替身不渲染），这里直接调面板上的同一入口。
+ */
+describe('TemplatesPanel 停用确认', () => {
+  const mountPanel = async() => {
+    const wrapper = mount(TemplatesPanel, {
+      global: {
+        plugins: [ElementPlus],
+        stubs: {
+          teleport: true,
+          ProTable: { template: '<div class="protable-stub"><slot name="search" /><slot name="toolbar" /></div>' },
+          DisableConfirmDialog: {
+            props: ['visible', 'targets'],
+            template: '<div v-if="visible" class="disable-stub">{{ JSON.stringify(targets) }}</div>'
+          },
+          ...selectStubs
+        }
+      }
+    })
+    await flushPromises()
+    return wrapper
+  }
+  const pointed = (wrapper: Awaited<ReturnType<typeof mountPanel>>) =>
+    JSON.parse(wrapper.find('.disable-stub').text()) as Array<{ kind: string; id: number; name: string }>
+  const toggle = (wrapper: Awaited<ReturnType<typeof mountPanel>>, enabled: boolean) =>
+    (wrapper.vm as unknown as { toggleEnabled(row: { id: number; name: string }, enabled: boolean): Promise<void> })
+      .toggleEnabled({ id: 21, name: 'gpt-4o 模板' }, enabled)
+
+  beforeEach(() => {
+    mocks.setTemplateStatus.mockClear()
+  })
+
+  it('开关关掉先出确认弹窗：此刻模板没停，弹窗点名的是这一个模板', async() => {
+    const wrapper = await mountPanel()
+    expect(wrapper.find('.disable-stub').exists()).toBe(false)
+
+    await toggle(wrapper, false)
+    await flushPromises()
+
+    expect(mocks.setTemplateStatus).not.toHaveBeenCalled()
+    expect(pointed(wrapper)).toEqual([{ kind: 'template', id: 21, name: 'gpt-4o 模板' }])
+  })
+
+  it('开关打开照旧一步到位（启用没有影响面可看）', async() => {
+    const wrapper = await mountPanel()
+
+    await toggle(wrapper, true)
+    await flushPromises()
+
+    expect(mocks.setTemplateStatus).toHaveBeenCalledWith(21, true)
+    expect(wrapper.find('.disable-stub').exists()).toBe(false)
   })
 })

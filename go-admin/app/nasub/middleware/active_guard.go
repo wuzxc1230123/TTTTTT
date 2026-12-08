@@ -5,6 +5,7 @@ import (
 	"github.com/go-admin-team/go-admin-core/v2/jwtauth/user"
 
 	"go-admin/app/nasub/runtime"
+	"go-admin/app/nasub/service/accountstate"
 	"go-admin/app/nasub/service/audit"
 )
 
@@ -19,6 +20,11 @@ const activeKey = "nasub.account_active"
 // a disabled supplier with a live session gets a fixed 403 text and an audit
 // row, the same shape SupplierGuard answers with. Admins carry status '2' and
 // pass untouched.
+//
+// The status is read on every request, so a disable takes effect at once.
+// When the database cannot answer, the last readable conclusion stands
+// (service/accountstate) — a disabled account stays out through a database
+// failure — and only an account with no conclusion on record goes through.
 func ActiveGuard() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id := user.GetUserId(c)
@@ -42,13 +48,22 @@ func ActiveGuard() gin.HandlerFunc {
 		var n int64
 		if err := orm.WithContext(c.Request.Context()).Raw(
 			"SELECT COUNT(*) FROM sys_user WHERE user_id = ? AND status = '2'", id).Scan(&n).Error; err != nil {
-			// DB failure must not lock every supplier out: fail open, the
-			// framework's own layers still answer.
+			// The database cannot answer. That must not lock every supplier
+			// out — but it must not let a disabled account in either: the
+			// last readable conclusion stands (the guard remembers each one,
+			// and so does the status flip itself). Only an account with no
+			// conclusion goes through, exactly as before.
+			if active, ok := accountstate.Last(id); ok && !active {
+				c.Set(activeKey, false)
+				refuseInactive(c, id)
+				return
+			}
 			c.Set(activeKey, true)
 			c.Next()
 			return
 		}
 		active := n > 0
+		accountstate.Remember(id, active)
 		c.Set(activeKey, active)
 		if active {
 			c.Next()

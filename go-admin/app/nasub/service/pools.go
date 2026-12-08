@@ -8,6 +8,7 @@ import (
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
 	"gorm.io/gorm"
 
+	"go-admin/app/nasub/dbx"
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/audit"
@@ -58,18 +59,12 @@ func (e *Pools) GetPage(c *dto.PoolsGetPageReq, list *[]dto.PoolView, count *int
 	if c.Name != "" {
 		q = q.Where("name LIKE ? ESCAPE '\\'", "%"+channels.EscapeLike(c.Name)+"%")
 	}
-	switch c.All {
-	case "", "enabled":
-		q = q.Where("accept_new = ?", true)
-	case "disabled":
-		q = q.Where("accept_new = ?", false)
-	case "all":
-	}
+	q = dbx.EnabledScope(q, "accept_new", c.All)
 	if err := q.Count(count).Error; err != nil {
 		e.Log.Errorf("nasub pools count: %s", err)
 		return err
 	}
-	if err := q.Limit(c.GetPageSize()).Offset((c.GetPageIndex() - 1) * c.GetPageSize()).Find(&rows).Error; err != nil {
+	if err := dbx.PageScope(q, c.GetPageIndex(), c.GetPageSize()).Find(&rows).Error; err != nil {
 		e.Log.Errorf("nasub pools page: %s", err)
 		return err
 	}
@@ -82,7 +77,7 @@ func (e *Pools) Get(id int, out *dto.PoolView) error {
 	var row models.Pool
 	if err := e.Orm.First(&row, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ValidationError{errors.New("站点不存在")}
+			return verrf("站点不存在")
 		}
 		return err
 	}
@@ -130,7 +125,7 @@ func (e *Pools) Groups(ctx context.Context, id int) ([]string, error) {
 	p := runtime.Pools().Get(int64(id))
 	if p == nil || p.API == nil {
 		// 占位 Pool（连接失败）的 API 为 nil，直接调会 panic
-		return nil, ValidationError{errors.New("站点不存在或连接不可用")}
+		return nil, verrf("站点不存在或连接不可用")
 	}
 	return p.API.Groups(ctx)
 }

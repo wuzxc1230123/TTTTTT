@@ -169,6 +169,11 @@
   &.ga-dlg--sm { width: min(960px, 92vw) !important; }
   &.ga-dlg--md { width: min(1120px, 92vw) !important; }
 
+  // 宽弹窗例外通道（反方向）：列多且带长文案的表格（失联渠道的批次明细：
+  // 来源 + 旧钥胶囊 + 处置约 1260）挂 ga-dlg--lg。只在需要的视图上挂，
+  // 平时仍是统一大窗。
+  &.ga-dlg--lg { width: min(1320px, 96vw) !important; }
+
   .el-dialog__header {
     padding: 15px 20px;
     margin-right: 0;

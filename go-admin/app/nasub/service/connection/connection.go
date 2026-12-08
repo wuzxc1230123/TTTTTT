@@ -160,7 +160,17 @@ func Fixed(ps ...*Pool) *Pools {
 	return out
 }
 
+// The readers below answer for a set that was never loaded too: the runtime
+// holds no pool set until Reload first succeeds (a failed startup read leaves
+// it nil until the retry pass). A request that reached a nil set here used to
+// die on a nil dereference — a template saved for a pool that is not live is
+// the service's UpstreamError, not a panic in the handler.
+
+// List is every pool, in id order, the first the home.
 func (p *Pools) List() []*Pool {
+	if p == nil {
+		return nil
+	}
 	out := make([]*Pool, len(p.slots))
 	for i, s := range p.slots {
 		out[i] = s.p.Load()
@@ -170,6 +180,9 @@ func (p *Pools) List() []*Pool {
 
 // Get is nil for an id that is not a pool.
 func (p *Pools) Get(id int64) *Pool {
+	if p == nil {
+		return nil
+	}
 	for _, s := range p.slots {
 		if s.id == id {
 			return s.p.Load()
@@ -180,7 +193,7 @@ func (p *Pools) Get(id int64) *Pool {
 
 // Home is the pool with the smallest id, whose quota unit the pages show.
 func (p *Pools) Home() *Pool {
-	if len(p.slots) == 0 {
+	if p == nil || len(p.slots) == 0 {
 		return nil
 	}
 	return p.slots[0].p.Load()
@@ -191,6 +204,9 @@ func (p *Pools) Home() *Pool {
 // the in-memory unit — waiting for the next reload would keep billing through
 // the stale one. Nothing happens when the pool is missing or already at qpu.
 func (p *Pools) RefreshQuotaPerUnit(id int64, qpu float64) {
+	if p == nil {
+		return
+	}
 	for _, s := range p.slots {
 		if s.id != id {
 			continue

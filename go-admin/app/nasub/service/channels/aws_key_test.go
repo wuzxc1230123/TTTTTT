@@ -51,7 +51,7 @@ func TestParseAwsClaudeProxyKey(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			key, base, err := parseAwsClaudeProxyKey(tc.raw)
+			key, base, err := parseAwsClaudeProxyKey(tc.raw, nil)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("parseAwsClaudeProxyKey(%q) err = %v, want contains %q", tc.raw, err, tc.wantErr)

@@ -101,12 +101,41 @@ func (q *Queue) RedisOpt() asynq.RedisClientOpt {
 	}
 }
 
+// An id names the subject and the slice of time its ask fell in: asks for the
+// same pool or channel inside one slice coalesce into one task, and the next
+// slice gets a fresh id.
+//
+// The ids used to be fixed per subject ("poolsync:7", "billcheck:42"), so a
+// subject had at most one task of its kind at a time. Asynq keeps a task's id
+// for as long as it keeps the task — 90 days for an archived one — so a sync
+// round that timed out three times (parked on its pool's lock behind a long
+// resync) took its pool's id away for 90 days: every later ask for a refresh
+// round was refused as a duplicate, the refusal being silent by design, and
+// the pool synced no more. Ten seconds is longer than two asks for the same
+// read can be apart by accident, and a tombstone now costs one beat at most.
+// A second task racing a chain is safe by construction — a bill check that
+// arrives before its row is due reads nothing, and the pool's lock serializes
+// the rest.
+const idSlice = 10 * time.Second
+
+// taskIDSlice is the slice of time now falls in.
+func taskIDSlice(now time.Time) int64 { return now.UnixNano() / int64(idSlice) }
+
+// poolSyncID is the task id of the sync round asked for poolID at now.
+func poolSyncID(poolID int64, now time.Time) string {
+	return fmt.Sprintf("poolsync:%d:%d", poolID, taskIDSlice(now))
+}
+
+// billCheckID is the task id of the bill check asked for a channel at now.
+func billCheckID(p BillCheckPayload, now time.Time) string {
+	return fmt.Sprintf("billcheck:%d:%d", p.ChannelID, taskIDSlice(now))
+}
+
 // EnqueueBillCheck schedules a bill-check task on the high-priority queue after
-// delay. The task id deduplicates pending/active checks per channel: whoever
-// asks for a channel's check — the registration, the regular round, the
-// startup seeding — it has at most one task of this kind at a time.
+// delay: whoever asks for a channel's check inside one slice — the
+// registration, the regular round, the startup seeding — lands on one task.
 func (q *Queue) EnqueueBillCheck(ctx context.Context, p BillCheckPayload, delay time.Duration) error {
-	return q.enqueueBillCheck(ctx, p, delay, fmt.Sprintf("billcheck:%d", p.ChannelID))
+	return q.enqueueBillCheck(ctx, p, delay, billCheckID(p, time.Now()))
 }
 
 // RequeueBillCheck schedules the follow-up of a running bill check — the
@@ -124,11 +153,12 @@ func (q *Queue) RequeueBillCheck(ctx context.Context, p BillCheckPayload, fire t
 	return q.enqueueBillCheck(ctx, p, time.Until(fire), BillCheckRequeueID(p, fire))
 }
 
-// BillCheckRequeueID is the task id of a bill check's follow-up due at fire.
-// It never equals the channel's own id (EnqueueBillCheck), which the running
-// task still holds.
+// BillCheckRequeueID is the task id of a bill check's follow-up due at fire:
+// named by the moment it is due — "at" tells it apart from a slice id, the
+// two being numbers of different magnitudes — so two paths asking for the
+// same read at the same moment land on one task.
 func BillCheckRequeueID(p BillCheckPayload, fire time.Time) string {
-	return fmt.Sprintf("billcheck:%d:%d", p.ChannelID, fire.Unix())
+	return fmt.Sprintf("billcheck:%d:at%d", p.ChannelID, fire.Unix())
 }
 
 func (q *Queue) enqueueBillCheck(ctx context.Context, p BillCheckPayload, delay time.Duration, taskID string) error {
@@ -157,8 +187,6 @@ func (q *Queue) enqueueBillCheck(ctx context.Context, p BillCheckPayload, delay 
 }
 
 // EnqueuePoolSync schedules one sync round for poolID on the default queue.
-// Uses TaskID (released as soon as the task finishes, unlike Unique TTL which
-// blocked fast follow-up passes for 30s).
 func (q *Queue) EnqueuePoolSync(ctx context.Context, poolID int64, delay time.Duration) error {
 	if q == nil || q.client == nil || poolID <= 0 {
 		return nil
@@ -173,7 +201,7 @@ func (q *Queue) EnqueuePoolSync(ctx context.Context, poolID int64, delay time.Du
 	opts := []asynq.Option{
 		asynq.Queue(QueueDefault),
 		asynq.ProcessIn(delay),
-		asynq.TaskID(fmt.Sprintf("poolsync:%d", poolID)),
+		asynq.TaskID(poolSyncID(poolID, time.Now())),
 		asynq.MaxRetry(2),
 		asynq.Timeout(5 * time.Minute),
 	}
@@ -228,6 +256,27 @@ type CursorStore struct {
 	mem     map[int64]PoolCursor
 	seen    map[int64]map[int]bool
 	backlog map[int64][]int
+	// redisDown is set while a Redis write is failing, so the failure is
+	// logged once per outage (see redisErr).
+	redisDown bool
+}
+
+// redisErr notes how a Redis write went. Memory is what the process reads;
+// Redis holds only the copy a restart resumes from, so a failed write costs
+// nothing until then — worth one line when it starts (a restart would resume
+// from the last stored copy: an older tail, a pass nobody needed), not one
+// per round, and one when it ends. Called with s.mu not held.
+func (s *CursorStore) redisErr(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case err == nil && s.redisDown:
+		s.redisDown = false
+		log.Print("nasub cursor store: Redis writes are back")
+	case err != nil && !s.redisDown:
+		s.redisDown = true
+		log.Printf("nasub cursor store: Redis write failed, cursors stay in memory meanwhile (a restart resumes from the last stored copy): %v", err)
+	}
 }
 
 // NewCursorStore creates a Redis-backed (or in-memory if rdb == nil) store.
@@ -274,7 +323,7 @@ func (s *CursorStore) Save(ctx context.Context, poolID int64, c PoolCursor) {
 	s.mu.Unlock()
 	if s.rdb != nil {
 		if raw, err := json.Marshal(c); err == nil {
-			_ = s.rdb.Set(ctx, cursorKey(poolID), raw, 7*24*time.Hour).Err()
+			s.redisErr(s.rdb.Set(ctx, cursorKey(poolID), raw, 7*24*time.Hour).Err())
 		}
 	}
 }
@@ -302,7 +351,8 @@ func (s *CursorStore) AddPassSeen(ctx context.Context, poolID int64, ids []int) 
 		pipe := s.rdb.Pipeline()
 		pipe.SAdd(ctx, key, members...)
 		pipe.Expire(ctx, key, 24*time.Hour)
-		_, _ = pipe.Exec(ctx)
+		_, err := pipe.Exec(ctx)
+		s.redisErr(err)
 	}
 }
 
@@ -365,11 +415,11 @@ func (s *CursorStore) SaveBacklog(ctx context.Context, poolID int64, ids []int) 
 	if s.rdb != nil {
 		key := backlogKey(poolID)
 		if len(ids) == 0 {
-			_ = s.rdb.Del(ctx, key).Err()
+			s.redisErr(s.rdb.Del(ctx, key).Err())
 			return
 		}
 		if raw, err := json.Marshal(ids); err == nil {
-			_ = s.rdb.Set(ctx, key, raw, 24*time.Hour).Err()
+			s.redisErr(s.rdb.Set(ctx, key, raw, 24*time.Hour).Err())
 		}
 	}
 }

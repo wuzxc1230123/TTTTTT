@@ -50,6 +50,31 @@ func TestRoundBudget(t *testing.T) {
 	}
 }
 
+// 清扫每天一遍：冻结失败的重试（两分钟一拍）不再把 48 小时窗口向站点重读
+// 一遍——读过的行到那时又到期了，读回的只是同一批数字。当天首轮（含重启后
+// 的追赶轮）扫，同一天的重试不扫，第二天照旧。
+func TestDaySweepsRunOnceADay(t *testing.T) {
+	var s daySweeps
+	first := time.Date(2026, 12, 6, 0, 5, 0, 0, time.UTC)
+	if !s.due(first) {
+		t.Fatal("the day's first round owes its sweep")
+	}
+	s.done(first)
+	for _, at := range []time.Time{first.Add(dailyRetry), first.Add(12 * time.Hour), first.Add(23*time.Hour + 50*time.Minute)} {
+		if s.due(at) {
+			t.Fatalf("a retry at %s must not sweep again", at)
+		}
+	}
+	next := first.Add(24 * time.Hour)
+	if !s.due(next) {
+		t.Fatal("the next day's round owes its sweep")
+	}
+	s.done(next)
+	if s.due(next.Add(dailyRetry)) {
+		t.Fatal("the next day's retry must not sweep again")
+	}
+}
+
 // sweep 的时间盒：整轮剩余预算扣掉冻结预留——积压天的常规轮里 sweep 一直
 // 读到 00:25（墙 00:30 − 5 分钟），不再卡老的 3 分钟盒；剩余不足预留的短轮
 // 退到保底盒；剩余比保底还小的裸上下文整个剩余给 sweep；没有 deadline 的

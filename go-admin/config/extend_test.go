@@ -199,6 +199,32 @@ func TestShutdownBudgetOverrun(t *testing.T) {
 	}
 }
 
+// The settings file is the fallback source for the master key; a deployment
+// that still relies on it should hear so at boot (decision point D4), which
+// needs Resolve to say which source it used.
+func TestMasterKeyProvenanceFollowsTheEnvironment(t *testing.T) {
+	n := NaSub{MasterKey: strings.Repeat("k", 32)}
+	t.Setenv(MasterKeyEnv, "")
+	got, err := n.Resolve()
+	if err != nil {
+		t.Fatalf("key from the settings file: %v", err)
+	}
+	if !got.MasterKeyFromFile {
+		t.Errorf("without %s the key comes from the settings file and must say so", MasterKeyEnv)
+	}
+	t.Setenv(MasterKeyEnv, strings.Repeat("e", 32))
+	got, err = n.Resolve()
+	if err != nil {
+		t.Fatalf("key from the environment: %v", err)
+	}
+	if got.MasterKeyFromFile {
+		t.Errorf("with %s set the settings file is not consulted for the key", MasterKeyEnv)
+	}
+	if string(got.MasterKey) != strings.Repeat("e", 32) {
+		t.Errorf("the environment must win over the settings file")
+	}
+}
+
 func TestNaSubTunablesDefaultsAndBounds(t *testing.T) {
 	// A config that passes the required checks, so only the tunables vary.
 	base := func(mod func(*NaSub)) NaSub {

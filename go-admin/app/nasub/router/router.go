@@ -29,9 +29,9 @@ func InitRouter() {
 		log.Fatal("not found engine...")
 		os.Exit(-1)
 	}
-	switch h.(type) {
+	switch h := h.(type) {
 	case *gin.Engine:
-		r = h.(*gin.Engine)
+		r = h
 	default:
 		log.Fatal("not support other engine")
 		os.Exit(-1)
@@ -41,7 +41,8 @@ func InitRouter() {
 	setup.Validate()
 
 	// 构建运行时（主密钥盒 / Mongo 懒连接 / 打开已存站点）。校验失败在上面
-	// 已经退出；这里的错误只剩"站点打不开"，按站点降级而非终止。
+	// 已经退出；这里剩下的错误是主密钥核对不过（库内凭据不是这把钥匙封的），
+	// 同样终止——站点打不开按站点降级，走不到这里。
 	if err := runtime.Setup(context.Background()); err != nil {
 		log.Fatalf("nasub: %v", err)
 		os.Exit(1)

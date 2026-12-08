@@ -6,8 +6,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	jwt "github.com/go-admin-team/go-admin-core/v2/jwtauth"
-
-	"go-admin/common/middleware"
 )
 
 func init() {
@@ -19,8 +17,7 @@ func init() {
 // 是敏感操作、审计留痕。
 func registerPoolsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.Pools{}
-	r := v1.Group("/nasub/pools").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.SupplierGuard()).Use(nasubmw.Audit())
+	r := newGroup(v1, authMiddleware, "/nasub/pools", nasubmw.SupplierGuard(), nasubmw.Audit())
 	{
 		r.GET("", api.GetPage)
 		r.GET("/:id", api.Get)

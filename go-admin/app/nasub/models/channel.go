@@ -104,6 +104,19 @@ type ChannelPlacement struct {
 	StatusDirty      bool
 	ConfigDirty      bool
 	KeysDirty        bool
+	// KeyStaleAt 是「换钥未送达」的标记（Unix 秒，0 = 无）：带新密钥的修改没能
+	// 送到这个站点，站点上跑的仍是上一把密钥。只由带密钥的修改写与清（送达
+	// 即清）、创建成功清零——worker 的补推是不带密钥字段的 patch，补不上密钥，
+	// 所以它永不动这一列，config_dirty 被补推清掉之后这个标记还在。方案 B 不
+	// 存密钥，事后无法补推：处置只有重新提交密钥；若因泄露换钥，旧钥在这个
+	// 站点一直有效——它是唯一同时是安全敞口的同步问题（StaleKeyHint）。
+	KeyStaleAt int64
+	// KeyStaleStopped 是「旧钥投放已停」的标记（Unix 秒，0 = 未停）：站点
+	// 恢复可达后，带 key_stale_at 的投放不允许再带着旧密钥恢复服务——
+	// 恢复轮把该投放停掉（worker 的 stopStaleKeys，方案决策点 D3C）并记下
+	// 时刻。重新提交密钥送达该站（MarkKeyRotation fresh）即清零，并按
+	// want_status 重新收敛启停。与 key_stale_at 一样，只由密钥链路写与清。
+	KeyStaleStopped int64
 	// Abandoned 是补推放弃的终态标记（GiveUpDirty 置位，MarkDirty 清零）：
 	// 停泊投放的脏标志保留的是"与站点不一致"的事实，但不再代表一次在途
 	// 的投递——派生口径（批次在途判据、承载判据、快照降级）必须把它排除，

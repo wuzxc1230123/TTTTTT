@@ -15,8 +15,10 @@ import (
 
 // 主表「同步错误」列的聚合（supplySyncErrors / SupplyRow.sync_errors）：
 //   - 与同步链路同源——投放状态机非 done/gone、远端上架状态非 published、
-//     快照状态 3（自动禁用）三类，三项全无问题的渠道不产出条目；
-//   - error 文本对供应商剥掉（placementsView 的 Error 同防线）；
+//     快照状态 3（自动禁用）、仍在跑上一把密钥的投放（key_stale_at）四类，
+//     四项全无问题的渠道不产出条目；
+//   - error 文本对供应商剥掉（placementsView 的 Error 同防线）；提示是我们
+//     自己的处置文案，供应商照收；
 //   - 每批封顶 supplySyncErrorCap，sync_error_count 留未封顶总数；
 //   - 软删渠道/投放不进聚合。
 //
@@ -85,14 +87,30 @@ func TestSupplySyncErrors(t *testing.T) {
 	if err := db.Exec("UPDATE nasub_channel SET deleted_at = 1 WHERE id = 609").Error; err != nil {
 		t.Fatalf("soft delete 609: %v", err)
 	}
+	const staleAt = 1_800_000_000
+	seedCh(610, 1, 1) // 换钥未送达：其余全收敛——单凭仍在跑旧钥的站点也产出条目
+	seedPl(610, 1, "created", "", `{"supplier_publication":{"state":"published"}}`, false)
+	seedCh(611, 1, 1) // 换钥未送达，但站点后来删了这条渠道：旧钥随之失效，不算敞口
+	seedPl(611, 1, "created", "", "", false)
+	seedCh(612, 1, 1) // 创建失败的投放带着换钥标记（不该有的组合）：只按创建失败算
+	seedPl(612, 1, "failed", "HTTP 500: boom", "", false)
+	seedCh(613, 1, 1) // 换钥未送达 + 改动待补推：旧钥提示盖过推送态那条
+	seedPl(613, 1, "created", "", "", true)
+	if err := db.Exec("UPDATE nasub_channel_placement SET key_stale_at = ? WHERE channel_id IN (610, 611, 612, 613)",
+		staleAt).Error; err != nil {
+		t.Fatalf("seed key_stale_at: %v", err)
+	}
+	if err := db.Exec("UPDATE nasub_channel_placement SET state_at = ? WHERE channel_id = 611", staleAt-3600).Error; err != nil {
+		t.Fatalf("seed state_at 611: %v", err)
+	}
 
 	issues, counts, err := supplySyncErrors(context.Background(), db, []int{61}, false)
 	if err != nil {
 		t.Fatalf("supplySyncErrors: %v", err)
 	}
 	got := issues[61]
-	if counts[61] != 6 || len(got) != 6 {
-		t.Fatalf("应 6 条问题（602-605、607、608），得 count=%d len=%d: %+v", counts[61], len(got), got)
+	if counts[61] != 9 || len(got) != 9 {
+		t.Fatalf("应 9 条问题（602-605、607、608、610、612、613），得 count=%d len=%d: %+v", counts[61], len(got), got)
 	}
 	byID := map[int]SupplySyncError{}
 	for _, is := range got {
@@ -111,14 +129,28 @@ func TestSupplySyncErrors(t *testing.T) {
 		t.Fatalf("602 应 failed + error 原文: %+v", is)
 	}
 	// 创建失败（state=failed 投放）带重提交提示——我们自己的文案，非站点原话
-	if is := byID[602]; is.Hint != ResubmitKeyHint {
+	if is := byID[602]; is.Hint != ResubmitKeyHint || is.HintCode != hintResubmitKey {
 		t.Fatalf("602 创建失败应带重提交提示: %+v", is)
 	}
 	if is := byID[603]; is.PushState != "partial" || is.Error != "" {
 		t.Fatalf("603 应 partial 且无 error: %+v", is)
 	}
-	if is := byID[603]; is.Hint != "" {
-		t.Fatalf("603 无 failed 投放不应带提示: %+v", is)
+	if is := byID[603]; is.Hint != "" || is.StaleKeys != 0 {
+		t.Fatalf("603 只有待补推的改动、没有换钥痕迹，不应带提示: %+v", is)
+	}
+	// 换钥未送达：推送态已收敛也单列出来（补推清得掉 config_dirty，清不掉它）
+	if is := byID[610]; is.PushState != "" || is.Error != "" || is.StaleKeys != 1 || is.StaleKeysSince != staleAt ||
+		is.Hint != StaleKeyHint || is.HintCode != hintStaleKey {
+		t.Fatalf("610 应只报换钥未送达（1 站点，自标下的时刻）: %+v", is)
+	}
+	if _, ok := byID[611]; ok {
+		t.Fatalf("611 站点已删的投放不再承载旧密钥，不应产出条目: %+v", byID[611])
+	}
+	if is := byID[612]; is.Hint != ResubmitKeyHint || is.StaleKeys != 0 {
+		t.Fatalf("612 创建失败只按创建失败算: %+v", is)
+	}
+	if is := byID[613]; is.PushState != "partial" || is.StaleKeys != 1 || is.HintCode != hintStaleKey {
+		t.Fatalf("613 旧钥提示应盖过待补推: %+v", is)
 	}
 	if is := byID[604]; is.PushState != "pushing" {
 		t.Fatalf("604 应 pushing: %+v", is)
@@ -140,8 +172,8 @@ func TestSupplySyncErrors(t *testing.T) {
 		t.Fatalf("608 应 auto_disabled 且 reason 留空: %+v", is)
 	}
 
-	// 供应商视角：投放报错原文剥掉，状态保留；创建失败的重提交提示保留——
-	// 重新提交密钥恰恰是供应商要做的事
+	// 供应商视角：投放报错原文剥掉，状态保留；创建失败的重提交提示与换钥
+	// 未送达提示都保留——重新提交密钥恰恰是供应商要做的事
 	sup, supCounts, err := supplySyncErrors(context.Background(), db, []int{61}, true)
 	if err != nil {
 		t.Fatalf("supplySyncErrors(supplier): %v", err)
@@ -152,6 +184,9 @@ func TestSupplySyncErrors(t *testing.T) {
 		}
 		if is.ChannelID == 602 && is.Hint != ResubmitKeyHint {
 			t.Fatalf("供应商应收到 602 的重提交提示: %+v", is)
+		}
+		if is.ChannelID == 610 && (is.Hint != StaleKeyHint || is.StaleKeys != 1) {
+			t.Fatalf("供应商应收到 610 的旧钥提示与站点数: %+v", is)
 		}
 	}
 	if supCounts[61] != counts[61] || len(sup[61]) != len(got) {

@@ -58,6 +58,13 @@ stop:
 test:
 	go test -race -cover ./...
 
+# nasub 的静态检查门禁（.golangci.yml 只收标准 linter + 豁免惯例性忽略）。
+# 配套二进制随 Go 版本走：go install github.com/golangci/golangci-lint/v2/
+# cmd/golangci-lint@latest —— 旧版读不动新 Go 的 stdlib export data。
+.PHONY: lint
+lint:
+	golangci-lint run ./app/nasub/...
+
 # nasub 并发热区的竞争检测门禁：本机无 gcc（Windows 常见）时自动转入
 # golang 容器内执行，见 scripts/race-test.sh。
 .PHONY: race-test

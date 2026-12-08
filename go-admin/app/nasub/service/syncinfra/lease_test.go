@@ -81,22 +81,21 @@ func TestLeaseExpiryStealAndRenew(t *testing.T) {
 		t.Fatalf("steal after expiry: ok=%v err=%v", ok, err)
 	}
 
-	// The demoted writer cannot renew (Fence fails); the successor renews.
-	if ok, err := g.Renew(ctx); err != nil || ok {
-		t.Fatalf("demoted writer must not renew: ok=%v err=%v", ok, err)
+	// The demoted writer's heartbeat says lost (and its Fence fails); the
+	// successor's heartbeat keeps the lease.
+	if held, err := g.Heartbeat(ctx); err != nil || held {
+		t.Fatalf("demoted writer must not hold: held=%v err=%v", held, err)
 	}
-	if ok, err := g2.Renew(ctx); err != nil || !ok {
-		t.Fatalf("successor renew: ok=%v err=%v", ok, err)
-	}
-	if !g2.Held(ctx) {
-		t.Fatalf("successor should hold the lease")
+	if held, err := g2.Heartbeat(ctx); err != nil || !held {
+		t.Fatalf("successor heartbeat: held=%v err=%v", held, err)
 	}
 }
 
-// Fence 的同秒碰撞：心跳（leaseCheck）与 Fence 落在同一秒时，两次 Renew 算出
-// 同一个 expiry（now+TTL），MySQL 对同值 UPDATE 报 0 行——正当写者会把这读成
-// 「租约被偷」。Fence 回退 Held 后不得再误判；真被偷/过期的仍要挡。
-func TestLeaseFenceSurvivesSameSecondHeartbeat(t *testing.T) {
+// 同秒碰撞：写路径的 Fence 与监工的心跳落在同一秒，两次续租算出同一个 expiry
+// （now+TTL）。同值 UPDATE 在 MySQL 报 0 行——正当写者曾把它读成「租约被偷」，
+// 整班任务随之停摆。renew 的末位谓词让每种库都对同值报「没改动」，这条路径
+// 在测试库上走得通：Fence 与心跳都要回退问行，且不得放宽被偷/过期的判定。
+func TestLeaseSurvivesSameSecondRenewal(t *testing.T) {
 	ctx := context.Background()
 	db := leaseDB(t)
 	now := time.Unix(1_800_000_000, 0)
@@ -105,20 +104,32 @@ func TestLeaseFenceSurvivesSameSecondHeartbeat(t *testing.T) {
 	if ok, err := g.Claim(ctx); err != nil || !ok {
 		t.Fatalf("claim: ok=%v err=%v", ok, err)
 	}
-	// 心跳先续：lease_until = now+TTL。同一秒的 Fence 再续同值 → 0 行。
-	if ok, err := g.Renew(ctx); err != nil || !ok {
-		t.Fatalf("heartbeat renew: ok=%v err=%v", ok, err)
+	// Claim 已把 lease_until 写成 now+TTL：同一秒的续租都是同值。
+	if held, err := g.Heartbeat(ctx); err != nil || !held {
+		t.Fatalf("same-second heartbeat: held=%v err=%v", held, err)
 	}
 	if !g.Fence(ctx) {
 		t.Fatalf("same-second renew must not fail the holder's fence")
 	}
+	if !g.FenceOn(ctx, db) {
+		t.Fatalf("same-second renew must not fail the holder's fence on a caller's db")
+	}
 
-	// 回退不放宽被偷与过期的判定：换成他人 token 与到期时间，Fence 必须挡。
+	// 下一秒：续租真的改动行，照常确认。
+	now = now.Add(time.Second)
+	if held, err := g.Heartbeat(ctx); err != nil || !held {
+		t.Fatalf("next-second heartbeat: held=%v err=%v", held, err)
+	}
+
+	// 回退不放宽被偷与过期的判定：换成他人 token 与到期时间，两者都必须挡。
 	if err := db.Exec(`UPDATE nasub_worker_lease SET writer_id = 'thief' WHERE id = 1`).Error; err != nil {
 		t.Fatalf("stage steal: %v", err)
 	}
-	if g.Fence(ctx) {
+	if g.Fence(ctx) || g.FenceOn(ctx, db) {
 		t.Fatalf("stolen lease must not fence")
+	}
+	if held, _ := g.Heartbeat(ctx); held {
+		t.Fatalf("stolen lease must not heartbeat")
 	}
 	if err := db.Exec(`UPDATE nasub_worker_lease SET writer_id = ?, lease_until = ? WHERE id = 1`,
 		g.id, now.Add(-time.Second).Unix()).Error; err != nil {
@@ -126,6 +137,28 @@ func TestLeaseFenceSurvivesSameSecondHeartbeat(t *testing.T) {
 	}
 	if g.Fence(ctx) {
 		t.Fatalf("expired lease must not fence")
+	}
+	if held, _ := g.Heartbeat(ctx); held {
+		t.Fatalf("expired lease must not heartbeat")
+	}
+}
+
+// 语句出错就是出错：Heartbeat 把错误原样交回（怎么容忍是监工的事，见
+// worker 的 leaseBeats），不把它读成「丢了」也不读成「还在」。
+func TestLeaseHeartbeatReportsAFailedStatement(t *testing.T) {
+	db := leaseDB(t)
+	g := NewLeaseGuard(db)
+	if ok, err := g.Claim(context.Background()); err != nil || !ok {
+		t.Fatalf("claim: ok=%v err=%v", ok, err)
+	}
+	broken, cancel := context.WithCancel(context.Background())
+	cancel()
+	held, err := g.Heartbeat(broken)
+	if err == nil {
+		t.Fatalf("a cancelled statement must come back as an error, got held=%v", held)
+	}
+	if held, err := g.Heartbeat(context.Background()); err != nil || !held {
+		t.Fatalf("the lease is still ours after one failed statement: held=%v err=%v", held, err)
 	}
 }
 

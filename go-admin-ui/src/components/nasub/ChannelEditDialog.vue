@@ -1,13 +1,12 @@
 <template>
   <el-dialog
-    :model-value="visible"
+    v-model="visible"
     :title="$t('nasub.channels.keyTitle')"
     width="960px"
     top="6vh"
     append-to-body
     :close-on-click-modal="false"
     class="ga-dlg"
-    @update:model-value="emit('update:visible', $event)"
   >
     <!-- 表单结构对齐渠道模板弹窗：顶部只读身份区（站点/模板/标识/类型），
          配置主体在 Tabs 里——只允许修改配置数据，身份与归属不可改。 -->
@@ -122,7 +121,7 @@
       </el-tabs>
     </el-form>
     <template #footer>
-      <el-button @click="emit('update:visible', false)">{{ $t('common.dialogCancel') }}</el-button>
+      <el-button @click="visible = false">{{ $t('common.dialogCancel') }}</el-button>
       <el-button type="primary" :loading="loading" @click="keyRun">
         {{ $t('common.dialogConfirm') }}
       </el-button>
@@ -137,12 +136,14 @@ import { ElMessage } from 'element-plus'
 
 import ProviderFields from '@/components/nasub/ProviderFields.vue'
 import CodeJsonEditor from '@/components/nasub/CodeJsonEditor.vue'
+import { useRelayPolicy } from '@/composables'
 import { guardJsonFields } from '@/composables/jsonFieldGuard'
 import { MAPPING_EXAMPLE } from '@/constants/jsonField'
 import { vertexJsonBadAt } from '@/constants/channelKeyMode'
 import {
   buildExtra, channelTypeOf, providerJsonFields, type ProviderField
 } from '@/constants/nasubChannelTypes'
+import { keyMissedCount } from '@/constants/channelStatus'
 import {
   listChannelTypes, setChannelKey, type ChannelItem, type ChannelTypeView
 } from '@/api/nasub'
@@ -159,24 +160,18 @@ import {
  * 永远可改。密钥不落库（方案 B）：留空 = 保持各站点现有密钥，新密钥随
  * 保存推送到全部投放站点，系统只存渠道与站点的 id 对应关系。
  */
-const props = withDefaults(defineProps<{
-  /** 弹窗显隐（v-model:visible） */
-  visible?: boolean
+withDefaults(defineProps<{
   /** 兼容保留：供应商/管理员现在共用同一份配置面（服务端角色即规则） */
   admin?: boolean
-}>(), { visible: false, admin: false })
+}>(), { admin: false })
 
 const emit = defineEmits<{
-  'update:visible': [value: boolean]
   /** 保存成功（父级刷新列表） */
   saved: []
 }>()
 
-// 可写计算属性：内部代码照常 visible.value = true，实际经 emit 交给父级
-const visible = computed({
-  get: () => props.visible,
-  set: v => emit('update:visible', v)
-})
+// 弹窗显隐（v-model:visible）：open() 置 true、保存后置 false，父级同步收放
+const visible = defineModel<boolean>('visible', { default: false })
 
 const { t } = useI18n()
 
@@ -327,8 +322,9 @@ const open = (row: ChannelItem) => {
 
 defineExpose({ open })
 
-// ---- 出口代理与 RPM（双角色）：主表预填，随保存下发 ----
-const relay = reactive({ proxy: '', rpmEnabled: false, rpmLimit: 0, rpmRamp: 0 })
+// ---- 出口代理与 RPM（双角色）：主表预填，随保存下发；状态与下发口径见
+// useRelayPolicy（与上号面板同一份） ----
+const { relay, fields: relayFields } = useRelayPolicy()
 
 /** 模型的下发口径：与现值相同 = 不动（缺省，服务端保留 spec 冻结值）；
  *  不同才送出（多选串或自由编辑串）。 */
@@ -349,13 +345,18 @@ const runKey = async() => {
     // 模型映射双角色都随表单下发（服务端：表单值优先、空串清除）；
     // 其余基线键不携带——服务端按「缺的保留」维持 spec 冻结值
     extra.model_mapping = modelMapping.value.trim()
-    await setChannelKey(channelId.value, String(form.key ?? ''), extra, {
+    const res = await setChannelKey(channelId.value, String(form.key ?? ''), extra, {
       ...rangeOpts(),
-      proxy: relay.proxy.trim(),
-      rpm_limit: relay.rpmEnabled ? relay.rpmLimit : 0,
-      rpm_ramp_minutes: relay.rpmEnabled ? relay.rpmRamp : 0
+      ...relayFields.value
     })
-    ElMessage.success(t('nasub.channels.keyOk'))
+    // 带了密钥却有站点没收到：补推的 patch 不带密钥字段，那一站的旧钥还在
+    // 生效——如实警告（长驻 + 可关闭），不拿「已修改」盖过去
+    const missed = keyMissedCount(res.data)
+    if (missed > 0) {
+      ElMessage({ message: t('nasub.channels.keyPending', { count: missed }), type: 'warning', duration: 8000, showClose: true })
+    } else {
+      ElMessage.success(t('nasub.channels.keyOk'))
+    }
     visible.value = false
     emit('saved')
   } finally {
@@ -390,7 +391,6 @@ const keyRun = async() => {
 </script>
 
 <style lang="scss" scoped>
-.form-hint { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.4; }
 .group-tag { margin-left: 8px; }
 .rate-context { margin-bottom: 12px; }
 

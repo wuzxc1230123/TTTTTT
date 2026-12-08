@@ -4,7 +4,9 @@ import { mount } from '@vue/test-utils'
 import {
   channelStatusView, statusReasonOf, isPushing,
   autoDisabledReasonOf, multiKeyReasonOf,
-  publicationOf, publicationView, publicationHint
+  publicationOf, publicationView, publicationHint,
+  syncHintText, elapsedText, staleKeyLine, keyMissedCount,
+  supplySyncIssueText, supplySyncIssueDanger
 } from '@/constants/channelStatus'
 import StatusTag from '@/components/nasub/StatusTag.vue'
 import ChannelStatusCell from '@/components/nasub/ChannelStatusCell.vue'
@@ -135,6 +137,75 @@ describe('publicationHint', () => {
   })
 })
 
+describe('处置提示与旧钥（换钥未送达）', () => {
+  // 记录文案键与参数的替身翻译：断言用的是键，不随语言包文案变
+  const tt = (key: string, params?: Record<string, unknown>) =>
+    params ? key + ':' + JSON.stringify(params) : key
+
+  it('处置提示按名字翻译；没有名字或名字不认识退回后端原文', () => {
+    expect(syncHintText('resubmit_key', 'backend text', tt)).toBe('nasub.channels.hintResubmitKey')
+    expect(syncHintText('stale_key', 'backend text', tt)).toBe('nasub.channels.staleKeyHint')
+    expect(syncHintText(undefined, 'backend text', tt)).toBe('backend text')
+    expect(syncHintText('something_new', 'backend text', tt)).toBe('backend text')
+    expect(syncHintText(undefined, undefined, tt)).toBe('')
+  })
+
+  it('已持续多久只报最大的一档，取整', () => {
+    expect(elapsedText(5, tt)).toBe('nasub.channels.elapsedNow')
+    expect(elapsedText(59, tt)).toBe('nasub.channels.elapsedNow')
+    expect(elapsedText(60, tt)).toBe('nasub.channels.elapsedMinutes:{"n":1}')
+    expect(elapsedText(5 * 3600 + 1799, tt)).toBe('nasub.channels.elapsedHours:{"n":5}')
+    expect(elapsedText(3 * 86400 + 40000, tt)).toBe('nasub.channels.elapsedDays:{"n":3}')
+  })
+
+  it('旧钥那一行 = 站点数 + 已持续多久；缺时刻只报站点数；时刻在未来不出负数', () => {
+    const now = 10 * 3600 * 1000
+    expect(staleKeyLine(2, 5 * 3600, tt, now)).toBe(
+      'nasub.channels.staleKeyLine:{"sites":"nasub.channels.staleKeySites:{\\"count\\":2}","elapsed":"nasub.channels.elapsedHours:{\\"n\\":5}"}'
+    )
+    expect(staleKeyLine(1, undefined, tt, now))
+      .toBe('nasub.channels.staleKeyLineNoSince:{"sites":"nasub.channels.staleKeySites:{\\"count\\":1}"}')
+    expect(staleKeyLine(1, 0, tt, now))
+      .toBe('nasub.channels.staleKeyLineNoSince:{"sites":"nasub.channels.staleKeySites:{\\"count\\":1}"}')
+    expect(staleKeyLine(1, 11 * 3600, tt, now))
+      .toBe('nasub.channels.staleKeyLine:{"sites":"nasub.channels.staleKeySites:{\\"count\\":1}","elapsed":"nasub.channels.elapsedNow"}')
+  })
+
+  it('同步错误：换钥未送达单列一行，旧钥的长提示不重复；推送态收敛了也报', () => {
+    const now = 10 * 3600 * 1000
+    // 推送态 + 旧钥：推送态那一截在前，旧钥那一行在后，提示原文不出现
+    expect(supplySyncIssueText(
+      { channel_id: 1, name: 'c', push_state: 'partial', hint: 'backend', hint_code: 'stale_key', stale_keys: 2, stale_keys_since: 5 * 3600 },
+      tt, now
+    )).toBe('nasub.channels.pushPartial；' + staleKeyLine(2, 5 * 3600, tt, now))
+    // 其余全收敛：只剩旧钥那一行
+    expect(supplySyncIssueText({ channel_id: 2, name: 'c', stale_keys: 1, stale_keys_since: 1 }, tt, now))
+      .toBe(staleKeyLine(1, 1, tt, now))
+    // 站点数没跟下来：退回提示原文
+    expect(supplySyncIssueText({ channel_id: 3, name: 'c', hint: 'backend', hint_code: 'stale_key' }, tt, now))
+      .toBe('nasub.channels.staleKeyHint')
+    // 创建失败的提示照旧跟在推送态后面
+    expect(supplySyncIssueText({ channel_id: 4, name: 'c', push_state: 'failed', error: 'HTTP 500', hint: 'backend', hint_code: 'resubmit_key' }, tt, now))
+      .toBe('nasub.channels.pushFailed；nasub.channels.hintResubmitKey；HTTP 500')
+    // 没有名字的旧后端：提示原文照用
+    expect(supplySyncIssueText({ channel_id: 5, name: 'c', push_state: 'failed', hint: 'backend' }, tt, now))
+      .toBe('nasub.channels.pushFailed；backend')
+  })
+
+  it('旧钥把批次标红；没有旧钥、没有报错的待补推不标红', () => {
+    expect(supplySyncIssueDanger({ sync_errors: [{ channel_id: 1, name: 'c', stale_keys: 1 }] })).toBe(true)
+    expect(supplySyncIssueDanger({ sync_errors: [{ channel_id: 2, name: 'c', push_state: 'pushing' }] })).toBe(false)
+  })
+
+  it('修改渠道的应答：没收到新密钥的站点数', () => {
+    expect(keyMissedCount({ key_pending_pools: [901, 902] })).toBe(2)
+    expect(keyMissedCount({ pending_pools: [901] })).toBe(0)
+    expect(keyMissedCount({ key_pending_pools: [] })).toBe(0)
+    expect(keyMissedCount(null)).toBe(0)
+    expect(keyMissedCount(undefined)).toBe(0)
+  })
+})
+
 describe('渲染', () => {
   it('StatusTag 渲染翻译文案与语义色', () => {
     const wrapper = mount(StatusTag, { props: { labelKey: 'nasub.channels.enabled', tag: 'success' }})
@@ -178,5 +249,22 @@ describe('渲染', () => {
     } as never
     const wrapper = mount(ChannelStatusCell, { props: { row: partialRow }})
     expect(wrapper.text()).not.toContain('上架配置不完整')
+  })
+
+  it('ChannelStatusCell：旧钥未换小标签（仍在跑上一把密钥的站点数 > 0）', () => {
+    const staleRow = {
+      push_state: 'done', status: 1, status_pending: false,
+      stale_keys: 2, stale_keys_since: Math.floor(Date.now() / 1000) - 5 * 3600
+    } as never
+    const wrapper = mount(ChannelStatusCell, { props: { row: staleRow }})
+    expect(wrapper.text()).toContain('旧钥未换')
+  })
+
+  it('ChannelStatusCell：没有旧钥不渲染小标签', () => {
+    const cleanRow = {
+      push_state: 'done', status: 1, status_pending: false
+    } as never
+    const wrapper = mount(ChannelStatusCell, { props: { row: cleanRow }})
+    expect(wrapper.text()).not.toContain('旧钥未换')
   })
 })

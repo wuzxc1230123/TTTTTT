@@ -44,8 +44,9 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { watch } from 'vue'
 
+import { useDialogList } from '@/composables/useDialogList'
 import { listSettleBillChannels, type SettleBillChannelRow, type SettleBillRow } from '@/api/nasub'
 
 /**
@@ -54,29 +55,20 @@ import { listSettleBillChannels, type SettleBillChannelRow, type SettleBillRow }
  * 行合计 = 账单应付）。行数 = 批次内当期有消耗的渠道，量小，不做分页；
  * 空态 = 该账单早于明细口径（无回填）。
  */
-const props = defineProps<{ visible: boolean; userId: number; bill: SettleBillRow | null }>()
-const emit = defineEmits<{ 'update:visible': [value: boolean] }>()
+const props = defineProps<{ userId: number; bill: SettleBillRow | null }>()
+const visible = defineModel<boolean>('visible')
 
-const visible = ref(props.visible)
-watch(() => props.visible, v => { visible.value = v })
+// 打开即按账单拉明细
 watch(visible, v => {
-  emit('update:visible', v)
   if (v && props.bill) void load()
 })
 
-const rows = ref<SettleBillChannelRow[]>([])
-const loading = ref(false)
-
-async function load() {
-  if (!props.bill) return
-  loading.value = true
-  try {
-    const res = await listSettleBillChannels(props.userId, props.bill.billId)
-    rows.value = (res.data as unknown as SettleBillChannelRow[]) ?? []
-  } catch { /* 拦截器已报错，弹窗内留空态 */ } finally {
-    loading.value = false
-  }
-}
+// 明细行量小不分页：useDialogList 的裸数组形态（无页码，仅 rows/loading）。
+const { rows, loading, load } = useDialogList<SettleBillChannelRow>(async() => {
+  if (!props.bill) return []
+  const res = await listSettleBillChannels(props.userId, props.bill.billId)
+  return (res.data as unknown as SettleBillChannelRow[]) ?? []
+})
 </script>
 
 <style lang="scss" scoped>

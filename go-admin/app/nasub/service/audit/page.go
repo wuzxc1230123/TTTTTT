@@ -8,6 +8,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"go-admin/app/nasub/dbx"
 	"go-admin/app/nasub/models"
 )
 
@@ -84,9 +85,8 @@ func Page(orm *gorm.DB, q PageQuery) ([]Row, int64, error) {
 		size = 20
 	}
 	rows := make([]Row, 0)
-	err := tx.Select("id, actor_id, actor_name, action, target_type, target_id, success, detail, created_at").
-		Order("created_at DESC, id DESC").
-		Offset((page - 1) * size).Limit(size).
+	err := dbx.PageScope(tx.Select("id, actor_id, actor_name, action, target_type, target_id, success, detail, created_at").
+		Order("created_at DESC, id DESC"), page, size).
 		Scan(&rows).Error
 	return rows, count, err
 }

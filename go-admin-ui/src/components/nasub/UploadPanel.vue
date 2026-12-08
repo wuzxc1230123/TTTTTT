@@ -92,20 +92,14 @@
               {{ $t('nasub.upload.groupPicker') }}
               <span class="scheme-required">{{ $t('nasub.upload.requiredMark') }}</span>
             </div>
-            <div
+            <PillChoices
               v-if="groups.length > 0"
               class="scheme-row"
-              :class="{ 'is-error': groupTouched && pickedGroup === 0 }"
-            >
-              <button
-                v-for="g in groups"
-                :key="g.id"
-                type="button"
-                class="scheme-chip"
-                :class="{ 'is-active': g.id === pickedGroup }"
-                @click="onPickGroup(g.id)"
-              >{{ g.name }}</button>
-            </div>
+              :model-value="pickedGroup"
+              :options="groupChoices"
+              :error="groupTouched && pickedGroup === 0"
+              @update:model-value="onPickGroup"
+            />
             <div v-else class="form-hint">{{ $t('nasub.upload.groupEmpty') }}</div>
             <div v-if="groupTouched && pickedGroup === 0" class="form-hint scheme-error-hint">
               {{ $t('nasub.upload.groupRequired') }}
@@ -161,16 +155,16 @@
 
                 <div class="rpm-block">
                   <div class="rpm-switch-row">
-                    <el-switch v-model="rpmEnabled" />
+                    <el-switch v-model="relay.rpmEnabled" />
                     <span class="rpm-switch-label">{{ $t('nasub.upload.rpmEnable') }}</span>
                   </div>
-                  <template v-if="rpmEnabled">
+                  <template v-if="relay.rpmEnabled">
                     <el-form-item :label="$t('nasub.upload.rpmCap')" class="rpm-item">
-                      <el-input-number v-model="rpmLimit" :min="0" :max="1000000" :step="100" controls-position="right" />
+                      <el-input-number v-model="relay.rpmLimit" :min="0" :max="1000000" :step="100" controls-position="right" />
                       <span class="form-hint">{{ $t('nasub.upload.rpmCapHint') }}</span>
                     </el-form-item>
                     <el-form-item :label="$t('nasub.upload.rpmRamp')" class="rpm-item">
-                      <el-input-number v-model="rpmRamp" :min="0" :max="60" :step="1" controls-position="right" />
+                      <el-input-number v-model="relay.rpmRamp" :min="0" :max="60" :step="1" controls-position="right" />
                       <span class="form-hint">{{ $t('nasub.upload.rpmRampHint') }}</span>
                     </el-form-item>
                   </template>
@@ -183,7 +177,7 @@
                     </el-button>
                   </div>
                   <el-input
-                    v-model="proxyRaw"
+                    v-model="relay.proxy"
                     type="textarea"
                     :rows="2"
                     :placeholder="$t('nasub.upload.proxyPh')"
@@ -227,16 +221,14 @@
             <!-- 类型格式说明只在上方的类型提示框出现一次（typeHint），
                  密钥输入不再重复渲染同一段文案。AWS 的形态胶囊（Bedrock
                  密钥 / Claude 代理 api.aws）切换提示与校验口径 -->
-            <div v-if="activeKeyMode" class="key-mode-pills">
-              <button
-                v-for="m in currentType.keyModes"
-                :key="m.key"
-                type="button"
-                class="key-mode-pill"
-                :class="{ 'is-active': m.key === activeKeyMode.key }"
-                @click="keyMode = m.key"
-              >{{ t(m.labelKey) }}</button>
-            </div>
+            <PillChoices
+              v-if="activeKeyMode"
+              class="key-mode-pills"
+              variant="mode"
+              :model-value="activeKeyMode.key"
+              :options="keyModeChoices"
+              @update:model-value="onPickKeyMode"
+            />
             <ChannelKeyInput
               v-if="activeTab === 'batch'"
               v-model:content="keyRaw"
@@ -286,49 +278,15 @@
       </div>
     </div>
 
-    <!-- 提交成功弹窗：不整页跳结果卡，表单保留、密钥已就地清空；只给主表
-         信息（批次名称 + 命中/失败数量），不展示子表渠道明细（渠道名称/
-         推送状态不下发给用户）；明细与运维入口在管理端「渠道管理」页。
-         推送在请求内同步完成，没有「后台推送中」；replayed 是重复提交的
-         回放（原批次原样带回），单独说明 -->
-    <el-dialog
-      v-model="result.visible"
-      :title="result.replayed ? $t('nasub.upload.replayTitle') : $t('nasub.upload.resultTitle', { count: okCount })"
-      width="460px"
-      top="6vh"
-      append-to-body
-      :close-on-click-modal="false"
-      class="ga-dlg"
-    >
-      <template v-if="result.replayed">
-        <div class="result-batch">
-          {{ $t('nasub.upload.replayBody', { label: result.label, count: result.replayedCount }) }}
-        </div>
-        <div class="result-batch">{{ $t('nasub.upload.replayHint') }}</div>
-      </template>
-      <template v-else>
-        <div class="result-batch">
-          {{ $t('nasub.upload.resultBatch', { label: result.label }) }}
-          <template v-if="failedCount > 0">
-            · {{ $t('nasub.upload.resultFailed', { failed: failedCount }) }}
-          </template>
-        </div>
-        <!-- 失败命中逐条列出：模板名 + 拒绝原因（站点停收/失联/定型失败） -->
-        <div v-if="failedCount > 0" class="result-failed">
-          <div class="result-failed-title">{{ $t('nasub.upload.resultFailedList', { failed: failedCount }) }}</div>
-          <div v-for="m in failedMatches" :key="`${m.template_id}-${m.pool_id}`" class="result-failed-row">
-            <span class="result-failed-name">{{ m.template_name || `#${m.template_id}` }}</span>
-            <span class="result-failed-msg">{{ m.msg }}</span>
-          </div>
-        </div>
-        <div class="result-batch">{{ $t('nasub.upload.resultMainOnly') }}</div>
-        <div class="result-batch">{{ $t('nasub.upload.resultKeyCleared') }}</div>
-      </template>
-
-      <template #footer>
-        <el-button type="primary" @click="result.visible = false">{{ $t('common.dialogConfirm') }}</el-button>
-      </template>
-    </el-dialog>
+    <!-- 提交成功弹窗：展示交给 UploadResultDialog，回执状态留在本面板
+         （提交后密钥就地清空，表单保留，可接着贴下一批） -->
+    <UploadResultDialog
+      v-model:visible="result.visible"
+      :label="result.label"
+      :matches="result.matches"
+      :replayed="result.replayed"
+      :replayed-count="result.replayedCount"
+    />
   </div>
 </template>
 
@@ -342,15 +300,16 @@ import { PriceTag } from '@element-plus/icons-vue'
 import CategoryPicker from '@/components/nasub/CategoryPicker.vue'
 import ChannelKeyInput from '@/components/nasub/ChannelKeyInput.vue'
 import CodeJsonEditor from '@/components/nasub/CodeJsonEditor.vue'
+import PillChoices from '@/components/nasub/PillChoices.vue'
 import ProviderFields from '@/components/nasub/ProviderFields.vue'
-import {
-  awsClaudeProxyStats, azureKeyStats, buildMatchPayload, groupOptions, modelsOfGroup, openaiKeyStats, scanKeys, vertexJsonBadAt
-} from '@/constants/channelKeyMode'
+import UploadResultDialog from '@/components/nasub/UploadResultDialog.vue'
+import { buildMatchPayload, groupOptions, modelsOfGroup, vertexJsonBadAt } from '@/constants/channelKeyMode'
 import {
   blankProviderModel, buildExtra, channelTypeOf, providerFieldsReady, providerJsonFields
 } from '@/constants/nasubChannelTypes'
 import { guardJsonFields, type JsonFieldRef } from '@/composables/jsonFieldGuard'
 import { MAPPING_EXAMPLE } from '@/constants/jsonField'
+import { useKeyCheck, useRelayPolicy, type KeyValidator } from '@/composables'
 import {
   addChannel, listChannelTypes,
   type ChannelMatchOutcome, type ChannelTypeView
@@ -382,7 +341,7 @@ async function loadOnce() {
   typesLoadFailed.value = false
   try {
     const typesRes = await listChannelTypes()
-    types.value = (typesRes as unknown as { data: ChannelTypeView[] }).data ?? []
+    types.value = typesRes.data ?? []
   } catch {
     typesLoadFailed.value = true
   }
@@ -447,6 +406,9 @@ const groups = computed(() => groupOptions(types.value, pickedType.value))
 /** 所选分组启用模板的模型并集（去重保序）——模型多选的候选源。 */
 const candidateModels = computed(() => modelsOfGroup(types.value, pickedType.value, pickedGroup.value))
 
+/** 方案胶囊的选项：所选分类下挂启用模板的分组。 */
+const groupChoices = computed(() => groups.value.map(g => ({ key: g.id, label: g.name })))
+
 const currentType = computed(() => channelTypeOf(pickedType.value))
 const isVertex = computed(() => currentType.value.id === 41)
 const vertexApiKeyMode = computed(() => isVertex.value && providerModel.vertexKeyType === 'api_key')
@@ -483,66 +445,34 @@ const activeKeyMode = computed(() => {
   if (!modes?.length) return undefined
   return modes.find(m => m.key === keyMode.value) ?? modes[0]
 })
-const activeValidator = computed<'azure' | 'openai' | 'awsClaudeProxy' | undefined>(() =>
+const activeValidator = computed<KeyValidator | undefined>(() =>
   activeKeyMode.value?.validator ?? currentType.value.keyValidator)
 
-const keyCount = computed(() => {
-  if (!keyRaw.value.trim()) return 0
-  // 单个上传 = 一把密钥（Vertex JSON 也是一段完整对象）
-  if (activeTab.value === 'single') return 1
-  if (vertexJsonMode.value) {
-    let n = 0
-    for (const line of keyRaw.value.split(/\r?\n/)) {
-      const s = line.trim()
-      if (!s) continue
-      try {
-        JSON.parse(s)
-        n++
-      } catch { /* 半截输入不计 */ }
-    }
-    return n
-  }
-  return scanKeys(keyRaw.value).count
+/** 密钥形态胶囊的选项（文案过 i18n）。 */
+const keyModeChoices = computed(() =>
+  (currentType.value.keyModes ?? []).map(m => ({ key: m.key, label: t(m.labelKey) })))
+
+function onPickKeyMode(key: number | string) {
+  keyMode.value = String(key)
+}
+
+/** 把数、能否提交与逐行校验统计（azure 三段式验形状 / aws claude_proxy 验
+ *  密钥,BaseURL+白名单 / openai 只数行）交给 useKeyCheck：统计行与首个坏行
+ *  的报错在密钥框下方实时展示；聚合口径至多 50 把，与后端同口径。 */
+const {
+  count: keyCount, ok: keyOk, stats: keyCheck, hasFormat: keyCheckHasFormat, errorText: keyErrorText
+} = useKeyCheck({
+  raw: keyRaw,
+  aggregated: computed(() => activeTab.value === 'batch'),
+  vertexJson: vertexJsonMode,
+  validator: activeValidator,
+  t
 })
-
-const keyOk = computed(() => keyCount.value > 0 && (activeTab.value === 'batch' ? keyCount.value <= 50 : true) &&
-  // 类型声明了实时校验器（azure 三段式 / openai 计行）：有格式错误才拦
-  (!keyCheck.value || keyCheck.value.bad === 0))
-
-/** 类型声明的逐行校验统计（可上传/格式错误/共几行 + 首个坏行号）：azure
- *  三段式验形状、aws claude_proxy 验 密钥,BaseURL+白名单（口径同后端
- *  parseAzureKey / parseAwsClaudeProxyKey），openai 只数行不限格式。密钥
- *  框下方实时展示；聚合一致性仍由后端把关。 */
-const keyCheck = computed(() => {
-  const v = activeValidator.value
-  if (!v || keyCount.value === 0) return null
-  return v === 'azure' ? azureKeyStats(keyRaw.value)
-    : v === 'awsClaudeProxy' ? awsClaudeProxyStats(keyRaw.value)
-      : openaiKeyStats(keyRaw.value)
-})
-
-/** 首个坏行的报错文案：AWS claude_proxy 区分「缺 BaseURL」与「不在白名单」，
- *  其余类型（azure 三段式）用统一句式。 */
-const keyErrorText = computed(() => {
-  const kc = keyCheck.value
-  if (!kc || kc.firstBad === 0) return ''
-  if (activeValidator.value === 'awsClaudeProxy') {
-    return t(kc.firstBadKind === 'whitelist' ? 'nasub.upload.awsBadLineWhitelist' : 'nasub.upload.awsBadLineShape', { n: kc.firstBad })
-  }
-  return t('nasub.upload.azureBadLine', { n: kc.firstBad })
-})
-
-/** 统计行是否带「格式错误」项：openai 只数行没有格式概念。 */
-const keyCheckHasFormat = computed(() => activeValidator.value !== 'openai')
 
 // ---- 模型映射 / 出口代理 / RPM 保护 ----
 const modelMapping = ref('')
 /** 高级选项折叠面板展开的项：默认收起；保存被拦时由闸门展开（模型映射住在里面）。 */
 const advancedOpen = ref<string[]>([])
-const rpmEnabled = ref(false)
-const rpmLimit = ref(1000)
-const rpmRamp = ref(5)
-const proxyRaw = ref('')
 
 /** 映射编辑器的按钮组：没有模板基线可选（基线由后端按命中模板合并），
  *  「填入示例」恒在——给一个可改的样例。 */
@@ -550,13 +480,11 @@ const mmDefaults = computed(() => [
   { label: t('nasub.upload.fillExample'), value: '{"gpt-4o":"gpt-4o-2024-08-06"}' }
 ])
 
-/** 代理示例（socks5 口径）：「填入示例」按钮带入，可改可清空。写公网地址——
- *  服务端拒收内网/回环代理（出口代理由站点去拨），127.0.0.1 填了也提交不了。 */
-const PROXY_EXAMPLE = 'socks5://user:pass@proxy.example.com:1080'
-const fillProxyExample = () => { proxyRaw.value = PROXY_EXAMPLE }
-
-const proxyLines = computed(() =>
-  proxyRaw.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean))
+/** 出口代理与 RPM 保护：状态与下发口径见 useRelayPolicy（与渠道编辑弹窗
+ *  同一份）。本页的初始值是保护关闭、上限 1000、爬坡 5 分钟。 */
+const { relay, fields: relayFields, proxyLines, fillProxyExample, reset } = useRelayPolicy()
+const resetRelay = () => reset(1000, 5)
+resetRelay()
 
 function onFieldSet(key: string, value: unknown) {
   providerModel[key] = value
@@ -587,17 +515,9 @@ watch(pickedGroup, () => {
 })
 
 /** 点方案胶囊：选中即标 touched（就地表单校验），模型清空交给上面的 watch。 */
-function onPickGroup(id: number) {
+function onPickGroup(id: number | string) {
   groupTouched.value = true
-  pickedGroup.value = id
-}
-
-/** RPM 回到默认（关闭保护、上限 1000、爬坡 5 分钟）；代理从零填写。 */
-function resetRelay() {
-  rpmEnabled.value = false
-  rpmLimit.value = 1000
-  rpmRamp.value = 5
-  proxyRaw.value = ''
+  pickedGroup.value = Number(id)
 }
 
 // ---- 提交 ----
@@ -631,10 +551,8 @@ async function runSubmit() {
       // key_mode（bedrock / claude_proxy），其余类型空串不携带
       multiKeyMode: 'random',
       models: pickedModels.value,
-      proxy: proxyRaw.value,
       key_mode: activeKeyMode.value?.key ?? '',
-      rpm_limit: rpmEnabled.value ? rpmLimit.value : 0,
-      rpm_ramp_minutes: rpmEnabled.value ? rpmRamp.value : 0,
+      ...relayFields.value,
       extra
     })
     // 提交幂等键：同一次填写的重复提交（双击/网络重试）带着同一个键，服务端
@@ -707,12 +625,6 @@ const result = reactive({
   // 渠道，带回的是原批次的渠道数——如实说明，不报成「提交了 0 个」。
   replayed: false, replayedCount: 0
 })
-
-const okCount = computed(() => result.matches.filter(m => m.ok).length)
-const failedCount = computed(() => result.matches.filter(m => !m.ok).length)
-// 失败命中逐条列出：模板名 + 原因（站点停收/失联等拒绝文案在此可见）——
-// 只显示数量会让「该模板的站点已停止接收新渠道」这类原因被吞掉。
-const failedMatches = computed(() => result.matches.filter(m => !m.ok))
 
 function startResult(
   matches: ChannelMatchOutcome[], label: string,
@@ -856,42 +768,10 @@ const requestId = ref(nextRequestId())
 }
 
 .scheme-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
   margin-bottom: 6px;
 }
 
 .scheme-block .form-hint { margin-top: 10px; }
-
-.scheme-chip {
-  padding: 7px 18px;
-  border: 1px solid var(--el-border-color);
-  border-radius: 999px;
-  background: var(--el-bg-color);
-  color: var(--el-text-color-regular);
-  font-size: 13px;
-  line-height: 1.4;
-  cursor: pointer;
-  transition: border-color 0.2s, background 0.2s, color 0.2s, box-shadow 0.2s;
-
-  &:hover {
-    border-color: var(--el-color-primary-light-5);
-    color: var(--el-color-primary);
-  }
-
-  &.is-active {
-    background: var(--el-color-primary);
-    border-color: var(--el-color-primary);
-    color: var(--ga-text-inverse);
-    font-weight: 600;
-    box-shadow: var(--ga-shadow);
-  }
-}
-
-.scheme-row.is-error .scheme-chip:not(.is-active) {
-  border-color: var(--el-color-danger-light-5);
-}
 
 .scheme-error-hint { color: var(--el-color-danger); }
 
@@ -909,31 +789,8 @@ const requestId = ref(nextRequestId())
 
 .type-hint { margin-bottom: 12px; }
 
-// AWS 的形态胶囊（Bedrock 密钥 / Claude 代理 api.aws）：选中实心主色白字
 .key-mode-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
   margin-bottom: 10px;
-}
-
-.key-mode-pill {
-  padding: 6px 16px;
-  border: 1px solid var(--el-border-color);
-  border-radius: 999px;
-  background: var(--el-bg-color);
-  color: var(--el-text-color-regular);
-  font-size: 13px;
-  cursor: pointer;
-  transition: border-color 0.2s, background 0.2s, color 0.2s;
-
-  &:hover { border-color: var(--el-color-primary-light-5); }
-
-  &.is-active {
-    border-color: var(--el-color-primary);
-    background: var(--el-color-primary);
-    color: #fff;
-  }
 }
 
 // Azure 三段式逐行校验：统计行（可上传/格式错误/共几行）与首个坏行报错
@@ -1032,49 +889,6 @@ const requestId = ref(nextRequestId())
   margin-top: 20px;
   padding-top: 16px;
   border-top: 1px solid var(--el-border-color-lighter);
-}
-
-// 结果弹窗内容行
-.result-batch {
-  margin-top: 4px;
-  color: var(--el-text-color-secondary);
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-// 失败命中列表：逐条模板 + 原因，超出弹窗高度就内滚
-.result-failed {
-  margin-top: 10px;
-  max-height: 180px;
-  overflow: auto;
-  padding: 8px 10px;
-  background: var(--ga-bg-subtle);
-  border-radius: var(--ga-radius);
-
-  .result-failed-title {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--el-color-danger);
-    margin-bottom: 4px;
-  }
-
-  .result-failed-row {
-    display: flex;
-    gap: 8px;
-    font-size: 12px;
-    line-height: 1.7;
-    align-items: baseline;
-  }
-
-  .result-failed-name {
-    color: var(--el-text-color-primary);
-    flex-shrink: 0;
-  }
-
-  .result-failed-msg {
-    color: var(--el-text-color-secondary);
-    word-break: break-all;
-  }
 }
 
 .muted { color: var(--el-text-color-secondary); }

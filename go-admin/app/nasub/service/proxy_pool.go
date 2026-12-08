@@ -15,6 +15,7 @@ import (
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
 	"gorm.io/gorm"
 
+	"go-admin/app/nasub/dbx"
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/audit"
@@ -53,8 +54,7 @@ func (e *ProxyPool) List(ctx context.Context, c dto.ProxyPoolGetPageReq, list *[
 		return err
 	}
 	var rows []models.ProxyPoolItem
-	if err := q.Order("id DESC").
-		Limit(c.GetPageSize()).Offset((c.GetPageIndex() - 1) * c.GetPageSize()).
+	if err := dbx.PageScope(q.Order("id DESC"), c.GetPageIndex(), c.GetPageSize()).
 		Find(&rows).Error; err != nil {
 		e.Log.Errorf("nasub proxy pool page: %s", err)
 		return err
@@ -79,7 +79,7 @@ func (e *ProxyPool) List(ctx context.Context, c dto.ProxyPoolGetPageReq, list *[
 // 新代理几秒内就有首轮状态。
 func (e *ProxyPool) Create(ctx context.Context, req dto.ProxyPoolAddReq, by int, byName string) (*dto.ProxyPoolAddResult, error) {
 	if len(req.Items) == 0 {
-		return nil, ValidationError{errors.New("至少提交一条代理")}
+		return nil, verrf("至少提交一条代理")
 	}
 	res := &dto.ProxyPoolAddResult{Skipped: []dto.ProxyPoolSkip{}}
 	var adds []models.ProxyPoolItem
@@ -108,7 +108,7 @@ func (e *ProxyPool) Create(ctx context.Context, req dto.ProxyPoolAddReq, by int,
 		adds = append(adds, *it)
 	}
 	if len(adds) == 0 {
-		return nil, ValidationError{errors.New("没有可入库的代理（全部非法或重复）")}
+		return nil, verrf("没有可入库的代理（全部非法或重复）")
 	}
 	if err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 库内去重：一次查出已存在的 host，命中的逐条跳过（不整单拒绝——
@@ -164,7 +164,7 @@ func (e *ProxyPool) Remove(ctx context.Context, req dto.ProxyPoolIdReq, by int, 
 	if err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.First(&row, req.Id).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ValidationError{errors.New("代理不存在或已删除")}
+				return verrf("代理不存在或已删除")
 			}
 			return err
 		}
@@ -414,15 +414,15 @@ func randInt(n int) int {
 func parseProxyItem(item dto.ProxyPoolAddItem) (*models.ProxyPoolItem, error) {
 	raw := strings.TrimSpace(item.Url)
 	if raw == "" {
-		return nil, ValidationError{errors.New("地址为空")}
+		return nil, verrf("地址为空")
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, u.Scheme) {
-		return nil, ValidationError{errors.New("地址须为 http(s):// 或 socks5(h)://host:port（可含账号密码）")}
+		return nil, verrf("地址须为 http(s):// 或 socks5(h)://host:port（可含账号密码）")
 	}
 	label := strings.TrimSpace(item.Label)
 	if utf8.RuneCountInString(label) > 40 {
-		return nil, ValidationError{errors.New("备注不能超过 40 个字符")}
+		return nil, verrf("备注不能超过 40 个字符")
 	}
 	return &models.ProxyPoolItem{
 		Label: label, Scheme: u.Scheme, Host: u.Host,

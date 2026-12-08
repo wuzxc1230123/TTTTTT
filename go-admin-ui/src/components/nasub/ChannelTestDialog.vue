@@ -1,11 +1,10 @@
 <template>
   <el-dialog
-    :model-value="visible"
+    v-model="visible"
     width="960px"
     top="6vh"
     append-to-body
     class="ga-dlg"
-    @update:model-value="emit('update:visible', $event)"
     @open="reset"
     @close="onClosed"
   >
@@ -124,7 +123,7 @@
     />
 
     <template #footer>
-      <el-button @click="emit('update:visible', false)">{{ $t('common.close') }}</el-button>
+      <el-button @click="visible = false">{{ $t('common.close') }}</el-button>
     </template>
   </el-dialog>
 
@@ -150,6 +149,7 @@ import { ElMessage } from 'element-plus'
 import { Odometer } from '@element-plus/icons-vue'
 
 import Pagination from '@/components/Pagination/index.vue'
+import { runBatchPool } from '@/composables/useBatchPool'
 import { testChannel, type ChannelItem } from '@/api/nasub'
 
 /**
@@ -164,8 +164,8 @@ type Status = 'idle' | 'testing' | 'success' | 'error'
 type Res = { status: Status; time?: number; error?: string }
 type Failure = { summary: string; details?: string }
 
-const props = defineProps<{ visible: boolean; channel: ChannelItem | null }>()
-const emit = defineEmits<{ (e: 'update:visible', v: boolean): void }>()
+const props = defineProps<{ channel: ChannelItem | null }>()
+const visible = defineModel<boolean>('visible')
 
 const { t } = useI18n()
 
@@ -243,8 +243,8 @@ const onSelection = (rows: { model: string }[]) => {
   selected.value = rows.map(r => r.model)
 }
 
-const runOne = async(model: string) => {
-  if (!props.channel) return
+const runOne = async(model: string): Promise<boolean> => {
+  if (!props.channel) return false
   results[model] = { status: 'testing' }
   try {
     const res = await testChannel(props.channel.id, undefined, { model })
@@ -252,9 +252,11 @@ const runOne = async(model: string) => {
     results[model] = r.success
       ? { status: 'success', time: r.time }
       : { status: 'error', error: r.message }
+    return r.success
   } catch(e) {
     // an HTTP-level failure is the row's result too; the interceptor showed it
     results[model] = { status: 'error', error: e instanceof Error ? e.message : String(e) }
+    return false
   }
 }
 
@@ -265,13 +267,12 @@ const runBatch = async(list: string[]) => {
   batchRunning.value = true
   batchStopping.value = false
   try {
-    for (let i = 0; i < list.length; i += CONCURRENCY) {
-      if (stopBatch) break
-      await Promise.allSettled(list.slice(i, i + CONCURRENCY).map(m => runOne(m)))
-      if (i + CONCURRENCY < list.length && !stopBatch) {
-        await new Promise(resolve => setTimeout(resolve, 100))
-      }
-    }
+    await runBatchPool(list, runOne, {
+      mode: 'wave',
+      concurrency: CONCURRENCY,
+      beatMs: 100,
+      shouldStop: () => stopBatch
+    })
   } finally {
     batchRunning.value = false
     batchStopping.value = false

@@ -12,17 +12,44 @@
  *   2. `row.x` / column prop -> model json tags
  *   3. query keys sent       -> DTO `form:` tags
  *
+ * The third reads the admin DTO directory and the keys a page keeps in
+ * `table.query`; nasub pages name their keys again in the call they make
+ * (`actor_name: q.actorName`), so for them only the first two run.
+ *
  * Needs the Go repository beside this one (or GO_ADMIN_PATH). Skips with a
  * notice when it is absent, so a UI-only checkout still installs and builds.
+ * go-admin-core comes from GO_ADMIN_CORE_PATH, a checkout beside this one, or
+ * the module cache Go resolved for the backend -- in that order.
  *
  * Run: node scripts/check-api-contract.mjs
  */
 import { readFileSync, readdirSync, existsSync } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { join, dirname, basename, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const UI = join(dirname(fileURLToPath(import.meta.url)), '..')
 const GO = process.env.GO_ADMIN_PATH ?? join(UI, '..', 'go-admin')
+
+/** Where in that repository the bases live -- named once, so the diagnostic
+ *  below names the directory actually read rather than the repository root. */
+const CORE_MODELS = 'sdk/contract/models'
+
+/**
+ * Where go-admin-core is when there is no checkout beside this one: the
+ * directory Go resolved for the backend, at the version in its go.mod.
+ * Empty when Go is not installed or has not downloaded it; the skip below
+ * then says so as it always did.
+ */
+const coreFromModuleCache = () => {
+  try {
+    return execFileSync('go', ['list', '-m', '-f', '{{.Dir}}', 'github.com/go-admin-team/go-admin-core/v2'], {
+      cwd: GO, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']
+    }).trim()
+  } catch {
+    return ''
+  }
+}
 
 /**
  * go-admin-core, which owns the bases every model embeds.
@@ -33,12 +60,13 @@ const GO = process.env.GO_ADMIN_PATH ?? join(UI, '..', 'go-admin')
  * so nothing changed on the wire -- but the fields those bases carry (id,
  * createdAt, updatedAt, createBy, updateBy) are now declared over there, and a
  * checkout without it can only conclude that every model has lost them.
+ *
+ * Resolved from GO_ADMIN_CORE_PATH, a checkout beside this one, or Go's own
+ * module resolution for the backend -- in that order.
  */
-const CORE = process.env.GO_ADMIN_CORE_PATH ?? join(UI, '..', 'go-admin-core')
-
-/** Where in that repository the bases live -- named once, so the diagnostic
- *  below names the directory actually read rather than the repository root. */
-const CORE_MODELS = 'sdk/contract/models'
+const siblingCore = join(UI, '..', 'go-admin-core')
+const CORE = process.env.GO_ADMIN_CORE_PATH ??
+  (existsSync(join(siblingCore, CORE_MODELS)) ? siblingCore : (coreFromModuleCache() || siblingCore))
 
 /**
  * Skipping keeps a UI-only checkout building; --require-models turns the skip
@@ -88,6 +116,10 @@ const goFiles = dir => readdirSync(dir).filter(f => f.endsWith('.go')).map(f => 
 const MODEL_DIRS = [
   [GO, 'common/models'],
   [GO, 'app/admin/models'],
+  // nasub lists rows out of view structs, not its gorm models: what its pages
+  // read is declared in these packages, under the json tags compared below
+  [GO, 'app/nasub/service/dto'],
+  [GO, 'app/nasub/service/audit'],
   // Last, so a base the Go repository still declares itself is the one used.
   // This is where the aliased ones are read from once it has stopped.
   [CORE, CORE_MODELS]
@@ -98,9 +130,16 @@ for (const [root, dir] of MODEL_DIRS) {
   const path = join(root, dir)
   if (!existsSync(path)) continue
   for (const file of goFiles(path)) {
-    for (const [name, fields] of Object.entries(parseStructs(readFileSync(file, 'utf8')))) {
+    const source = readFileSync(file, 'utf8')
+    const pkg = (source.match(/^package (\w+)/m) || [])[1] ?? basename(dir)
+    for (const [name, fields] of Object.entries(parseStructs(source))) {
       // First directory wins, so the order above is the resolution order
       if (!(name in structs)) structs[name] = fields
+      // Also reachable as <package>.<Name>: more than one nasub package
+      // declares a `Row`, and an alias should name the one it means rather
+      // than whichever directory happens to come first
+      const qualified = pkg + '.' + name
+      if (!(qualified in structs)) structs[qualified] = fields
     }
   }
 }
@@ -147,23 +186,39 @@ const formTagsOf = dtoFile => {
  * Everything else is derived from the `useTable<Model, Query>` the page already
  * declares, so a page joining the composable layer is covered without anyone
  * remembering to add it here.
+ *
+ * The nasub rows were all exempted once, as views assembled on the page.
+ * They are not: each is one view struct, and the exemption -- with four
+ * aliases nobody had added -- kept all eight nasub pages out of the check.
  */
-const MODEL_ALIASES = {}
+const MODEL_ALIASES = {
+  // Named for what the page lists, not for what Go calls the answer
+  AuditLogRow: 'audit.Row',
+  ChannelGroupItem: 'dto.ChannelGroupView',
+  RateGroupRow: 'dto.RateApplyGroupRow',
+  SettlementLogRow: 'dto.SettlementAllRow',
+  TemplateItem: 'dto.TemplateView'
+}
 
 /**
- * Row types a nasub page declares that no Go struct produces: views the page
- * assembles client-side from several endpoints (a pool with its connection
- * state, a supplier with their channel aggregate). There is no contract to
- * check against a single struct, and saying so here is the honest answer
- * rather than an alias to whatever struct looks nearest.
+ * Pages that list a second kind of row beside the one `useTable<Model, Query>`
+ * names -- a reference table under the main one, say. Frontend names,
+ * resolved like the first. Their fields are merged into the page's, so what
+ * this catches is a field on no struct the page lists; reading one table's
+ * field off the other's rows is past what a page-level check can tell.
  */
-const COMPOSED_ROW_TYPES = new Set([
-  'AlertRow',
-  'PoolView',
-  'SettlementLogRow',
-  'SupplierView',
-  'TemplateItem'
-])
+const EXTRA_ROW_TYPES = {
+  'nasub/channel-groups/index.vue': ['TemplateItem'],
+  'nasub/portal/rate-applies/index.vue': ['RateGroupRow']
+}
+
+/**
+ * Fields a page works out itself and hangs on a row.
+ */
+const PAGE_COMPOSED_FIELDS = {
+  // each template's bound channel groups, and how many of them are enabled
+  'nasub/channel-groups/index.vue': ['groupCount', 'groupEnabled']
+}
 
 /** Where a resource's DTO may live. */
 const DTO_DIRS = [
@@ -188,9 +243,9 @@ const migratedPages = () => {
     const text = readFileSync(path, 'utf8')
     const declared = text.match(/useTable<\s*(\w+)\s*,/)
     if (!declared) continue
-    const name = declared[1]
-    if (COMPOSED_ROW_TYPES.has(name)) continue
-    found[path.slice(join(UI, 'src/views').length + 1)] = MODEL_ALIASES[name] ?? name
+    // Forward slashes, so the key matches the tables above on every platform
+    const page = path.slice(join(UI, 'src/views').length + 1).split(sep).join('/')
+    found[page] = MODEL_ALIASES[declared[1]] ?? declared[1]
   }
   return found
 }
@@ -283,16 +338,19 @@ const PAGES = migratedPages()
 
 for (const [page, model] of Object.entries(PAGES)) {
   const text = readFileSync(join(UI, 'src/views', page), 'utf8')
-  const fields = fieldsOf(model)
-  if (!Object.keys(fields).length) {
+  const listed = [model, ...(EXTRA_ROW_TYPES[page] ?? []).map(name => MODEL_ALIASES[name] ?? name)]
+  const missing = listed.filter(m => !Object.keys(fieldsOf(m)).length)
+  if (missing.length) {
     // Loud rather than silently uncovered: either the struct moved, or the page
     // names its rows something new and MODEL_ALIASES needs an entry.
-    problems.push(`${page}\n    useTable declares ${model}, which matches no Go struct`)
+    problems.push(`${page}\n    ${missing.join(', ')}: matches no Go struct`)
     continue
   }
+  const fields = Object.assign({}, ...listed.map(m => fieldsOf(m)))
+  const composed = new Set(PAGE_COMPOSED_FIELDS[page] ?? [])
 
-  note(`${page} -> ${model}`, 'read but not on the model',
-    [...rowFieldsIn(text)].filter(k => !(k in fields) && !ALLOWED.has(k)))
+  note(`${page} -> ${listed.join(' + ')}`, 'read but not on the model',
+    [...rowFieldsIn(text)].filter(k => !(k in fields) && !ALLOWED.has(k) && !composed.has(k)))
 
   const accepted = formTagsOf(`${snakeCase(model)}.go`)
   if (!accepted) continue // no DTO for this resource; the row check still ran

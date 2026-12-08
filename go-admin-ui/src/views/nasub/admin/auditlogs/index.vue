@@ -119,7 +119,8 @@ const ACTION_KEYS: Record<string, string> = {
   'settlement.create': 'settlementCreate', 'settlement.statement': 'settlementStatement',
   'type_models.save': 'typeModelsSave', 'auth.proof': 'authProof',
   'channel_groups.save': 'channelGroupsSave', 'channel_groups.status': 'channelGroupsStatus',
-  'channel_groups.delete': 'channelGroupsDelete'
+  'channel_groups.delete': 'channelGroupsDelete',
+  'channel.disable_cascade': 'channelDisableCascade'
 }
 const TARGET_KEYS: Record<string, string> = {
   channel: 'channel', pool: 'pool', template: 'template', user: 'user',
@@ -163,6 +164,10 @@ const FACTS: Array<[string, string, (v: unknown) => string]> = [
   ['mode', 'mode', String],
   ['count', 'count', String],
   ['deduped', 'deduped', String],
+  // 渠道数：批次启停记的是批内渠道数，级联停用记的是这次停下多少条
+  ['channels', 'channels', String],
+  ['pools', 'pool', String],
+  ['supplies', 'supplies', String],
   ['to', 'to', v => (v ? t('nasub.auditLogs.facts.on') : t('nasub.auditLogs.facts.off'))],
   ['username', 'username', String],
   ['user_id', 'user', v => '#' + v],
@@ -260,9 +265,10 @@ const openDetail = (row: AuditLogRow) => {
 
 /* 对象值（JSON）按编辑器同款排版读；着色语义与 JsonCodeArea 同一套 */
 .detail-json {
-  --dj-str: #16833a;
-  --dj-num: #b35c00;
-  --dj-lit: #953800;
+  /* 着色语义与 JsonCodeArea 同一套：色相统一走 tokens.css 的 --ga-json-* */
+  --dj-str: var(--ga-json-str);
+  --dj-num: var(--ga-json-num);
+  --dj-lit: var(--ga-json-lit);
 
   margin: 0;
   padding: 6px 8px;
@@ -276,9 +282,9 @@ const openDetail = (row: AuditLogRow) => {
 }
 
 :global(html.dark) .detail-json {
-  --dj-str: #7ee787;
-  --dj-num: #f2cc60;
-  --dj-lit: #ff7b72;
+  --dj-str: var(--ga-json-str);
+  --dj-num: var(--ga-json-num);
+  --dj-lit: var(--ga-json-lit);
 }
 
 .detail-json :deep(.tok-key) { color: var(--el-color-primary); }

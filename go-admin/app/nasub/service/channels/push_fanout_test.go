@@ -35,6 +35,45 @@ func TestPushesStayWithinTheOverallCap(t *testing.T) {
 	}
 }
 
+// 一条命中的推送 panic 只烧掉它自己：兄弟命中照常落库，这次提交照常返回
+// 回执。渠道服务与 worker 同进程——panic 穿透协程会带走整个服务，一次提交
+// 里的其余站点和请求方一起没了。
+func TestAPanickingPushFailsItsHitAlone(t *testing.T) {
+	env := seedSubmission(t, false,
+		models.Template{Name: "A", ChannelType: 1, BaseUrl: "https://a.example", Models: "a,b"},
+		models.Template{Name: "B", ChannelType: 1, BaseUrl: "https://b.example", Models: "a,b", PoolId: 902})
+	env.home.panicCreate = true // home（901）炸，far（902）照常
+
+	res, err := Create(context.Background(), env.db, 7, false, CreateRequest{Label: "batch", Type: 1,
+		GroupID: env.group.Id, Models: "a,b", Mode: "single", Key: "sk-one-bad-site"})
+	if err != nil {
+		t.Fatalf("create: %v; want the good site's channel recorded", err)
+	}
+	if len(res.Channels) != 1 {
+		t.Fatalf("create recorded %d channels, want the one of the site that did not panic", len(res.Channels))
+	}
+	var ok, failed int
+	for _, m := range res.Matches {
+		if m.PoolID == 901 {
+			if m.OK || m.Msg != "推送异常，请稍后重试" {
+				t.Fatalf("the panicking site's hit = ok %v msg %q; want it failed alone", m.OK, m.Msg)
+			}
+			failed++
+			continue
+		}
+		if !m.OK {
+			t.Fatalf("the good site's hit failed too: %q", m.Msg)
+		}
+		ok++
+	}
+	if ok != 1 || failed != 1 {
+		t.Fatalf("hits ok=%d failed=%d, want 1 and 1", ok, failed)
+	}
+	if n := env.home.panicAsks.Load(); n != 1 {
+		t.Fatalf("the panicking site was asked %d times, want once (a panic is not retried blindly)", n)
+	}
+}
+
 // 站点列表有约一分钟的内存缓存，刚推送的渠道多半不在最新一页：回填缓存
 // 改按 id 点读兜底——没有这份缓存，紧跟着的第一次启停会把新渠道当成「站点
 // 不可读」而不推送。

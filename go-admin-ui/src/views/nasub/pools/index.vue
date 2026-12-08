@@ -366,7 +366,6 @@ const openTest = async(row: PoolView) => {
   vertical-align: top;
 }
 
-.form-hint { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.4; }
 .test-steps { margin-bottom: 12px; }
 .test-detail {
   list-style: none; padding: 0; margin: 0;

@@ -6,8 +6,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	jwt "github.com/go-admin-team/go-admin-core/v2/jwtauth"
-
-	"go-admin/common/middleware"
 )
 
 func init() {
@@ -19,8 +17,7 @@ func init() {
 // 模板同一道防线），Casbin 只授给后台两个角色——工作台看不见这一页。
 func registerAuditLogsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.AuditLogs{}
-	r := v1.Group("/nasub").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.SupplierGuard())
+	r := newGroup(v1, authMiddleware, "/nasub", nasubmw.SupplierGuard())
 	{
 		r.GET("/auditlogs", api.GetPage)
 	}

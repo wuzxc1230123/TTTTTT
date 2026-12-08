@@ -7,7 +7,7 @@
 import type { Translate } from '@/constants/channelStatus'
 
 /** 台账类别（后端常量的镜像）：账务 = 消耗与出账口径对不上；配置 = 站点侧
- *  配置漂移；生命周期 = 渠道在站点上消失。 */
+ *  配置漂移；生命周期 = 渠道在站点上消失，或停在上一把密钥上。 */
 export type AnomalyCategory = 'billing' | 'config' | 'lifecycle'
 
 export interface AnomalyTagView {
@@ -33,7 +33,14 @@ export const anomalyCategories: AnomalyCategory[] = ['billing', 'config', 'lifec
 const kindViews: Record<string, AnomalyTagView & { category: AnomalyCategory }> = {
   quota_drop: { labelKey: 'nasub.anomalies.kindQuota', tag: 'danger', category: 'billing' },
   models_mismatch: { labelKey: 'nasub.anomalies.kindModels', tag: 'warning', category: 'config' },
-  remote_deleted: { labelKey: 'nasub.anomalies.kindDeleted', tag: 'danger', category: 'lifecycle' }
+  remote_deleted: { labelKey: 'nasub.anomalies.kindDeleted', tag: 'danger', category: 'lifecycle' },
+  key_stale: { labelKey: 'nasub.anomalies.kindKeyStale', tag: 'danger', category: 'lifecycle' }
+}
+
+/** 类别下的类型清单（异常类型下拉按类别分组用）：与类型视图同源——新档位
+ *  只在 kindViews 登记一次，下拉、列文案与配色就不会有谁漏掉。 */
+export function anomalyKindsOf(category: AnomalyCategory): string[] {
+  return Object.keys(kindViews).filter(kind => kindViews[kind].category === category)
 }
 
 /** 类型 → 标签视图（含所属类别，异常类型下拉按它分组）；未知 kind 走兜底。 */

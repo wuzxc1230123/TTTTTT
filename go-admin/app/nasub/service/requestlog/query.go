@@ -7,6 +7,7 @@ import (
 	"gorm.io/gorm"
 
 	"go-admin/app/nasub/models"
+	"go-admin/app/nasub/service/accounts"
 	"go-admin/app/nasub/service/connection"
 )
 
@@ -270,23 +271,10 @@ func channelNames(ctx context.Context, orm *gorm.DB, ids []int64) map[int64]stri
 }
 
 // userNames answers display names by user id, best effort (a deleted user
-// shows an empty name, as the other pages do).
+// shows an empty name, as the other pages do). The read lives in
+// service/accounts, shared with every other page that shows a name.
 func userNames(ctx context.Context, orm *gorm.DB, ids []int64) map[int64]string {
-	out := map[int64]string{}
-	for _, chunk := range chunks64(ids, inChunk) {
-		var rows []struct {
-			UserID   int64
-			Username string
-		}
-		if err := orm.WithContext(ctx).Table("sys_user").
-			Select("user_id, username").Where("user_id IN ?", chunk).Scan(&rows).Error; err != nil {
-			continue
-		}
-		for _, r := range rows {
-			out[r.UserID] = r.Username
-		}
-	}
-	return out
+	return accounts.Names(ctx, orm, ids)
 }
 
 // usd converts a quota sum with the site's quota-per-dollar.

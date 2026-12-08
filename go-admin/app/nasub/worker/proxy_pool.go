@@ -150,7 +150,9 @@ func writeProbeResult(ctx context.Context, orm *gorm.DB, it models.ProxyPoolItem
 		updates["fail_count"] = 0
 		updates["last_error"] = ""
 	} else {
-		updates["fail_count"] = it.FailCount + 1
+		// 累加在库里做：it 是本轮开头读的快照，行在探测期间被别处改过的话，
+		// 按快照写回会把那次改动抹掉。
+		updates["fail_count"] = gorm.Expr("fail_count + 1")
 		updates["last_error"] = oneLineErr(err)
 		if unusable || it.FailCount+1 >= proxyDeadFailures {
 			updates["status"] = 2

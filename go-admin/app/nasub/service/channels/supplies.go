@@ -12,9 +12,12 @@ import (
 
 	"gorm.io/gorm"
 
+	"go-admin/app/nasub/dbx"
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
+	"go-admin/app/nasub/service/accounts"
 	"go-admin/app/nasub/service/audit"
+	"go-admin/app/nasub/service/funds"
 	"go-admin/app/nasub/service/syncinfra"
 )
 
@@ -93,11 +96,24 @@ const supplySyncErrorCap = 20
 // 都是死路。
 const ResubmitKeyHint = "系统不保存密钥，该渠道当时未能推送到站点，无法补推；请用同一把密钥重新上号，或联系管理员处理"
 
+// StaleKeyHint 是「换密钥没送到」的处置提示（同样是我们自己的文案，对供应商
+// 照发）：站点当时不可达，方案 B 又不存密钥，新密钥就再也补不上去——处置只
+// 有重新提交一条；换钥若因泄露，旧密钥在这些站点上一直有效，所以这条要
+// 盖过别的提示。
+const StaleKeyHint = "新密钥没有送到这些站点：系统不保存密钥，无法事后补推，站点恢复后请重新提交密钥。若因泄露换钥，旧密钥在这些站点上仍然有效"
+
+// The hints supplySyncErrors sends, by name — what a page translates by.
+const (
+	hintResubmitKey = "resubmit_key"
+	hintStaleKey    = "stale_key"
+)
+
 // SupplySyncError 是一条子表渠道的同步问题（主表「同步错误」列的数据源），
 // 与同步链路直接关联：推送状态机未收敛（push_state/error，投放行的
 // state/last_error/脏标志）、同步缓存回填的上架状态（publication = 远端
 // supplier_publication 原样）与自动禁用（auto_disabled/reason = 快照状态 3
-// 与远端 status_reason）。一渠道一条，三项全无问题的渠道不产出条目。
+// 与远端 status_reason）、仍在跑旧密钥的投放（stale_keys）。一渠道一条，
+// 四项全无问题的渠道不产出条目。
 type SupplySyncError struct {
 	ChannelID int    `json:"channel_id"`
 	Name      string `json:"name"`
@@ -107,9 +123,12 @@ type SupplySyncError struct {
 	// Error 是投放的最后失败报错（站点原话）。供应商不下发——与
 	// placementsView 的 Error 同一条防线。
 	Error string `json:"error,omitempty"`
-	// Hint 是我们自己的处置提示（创建失败 = 密钥未落库，须重新提交）：见
-	// ResubmitKeyHint。供应商可见——防线只拦站点原话，不拦我们教人怎么做。
-	Hint string `json:"hint,omitempty"`
+	// Hint 是我们自己的处置提示（创建失败 = 密钥未落库，须重新提交；换钥未
+	// 送达 = 旧钥仍在站点生效）：见 ResubmitKeyHint / StaleKeyHint，HintCode
+	// 是它的名字（页面按名字翻译）。供应商可见——防线只拦站点原话，不拦
+	// 我们教人怎么做。
+	Hint     string `json:"hint,omitempty"`
+	HintCode string `json:"hint_code,omitempty"`
 	// Publication 是远端上架状态原样（supplier_publication 的值，state ≠
 	// published 才带）：config_invalid（上架配置不完整）等的文案映射在
 	// 前端渠道状态列已有，这里原样透传复用。
@@ -118,6 +137,14 @@ type SupplySyncError struct {
 	// status_reason（上游报错原话，已可读）。
 	AutoDisabled bool   `json:"auto_disabled,omitempty"`
 	Reason       string `json:"reason,omitempty"`
+	// StaleKeys 是仍在跑上一把密钥的站点数（投放的 key_stale_at：带新密钥
+	// 的修改那天这个站点不可达，新钥没送到，而密钥不落库、worker 的补推
+	// 又不带密钥，事后补不上去），StaleKeysSince 是其中最早一条被留下的
+	// 时刻（Unix 秒）。单列出来：它是唯一同时是安全敞口、且不会自愈的
+	// 同步问题。StaleStopped 是其中已被恢复轮停投的站点数（方案决策点 D3C）。
+	StaleKeys      int   `json:"stale_keys,omitempty"`
+	StaleKeysSince int64 `json:"stale_keys_since,omitempty"`
+	StaleStopped   int   `json:"stale_stopped,omitempty"`
 }
 
 // ListSupplies answers one page of the caller's 上传主表 rows with their
@@ -134,15 +161,7 @@ func (s Service) ListSupplies(ctx context.Context, c Caller, q SuppliesQuery) ([
 		return nil, 0, errf(http.StatusBadRequest, "user_id %d 不在可见范围", q.UserID)
 	}
 	build := func() *gorm.DB {
-		db := orm.WithContext(ctx).Model(&models.Supply{})
-		switch {
-		case len(scope.UserIDs) > 0:
-			db = db.Where("owner_user_id IN ?", scope.UserIDs)
-		case scope.UserID > 0:
-			db = db.Where("owner_user_id = ?", scope.UserID)
-		case scope.AdminID > 0:
-			db = db.Where("admin_id = ?", scope.AdminID)
-		}
+		db := inSupplyScope(orm.WithContext(ctx).Model(&models.Supply{}), scope, "")
 		if label := strings.TrimSpace(q.Label); label != "" {
 			db = db.Where("label LIKE ? ESCAPE '\\'", "%"+EscapeLike(label)+"%")
 		}
@@ -152,19 +171,9 @@ func (s Service) ListSupplies(ctx context.Context, c Caller, q SuppliesQuery) ([
 		if q.Status > 0 {
 			db = db.Where("status = ?", q.Status)
 		}
-		if q.UserID > 0 {
-			// 管理员：总代按家族取（自己+名下子供应商），其余按本人；供应商
-			// 已过 coversUser，按本人。与 scope 的 AND 交集即最终可见集。
-			if !c.Supplier {
-				if userIDs, userID := adminOwnerSet(ctx, orm, q.UserID); len(userIDs) > 0 {
-					db = db.Where("owner_user_id IN ?", userIDs)
-				} else {
-					db = db.Where("owner_user_id = ?", userID)
-				}
-			} else {
-				db = db.Where("owner_user_id = ?", q.UserID)
-			}
-		}
+		// 管理员：总代按家族取（自己+名下子供应商），其余按本人；供应商
+		// 已过 coversUser，按本人。与 scope 的 AND 交集即最终可见集。
+		db = narrowToOwner(ctx, orm, db, q.UserID, c.Supplier, "owner_user_id")
 		if q.LostOnly {
 			// 失联批次：存在未收敛子表渠道的批次（对账口径见 lostChannelCond）。
 			// 外层表不带别名，主表状态用全表名引用。
@@ -180,22 +189,16 @@ func (s Service) ListSupplies(ctx context.Context, c Caller, q SuppliesQuery) ([
 	if count == 0 {
 		return []SupplyRow{}, 0, nil
 	}
-	page := build().Order("id DESC")
-	if q.PageSize > 0 {
-		page = page.Limit(q.PageSize)
-		if q.PageIndex > 1 {
-			page = page.Offset((q.PageIndex - 1) * q.PageSize)
-		}
-	}
+	page := dbx.PageScopeOpt(build().Order("id DESC"), q.PageIndex, q.PageSize)
 	var rows []models.Supply
 	if err := page.Find(&rows).Error; err != nil {
 		return nil, 0, err
 	}
 	ids := make([]int, len(rows))
-	ownerIDs := make(map[int]struct{}, len(rows))
+	ownerIDs := make([]int64, 0, 2*len(rows)) // 归属与管理员的名字，一次读
 	for i, sp := range rows {
 		ids[i] = sp.Id
-		ownerIDs[sp.OwnerUserId], ownerIDs[sp.AdminId] = struct{}{}, struct{}{}
+		ownerIDs = append(ownerIDs, int64(sp.OwnerUserId), int64(sp.AdminId))
 	}
 	used, counts, err := supplyAggregates(ctx, orm, ids)
 	if err != nil {
@@ -225,12 +228,12 @@ func (s Service) ListSupplies(ctx context.Context, c Caller, q SuppliesQuery) ([
 	for _, r := range nameRows {
 		childNames[r.SupplyID] = append(childNames[r.SupplyID], r.Name)
 	}
-	names := supplyOwnerNames(ctx, orm, ownerIDs)
+	names := accounts.Names(ctx, orm, ownerIDs)
 	pools := runtime.Pools()
 	settled := supplySettled(ctx, orm, ids)
 	out := make([]SupplyRow, len(rows))
 	for i, sp := range rows {
-		usedUsd := snapshotDollar(pools, used[sp.Id])
+		usedUsd := funds.QuotaToUSD(pools, used[sp.Id])
 		pending := usedUsd - settled[sp.Id]
 		if pending < 0 { // 列表口径：预付结余不显示为负待结
 			pending = 0
@@ -243,43 +246,12 @@ func (s Service) ListSupplies(ctx context.Context, c Caller, q SuppliesQuery) ([
 			Status: sp.Status, KeyCount: sp.KeyCount, Channels: counts[sp.Id],
 			StatusCounts: statusCounts[sp.Id],
 			SyncErrors:   syncErrors[sp.Id], SyncErrorCount: syncErrCounts[sp.Id],
-			Used:         usedUsd, Settled: settled[sp.Id], Pending: pending,
+			Used: usedUsd, Settled: settled[sp.Id], Pending: pending,
 			CreatedAt: sp.CreatedAt.Unix(),
-			Owner: &OwnerView{UserID: int64(sp.OwnerUserId), Username: names[sp.OwnerUserId],
-				AdminID: int64(sp.AdminId), AdminUsername: names[sp.AdminId]}}
+			Owner: &OwnerView{UserID: int64(sp.OwnerUserId), Username: names[int64(sp.OwnerUserId)],
+				AdminID: int64(sp.AdminId), AdminUsername: names[int64(sp.AdminId)]}}
 	}
 	return out, count, nil
-}
-
-// supplyOwnerNames looks up the display names of owners and admins in one
-// query, best effort（用户被删显示空名，与 fillNames 同规则）.
-func supplyOwnerNames(ctx context.Context, orm *gorm.DB, ids map[int]struct{}) map[int]string {
-	out := map[int]string{}
-	if len(ids) == 0 {
-		return out
-	}
-	idList := make([]int, 0, len(ids))
-	for id := range ids {
-		if id > 0 {
-			idList = append(idList, id)
-		}
-	}
-	if len(idList) == 0 {
-		return out
-	}
-	var rows []struct {
-		UserID   int
-		Username string
-	}
-	if err := orm.WithContext(ctx).Table("sys_user").
-		Select("user_id, username").Where("user_id IN ?", idList).Scan(&rows).Error; err != nil {
-		logf("supply owner names: %v", err)
-		return out
-	}
-	for _, r := range rows {
-		out[r.UserID] = r.Username
-	}
-	return out
 }
 
 // supplyStatusCounts answers each supply's 子表渠道按状态计数（不含软删，
@@ -310,57 +282,93 @@ func supplyStatusCounts(ctx context.Context, orm *gorm.DB, supplyIDs []int) (map
 	return out, nil
 }
 
-// supplySyncErrors answers each supply's 子表渠道同步问题（不含软删渠道与
-// 软删投放），one lean join read over channels×placements——不放 state_json
-//（远端整行太肥），自动禁用的原因再对命中渠道补一笔定点读。问题判据与
-// 失联页同一套同步链路数据：投放状态机非 done/gone（pushStateOfPlacements）、
-// 远端上架状态非 published（cached_publication 原样留存，lead 站点优先，与
-// merged 的注入同规则）、快照状态 3（站点自动禁用）。supplier=true 时剥掉
-// 投放报错原文——与 placementsView 的 Error 同一条防线。返回每批次的条目
-// 列表（封顶 supplySyncErrorCap）与未封顶总数。
+// supplySyncErrors answers each supply's 子表渠道同步问题 (soft-deleted
+// channels and placements left out), one entry per channel that has one:
+// the push state machine off done/gone (pushStateOfPlacements), the remote
+// publication off published (cached_publication as it stands, the lead site
+// first — the rule merged injects by), the snapshot status 3 (auto-disabled
+// by the site), and placements still running the previous key (keys_dirty).
+// supplier=true strips the sites' own error text — the same line
+// placementsView's Error holds. The answer is each supply's entries (capped
+// at supplySyncErrorCap) and each supply's uncapped total.
 func supplySyncErrors(ctx context.Context, orm *gorm.DB, supplyIDs []int, supplier bool) (map[int][]SupplySyncError, map[int]int, error) {
-	out := map[int][]SupplySyncError{}
-	counts := map[int]int{}
+	out, counts := map[int][]SupplySyncError{}, map[int]int{}
 	if len(supplyIDs) == 0 {
 		return out, counts, nil
 	}
+	bySupply, err := supplyFolds(ctx, orm, supplyIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	reasonOf, err := autoDisableReasons(ctx, orm, bySupply)
+	if err != nil {
+		return nil, nil, err
+	}
+	for supplyID, byCh := range bySupply {
+		issues := supplyIssuesOf(byCh, reasonOf, supplier)
+		if len(issues) == 0 {
+			continue
+		}
+		counts[supplyID] = len(issues)
+		out[supplyID] = issues[:min(len(issues), supplySyncErrorCap)]
+	}
+	return out, counts, nil
+}
+
+// supplyFold is one channel folded out of its placement rows.
+type supplyFold struct {
+	name         string
+	effStatus    int // shown status: the snapshot first, the intent as the fallback
+	placements   []models.ChannelPlacement
+	publication  string
+	staleKeys    int   // placements the last key rotation did not reach
+	staleSince   int64 // when the oldest of them was left behind; 0 = none
+	staleStopped int   // of those, the ones the recovery round stopped (D3C)
+}
+
+// supplyFolds reads each supply's channels with their placements — one lean
+// join read, no state_json (the remote row is far too fat) — and folds the
+// rows per channel: the placements as minimal rows (pushStateOfPlacements
+// reads only these columns), the shown status (the same rule
+// supplyStatusCounts uses: snapshot first, intent as the fallback), the
+// first non-empty publication (the read is ordered by seq, pool_id, so the
+// lead site's), and the placements a key rotation left behind.
+func supplyFolds(ctx context.Context, orm *gorm.DB, supplyIDs []int) (map[int]map[int]*supplyFold, error) {
 	var rows []struct {
-		SupplyID     int
-		ChannelID    int
-		Name         string
-		WantStatus   int
-		CachedStatus *int
-		PoolID       int64
-		State        string
-		LastError    string
-		StatusDirty  bool
-		ConfigDirty  bool
-		KeysDirty    bool
-		Publication  string // p.cached_publication：{"supplier_publication":…}
+		SupplyID        int
+		ChannelID       int
+		Name            string
+		WantStatus      int
+		CachedStatus    *int
+		PoolID          int64
+		State           string
+		LastError       string
+		StatusDirty     bool
+		ConfigDirty     bool
+		KeysDirty       bool
+		Publication     string // p.cached_publication: {"supplier_publication":…}
+		HasRow          int    // p.state_json IS NOT NULL: the site still has the channel
+		StateAt         int64  // p.state_at (0 = not read yet)
+		KeyStaleAt      int64  // p.key_stale_at
+		KeyStaleStopped int64  // p.key_stale_stopped (D3C)
 	}
 	if err := orm.WithContext(ctx).Table("nasub_channel c").
 		Select("c.supply_id AS supply_id, c.id AS channel_id, c.name AS name, c.want_status AS want_status, "+
 			"c.cached_status AS cached_status, p.pool_id AS pool_id, p.state AS state, p.last_error AS last_error, "+
 			"p.status_dirty AS status_dirty, p.config_dirty AS config_dirty, p.keys_dirty AS keys_dirty, "+
-			"p.cached_publication AS publication").
+			"p.cached_publication AS publication, (p.state_json IS NOT NULL) AS has_row, "+
+			"p.state_at AS state_at, p.key_stale_at AS key_stale_at, "+
+			"p.key_stale_stopped AS key_stale_stopped").
 		Joins("LEFT JOIN nasub_channel_placement p ON p.channel_id = c.id AND p.deleted_at = 0").
 		Where("c.supply_id IN ? AND c.deleted_at = 0", supplyIDs).
 		Order("c.supply_id, c.id, p.seq, p.pool_id").Scan(&rows).Error; err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	// 逐渠道折叠：投放行拼成最小 placements（pushStateOfPlacements 只读这几列），
-	// 上架状态取第一个非空（查询按 seq,pool_id 序 = lead 站点优先）。
-	type fold struct {
-		name        string
-		effStatus   int // 快照优先、意图兜底的展示状态（supplyStatusCounts 同口径）
-		placements  []models.ChannelPlacement
-		publication string
-	}
-	bySupply := map[int]map[int]*fold{}
+	bySupply := map[int]map[int]*supplyFold{}
 	for _, r := range rows {
 		byCh := bySupply[r.SupplyID]
 		if byCh == nil {
-			byCh = map[int]*fold{}
+			byCh = map[int]*supplyFold{}
 			bySupply[r.SupplyID] = byCh
 		}
 		f := byCh[r.ChannelID]
@@ -369,19 +377,34 @@ func supplySyncErrors(ctx context.Context, orm *gorm.DB, supplyIDs []int, suppli
 			if r.CachedStatus != nil && *r.CachedStatus != 0 {
 				eff = *r.CachedStatus
 			}
-			f = &fold{name: r.Name, effStatus: eff}
+			f = &supplyFold{name: r.Name, effStatus: eff}
 			byCh[r.ChannelID] = f
 		}
 		if r.State != "" || r.PoolID != 0 { // LEFT JOIN 未命中行：渠道仍在，无投放
 			f.placements = append(f.placements, models.ChannelPlacement{State: r.State,
 				StatusDirty: r.StatusDirty, ConfigDirty: r.ConfigDirty, KeysDirty: r.KeysDirty,
 				LastError: r.LastError})
+			if staleKeyLeft(r.State, r.HasRow != 0, r.StateAt, r.KeyStaleAt) {
+				f.staleKeys++
+				if r.KeyStaleStopped > 0 {
+					f.staleStopped++
+				}
+				if f.staleSince == 0 || r.KeyStaleAt < f.staleSince {
+					f.staleSince = r.KeyStaleAt
+				}
+			}
 		}
 		if f.publication == "" && r.Publication != "" {
 			f.publication = r.Publication
 		}
 	}
-	// 自动禁用渠道先收集，state_json 的定点读一笔完成，再逐渠道装配条目。
+	return bySupply, nil
+}
+
+// autoDisableReasons reads, for every auto-disabled channel of the folds, the
+// site's reason out of its cached state_json — one pointed read for all of
+// them; with several placements the first that parses wins.
+func autoDisableReasons(ctx context.Context, orm *gorm.DB, bySupply map[int]map[int]*supplyFold) (map[int]string, error) {
 	reasonOf := map[int]string{}
 	var autoIDs []int
 	for _, byCh := range bySupply {
@@ -391,94 +414,130 @@ func supplySyncErrors(ctx context.Context, orm *gorm.DB, supplyIDs []int, suppli
 			}
 		}
 	}
-	if len(autoIDs) > 0 {
-		var srows []struct {
-			ChannelID int
-			StateJson string // string 直扫：RawMessage 在 jsonv2 下不接 TEXT 列
-		}
-		if err := orm.WithContext(ctx).Model(&models.ChannelPlacement{}).
-			Select("channel_id, state_json").Where("channel_id IN ? AND deleted_at = 0", autoIDs).
-			Order("channel_id, seq, pool_id").Scan(&srows).Error; err != nil {
-			return nil, nil, err
-		}
-		for _, sr := range srows { // 多站点缓存任取第一份能解析出原因的
-			if reasonOf[sr.ChannelID] != "" {
-				continue
-			}
-			var row struct {
-				OtherInfo string `json:"other_info"`
-			}
-			if json.Unmarshal([]byte(sr.StateJson), &row) != nil {
-				continue
-			}
-			var oi struct {
-				StatusReason string `json:"status_reason"`
-			}
-			if json.Unmarshal([]byte(row.OtherInfo), &oi) != nil {
-				continue
-			}
-			reasonOf[sr.ChannelID] = oi.StatusReason
-		}
+	if len(autoIDs) == 0 {
+		return reasonOf, nil
 	}
-	for supplyID, byCh := range bySupply {
-		chIDs := make([]int, 0, len(byCh))
-		for chID := range byCh {
-			chIDs = append(chIDs, chID)
-		}
-		slices.Sort(chIDs)
-		var issues []SupplySyncError
-		for _, chID := range chIDs {
-			f := byCh[chID]
-			issue := SupplySyncError{ChannelID: chID, Name: f.name}
-			if push := pushStateOfPlacements(f.placements); push != "done" && push != "gone" {
-				issue.PushState = push
-				if slices.ContainsFunc(f.placements, func(p models.ChannelPlacement) bool { return p.State == "failed" }) {
-					// 创建失败（state=failed 的投放推不到站点、密钥没落库）：
-					// 处置提示是我们自己的文案，对供应商照发——重新提交密钥
-					// 恰恰是供应商要做的事；Error（站点原话）仍只给管理员。
-					issue.Hint = ResubmitKeyHint
-				}
-				if !supplier { // 站点报错原文不下发供应商
-					for _, p := range f.placements {
-						if p.LastError != "" {
-							issue.Error = p.LastError
-							break
-						}
-					}
-				}
-			}
-			if f.publication != "" {
-				var wrap struct {
-					Publication json.RawMessage `json:"supplier_publication"`
-				}
-				if json.Unmarshal([]byte(f.publication), &wrap) == nil && len(wrap.Publication) > 0 {
-					var peek struct {
-						State string `json:"state"`
-					}
-					if json.Unmarshal(wrap.Publication, &peek) == nil && peek.State != "" && peek.State != "published" {
-						issue.Publication = wrap.Publication
-					}
-				}
-			}
-			if f.effStatus == 3 {
-				issue.AutoDisabled = true
-				issue.Reason = reasonOf[chID]
-			}
-			if issue.PushState == "" && len(issue.Publication) == 0 && !issue.AutoDisabled {
-				continue // 三项全无问题：不产出条目
-			}
-			issues = append(issues, issue)
-		}
-		if len(issues) == 0 {
+	var srows []struct {
+		ChannelID int
+		StateJson string // string 直扫：RawMessage 在 jsonv2 下不接 TEXT 列
+	}
+	if err := orm.WithContext(ctx).Model(&models.ChannelPlacement{}).
+		Select("channel_id, state_json").Where("channel_id IN ? AND deleted_at = 0", autoIDs).
+		Order("channel_id, seq, pool_id").Scan(&srows).Error; err != nil {
+		return nil, err
+	}
+	for _, sr := range srows { // 多站点缓存任取第一份能解析出原因的
+		if reasonOf[sr.ChannelID] != "" {
 			continue
 		}
-		counts[supplyID] = len(issues)
-		if len(issues) > supplySyncErrorCap {
-			issues = issues[:supplySyncErrorCap]
+		var row struct {
+			OtherInfo string `json:"other_info"`
 		}
-		out[supplyID] = issues
+		if json.Unmarshal([]byte(sr.StateJson), &row) != nil {
+			continue
+		}
+		var oi struct {
+			StatusReason string `json:"status_reason"`
+		}
+		if json.Unmarshal([]byte(row.OtherInfo), &oi) != nil {
+			continue
+		}
+		reasonOf[sr.ChannelID] = oi.StatusReason
 	}
-	return out, counts, nil
+	return reasonOf, nil
+}
+
+// supplyIssuesOf assembles one supply's entries, in channel id order: only
+// channels with a problem produce one. A failed create carries the resubmit
+// hint — our own text, sent to suppliers too, since resubmitting the key is
+// exactly their part to play. Placements still on the previous key are
+// counted and carry the stale-key hint over any other (it is the one sync
+// problem that is also an exposure). Error stays admin-only.
+func supplyIssuesOf(byCh map[int]*supplyFold, reasonOf map[int]string, supplier bool) []SupplySyncError {
+	chIDs := make([]int, 0, len(byCh))
+	for chID := range byCh {
+		chIDs = append(chIDs, chID)
+	}
+	slices.Sort(chIDs)
+	var issues []SupplySyncError
+	for _, chID := range chIDs {
+		f := byCh[chID]
+		issue := SupplySyncError{ChannelID: chID, Name: f.name}
+		if push := pushStateOfPlacements(f.placements); push != "done" && push != "gone" {
+			issue.PushState = push
+			if slices.ContainsFunc(f.placements, func(p models.ChannelPlacement) bool { return p.State == "failed" }) {
+				issue.Hint, issue.HintCode = ResubmitKeyHint, hintResubmitKey
+			}
+			if !supplier { // 站点报错原文不下发供应商
+				for _, p := range f.placements {
+					if p.LastError != "" {
+						issue.Error = p.LastError
+						break
+					}
+				}
+			}
+		}
+		issue.Publication = unpublishedOf(f.publication)
+		if f.effStatus == 3 {
+			issue.AutoDisabled = true
+			issue.Reason = reasonOf[chID]
+		}
+		if issue.StaleKeys = f.staleKeys; issue.StaleKeys > 0 {
+			issue.StaleKeysSince, issue.Hint, issue.HintCode = f.staleSince, StaleKeyHint, hintStaleKey
+			issue.StaleStopped = f.staleStopped
+		}
+		if issue.PushState == "" && len(issue.Publication) == 0 && !issue.AutoDisabled && issue.StaleKeys == 0 {
+			continue // 四项全无问题：不产出条目
+		}
+		issues = append(issues, issue)
+	}
+	return issues
+}
+
+// staleKeyLeft is staleKeyCond over one placement's columns: hasRow is the
+// site's cached row being there, stateAt when it was read (0 = never).
+func staleKeyLeft(state string, hasRow bool, stateAt, keyStaleAt int64) bool {
+	return keyStaleAt > 0 && state == "created" && (hasRow || stateAt == 0)
+}
+
+// staleKeysOf sums up a channel's placements a key rotation left behind: how
+// many, and since when the oldest of them was left (Unix seconds; 0 = none).
+func staleKeysOf(ps []models.ChannelPlacement) (n int, since int64, stopped int) {
+	for _, p := range ps {
+		hasRow := len(p.StateJson) > 0 && string(p.StateJson) != "null" // cached(): 无行 = 站点已删
+		if !staleKeyLeft(p.State, hasRow, p.StateAt, p.KeyStaleAt) {
+			continue
+		}
+		n++
+		if p.KeyStaleStopped > 0 {
+			stopped++
+		}
+		if since == 0 || p.KeyStaleAt < since {
+			since = p.KeyStaleAt
+		}
+	}
+	return n, since, stopped
+}
+
+// unpublishedOf answers the publication's supplier_publication object as it
+// stands while its state is set and not published; nil otherwise.
+func unpublishedOf(publication string) json.RawMessage {
+	if publication == "" {
+		return nil
+	}
+	var wrap struct {
+		Publication json.RawMessage `json:"supplier_publication"`
+	}
+	if json.Unmarshal([]byte(publication), &wrap) != nil || len(wrap.Publication) == 0 {
+		return nil
+	}
+	var peek struct {
+		State string `json:"state"`
+	}
+	if json.Unmarshal(wrap.Publication, &peek) != nil || peek.State == "" || peek.State == "published" {
+		return nil
+	}
+	return wrap.Publication
 }
 
 // SetSupplyStatus 批次级启停（人工意图入口）：主表先行（CommitSupplyStatus
@@ -493,16 +552,7 @@ func (s Service) SetSupplyStatus(ctx context.Context, c Caller, supplyID, status
 	}
 	orm := runtime.Orm()
 	// 可见范围与列表同尺：批次行按 owner/admin 划定，越界即 404（不确认存在性）
-	scope := c.Scope()
-	q := orm.WithContext(ctx).Model(&models.Supply{}).Where("id = ?", supplyID)
-	switch {
-	case len(scope.UserIDs) > 0:
-		q = q.Where("owner_user_id IN ?", scope.UserIDs)
-	case scope.UserID > 0:
-		q = q.Where("owner_user_id = ?", scope.UserID)
-	case scope.AdminID > 0:
-		q = q.Where("admin_id = ?", scope.AdminID)
-	}
+	q := inSupplyScope(orm.WithContext(ctx).Model(&models.Supply{}).Where("id = ?", supplyID), c.Scope(), "")
 	var cnt int64
 	if err := q.Count(&cnt).Error; err != nil {
 		return 0, err
@@ -575,17 +625,40 @@ func SyncAllSupplyStatuses(ctx context.Context, orm *gorm.DB) {
 	syncSupplyStatusRollup(ctx, orm, ``, nil)
 }
 
+// createdCarrying 是「一个已建投放的站点上还有这条渠道」的判据，p 是投放
+// 别名（嵌在别的查询里时换一个，免得与外层的撞）：缓存行在（state_json
+// 非空），或刚推完还没读过（state_at=0）。读过之后 state_json 落空 = 点读
+// 确认站点已无此行。
+func createdCarrying(p string) string {
+	return `(` + p + `.state = 'created' AND (` + p + `.state_json IS NOT NULL OR COALESCE(` + p + `.state_at, 0) = 0))`
+}
+
+var createdCarryingCond = createdCarrying("p")
+
 // livePlacementCond 是「一个投放仍承载着渠道」的判据（p = 投放别名）：
-// 在途创建（pending/pushing）、已建且站点还有行（state_json 非空）或刚推完
-// 还没读过（state_at=0）、带未落地的改动（脏标志）。已建但点读确认站点已
+// 在途创建（pending/pushing）、已建且站点还有行（createdCarryingCond）、
+// 带未落地的改动（脏标志）。已建但点读确认站点已
 // 无此行（读过之后 state_json 落空）与创建失败（方案 B 不存密钥，重试无钥
 // 可用，终态——ResubmitKeyHint 的口径）都不承载任何东西：渠道在这些站点
 // 上已不存在。停泊放弃（abandoned=1）的投放其脏标志是"与站点不一致"的
 // 历史事实而非在途投递——不排除它，一个停泊渠道就永远撑住「仍承载」，
 // 批次状态与快照双双卡死（模型层 Abandoned 注释）。
-const livePlacementCond = `(p.state IN ('pending', 'pushing')
-	OR (p.state = 'created' AND (p.state_json IS NOT NULL OR COALESCE(p.state_at, 0) = 0))
-	OR ((p.status_dirty = 1 OR p.config_dirty = 1 OR p.keys_dirty = 1) AND p.abandoned = 0))`
+//
+// abandoned 读 COALESCE：1807600 是裸补列，迁移前就有的投放行在库里是 NULL
+// 而非 0（Go 结构体扫描读成 false，SQL 的 `= 0` 却判假）；1807700 已把存量
+// 归零，这里再兜一层——承载判据判错的代价是快照被误降级。
+var livePlacementCond = `(p.state IN ('pending', 'pushing')
+	OR ` + createdCarryingCond + `
+	OR ((p.status_dirty = 1 OR p.config_dirty = 1 OR p.keys_dirty = 1) AND ` + notAbandonedCond + `))`
+
+// notAbandonedCond：投放没被补推放弃（NULL 读作未放弃，见 livePlacementCond）。
+const notAbandonedCond = `COALESCE(p.abandoned, 0) = 0`
+
+// staleKeyCond 是「一个投放仍在跑渠道上一把密钥」的判据（p = 投放别名，
+// staleKeyLeft 是它的 Go 面）：带换钥未送达的标记（key_stale_at），且站点
+// 上还有这条渠道。创建失败、或点读确认已被站点删除的投放不再承载任何
+// 密钥——渠道没了，旧钥随之失效，不算敞口。
+var staleKeyCond = `(p.key_stale_at > 0 AND ` + createdCarryingCond + `)`
 
 // DemoteGoneStatuses 把「幽灵启用」的渠道快照按实况降为停用：渠道的远端
 // 归属全部落空（有投放，但没有任何一个投放仍承载渠道——站点已删或创建
@@ -620,7 +693,7 @@ func DemoteGoneStatuses(ctx context.Context, orm *gorm.DB, fence *syncinfra.Leas
 			  AND EXISTS (SELECT 1 FROM nasub_channel_placement p
 				WHERE p.channel_id = nasub_channel.id AND p.deleted_at = 0)
 			  AND NOT EXISTS (SELECT 1 FROM nasub_channel_placement p
-				WHERE p.channel_id = nasub_channel.id AND p.deleted_at = 0 AND ` + livePlacementCond + `)`,
+				WHERE p.channel_id = nasub_channel.id AND p.deleted_at = 0 AND `+livePlacementCond+`)`,
 			time.Now().Unix()).Error
 	}
 	// 目标表只有 nasub_channel；子查询只碰投放表，MySQL 的 1093 不沾边。
@@ -668,7 +741,7 @@ func syncSupplyStatusRollup(ctx context.Context, orm *gorm.DB, extra string, arg
 		COALESCE(SUM(CASE WHEN (` + remoteStatusExpr + `) = 1 AND c.want_status = 1 THEN 1 ELSE 0 END), 0) AS on_intent,
 		COALESCE(MAX(CASE WHEN EXISTS (SELECT 1 FROM nasub_channel_placement p
 			WHERE p.channel_id = c.id AND p.deleted_at = 0
-			  AND ((p.status_dirty = 1 AND p.abandoned = 0) OR p.state IN ('pending', 'pushing')))
+			  AND ((p.status_dirty = 1 AND ` + notAbandonedCond + `) OR p.state IN ('pending', 'pushing')))
 			THEN 1 ELSE 0 END), 0) AS inflight
 		FROM nasub_supply s
 		LEFT JOIN nasub_channel c ON c.supply_id = s.id AND c.deleted_at = 0
@@ -710,8 +783,9 @@ func syncSupplyStatusRollup(ctx context.Context, orm *gorm.DB, extra string, arg
 }
 
 // LostChannel is one 渠道 whose 批次意图与子表/远端状态未收敛：主表 status、
-// 渠道 want_status、远端实际（快照）三者任两者不一致，或推送尚未送达
-// （脏标志/在途/失败）。「失联渠道」页的数据源。
+// 渠道 want_status、远端实际（快照）三者任两者不一致，推送尚未送达
+// （脏标志/在途/失败），或换钥未送达（仍有站点跑着上一把密钥）。「失联
+// 渠道」页的数据源。
 type LostChannel struct {
 	ChannelID    int    `json:"id"`
 	Name         string `json:"name"`
@@ -728,12 +802,20 @@ type LostChannel struct {
 	UpdatedTime  int64  `json:"updated_time"` // Unix 秒：datetime 不能直扫 int64，SQL 里 UNIX_TIMESTAMP 转换
 	// 失联来源（来源列）：push_pending=我方推送未送达；external=站点带外
 	// 改动（附操作人/动作/时间）；auto_disabled=站点自动禁用（上游测试
-	// 失败）；batch_diverged=批次与渠道意图分歧（如单渠道启停）；unknown=
-	// 无审计归因的站点或翻回等。
+	// 失败）；batch_diverged=批次与渠道意图分歧（如单渠道启停）；key_stale=
+	// 换钥未送达（仍在跑上一把密钥的站点在）；unknown=无审计归因的站点或
+	// 翻回等。
 	LostSource   string `json:"lost_source"`
 	ExternalBy   string `json:"external_by,omitempty"`
 	ExternalWhat string `json:"external_what,omitempty"`
 	ExternalAt   int64  `json:"external_at,omitempty"`
+	// StaleKeys 是仍在跑上一把密钥的站点数，StaleKeysSince 是其中最早一条
+	// 被留下的时刻（Unix 秒）——换钥未送达不会自愈（补推不带密钥），来源列
+	// 的胶囊读它；处置是重新提交密钥（StaleKeyHint）。StaleStopped 是其中
+	// 已被恢复轮停投的站点数（方案决策点 D3C）。
+	StaleKeys      int   `json:"stale_keys,omitempty"`
+	StaleKeysSince int64 `json:"stale_keys_since,omitempty"`
+	StaleStopped   int   `json:"stale_stopped,omitempty"`
 }
 
 // remoteStatusExpr 把远端快照状态归一到意图的语义（1 启用 / 2 停用）：
@@ -746,19 +828,21 @@ const remoteStatusExpr = `CASE
 
 // lostChannelCond 是「一条子表渠道未收敛」的对账条件（c = 子表渠道别名）：
 // 主表(批次)状态、渠道意图与远端快照三者任两者不一致，或存在未送达/在途/
-// 失败的投放。%s 是主表状态列的引用——逐渠道对账（LostChannels，主表
-// 别名 s）传 "s.status"；批次过滤（ListSupplies 的 EXISTS，外层表不带
+// 失败的投放，或仍有站点跑着上一把密钥（它不会自愈：补推不带密钥，只有
+// 重新提交才收得了口）。%s 是主表状态列的引用——逐渠道对账（LostChannels，
+// 主表别名 s）传 "s.status"；批次过滤（ListSupplies 的 EXISTS，外层表不带
 // 别名）传 "nasub_supply.status"。逐渠道用（LostChannels 的 JOIN）与
 // 批次 EXISTS（ListSupplies.LostOnly）共用同一把尺子。
 //
 // 整体必须带括号：EXISTS 里它与 `c.supply_id = … AND c.deleted_at = 0` 用
 // AND 相连，裸的 OR 优先级低于 AND，分支会逃出渠道关联行——库内任何一处
 // 漂移都会把所有批次判成失联（ListSupplies.LostOnly 曾经的真 bug）。
-const lostChannelCond = `(%s <> c.want_status
+var lostChannelCond = `(%s <> c.want_status
 	OR (` + remoteStatusExpr + `) <> c.want_status
 	OR EXISTS (SELECT 1 FROM nasub_channel_placement p
 		WHERE p.channel_id = c.id AND p.deleted_at = 0
-		  AND (p.status_dirty = 1 OR p.config_dirty = 1 OR p.keys_dirty = 1
+		  AND (` + staleKeyCond + `
+		    OR p.status_dirty = 1 OR p.config_dirty = 1 OR p.keys_dirty = 1
 		    OR p.state IN ('pending', 'pushing', 'failed'))))`
 
 // LostChannels answers the 渠道 in the caller's scope whose 批次意图、渠道
@@ -771,17 +855,8 @@ func (s Service) LostChannels(ctx context.Context, c Caller, limit int) (list []
 		limit = 200
 	}
 	orm := runtime.Orm()
-	scope := c.Scope()
-	base := orm.WithContext(ctx).Table("nasub_supply s").
-		Where("s.deleted_at = 0")
-	switch {
-	case len(scope.UserIDs) > 0:
-		base = base.Where("s.owner_user_id IN ?", scope.UserIDs)
-	case scope.UserID > 0:
-		base = base.Where("s.owner_user_id = ?", scope.UserID)
-	case scope.AdminID > 0:
-		base = base.Where("s.admin_id = ?", scope.AdminID)
-	}
+	base := inSupplyScope(orm.WithContext(ctx).Table("nasub_supply s").
+		Where("s.deleted_at = 0"), c.Scope(), "s")
 	// 中间行：updated_at 扫 time.Time 再转 Unix——UNIX_TIMESTAMP/CAST 这类
 	// 方言函数会让 sqlite 单测失聪，时间换算留在 Go 侧。
 	type lostRow struct {
@@ -845,6 +920,7 @@ func (s Service) LostChannels(ctx context.Context, c Caller, limit int) (list []
 	for i := range rows {
 		pl := byCh[rows[i].ChannelID]
 		rows[i].PushState = pushStateOfPlacements(pl)
+		rows[i].StaleKeys, rows[i].StaleKeysSince, rows[i].StaleStopped = staleKeysOf(pl)
 		rows[i].LostSource, rows[i].ExternalBy, rows[i].ExternalWhat, rows[i].ExternalAt =
 			lostSourceOf(pl, cachedOf[i], rows[i].SupplyStatus, rows[i].WantStatus)
 		names := make([]string, 0, len(pl))
@@ -893,8 +969,10 @@ func pushStateOfPlacements(ps []models.ChannelPlacement) string {
 // lostSourceOf 推导一条失联行的「来源」列，判据按优先级取第一个命中：
 // 我方推送未送达（推送态非 done）→ 站点带外改动（投放上有外部归因）→
 // 站点自动禁用（原始快照 = 3）→ 批次意图分歧（主表 ≠ 渠道 want，如单渠道
-// 启停的合法分叉）→ 来源不明（无审计归因的站点、翻回等）。返回操作人/
-// 动作/时间供来源列展示。
+// 启停的合法分叉）→ 换钥未送达（其余全收敛，只剩仍在跑旧钥的站点）→
+// 来源不明（无审计归因的站点、翻回等）。返回操作人/动作/时间供来源列展示。
+// 换钥未送达排在既有判据之后：它只接住原本会落到「来源不明」的行，已有
+// 来源的行分类不变（站点数与时刻另由 StaleKeys 随行下发，胶囊不靠来源）。
 func lostSourceOf(ps []models.ChannelPlacement, cachedRaw *int, supplyStatus, wantStatus int) (source, by, what string, at int64) {
 	switch pushStateOfPlacements(ps) {
 	case "failed", "pushing", "partial":
@@ -921,6 +999,9 @@ func lostSourceOf(ps []models.ChannelPlacement, cachedRaw *int, supplyStatus, wa
 	}
 	if supplyStatus != wantStatus {
 		return "batch_diverged", "", "", 0
+	}
+	if n, _, _ := staleKeysOf(ps); n > 0 {
+		return "key_stale", "", "", 0
 	}
 	return "unknown", "", "", 0
 }

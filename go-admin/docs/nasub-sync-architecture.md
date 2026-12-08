@@ -22,7 +22,7 @@ L1 单写者选举     advisory lock(GET_LOCK/pg) + fencing 租约(nasub_worker_
 
 | # | 契约 | 内容 | 现有落点 |
 |---|---|---|---|
-| 1 | 预算守恒 | 读调用统一走 `Egress.TakeWait(ctx, Budget, pool, …)`：多出口分桶 + 平滑令牌 + 429 冷却一并生效；禁止手写 `budget.Allow` | `worker/pusher.go takeReadWait`、`worker/site.go siteRound` |
+| 1 | 预算守恒 | 读调用统一走 `Egress.TakeWait(ctx, Budget, pool, …)`：多出口分桶 + 平滑令牌 + 429 冷却一并生效；禁止手写 `budget.Allow`(唯一例外是写路径的预算闸 `pusher.takeWrite`:写走直连,固定记在 0 号槽) | `worker/pusher.go takeReadWait`、`worker/site.go siteRound`、`worker/board.go newBoardRunner` |
 | 2 | fence 拒写 | 所有改状态写之前原子续约 `LeaseGuard.Fence(ctx)`；失败即放弃——被顶替的写者不得落库 | `pusher.applyRows`、`requestlog/store.go commit`、`site.go` 单位写 |
 | 3 | 幂等重放 | 相同内容重放零写入：渠道=state_hash、日志=主键 (pool_id,created_at,log_id)+游标、站点=值比较 | `channels.CacheStates`、`requestlog` |
 | 4 | 静默回退界 | 静默时间隔从基准指数拉伸到上限，有变更回到基准；429 与变更计数驱动 | `pusher.refreshOne/stretchIdle` |
@@ -43,7 +43,7 @@ L1 单写者选举     advisory lock(GET_LOCK/pg) + fencing 租约(nasub_worker_
 组件（L4 Driver）缓建期间，靠纪律保证未来抽取是"机械搬运"而不是"考古重构"：
 
 1. **重复保持同形**：域间允许复制护栏样板，但函数名、调用序、错误路径必须一致（都以 `takeRead`/`noteUpstreamLimit`/`Fence` 为锚点）。同形重复的合并是 diff，异形重复的合并是事故。
-2. **接缝收敛在域边界**：护栏调用经每域唯一入口，禁止域内散点直调 `budget.Allow`。
+2. **接缝收敛在域边界**：护栏调用经每域唯一入口，禁止域内散点直调 `budget.Allow`(写路径的 `pusher.takeWrite` 是唯一例外)。
 3. **语义变更只落 syncinfra**：节奏/预算/fence 语义的修改写进公共函数，域内只留调用。
 4. **每个护栏带关闭开关**：`NASUB_BREAKER=off`、间隔全部配置化——护栏自己的逃生门是它被保留的前提。
 

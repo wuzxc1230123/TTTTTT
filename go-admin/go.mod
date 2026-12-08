@@ -18,7 +18,6 @@ require (
 	github.com/hibiken/asynq v0.26.0
 	github.com/huaweicloud/huaweicloud-sdk-go-obs v3.26.6+incompatible
 	github.com/mssola/user_agent v0.6.0
-	github.com/opentracing/opentracing-go v1.2.0
 	github.com/pkg/errors v0.9.1
 	github.com/prometheus/client_golang v1.24.1
 	github.com/qiniu/go-sdk/v7 v7.27.0

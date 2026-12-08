@@ -6,8 +6,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	jwt "github.com/go-admin-team/go-admin-core/v2/jwtauth"
-
-	"go-admin/common/middleware"
 )
 
 func init() {
@@ -21,8 +19,7 @@ func init() {
 // rolekey=admin 之类的旁路直调）。
 func registerSubsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.Suppliers{}
-	r := v1.Group("/nasub/portal/subs").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.ActiveGuard()).Use(nasubmw.Audit())
+	r := newGroup(v1, authMiddleware, "/nasub/portal/subs", nasubmw.ActiveGuard(), nasubmw.Audit())
 	{
 		r.GET("", api.ListSubSuppliers)
 		r.POST("", api.CreateSubSupplier)

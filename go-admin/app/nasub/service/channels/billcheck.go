@@ -256,6 +256,26 @@ func DeferBillCheck(ctx context.Context, orm *gorm.DB, channelID int, nextDue in
 		Update("due_at", nextDue).Error
 }
 
+// ExpireBillCheck closes a watch whose window has run out without a read
+// and answers whether it did. The window is the hard end of a watch — what
+// is left of the bill after it belongs to the sweeps and the full pass — but
+// a row used to close only on a successful read: while its site was down or
+// gone, the read kept being put off two minutes at a time and the two-minute
+// hop went on for good.
+func ExpireBillCheck(ctx context.Context, orm *gorm.DB, channelID int, now int64) (closed bool) {
+	if orm == nil || channelID <= 0 {
+		return false
+	}
+	res := orm.WithContext(ctx).Model(&models.BillCheck{}).
+		Where("channel_id = ? AND done = ? AND until <= ?", channelID, false, now).
+		Update("done", true)
+	if res.Error != nil {
+		logf("bill check: expire channel %d: %v", channelID, res.Error)
+		return false
+	}
+	return res.RowsAffected > 0
+}
+
 // WriteWatchedBill folds a watched bill's log-stat sum into BOTH the
 // placement's cached state_json (so later snapshot passes can never regress
 // the quota back to an older channel-row figure) and the channel's merged
@@ -330,7 +350,7 @@ func WriteWatchedBill(ctx context.Context, orm *gorm.DB, pools *connection.Pools
 	if err := orm.WithContext(ctx).Unscoped().Select("cached_used_quota").Where("id = ?", channelID).First(&row).Error; err == nil && row.CachedUsedQuota != nil && *row.CachedUsedQuota >= float64(used) {
 		return true // the stored figure already covers the read
 	}
-	WriteSnapshotsFenced(ctx, orm, []SnapshotRow{{ChannelID: channelID, Snapshot: Snapshot{UsedQuota: used}}}, fence)
+	_ = WriteSnapshotsFenced(ctx, orm, []SnapshotRow{{ChannelID: channelID, Snapshot: Snapshot{UsedQuota: used}}}, fence)
 	return true
 }
 

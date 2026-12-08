@@ -77,33 +77,50 @@ func (g *LeaseGuard) Claim(ctx context.Context) (bool, error) {
 	return res.RowsAffected > 0, nil
 }
 
-// Renew extends the lease; false means it is no longer ours (expired and
-// stolen) — the caller must demote itself.
-func (g *LeaseGuard) Renew(ctx context.Context) (bool, error) {
-	return g.renew(ctx, g.DB)
-}
-
+// renew extends the lease and reports whether the row changed. The last
+// predicate leaves out a row already at that expiry, on purpose: the two
+// readers below then see the same "unchanged" answer on every database —
+// MySQL counts a same-value UPDATE as zero rows, SQLite and PostgreSQL as one
+// — and both fall back to asking the row.
 func (g *LeaseGuard) renew(ctx context.Context, db *gorm.DB) (bool, error) {
+	until := g.Now().Unix() + int64(g.ttl.Seconds())
 	res := db.WithContext(ctx).Exec(
 		`UPDATE nasub_worker_lease SET lease_until = ?
-		 WHERE id = 1 AND writer_id = ? AND lease_until > ?`,
-		g.Now().Unix()+int64(g.ttl.Seconds()), g.id, g.Now().Unix())
+		 WHERE id = 1 AND writer_id = ? AND lease_until > ? AND lease_until <> ?`,
+		until, g.id, g.Now().Unix(), until)
 	if res.Error != nil {
 		return false, res.Error
 	}
 	return res.RowsAffected > 0, nil
 }
 
+// Heartbeat is the monitor's renewal. false means the lease is no longer this
+// guard's — expired and stolen, or released — and the writer must step down.
+//
+// An unchanged row is not read as that: a Fence landing in the same
+// wall-clock second computed the same expiry (see renew), and a writer taking
+// that for "stolen" stood down while it still held the lease. So the row is
+// asked, and one still carrying our token with a live expiry keeps the writer;
+// a stolen one fails on the writer_id, an expired one on the expiry. A failed
+// statement comes back as the error it is — the monitor decides how many of
+// those it tolerates before stepping down.
+func (g *LeaseGuard) Heartbeat(ctx context.Context) (bool, error) {
+	ok, err := g.renew(ctx, g.DB)
+	if err != nil {
+		return false, err
+	}
+	if ok {
+		return true, nil
+	}
+	return g.held(ctx, g.DB)
+}
+
 // Fence is the write gate: it renews the lease atomically and true answers
 // "you may write". false means ErrLeaseLost territory: abort the write.
 //
-// Renew's changed-rows signal has one blind spot: the monitor heartbeat
-// (leaseCheck) and a Fence landing in the SAME wall-clock second compute the
-// same expiry (now+TTL), and MySQL counts a same-value UPDATE as zero rows —
-// the rightful writer reads that as "stolen". So a false Renew falls back to
-// Held: the row still carrying our token with a live expiry is proof the lease
-// never left. A genuinely stolen one fails Held on the writer_id, an expired
-// one on the expiry — both still abort the write.
+// An unchanged row (the same-second case Heartbeat describes) or a failed
+// renewal falls back to asking the row, so the blind spot passes and a stolen
+// or expired lease still fails.
 func (g *LeaseGuard) Fence(ctx context.Context) bool {
 	return g.FenceOn(ctx, g.DB)
 }
@@ -119,23 +136,27 @@ func (g *LeaseGuard) FenceOn(ctx context.Context, db *gorm.DB) bool {
 	if err == nil && ok {
 		return true
 	}
-	return g.held(ctx, db)
+	held, _ := g.held(ctx, db) // asked inside the same transaction as the write
+	return held
 }
 
-// Held reports whether the lease is this guard's right now (read-only; the
-// monitor uses it as a second opinion, Fence/Renew remain the authority).
+// Held reports whether the lease is this guard's right now — a read, no
+// renewal (Heartbeat and Fence remain the authorities).
 func (g *LeaseGuard) Held(ctx context.Context) bool {
-	return g.held(ctx, g.DB)
+	held, _ := g.held(ctx, g.DB)
+	return held
 }
 
-func (g *LeaseGuard) held(ctx context.Context, db *gorm.DB) bool {
+// held asks the row whether the lease is this guard's right now: our token
+// and an expiry still in the future.
+func (g *LeaseGuard) held(ctx context.Context, db *gorm.DB) (bool, error) {
 	var row workerLeaseRow
 	if err := db.WithContext(ctx).Raw(
 		`SELECT writer_id, lease_until FROM nasub_worker_lease WHERE id = 1`).
 		Scan(&row).Error; err != nil {
-		return false
+		return false, err
 	}
-	return row.WriterID == g.id && row.LeaseUntil > g.Now().Unix()
+	return row.WriterID == g.id && row.LeaseUntil > g.Now().Unix(), nil
 }
 
 // Release drops the lease early so a replacement writer (the same process

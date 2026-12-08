@@ -6,8 +6,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	jwt "github.com/go-admin-team/go-admin-core/v2/jwtauth"
-
-	"go-admin/common/middleware"
 )
 
 func init() {
@@ -19,8 +17,7 @@ func init() {
 // 均为敏感操作、审计留痕。
 func registerTypeModelsRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.TypeModels{}
-	r := v1.Group("/nasub/type-models").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.SupplierGuard()).Use(nasubmw.Audit())
+	r := newGroup(v1, authMiddleware, "/nasub/type-models", nasubmw.SupplierGuard(), nasubmw.Audit())
 	{
 		r.GET("", api.List)
 		r.PUT("/:channel_type", api.Save)

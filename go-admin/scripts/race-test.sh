@@ -1,9 +1,10 @@
 #!/bin/sh
 # race-test.sh — 竞争检测门禁：本机无 gcc 时在 golang 容器内跑 -race。
-# 覆盖 nasub 并发热区（dial 令牌/登录互斥、channels 队列、logstore 同步、
-# newapi 客户端、secret 盒）。CI 或发版前执行，输出 FAIL 即未过门禁。
+# 覆盖 nasub 全部包。范围写死成 ./app/nasub/...，不手工点热区：上一版清单
+# 里的 dial / logstore 两个包在 8c86606 删掉后，这条命令一直是 setup failed。
+# CI 或发版前执行，输出 FAIL 即未过门禁。
 set -e
-PKGS="./app/nasub/service/dial/ ./app/nasub/service/channels/ ./app/nasub/service/logstore/ ./app/nasub/service/newapi/ ./app/nasub/service/secret/"
+PKGS="./app/nasub/..."
 
 if command -v gcc >/dev/null 2>&1; then
     CGO_ENABLED=1 go test -race -count=1 $PKGS

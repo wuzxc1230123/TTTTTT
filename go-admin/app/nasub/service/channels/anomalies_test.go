@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -15,9 +16,9 @@ import (
 	"gorm.io/gorm"
 )
 
-// 同步异常台账：检测（消耗变少 / 站点模型超出配置 / 远端已删）、类别映射、
-// 指纹去重（复现只涨次数与最近时间）与台账列表（可见集收窄、归属人解析、
-// 时间/批次/渠道/类别筛选）。
+// 同步异常台账：检测（消耗变少 / 站点模型超出配置 / 远端已删 / 换钥未送达）、
+// 类别映射、指纹去重（复现只涨次数与最近时间）与台账列表（可见集收窄、归属
+// 人解析、时间/批次/渠道/类别筛选）。
 
 var anomalyDBRun atomic.Int64
 
@@ -161,12 +162,14 @@ func TestAnomalyWatcherRemoteDeleted(t *testing.T) {
 	}
 }
 
-// 类别映射：三档各归其类，未知 kind 退空串（页面显示 —，过滤匹配不到）。
+// 类别映射：四档各归其类，未知 kind 退空串（页面显示 —，过滤匹配不到）；
+// 类别展开回 Kind 集合——新增档位只要在 anomalyKinds 登记过类别就自动进过滤。
 func TestAnomalyCategoryOf(t *testing.T) {
 	cases := map[string]string{
 		AnomalyQuotaDrop:      AnomalyCatBilling,
 		AnomalyModelsMismatch: AnomalyCatConfig,
 		AnomalyRemoteDeleted:  AnomalyCatLifecycle,
+		AnomalyKeyStale:       AnomalyCatLifecycle,
 		"unknown_kind":        "",
 		"":                    "",
 	}
@@ -175,11 +178,56 @@ func TestAnomalyCategoryOf(t *testing.T) {
 			t.Fatalf("AnomalyCategoryOf(%q) = %q; want %q", kind, got, want)
 		}
 	}
-	if kinds := anomalyCategoryKinds(AnomalyCatLifecycle); len(kinds) != 1 || kinds[0] != AnomalyRemoteDeleted {
-		t.Fatalf("category kinds = %v; want [remote_deleted]", kinds)
+	if kinds, want := anomalyCategoryKinds(AnomalyCatLifecycle), []string{AnomalyKeyStale, AnomalyRemoteDeleted}; !slices.Equal(kinds, want) {
+		t.Fatalf("category kinds = %v; want %v", kinds, want)
 	}
 	if kinds := anomalyCategoryKinds("nope"); len(kinds) != 0 {
 		t.Fatalf("unknown category kinds = %v; want empty", kinds)
+	}
+}
+
+// 换钥未送达：本池投放带着没收到新密钥的标记 → 记 key_stale，类别
+// lifecycle，证据带 newapi id 与被留下的时刻；站点本轮点读确认已删 → 旧钥
+// 随之作废，不记（那一格由 remote_deleted 记）；没带标记、不在本池的投放
+// 不判。
+func TestAnomalyWatcherKeyStale(t *testing.T) {
+	m := anomalyMapping(1, 0, "m-a") // placement {pool 9, newapi 501, created}
+	m.Placements[0].KeyStaleAt = 1_800_000_000
+
+	w := NewAnomalyWatcher(&connection.Pool{ID: 9, Name: "本地测试站"}, 9, map[int]*newapi.Channel{501: {ID: 501, Models: "m-a"}})
+	w.Watch(m, 0)
+	if len(w.anoms) != 1 {
+		t.Fatalf("candidates = %+v; want the single key_stale", w.anoms)
+	}
+	a := w.anoms[0]
+	if a.Kind != AnomalyKeyStale || a.ChannelId != 1 || a.PoolId != 9 || a.PoolName != "本地测试站" {
+		t.Fatalf("anomaly = %s channel %d pool %d/%q", a.Kind, a.ChannelId, a.PoolId, a.PoolName)
+	}
+	if AnomalyCategoryOf(a.Kind) != AnomalyCatLifecycle {
+		t.Fatalf("category = %q; want lifecycle", AnomalyCategoryOf(a.Kind))
+	}
+	var detail struct {
+		NewapiChannelId int   `json:"newapi_channel_id"`
+		Since           int64 `json:"since"`
+	}
+	if err := json.Unmarshal([]byte(a.Detail), &detail); err != nil || detail.NewapiChannelId != 501 || detail.Since != 1_800_000_000 {
+		t.Fatalf("detail = %s (%v); want newapi_channel_id 501 since 1800000000", a.Detail, err)
+	}
+
+	// 站点已删：旧钥作废，这里不记（remote_deleted 那一格记）
+	gone := NewAnomalyWatcher(nil, 9, map[int]*newapi.Channel{501: nil})
+	gone.Watch(m, 0)
+	if len(gone.anoms) != 1 || gone.anoms[0].Kind != AnomalyRemoteDeleted {
+		t.Fatalf("a deleted row's candidates = %+v; want only remote_deleted", gone.anoms)
+	}
+
+	// 没带标记的投放不判
+	clean := m
+	clean.Placements = []Placement{{PoolID: 9, NewAPIID: 501, State: "created"}}
+	fresh := NewAnomalyWatcher(nil, 9, map[int]*newapi.Channel{501: {ID: 501, Models: "m-a"}})
+	fresh.Watch(clean, 0)
+	if len(fresh.anoms) != 0 {
+		t.Fatalf("a placement that took the key was judged: %+v", fresh.anoms)
 	}
 }
 

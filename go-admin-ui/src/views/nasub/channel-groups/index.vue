@@ -170,6 +170,9 @@
         <el-button type="primary" :loading="saving" @click="save">{{ $t('common.dialogConfirm') }}</el-button>
       </template>
     </el-dialog>
+
+    <!-- 停用确认：名下还在跑的渠道 + 可选的级联停用（不勾 = 只挡新上号） -->
+    <DisableConfirmDialog v-model:visible="disabling" :targets="disableTargets" @done="table.getList()" />
   </PageContainer>
 </template>
 
@@ -180,11 +183,12 @@ import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'elem
 
 import PageContainer from '@/components/PageContainer/index.vue'
 import ProTable from '@/components/ProTable/index.vue'
+import DisableConfirmDialog from '@/components/nasub/DisableConfirmDialog.vue'
 import { useTable } from '@/composables'
 import { CHANNEL_TYPE_CATALOG, PROVIDER_CATEGORY_ORDER, channelTypeOf } from '@/constants/nasubChannelTypes'
 import {
   listChannelGroups, createChannelGroup, updateChannelGroup, setChannelGroupStatus,
-  listTypeModels, type ChannelGroupItem
+  listTypeModels, type ChannelGroupItem, type DisableTarget
 } from '@/api/nasub'
 
 // Must match the menu_name the backend serves, or keep-alive silently misses
@@ -399,6 +403,15 @@ const save = async() => {
 const batchSet = (enabled: boolean) => {
   const targets = table.selectedIds.filter((id): id is number => typeof id === 'number' && allGroups.value.some(r => r.id === id && r.enabled !== enabled))
   if (targets.length === 0) return
+  // 批量停用先过确认弹窗：把这些分组名下还在跑的渠道摆出来，级联停用是
+  // 勾选后的显式决定；批量启用照旧直接跑
+  if (!enabled) {
+    disableTargets.value = allGroups.value
+      .filter(r => targets.includes(r.id))
+      .map(r => ({ kind: 'group', id: r.id, name: r.name }))
+    disabling.value = true
+    return
+  }
   void (async() => {
     toggling.value = true
     try {
@@ -426,8 +439,16 @@ const batchSet = (enabled: boolean) => {
 
 // ── 启用/禁用（期间禁用开关，失败/取消都回读不错位） ───────────────
 const toggling = ref(false)
+// 停用确认弹窗（见 DisableConfirmDialog）：单个开关与批量停用共用
+const disabling = ref(false)
+const disableTargets = ref<DisableTarget[]>([])
 
 const toggle = async(row: ChannelGroupItem, enabled: boolean) => {
+  if (!enabled) {
+    disableTargets.value = [{ kind: 'group', id: row.id, name: row.name }]
+    disabling.value = true
+    return
+  }
   toggling.value = true
   try {
     await setChannelGroupStatus(row.id, enabled)
@@ -463,9 +484,6 @@ onMounted(() => {
 }
 
 .form-hint {
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-  line-height: 1.4;
   font-weight: normal;
 }
 

@@ -15,6 +15,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"go-admin/app/nasub/naslog"
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/newapi"
@@ -97,7 +98,7 @@ func rows(ms []Mapping, pools *connection.Pools) (map[PoolChannel]newapi.Channel
 				c, err := cached(pl)
 				if err != nil {
 					if err != errNotRead {
-						log.Printf("cached row of pool %d: %v", p.ID, err)
+						log.Printf("cached row %s: %v", naslog.KV("pool", p.ID), err)
 					}
 					down[PoolChannel{p.ID, pl.NewAPIID}] = true
 					continue
@@ -118,14 +119,9 @@ func rows(ms []Mapping, pools *connection.Pools) (map[PoolChannel]newapi.Channel
 // 请求路径不持写者租约，围栏是 worker 专属的活性证明）。
 func recache(ctx context.Context, orm *gorm.DB, pool *connection.Pool, newapiID int, c newapi.Channel, edit func(*newapi.Channel), snapshotFor int, fence *syncinfra.LeaseGuard) {
 	edit(&c)
-	raw, err := json.Marshal(c)
-	if err == nil {
-		_, err = CacheStatesFenced(ctx, orm, pool.ID, map[int]*newapi.Channel{newapiID: &c}, fence)
+	if _, err := CacheStatesFenced(ctx, orm, pool.ID, map[int]*newapi.Channel{newapiID: &c}, fence); err != nil {
+		log.Printf("cache %s: %v", naslog.KV("pool", pool.ID, "site_channel", newapiID), err)
 	}
-	if err != nil {
-		log.Printf("cache channel %d of pool %d: %v", newapiID, pool.ID, err)
-	}
-	_ = raw
 	if snapshotFor > 0 {
 		// The snapshot columns hold the home pool's unit -- what merged() and
 		// the settlements fallback read -- so scale this pool's live figure
@@ -144,7 +140,7 @@ func recache(ctx context.Context, orm *gorm.DB, pool *connection.Pool, newapiID 
 		}
 		// Models 一并刷进 models_synced：编辑模型范围后现值当请求落列，
 		// 不等 worker 的下一轮快照。
-		WriteSnapshotsFenced(ctx, orm, []SnapshotRow{{ChannelID: snapshotFor,
+		_ = WriteSnapshotsFenced(ctx, orm, []SnapshotRow{{ChannelID: snapshotFor,
 			Snapshot: Snapshot{Status: c.Status, UsedQuota: used, Models: c.Models, KeepQuota: !quotaKnown}}}, fence)
 	}
 }
@@ -180,7 +176,7 @@ const snapshotBatch = 500
 // write over a value the next refresh corrects anyway.
 func WriteSnapshot(ctx context.Context, orm *gorm.DB, channelID int, s Snapshot) {
 	if err := WriteSnapshots(ctx, orm, []SnapshotRow{{ChannelID: channelID, Snapshot: s}}); err != nil {
-		log.Printf("snapshot channel %d: %v", channelID, err)
+		log.Printf("snapshot %s: %v", naslog.KV("channel", channelID), err)
 	}
 }
 
@@ -384,12 +380,79 @@ func (t target) fanOut(fn func(live) error) (pending []int64, err error) {
 		if e := fn(l); e != nil {
 			var ce *connection.Error
 			if errors.As(e, &ce) {
-				log.Printf("channel %d in pool %d: %s", t.m.ChannelID, l.pool.ID, ce.Msg)
+				log.Printf("push %s: %s", naslog.KV("channel", t.m.ChannelID, "pool", l.pool.ID), ce.Msg)
 			}
 			pending, err = append(pending, l.pool.ID), cmp.Or(err, e)
 		}
 	}
 	return pending, err
+}
+
+// delivered answers the live pools a fan-out reached with what it sent: the
+// ones its pending left out.
+func (t target) delivered(pending []int64) []int64 {
+	var fresh []int64
+	for _, l := range t.lives {
+		if !slices.Contains(pending, l.pool.ID) {
+			fresh = append(fresh, l.pool.ID)
+		}
+	}
+	return fresh
+}
+
+// recordKeyRotation leaves the trace a key-carrying edit must not lose. The
+// pools that did not take the new key keep running the previous one, and
+// nothing can deliver it to them later — 方案 B keeps no key, and the push
+// worker's catch-up patch carries no key field. So those placements are
+// marked with when they were left behind (the pages read it as 旧钥仍在站点
+// 生效), and the ones that took the key are unmarked. A refused edit (accepted
+// false) recorded nothing locally, so its misses are only marked when another
+// pool did take the key — the pools then really are on different keys. When
+// none did, the rotation was refused everywhere: no pool is behind. Best-
+// effort: the pools are what they are whatever this write does; a failure is
+// logged and costs the visibility, not the edit.
+func recordKeyRotation(ctx context.Context, orm *gorm.DB, t target, key string, pending []int64, accepted bool) {
+	if key == "" {
+		return
+	}
+	fresh := t.delivered(pending)
+	if len(fresh) == 0 && (len(pending) == 0 || !accepted) {
+		return
+	}
+	if err := MarkKeyRotation(ctx, orm, t.m.ChannelID, fresh, pending, time.Now().Unix()); err != nil {
+		log.Printf("channel %d: record the key rotation (took it %v, missed it %v): %v",
+			t.m.ChannelID, fresh, pending, err)
+	}
+}
+
+// staleKeys sums up the placements still running the channel's previous key
+// (models.ChannelPlacement.KeyStaleAt): how many, and since when the oldest
+// of them was left behind (Unix seconds; 0 with none). Only a placement the
+// site still has counts — live, or unread because its pool is down; one the
+// site deleted carries no key any more, whatever it was left with. It is
+// staleKeyCond in Go, for the channel rows the pages show.
+func (t target) staleKeys() (n int, since int64, stopped int) {
+	note := func(p Placement) {
+		if p.KeyStaleAt <= 0 {
+			return
+		}
+		n++
+		if p.KeyStaleStopped > 0 {
+			stopped++
+		}
+		if since == 0 || p.KeyStaleAt < since {
+			since = p.KeyStaleAt
+		}
+	}
+	for _, l := range t.lives {
+		note(l.p)
+	}
+	for _, p := range t.m.Placements {
+		if p.State == "created" && slices.Contains(t.down, p.PoolID) {
+			note(p)
+		}
+	}
+	return n, since, stopped
 }
 
 // Spec is what every pool gets of a channel: its key, name, remark and status

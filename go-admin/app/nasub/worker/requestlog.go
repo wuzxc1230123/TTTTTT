@@ -12,7 +12,7 @@ import (
 )
 
 // The request log's retention rhythm. The sync itself runs on the pusher's
-// ten-minute pass; this loop keeps the tables inside the retention AND the
+// request-log loops; this loop keeps the tables inside the retention AND the
 // day partitions ahead of the first row — every ten minutes, whether or not
 // the sync is on. The hourly rhythm it replaced left a long downtime's
 // missing partitions unfixed for up to an hour after the writer came back

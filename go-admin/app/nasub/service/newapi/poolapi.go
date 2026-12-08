@@ -75,8 +75,8 @@ type LogExportAPI interface {
 }
 
 // LogStreamAPI is LogExportAPI with every log type and a row callback
-// (StreamLogs): the export of the request-log sync, on its own ten-minute
-// rhythm. Optional like the rest — a fake without it syncs no logs.
+// (StreamLogs): the export of the request-log sync, on its own
+// rhythm (requestlogevery). Optional like the rest — a fake without it syncs no logs.
 type LogStreamAPI interface {
 	StreamLogs(ctx context.Context, start, end int64, fn func(LogRow) error) (ExportStat, error)
 }

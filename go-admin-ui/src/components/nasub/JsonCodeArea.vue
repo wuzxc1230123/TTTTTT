@@ -215,9 +215,9 @@ defineExpose({ focus })
   --jca-pad-y: 10px;
   --jca-pad-x: 12px;
   --jca-key: var(--el-color-primary);
-  --jca-str: #16833a;
-  --jca-num: #b35c00;
-  --jca-lit: #953800;
+  --jca-str: var(--ga-json-str);
+  --jca-num: var(--ga-json-num);
+  --jca-lit: var(--ga-json-lit);
   --jca-bad: var(--el-color-danger);
 
   overflow: hidden;
@@ -238,11 +238,11 @@ defineExpose({ focus })
   }
 }
 
-/* 暗色下的着色：同一套语义，换成在深底上可读的色相 */
+/* 暗色下的着色：同一套语义，色相由 tokens.css 的 --ga-json-* 切换 */
 :global(html.dark) .jca {
-  --jca-str: #7ee787;
-  --jca-num: #f2cc60;
-  --jca-lit: #ff7b72;
+  --jca-str: var(--ga-json-str);
+  --jca-num: var(--ga-json-num);
+  --jca-lit: var(--ga-json-lit);
 }
 
 .jca__bar {

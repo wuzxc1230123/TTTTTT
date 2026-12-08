@@ -36,7 +36,70 @@ const (
 	// refreshCookieName 是该 new-api 分支的刷新令牌 cookie 名(登录/刷新
 	// 响应都会 Set-Cookie,且每次刷新轮换新值)。
 	refreshCookieName = "new_api_refresh"
+
+	// sessionTimeout 是 login/refresh 自带的兜底 deadline。会话链在 loginMu
+	// 锁内跑网络 IO，持锁最坏时长由此封顶；调用方一般已带更紧的分级
+	// deadline（call/data 等），这里只兜未设的那一路。
+	sessionTimeout = 20 * time.Second
+
+	// sessionBodyLimit 是会话端点响应的读入上限（login/refresh 的信封很小）。
+	sessionBodyLimit = 1 << 20
 )
+
+// proxyTransport is the one dialing rule every outbound client shares: the
+// per-request proxy from the context (WithProxy) when a call carries one, the
+// environment default otherwise — and idle pools sized for concurrent work
+// (the transport's defaults, MaxIdleConnsPerHost 2, would tear down and
+// re-handshake most connections the moment several calls of a pool run side
+// by side).
+func proxyTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: func(req *http.Request) (*url.URL, error) {
+			if p, ok := req.Context().Value(proxyCtxKey{}).(*url.URL); ok && p != nil {
+				return p, nil
+			}
+			return http.ProxyFromEnvironment(req)
+		},
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+}
+
+// parseRetryAfter reads the Retry-After header (whole seconds; 0 when absent
+// or unparsable) — the one format the branch's rate-limit answers emit. Shared
+// by the envelope path and the log-export stream so callers back off on the
+// site's own word in both.
+func parseRetryAfter(resp *http.Response) time.Duration {
+	ra := strings.TrimSpace(resp.Header.Get("Retry-After"))
+	if ra == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	return 0
+}
+
+// sessionEnv is the login/refresh response envelope: the two ends of the
+// access-token renewal chain share one shape.
+type sessionEnv struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+	Data    struct {
+		AccessToken string `json:"access_token"`
+		// RequireVerification:登录被站点的两步验证拦下(站点要先过一次交互式
+		// 二次验证才发 token),此时没有 access token。
+		RequireVerification bool  `json:"require_verification"`
+		AccessExpiresAt     int64 `json:"access_expires_at"`
+		Session             struct {
+			SID string `json:"sid"`
+		} `json:"session"`
+	} `json:"data"`
+}
 
 type Client struct {
 	base       string
@@ -103,21 +166,8 @@ func NewClient(baseURL, pat string) *Client {
 	c := &Client{base: strings.TrimRight(baseURL, "/"), pat: pat,
 		loginMode: loginMode, loginUser: user, loginPass: pass,
 		http: &http.Client{
-			Timeout: clientTimeout,
-			Transport: &http.Transport{
-				Proxy: func(req *http.Request) (*url.URL, error) {
-					if p, ok := req.Context().Value(proxyCtxKey{}).(*url.URL); ok && p != nil {
-						return p, nil
-					}
-					return http.ProxyFromEnvironment(req)
-				},
-				MaxIdleConns:          256,
-				MaxIdleConnsPerHost:   64,
-				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ExpectContinueTimeout: time.Second,
-				ForceAttemptHTTP2:     true,
-			},
+			Timeout:   clientTimeout,
+			Transport: proxyTransport(),
 		}}
 	return c
 }
@@ -179,6 +229,7 @@ type CreateRequest struct {
 type envelope struct {
 	Success bool            `json:"success"`
 	Message string          `json:"message"`
+	Code    string          `json:"code"` // the machine-readable reason of a refusal on builds that send one
 	Data    json.RawMessage `json:"data"`
 	Time    float64         `json:"time"`
 }
@@ -210,39 +261,17 @@ func (c *Client) authHeader(ctx context.Context) (string, error) {
 	if time.Now().Unix() < c.loginBlockedUntil {
 		return "", fmt.Errorf("new-api 登录会话数达站点上限，%d 秒后自动重试", c.loginBlockedUntil-time.Now().Unix())
 	}
-	body, err := json.Marshal(map[string]string{"username": c.loginUser, "password": c.loginPass})
+	body, err := json.Marshal(c.loginFields(ctx))
 	if err != nil {
 		return "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/api/user/login", bytes.NewReader(body))
+	env, resp, err := c.postSession(ctx, "/api/user/login", "login", bytes.NewReader(body), func(req *http.Request) {
+		req.Header.Set("Content-Type", "application/json")
+	})
 	if err != nil {
 		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("new-api login: %w", err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return "", fmt.Errorf("new-api login: decode: %w", err)
 	}
 	c.captureRefreshCookie(resp)
-	var env struct {
-		Success bool   `json:"success"`
-		Message string `json:"message"`
-		Data    struct {
-			AccessToken     string `json:"access_token"`
-			AccessExpiresAt int64  `json:"access_expires_at"`
-			Session         struct {
-				SID string `json:"sid"`
-			} `json:"session"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return "", fmt.Errorf("new-api login: decode: %w", err)
-	}
 	// 站点的并发会话数上限(AUTH_SESSION_LIMIT,HTTP 409):登录本身没有
 	// 产生会话,退避一分钟再试——连接器每分钟一个节拍,不退避就是每分钟
 	// 一次同样的撞墙,日志被刷满而站点侧毫无进展。
@@ -250,8 +279,16 @@ func (c *Client) authHeader(ctx context.Context) (string, error) {
 		c.loginBlockedUntil = time.Now().Add(60 * time.Second).Unix()
 		return "", fmt.Errorf("new-api 登录会话数达站点上限，60 秒后自动重试")
 	}
-	if !env.Success || env.Data.AccessToken == "" {
+	if !env.Success {
 		return "", fmt.Errorf("new-api 登录被拒绝：%s", MaskKeys(env.Message))
+	}
+	if env.Data.AccessToken == "" {
+		// 站点答了 success 却没发 access token：账号开了两步验证，站点要的是
+		// 一次交互式的二次验证（验证码/Passkey），服务器间的账号密码登录给不出。
+		if env.Data.RequireVerification {
+			return "", errors.New("new-api 该账号开启了两步验证，账号密码无法完成登录，请改用系统访问令牌（PAT）")
+		}
+		return "", errors.New("new-api 登录被拒绝：站点未返回 access token")
 	}
 	c.jwt = env.Data.AccessToken
 	c.jwtExpires = env.Data.AccessExpiresAt
@@ -393,52 +430,61 @@ func (c *Client) captureRefreshCookie(resp *http.Response) {
 // within the same login session. The branch rotates the refresh cookie on
 // every refresh — the new one is captured back.
 func (c *Client) refreshSession(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/api/user/auth/refresh", nil)
+	env, resp, err := c.postSession(ctx, "/api/user/auth/refresh", "refresh", nil, func(req *http.Request) {
+		req.Header.Set("Cookie", refreshCookieName+"="+c.refreshCookie)
+		if c.sessionSID != "" {
+			req.Header.Set("X-Auth-Session", c.sessionSID)
+		}
+		// HTTPS 部署的站点对 cookie 类端点(refresh/logout)开启来源校验
+		// (SessionCookieOriginGuard):请求必须携带与站点一致的 Origin。这里
+		// 的调用是代表站点前端的连接器发起的服务器间请求,自述来源为站点自身
+		// 地址——与浏览器同源请求等价;不带则整条登录会话链在 15 分钟后断掉
+		// (真机 18.139 部署即此形)。
+		req.Header.Set("Origin", strings.TrimRight(c.base, "/"))
+	})
 	if err != nil {
 		return err
-	}
-	req.Header.Set("Cookie", refreshCookieName+"="+c.refreshCookie)
-	if c.sessionSID != "" {
-		req.Header.Set("X-Auth-Session", c.sessionSID)
-	}
-	// HTTPS 部署的站点对 cookie 类端点(refresh/logout)开启来源校验
-	// (SessionCookieOriginGuard):请求必须携带与站点一致的 Origin。这里
-	// 的调用是代表站点前端的连接器发起的服务器间请求,自述来源为站点自身
-	// 地址——与浏览器同源请求等价;不带则整条登录会话链在 15 分钟后断掉
-	// (真机 18.139 部署即此形)。
-	req.Header.Set("Origin", strings.TrimRight(c.base, "/"))
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return fmt.Errorf("new-api refresh: %w", err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return err
-	}
-	var env struct {
-		Success bool   `json:"success"`
-		Message string `json:"message"`
-		Data    struct {
-			AccessToken     string `json:"access_token"`
-			AccessExpiresAt int64  `json:"access_expires_at"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return fmt.Errorf("new-api refresh: decode: %w", err)
 	}
 	if !env.Success || env.Data.AccessToken == "" {
 		return fmt.Errorf("new-api 刷新被拒绝：%s", MaskKeys(env.Message))
 	}
 	c.jwt = env.Data.AccessToken
 	c.jwtExpires = env.Data.AccessExpiresAt
-	for _, ck := range resp.Cookies() {
-		if ck.Name == refreshCookieName && ck.Value != "" {
-			c.refreshCookie = ck.Value
-		}
-	}
-	c.saveSessionLocked() // 轮换后的新 cookie 落库:重启/其他副本接续同一会话
+	c.captureRefreshCookie(resp) // 轮换链：每次刷新都换出新 cookie
+	c.saveSessionLocked()        // 轮换后的新 cookie 落库:重启/其他副本接续同一会话
 	return nil
+}
+
+// postSession sends one request of the login/refresh chain and decodes its
+// envelope — the one place the two ends share: the session timeout (which
+// also caps how long authHeader holds loginMu), the bounded read, the decode.
+// what names the call in errors ("login" / "refresh"); prepare sets the
+// call's own headers. The response comes back for what only the caller can
+// do with it (the rotated cookie, the session-limit 409). The session chain
+// does not enter the breaker (it never did): a site whose business calls
+// tripped it must still be asked to renew an expired credential.
+func (c *Client) postSession(ctx context.Context, path, what string, body io.Reader, prepare func(*http.Request)) (sessionEnv, *http.Response, error) {
+	sctx, cancel := context.WithTimeout(ctx, sessionTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(sctx, http.MethodPost, c.base+path, body)
+	if err != nil {
+		return sessionEnv{}, nil, err
+	}
+	prepare(req)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return sessionEnv{}, nil, fmt.Errorf("new-api %s: %w", what, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, sessionBodyLimit))
+	if err != nil {
+		return sessionEnv{}, nil, fmt.Errorf("new-api %s: decode: %w", what, err)
+	}
+	var env sessionEnv
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return sessionEnv{}, nil, fmt.Errorf("new-api %s: decode: %w", what, err)
+	}
+	return env, resp, nil
 }
 
 // call performs a request and decodes the envelope. Request bodies (which
@@ -464,7 +510,7 @@ func (c *Client) call(ctx context.Context, timeout time.Duration, method, path s
 
 func (c *Client) callInner(ctx context.Context, timeout time.Duration, method, path string, body any) (envelope, error) {
 	env, err := c.callOnce(ctx, timeout, method, path, body)
-	if err != nil && c.loginMode && strings.Contains(err.Error(), "HTTP 401") {
+	if err != nil && c.loginMode && IsStatus(err, http.StatusUnauthorized) {
 		c.loginMu.Lock()
 		c.jwt = "" // 强制重登
 		c.loginMu.Unlock()
@@ -510,34 +556,64 @@ func (c *Client) callOnce(ctx context.Context, timeout time.Duration, method, pa
 	// What new-api says can quote an upstream, and it goes on to callers and the audit log.
 	env.Message = MaskKeys(env.Message)
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		if resp.StatusCode == http.StatusTooManyRequests {
-			var retryAfter time.Duration
-			if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
-				if secs, perr := strconv.Atoi(ra); perr == nil && secs > 0 {
-					retryAfter = time.Duration(secs) * time.Second
-				}
-			}
-			msg := env.Message
-			if jsonErr != nil || msg == "" {
-				msg = MaskKeys(strings.TrimSpace(string(raw[:min(len(raw), 200)])))
-			}
-			return envelope{}, &RateLimitedError{Method: method, Path: path, Msg: msg, RetryAfter: retryAfter}
-		}
-		// A 4xx in new-api's own words is a refusal like success=false, a PAT without the scope for one.
-		if resp.StatusCode/100 == 4 && jsonErr == nil && env.Message != "" {
-			return envelope{}, &Rejected{method, path, env.Message, resp.StatusCode}
-		}
+		// What the site said, for an answer that carries no message: its
+		// first bytes, keys hidden.
 		msg := env.Message
 		if jsonErr != nil || msg == "" {
 			msg = MaskKeys(strings.TrimSpace(string(raw[:min(len(raw), 200)])))
 		}
-		return envelope{}, fmt.Errorf("new-api %s %s: HTTP %d: %s", method, path, resp.StatusCode, msg)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return envelope{}, &RateLimitedError{Method: method, Path: path, Msg: msg, RetryAfter: parseRetryAfter(resp)}
+		}
+		// A 4xx in new-api's own words is a refusal like success=false, a PAT without the scope for one.
+		if resp.StatusCode/100 == 4 && jsonErr == nil && env.Message != "" {
+			return envelope{}, &Rejected{Method: method, Path: path, Message: env.Message, Status: resp.StatusCode, Code: env.Code}
+		}
+		return envelope{}, &StatusError{Method: method, Path: path, Status: resp.StatusCode, Msg: msg}
 	}
 	if jsonErr != nil {
 		return envelope{}, fmt.Errorf("new-api %s %s: invalid JSON response: %w", method, path, jsonErr)
 	}
 	return env, nil
 }
+
+// StatusError is any other non-2xx answer: not a rate limit, not new-api's
+// own refusal with a message (a 5xx, a 401 whose body did not decode, a
+// redirect the client did not follow). The status is typed so callers sort
+// by it rather than by matching the text.
+type StatusError struct {
+	Method, Path string
+	Status       int
+	Msg          string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("new-api %s %s: HTTP %d: %s", e.Method, e.Path, e.Status, e.Msg)
+}
+
+// StatusOf answers the HTTP status an error carries, 0 when it carries none
+// (a transport failure, the breaker, a decoded business refusal). It reads
+// through wrapping, so a caller that only has a joined or annotated error
+// still sees the status — the typed form of the text matching that used to
+// be repeated at every call site ("HTTP 401", "HTTP 429").
+func StatusOf(err error) int {
+	var se *StatusError
+	if errors.As(err, &se) {
+		return se.Status
+	}
+	var rl *RateLimitedError
+	if errors.As(err, &rl) {
+		return http.StatusTooManyRequests
+	}
+	var rej *Rejected
+	if errors.As(err, &rej) {
+		return rej.Status
+	}
+	return 0
+}
+
+// IsStatus reports whether err carries that HTTP status (see StatusOf).
+func IsStatus(err error, status int) bool { return StatusOf(err) == status }
 
 // RateLimitedError carries upstream new-api's HTTP 429 along with its exact
 // Retry-After header duration (when present) so callers back off precisely
@@ -557,6 +633,9 @@ func (e *RateLimitedError) Error() string {
 type Rejected struct {
 	Method, Path, Message string
 	Status                int
+	// Code is the machine-readable reason on builds that send one
+	// (AUTH_INSUFFICIENT_PRIVILEGE, SECURITY_PROOF_REQUIRED…); "" otherwise.
+	Code string
 }
 
 func (e *Rejected) Error() string {
@@ -577,7 +656,7 @@ func (c *Client) doWithin(ctx context.Context, timeout time.Duration, method, pa
 		return env, err
 	}
 	if !env.Success {
-		return env, &Rejected{Method: method, Path: path, Message: env.Message}
+		return env, &Rejected{Method: method, Path: path, Message: env.Message, Code: env.Code}
 	}
 	return env, nil
 }
@@ -669,14 +748,9 @@ func (c *Client) CreateChannel(ctx context.Context, req CreateRequest) ([]int, e
 		if serr != nil {
 			log.Printf("nasub create: id-less response, search by name %q failed: %v", req.Channel.Name, serr)
 		} else {
-			var found []int
-			for i := range rows {
-				// 站点可能给渠道名加自己的前缀(真机 18.139: xiaoqi-16-),包含匹配——
-				// pushName 的时间戳+随机数段仍保证唯一性。
-				if strings.Contains(rows[i].Name, req.Channel.Name) {
-					found = append(found, rows[i].ID)
-				}
-			}
+			// 站点可能给渠道名加自己的前缀(真机 18.139: xiaoqi-16-),包含匹配——
+			// pushName 的时间戳+随机数段仍保证唯一性。
+			found := namedAs(rows, req.Channel.Name)
 			log.Printf("nasub create: id-less response, search by name %q: %d rows, matched %v", req.Channel.Name, len(rows), found)
 			if len(found) > 0 {
 				return found, nil
@@ -697,10 +771,8 @@ func (c *Client) FindChannelByName(ctx context.Context, name string) (int, bool,
 	if err != nil {
 		return 0, false, err
 	}
-	for i := range rows {
-		if strings.Contains(rows[i].Name, name) {
-			return rows[i].ID, true, nil
-		}
+	if found := namedAs(rows, name); len(found) > 0 {
+		return found[0], true, nil
 	}
 	return 0, false, nil
 }
@@ -727,30 +799,28 @@ func IsConfirmedRejection(err error) bool {
 // channel matching keyword (id, name, key or base_url LIKE). It is the
 // back-compat path of CreateChannel: old deployments answer a create with no
 // id, and the unique push name turns this endpoint into a point lookup.
-func (c *Client) searchChannelsByKeyword(ctx context.Context, keyword string) ([]Channel, error) {
+func (c *Client) searchChannelsByKeyword(ctx context.Context, keyword string) ([]ListedChannel, error) {
 	path := "/api/channel/search?keyword=" + url.QueryEscape(keyword) + "&id_sort=true"
 	env, err := c.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
 	}
-	// 两种版本形状:新版 data 是 {items:[...], total,...}(真机 18.139 部署
-	// 即此形),旧版 data 直接是数组。先按对象判形(空结果 {"items":[],"total":0}
-	// 也是合法的零命中,不应落入数组解码误报 JSON 错误)。
-	trimmed := bytes.TrimSpace(env.Data)
-	if bytes.HasPrefix(trimmed, []byte("{")) {
-		var paged struct {
-			Items []Channel `json:"items"`
+	// 两种版本形状由 decodeSearch 判形读取（对象 {items,total} 或裸数组）。
+	rows, _, err := decodeSearch(env.Data)
+	return rows, err
+}
+
+// namedAs picks the rows whose name carries the unique push name. Sites may
+// prefix channel names with their own tag（真机 18.139: "xiaoqi-16-"）, so the
+// match is containment on the unique timestamp+random segment.
+func namedAs(rows []ListedChannel, name string) []int {
+	var found []int
+	for i := range rows {
+		if strings.Contains(rows[i].Name, name) {
+			found = append(found, rows[i].ID)
 		}
-		if err := json.Unmarshal(trimmed, &paged); err != nil {
-			return nil, fmt.Errorf("new-api GET /api/channel/search: unexpected data: %w", err)
-		}
-		return paged.Items, nil
 	}
-	var rows []Channel
-	if err := json.Unmarshal(trimmed, &rows); err != nil {
-		return nil, fmt.Errorf("new-api GET /api/channel/search: unexpected data: %w", err)
-	}
-	return rows, nil
+	return found
 }
 
 // Data returns the data of a new-api response as it came. A response without
@@ -993,24 +1063,7 @@ const ChannelPageSize = 100
 // RecentChannels returns page (from 1) of new-api's channels, newest id first,
 // and how many there are in all.
 func (c *Client) RecentChannels(ctx context.Context, page int) ([]ListedChannel, int, error) {
-	path := fmt.Sprintf("/api/channel/?p=%d&page_size=%d&id_sort=true", page, ChannelPageSize)
-	env, err := c.do(ctx, http.MethodGet, path, nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	var data struct {
-		Items []ListedChannel `json:"items"`
-		Total int             `json:"total"`
-	}
-	if err := json.Unmarshal(env.Data, &data); err != nil {
-		return nil, 0, fmt.Errorf("new-api GET /api/channel/: unexpected data: %w", err)
-	}
-	for i := range data.Items {
-		ch := &data.Items[i].Channel
-		ch.ChannelInfo = listChannelInfo(string(ch.ChannelInfo))
-		ch.OtherInfo = maskJSON(ch.OtherInfo, MaskKeys) // as Channels reads it
-	}
-	return data.Items, data.Total, nil
+	return c.listChannels(ctx, fmt.Sprintf("/api/channel/?p=%d&page_size=%d&id_sort=true", page, ChannelPageSize))
 }
 
 // RecentEnabled pages page (from 1) of the pool's ENABLED channels, newest
@@ -1033,7 +1086,12 @@ func (c *Client) RecentDisabled(ctx context.Context, page int) ([]ListedChannel,
 }
 
 func (c *Client) recentByStatus(ctx context.Context, page, status int) ([]ListedChannel, int, error) {
-	path := fmt.Sprintf("/api/channel/?p=%d&page_size=%d&id_sort=true&status=%d", page, ChannelPageSize, status)
+	return c.listChannels(ctx, fmt.Sprintf("/api/channel/?p=%d&page_size=%d&id_sort=true&status=%d", page, ChannelPageSize, status))
+}
+
+// listChannels reads one page of the channel list: the strict {items,total}
+// shape the endpoint answers, its rows normalized (see listed).
+func (c *Client) listChannels(ctx context.Context, path string) ([]ListedChannel, int, error) {
 	env, err := c.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, 0, err
@@ -1045,12 +1103,49 @@ func (c *Client) recentByStatus(ctx context.Context, page, status int) ([]Listed
 	if err := json.Unmarshal(env.Data, &data); err != nil {
 		return nil, 0, fmt.Errorf("new-api GET /api/channel/: unexpected data: %w", err)
 	}
-	for i := range data.Items {
-		ch := &data.Items[i].Channel
-		ch.ChannelInfo = listChannelInfo(string(ch.ChannelInfo))
-		ch.OtherInfo = maskJSON(ch.OtherInfo, MaskKeys)
+	return listed(data.Items), data.Total, nil
+}
+
+// listed normalizes the rows of a channel listing as every read takes them
+// (see normalize).
+func listed(items []ListedChannel) []ListedChannel {
+	for i := range items {
+		normalize(&items[i].Channel)
 	}
-	return data.Items, data.Total, nil
+	return items
+}
+
+// normalize readies one channel row for this system's reads: channel_info in
+// the list's shape (the per-key reasons kept and clipped), other_info with
+// any quoted key hidden.
+func normalize(ch *Channel) {
+	ch.ChannelInfo = listChannelInfo(string(ch.ChannelInfo))
+	ch.OtherInfo = maskJSON(ch.OtherInfo, MaskKeys)
+}
+
+// decodeSearch reads /api/channel/search's answer. Two versions' shapes:
+// the current data is {items:[...], total, ...} (the 18.139 deployment
+// answers this), the older data is a bare array whose length is its total.
+// The object form is judged by its first non-space byte: an empty result
+// {"items":[],"total":0} is a valid zero-hit and must not fall into the
+// array decode as a JSON error.
+func decodeSearch(raw json.RawMessage) ([]ListedChannel, int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.HasPrefix(trimmed, []byte("{")) {
+		var paged struct {
+			Items []ListedChannel `json:"items"`
+			Total int             `json:"total"`
+		}
+		if err := json.Unmarshal(trimmed, &paged); err != nil {
+			return nil, 0, fmt.Errorf("new-api GET /api/channel/search: unexpected data: %w", err)
+		}
+		return listed(paged.Items), paged.Total, nil
+	}
+	var rows []ListedChannel
+	if err := json.Unmarshal(trimmed, &rows); err != nil {
+		return nil, 0, fmt.Errorf("new-api GET /api/channel/search: unexpected data: %w", err)
+	}
+	return listed(rows), len(rows), nil
 }
 
 // BulkChannelsByStatus queries GET /api/channel/search with a large page_size
@@ -1073,30 +1168,7 @@ func (c *Client) BulkChannelsByStatus(ctx context.Context, status, typeFilter, p
 	if err != nil {
 		return nil, 0, err
 	}
-	trimmed := bytes.TrimSpace(env.Data)
-	var items []ListedChannel
-	var total int
-	if bytes.HasPrefix(trimmed, []byte("{")) {
-		var paged struct {
-			Items []ListedChannel `json:"items"`
-			Total int             `json:"total"`
-		}
-		if err := json.Unmarshal(trimmed, &paged); err != nil {
-			return nil, 0, fmt.Errorf("new-api GET /api/channel/search: unexpected data: %w", err)
-		}
-		items, total = paged.Items, paged.Total
-	} else {
-		if err := json.Unmarshal(trimmed, &items); err != nil {
-			return nil, 0, fmt.Errorf("new-api GET /api/channel/search: unexpected data: %w", err)
-		}
-		total = len(items)
-	}
-	for i := range items {
-		ch := &items[i].Channel
-		ch.ChannelInfo = listChannelInfo(string(ch.ChannelInfo))
-		ch.OtherInfo = maskJSON(ch.OtherInfo, MaskKeys)
-	}
-	return items, total, nil
+	return decodeSearch(env.Data)
 }
 
 // ChannelProbe reads a pool's channel-table fingerprint for one status class
@@ -1127,43 +1199,54 @@ var ErrNoChannel = errors.New("new-api has no such channel")
 // Channel reads one channel by id, as RecentChannels lists it, with the same
 // scope (channel read). ErrNoChannel when new-api has no channel of that id.
 func (c *Client) Channel(ctx context.Context, id int) (Channel, error) {
+	var ch Channel
+	if err := c.readChannel(ctx, id, &ch); err != nil {
+		return Channel{}, err
+	}
+	if ch.ID != id {
+		return Channel{}, fmt.Errorf("new-api GET /api/channel/%d: unexpected data", id)
+	}
+	normalize(&ch)
+	return ch, nil
+}
+
+// readChannel reads one channel by id into out — the GET, the not-found
+// mapping and the body check the by-id reads share. ErrNoChannel when new-api
+// has no channel of that id.
+func (c *Client) readChannel(ctx context.Context, id int, out any) error {
 	path := fmt.Sprintf("/api/channel/%d", id)
 	env, err := c.do(ctx, http.MethodGet, path, nil)
 	var rej *Rejected
 	if errors.As(err, &rej) && rej.Status == 0 && rej.Message == "record not found" { // GetChannel passes gorm's ErrRecordNotFound on as it is
-		return Channel{}, ErrNoChannel
+		return ErrNoChannel
 	}
 	if err != nil {
-		return Channel{}, err
+		return err
 	}
-	var ch Channel
-	if err := json.Unmarshal(env.Data, &ch); err != nil || ch.ID != id {
-		return Channel{}, fmt.Errorf("new-api GET %s: unexpected data", path)
+	if err := json.Unmarshal(env.Data, out); err != nil {
+		return fmt.Errorf("new-api GET %s: unexpected data", path)
 	}
-	ch.ChannelInfo = listChannelInfo(string(ch.ChannelInfo))
-	ch.OtherInfo = maskJSON(ch.OtherInfo, MaskKeys)
-	return ch, nil
+	return nil
 }
 
 // ChannelKey implements ChannelKeyAPI: the key column of one channel, read
 // fresh off the pool's management API at call time (现读现用——this system
 // never stores keys, 方案 B). A multi-key channel's key field is its keys
 // newline-joined; the direct-official test splits it back into keys.
+//
+// Current builds withhold the key from the channel row and serve it on their
+// own key route instead (keyRoute), so a row that came without one is asked
+// there: ErrKeyGuarded where the site guards that route behind a step-up
+// verification, ErrNoKeyRoute where no route this system can read has it.
 func (c *Client) ChannelKey(ctx context.Context, id int) (string, error) {
-	path := fmt.Sprintf("/api/channel/%d", id)
-	env, err := c.do(ctx, http.MethodGet, path, nil)
-	var rej *Rejected
-	if errors.As(err, &rej) && rej.Status == 0 && rej.Message == "record not found" {
-		return "", ErrNoChannel
-	}
-	if err != nil {
-		return "", err
-	}
 	var ch struct {
 		Key string `json:"key"`
 	}
-	if err := json.Unmarshal(env.Data, &ch); err != nil {
-		return "", fmt.Errorf("new-api GET %s: unexpected data", path)
+	if err := c.readChannel(ctx, id, &ch); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(ch.Key) == "" {
+		return c.keyRoute(ctx, id)
 	}
 	return ch.Key, nil
 }
@@ -1176,20 +1259,7 @@ func (c *Client) ChannelKey(ctx context.Context, id int) (string, error) {
 // The direct-official channel test builds one per call.
 func DirectClient(timeout time.Duration) *http.Client {
 	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy: func(req *http.Request) (*url.URL, error) {
-				if p, ok := req.Context().Value(proxyCtxKey{}).(*url.URL); ok && p != nil {
-					return p, nil
-				}
-				return http.ProxyFromEnvironment(req)
-			},
-			MaxIdleConns:          256,
-			MaxIdleConnsPerHost:   64,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: time.Second,
-			ForceAttemptHTTP2:     true,
-		},
+		Timeout:   timeout,
+		Transport: proxyTransport(),
 	}
 }

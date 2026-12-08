@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -11,8 +12,10 @@ import (
 
 	"gorm.io/gorm"
 
+	"go-admin/app/nasub/dbx"
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
+	"go-admin/app/nasub/service/accounts"
 	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/newapi"
 )
@@ -20,48 +23,48 @@ import (
 // 同步异常台账（nasub_channel_anomaly）：同步轮在写快照前后比对渠道现状，
 // 把「不能对」的事记下来——消耗变少（站点计数被清零或渠道被带外重建，
 // 出账/结算的口径从此对不上）、站点模型超出配置范围（远端 models 比我方
-// spec 多出模型，等于渠道在站点上被改宽）与远端已删（站点点读确认渠道行
-// 已不存在，本地仍是「启用」幽灵）。一行 = 一个问题实例：指纹
+// spec 多出模型，等于渠道在站点上被改宽）、远端已删（站点点读确认渠道行
+// 已不存在，本地仍是「启用」幽灵）与换钥未送达（这一站还在跑上一把密钥，
+// 补推补不上，只有重新提交才收口）。一行 = 一个问题实例：指纹
 // （kind|渠道|站点|形态）去重，复现只涨次数与最近时间——同步每几分钟一轮，
 // 不去重台账会被同一问题刷满。快照列（渠道名/标识/分组/站点/归属人）在
 // 发现时刻定格，渠道改名、迁移、删除后这行仍能独立回答「问题在哪里」。
 
-// 台账 Kind 列的三个档位（前端文案按它映射）。
+// 台账 Kind 列的四个档位（前端文案按它映射）。
 const (
 	AnomalyQuotaDrop      = "quota_drop"      // 消耗变少：本轮消耗 < 上一轮落库值
 	AnomalyModelsMismatch = "models_mismatch" // 站点模型超出配置：远端 models 多出配置外模型
 	AnomalyRemoteDeleted  = "remote_deleted"  // 远端已删：站点点读确认渠道行已不存在
+	AnomalyKeyStale       = "key_stale"       // 换钥未送达：这一站仍在跑上一把密钥（投放的 key_stale_at）
 )
 
 // 台账类别（AnomalyRow.Category）：比 Kind 粗一档的分组，页面的类别列与
 // 类别筛选读它。Kind 是代码拥有的封闭集合，类别由 Kind 派生（不落库）
-// ——历史行无需回填，新增档位挂上类别即自动进过滤。
+// ——历史行无需回填，新增档位在 anomalyKinds 挂上类别即自动进过滤。
 const (
 	AnomalyCatBilling   = "billing"   // 账务：消耗与出账/结算口径对不上
 	AnomalyCatConfig    = "config"    // 配置：站点侧配置漂移（被改宽）
-	AnomalyCatLifecycle = "lifecycle" // 生命周期：渠道在站点上消失
+	AnomalyCatLifecycle = "lifecycle" // 生命周期：渠道在站点上消失，或停在上一把密钥上
 )
+
+// anomalyKinds is the closed set of 台账 Kinds, each with its 类别.
+var anomalyKinds = map[string]string{
+	AnomalyQuotaDrop:      AnomalyCatBilling,
+	AnomalyModelsMismatch: AnomalyCatConfig,
+	AnomalyRemoteDeleted:  AnomalyCatLifecycle,
+	AnomalyKeyStale:       AnomalyCatLifecycle,
+}
 
 // AnomalyCategoryOf maps a Kind to its 类别; an unknown kind reads as ""
 // (页面显示 —，类别过滤匹配不到它)。
-func AnomalyCategoryOf(kind string) string {
-	switch kind {
-	case AnomalyQuotaDrop:
-		return AnomalyCatBilling
-	case AnomalyModelsMismatch:
-		return AnomalyCatConfig
-	case AnomalyRemoteDeleted:
-		return AnomalyCatLifecycle
-	}
-	return ""
-}
+func AnomalyCategoryOf(kind string) string { return anomalyKinds[kind] }
 
 // anomalyCategoryKinds expands a 类别 into the Kind set it filters to
 // (WHERE kind IN)。未知类别展开为空——调用方按空集短路。
 func anomalyCategoryKinds(category string) []string {
 	var kinds []string
-	for _, kind := range []string{AnomalyQuotaDrop, AnomalyModelsMismatch, AnomalyRemoteDeleted} {
-		if AnomalyCategoryOf(kind) == category {
+	for _, kind := range slices.Sorted(maps.Keys(anomalyKinds)) {
+		if anomalyKinds[kind] == category {
 			kinds = append(kinds, kind)
 		}
 	}
@@ -107,6 +110,11 @@ func NewAnomalyWatcher(pool *connection.Pool, poolID int64, fresh map[int]*newap
 //     带 nil 条目）——站点上已无此行，本地还挂着「在册」。列表页缺席不算数
 //     （分页可能略过停用行），只有点读确认的 nil 是删除的事实；id 没被读过
 //     （fresh 无此键）不判——积压点读自会去确认。
+//   - 换钥未送达: this pool's placement carries key_stale_at — the site still
+//     runs the channel's previous key and nothing delivers the new one (the
+//     catch-up patch has no key field). Filed every pass while it stands: the
+//     occurrence count is how long it has been left. A site row this pass
+//     confirmed gone retires it with the key.
 func (w *AnomalyWatcher) Watch(m Mapping, newQuota int64) {
 	sp := ParseSpec(m.Spec)
 	base := models.ChannelAnomaly{
@@ -142,6 +150,24 @@ func (w *AnomalyWatcher) Watch(m Mapping, newQuota int64) {
 		row := base
 		row.Kind = AnomalyRemoteDeleted
 		row.Fingerprint = anomalyFingerprint(AnomalyRemoteDeleted, m.ChannelID, w.poolID, "")
+		row.Detail = string(detail)
+		w.anoms = append(w.anoms, row)
+	}
+	// 换钥未送达：本池投放带着没收到新密钥的标记（recordKeyRotation 写的
+	// key_stale_at）。每一轮都记——它不会自愈，台账上的次数就是「这事挂了
+	// 多少轮」；站点删了这条渠道之后旧钥随之作废（上一格判的正是它），不记。
+	for _, p := range m.Placements {
+		if p.PoolID != w.poolID || p.State != "created" || p.KeyStaleAt <= 0 {
+			continue
+		}
+		if raw, read := w.fresh[p.NewAPIID]; read && raw == nil {
+			continue
+		}
+		detail, _ := json.Marshal(map[string]any{"newapi_channel_id": p.NewAPIID,
+			"since": p.KeyStaleAt, "stopped": p.KeyStaleStopped > 0})
+		row := base
+		row.Kind = AnomalyKeyStale
+		row.Fingerprint = anomalyFingerprint(AnomalyKeyStale, m.ChannelID, w.poolID, "")
 		row.Detail = string(detail)
 		w.anoms = append(w.anoms, row)
 	}
@@ -282,15 +308,7 @@ func (s Service) ListAnomalies(ctx context.Context, c Caller, q AnomaliesQuery) 
 	orm := runtime.Orm()
 	scope := c.Scope()
 	build := func() *gorm.DB {
-		db := orm.WithContext(ctx).Model(&models.ChannelAnomaly{})
-		switch {
-		case len(scope.UserIDs) > 0:
-			db = db.Where("owner_user_id IN ?", scope.UserIDs)
-		case scope.UserID > 0:
-			db = db.Where("owner_user_id = ?", scope.UserID)
-		case scope.AdminID > 0:
-			db = db.Where("admin_id = ?", scope.AdminID)
-		}
+		db := inSupplyScope(orm.WithContext(ctx).Model(&models.ChannelAnomaly{}), scope, "")
 		if q.Kind != "" {
 			db = db.Where("kind = ?", q.Kind)
 		}
@@ -303,31 +321,22 @@ func (s Service) ListAnomalies(ctx context.Context, c Caller, q AnomaliesQuery) 
 		if q.EndTime > 0 {
 			db = db.Where("last_seen_at <= ?", q.EndTime)
 		}
+		// LIKE 的入参走 EscapeLike：名称里的 % _ 是字面，不是通配（与其余
+		// 列表同一条防线——输入 "_" 曾命中一切单字符位）。
 		if name := strings.TrimSpace(q.ChannelName); name != "" {
-			db = db.Where("channel_name LIKE ?", "%"+name+"%")
+			db = db.Where("channel_name LIKE ? ESCAPE '\\'", "%"+EscapeLike(name)+"%")
 		}
 		if label := strings.TrimSpace(q.SupplyLabel); label != "" {
 			// 批次名称是现解析的（渠道 → supply → label），筛选用 IN 下探；
 			// 台账是历史，不避软删（与 supplyLabels 同一口径——软删批次的
 			// 行仍要能被搜到）。
 			db = db.Where("channel_id IN (SELECT nc.id FROM nasub_channel nc "+
-				"JOIN nasub_supply ns ON ns.id = nc.supply_id WHERE ns.label LIKE ?)",
-				"%"+label+"%")
+				"JOIN nasub_supply ns ON ns.id = nc.supply_id WHERE ns.label LIKE ? ESCAPE '\\')",
+				"%"+EscapeLike(label)+"%")
 		}
-		if q.UserID > 0 {
-			// 管理员：总代按家族取（同渠道列表的 family 口径），其余按本人；
-			// 供应商只能在 Scope 已划定的可见集里再收紧。
-			if !c.Supplier {
-				if userIDs, userID := adminOwnerSet(ctx, orm, q.UserID); len(userIDs) > 0 {
-					db = db.Where("owner_user_id IN ?", userIDs)
-				} else {
-					db = db.Where("owner_user_id = ?", userID)
-				}
-			} else {
-				db = db.Where("owner_user_id = ?", q.UserID)
-			}
-		}
-		return db
+		// 管理员：总代按家族取（同渠道列表的 family 口径），其余按本人；
+		// 供应商只能在 Scope 已划定的可见集里再收紧。
+		return narrowToOwner(ctx, orm, db, q.UserID, c.Supplier, "owner_user_id")
 	}
 	var count int64
 	if err := build().Count(&count).Error; err != nil {
@@ -336,19 +345,17 @@ func (s Service) ListAnomalies(ctx context.Context, c Caller, q AnomaliesQuery) 
 	if count == 0 {
 		return []AnomalyRow{}, 0, nil
 	}
-	db := build().Order("last_seen_at DESC, id DESC")
-	if q.PageSize > 0 {
-		db = db.Limit(q.PageSize)
-		if q.PageIndex > 1 {
-			db = db.Offset((q.PageIndex - 1) * q.PageSize)
-		}
-	}
+	db := dbx.PageScopeOpt(build().Order("last_seen_at DESC, id DESC"), q.PageIndex, q.PageSize)
 	var rows []models.ChannelAnomaly
 	if err := db.Find(&rows).Error; err != nil {
 		return nil, 0, err
 	}
 	out := make([]AnomalyRow, len(rows))
-	names := userNames(ctx, orm, rows)
+	ownerIDs := make([]int64, 0, len(rows))
+	for _, r := range rows {
+		ownerIDs = append(ownerIDs, int64(r.OwnerUserId))
+	}
+	names := accounts.Names(ctx, orm, ownerIDs)
 	labels := supplyLabels(ctx, orm, rows)
 	for i, r := range rows {
 		owner := names[int64(r.OwnerUserId)]
@@ -396,37 +403,6 @@ func supplyLabels(ctx context.Context, orm *gorm.DB, rows []models.ChannelAnomal
 	}
 	for _, c := range cs {
 		out[c.ChannelId] = c.Label
-	}
-	return out
-}
-
-// userNames resolves the owner ids the page shows (best-effort: a failed
-// read leaves the snapshot names in place).
-func userNames(ctx context.Context, orm *gorm.DB, rows []models.ChannelAnomaly) map[int64]string {
-	ids := map[int64]bool{}
-	for _, r := range rows {
-		ids[int64(r.OwnerUserId)] = true
-	}
-	keys := make([]int64, 0, len(ids))
-	for id := range ids {
-		if id > 0 {
-			keys = append(keys, id)
-		}
-	}
-	out := map[int64]string{}
-	if len(keys) == 0 {
-		return out
-	}
-	var us []struct {
-		Id       int
-		Username string
-	}
-	if err := orm.WithContext(ctx).Table("sys_user").Select("user_id AS id, username").
-		Where("user_id IN ?", keys).Find(&us).Error; err != nil {
-		return out
-	}
-	for _, u := range us {
-		out[int64(u.Id)] = u.Username
 	}
 	return out
 }

@@ -6,8 +6,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	jwt "github.com/go-admin-team/go-admin-core/v2/jwtauth"
-
-	"go-admin/common/middleware"
 )
 
 func init() {
@@ -18,8 +16,7 @@ func init() {
 // 一步建号并赋工作台角色；已有账号仍可经 POST /:id/supplier 设为供应商。
 func registerUsersRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.Suppliers{}
-	r := v1.Group("/nasub/users").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.SupplierGuard()).Use(nasubmw.Audit())
+	r := newGroup(v1, authMiddleware, "/nasub/users", nasubmw.SupplierGuard(), nasubmw.Audit())
 	{
 		r.GET("", api.ListSuppliers)
 		r.POST("", api.CreateSupplier)

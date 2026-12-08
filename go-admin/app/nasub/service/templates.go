@@ -15,6 +15,7 @@ import (
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
 	"gorm.io/gorm"
 
+	"go-admin/app/nasub/dbx"
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/audit"
@@ -30,6 +31,15 @@ import (
 type ValidationError struct{ error }
 
 func (e ValidationError) Unwrap() error { return e.error }
+
+// verrf is the shorthand for hand-wrapping a ValidationError:
+// verrf("模板不存在") / verrf("模型数超过上限 %d", n). The text stays the
+// key the ErrCodes registry reverse-maps (errcode_test keeps both in sync);
+// this only collapses the wrap boilerplate. An already-built error still
+// wraps as ValidationError{err}.
+func verrf(format string, a ...any) error {
+	return ValidationError{fmt.Errorf(format, a...)}
+}
 
 // UpstreamError marks a failure of the bound pool's side (its API did not
 // answer or refused): the API layer answers 502 with the text instead of the
@@ -257,18 +267,12 @@ func (e *Templates) GetPage(c *dto.TemplateGetPageReq, list *[]dto.TemplateView,
 	if c.ChannelType > 0 {
 		q = q.Where("channel_type = ?", c.ChannelType)
 	}
-	switch c.All {
-	case "", "enabled":
-		q = q.Where("enabled = ?", true)
-	case "disabled":
-		q = q.Where("enabled = ?", false)
-	case "all":
-	}
+	q = dbx.EnabledScope(q, "enabled", c.All)
 	if err := q.Count(count).Error; err != nil {
 		e.Log.Errorf("nasub templates count: %s", err)
 		return err
 	}
-	if err := q.Limit(c.GetPageSize()).Offset((c.GetPageIndex() - 1) * c.GetPageSize()).Find(&rows).Error; err != nil {
+	if err := dbx.PageScope(q, c.GetPageIndex(), c.GetPageSize()).Find(&rows).Error; err != nil {
 		e.Log.Errorf("nasub templates page: %s", err)
 		return err
 	}
@@ -287,7 +291,7 @@ func (e *Templates) Get(id int, out *dto.TemplateView) error {
 	var row models.Template
 	if err := e.Orm.First(&row, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ValidationError{errors.New("模板不存在")}
+			return verrf("模板不存在")
 		}
 		return err
 	}
@@ -483,7 +487,7 @@ func (e *Templates) Insert(ctx context.Context, c dto.TemplateControl, by int, b
 		return 0, err
 	}
 	if dup > 0 {
-		return 0, ValidationError{errors.New("模板名称已存在")}
+		return 0, verrf("模板名称已存在")
 	}
 	var proxySealed []byte
 	if raw := strings.TrimSpace(c.ProxyUrl); raw != "" {
@@ -500,7 +504,7 @@ func (e *Templates) Insert(ctx context.Context, c dto.TemplateControl, by int, b
 		// 软删的模板行仍占 name 的唯一索引：这里撞上的 1062 是"名字被一个
 		// 已删除模板占用"，是 callers 能自己解决的问题，给出明确文案。
 		if nameTaken(err) {
-			return 0, ValidationError{errors.New("模板名称已被一个已删除的模板占用，请换一个名称")}
+			return 0, verrf("模板名称已被一个已删除的模板占用，请换一个名称")
 		}
 		return 0, err
 	}
@@ -523,12 +527,12 @@ func (e *Templates) Update(ctx context.Context, req dto.TemplateUpdateReq, by in
 	var row models.Template
 	if err := e.Orm.Select("id", "pool_id").First(&row, "id = ?", req.Id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ValidationError{errors.New("模板不存在")}
+			return verrf("模板不存在")
 		}
 		return err
 	}
 	if c.PoolId != row.PoolId {
-		return ValidationError{errors.New("模板站点不可修改，请保持原站点或新建模板")}
+		return verrf("模板站点不可修改，请保持原站点或新建模板")
 	}
 	// 渠道分组绑定多选口径：编辑可增删分组（同类型集合，校验同新建）——
 	// 绑定只影响之后的匹配上号与折扣口径，已上号渠道按其批次分组投放与
@@ -545,7 +549,7 @@ func (e *Templates) Update(ctx context.Context, req dto.TemplateUpdateReq, by in
 		return err
 	}
 	if dup > 0 {
-		return ValidationError{errors.New("模板名称已被使用")}
+		return verrf("模板名称已被使用")
 	}
 	// 代理是密文列且不回显：填了换新（重新加密），留空保持，勾选清除。
 	if raw := strings.TrimSpace(c.ProxyUrl); raw != "" {
@@ -562,12 +566,12 @@ func (e *Templates) Update(ctx context.Context, req dto.TemplateUpdateReq, by in
 	db := e.Orm.WithContext(ctx).Model(&models.Template{}).Where("id = ?", req.Id).Updates(fields(c, by, gs))
 	if db.Error != nil {
 		if nameTaken(db.Error) {
-			return ValidationError{errors.New("模板名称已被一个已删除的模板占用，请换一个名称")}
+			return verrf("模板名称已被一个已删除的模板占用，请换一个名称")
 		}
 		return db.Error
 	}
 	if db.RowsAffected == 0 {
-		return ValidationError{errors.New("模板不存在")}
+		return verrf("模板不存在")
 	}
 	e.audit(ctx, by, byName, "template.update", req.Id, c, gs)
 	return nil
@@ -590,18 +594,18 @@ func (e *Templates) SetEnabled(ctx context.Context, req dto.TemplateStatusReq, b
 		var pool models.Pool
 		if err := e.Orm.First(&pool, "id = ?", row.PoolId).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ValidationError{errors.New("模板绑定的站点不存在，无法启用")}
+				return verrf("模板绑定的站点不存在，无法启用")
 			}
 			return err
 		}
 		if !pool.AcceptNew {
-			return ValidationError{errors.New("模板绑定的站点已停止接收新渠道，无法启用；请先启用站点")}
+			return verrf("模板绑定的站点已停止接收新渠道，无法启用；请先启用站点")
 		}
 		// 站点连接现状只在运行时已加载时校验（生产常驻；单测无运行时，跳过
 		// 不损闸门——落库的 accept_new 已拦住禁用站点）。
 		if live := runtime.Pools(); live != nil {
 			if lp := live.Get(row.PoolId); lp == nil || lp.API == nil {
-				return ValidationError{errors.New("模板绑定的站点连接不可用，无法启用；请稍后重试")}
+				return verrf("模板绑定的站点连接不可用，无法启用；请稍后重试")
 			}
 		}
 	}

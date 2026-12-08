@@ -6,8 +6,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	jwt "github.com/go-admin-team/go-admin-core/v2/jwtauth"
-
-	"go-admin/common/middleware"
 )
 
 func init() {
@@ -19,8 +17,7 @@ func init() {
 // 不挂 SupplierGuard，可达性交给 Casbin（策略只发供应商角色）。
 func registerRatesRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.RateApplies{}
-	admin := v1.Group("/nasub/rate-applies").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.SupplierGuard()).Use(nasubmw.Audit())
+	admin := newGroup(v1, authMiddleware, "/nasub/rate-applies", nasubmw.SupplierGuard(), nasubmw.Audit())
 	{
 		admin.GET("", api.ListRateApplies)
 		// 审批动的是计价：服务端校验待审批状态与创建链可达（Reachable），
@@ -28,8 +25,7 @@ func registerRatesRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddlewa
 		// 未落地、已放弃——注释不再声称它存在。
 		admin.POST("/:id/review", api.ReviewRateApply)
 	}
-	portal := v1.Group("/nasub/portal/rate-applies").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).
-		Use(nasubmw.ActiveGuard()).Use(nasubmw.Audit())
+	portal := newGroup(v1, authMiddleware, "/nasub/portal/rate-applies", nasubmw.ActiveGuard(), nasubmw.Audit())
 	{
 		portal.GET("", api.ListOwnRateApplies)
 		// 折扣信息：名下渠道绑定的启用分组一行一条（分组折扣/生效折扣/待审批）

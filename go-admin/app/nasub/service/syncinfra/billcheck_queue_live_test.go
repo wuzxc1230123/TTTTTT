@@ -2,7 +2,6 @@ package syncinfra
 
 import (
 	"context"
-	"errors"
 	"os"
 	"sync"
 	"testing"
@@ -35,17 +34,20 @@ func TestBillCheckFollowUpSurvivesTheRunningTask(t *testing.T) {
 	payload := BillCheckPayload{PoolID: 1, ChannelID: channel, NewAPIID: 7}
 	fire := time.Now().Add(time.Hour).Truncate(time.Second)
 	followUp := BillCheckRequeueID(payload, fire)
-	if followUp == "billcheck:4242" {
-		t.Fatal("the follow-up shares the running task's id")
+	if followUp == billCheckID(payload, time.Now()) {
+		t.Fatal("the follow-up shares an id of the running task's kind")
 	}
 
 	srv := q.NewServer(1)
 	mux := asynq.NewServeMux()
 	var once sync.Once
 	ran := make(chan error, 1)
+	sameSlice := true // 重复的那次请求与本任务同在一个时间片里
 	mux.HandleFunc(TaskBillCheck, func(hctx context.Context, task *asynq.Task) error {
 		once.Do(func() {
-			// 处理器内部：本任务身份的键还持着。
+			// 处理器内部：本任务身份的键还持着。同一时间片里再按这个身份入队
+			// 应被拒掉；跨过片的边界则另起一个任务，那是另一片的事。
+			second := billCheckID(payload, time.Now())
 			if err := q.EnqueueBillCheck(hctx, payload, time.Hour); err != nil {
 				ran <- err
 				return
@@ -54,6 +56,8 @@ func TestBillCheckFollowUpSurvivesTheRunningTask(t *testing.T) {
 				ran <- err
 				return
 			}
+			own, _ := asynq.GetTaskID(hctx)
+			sameSlice = second == own
 			ran <- nil
 		})
 		return nil
@@ -89,13 +93,22 @@ func TestBillCheckFollowUpSurvivesTheRunningTask(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	// 处理器里那一次同身份的重复请求被静默拒掉：排定的只有续期这一个任务
+	// （跨片的情形下多一个，那是另一片的合法请求）。
 	for {
-		_, err := inspector.GetTaskInfo(QueueHigh, "billcheck:4242")
-		if errors.Is(err, asynq.ErrTaskNotFound) {
-			return // the enqueue under the running task's own id was refused, silently
+		scheduled, err := inspector.ListScheduledTasks(QueueHigh)
+		if err == nil {
+			want := 1
+			if !sameSlice {
+				want = 2
+			}
+			if len(scheduled) != want {
+				t.Fatalf("scheduled tasks = %d, want %d: the repeat ask under the running task's own id got through", len(scheduled), want)
+			}
+			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("a task under the running task's own id = %v, want none", err)
+			t.Fatalf("list the scheduled tasks: %v", err)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

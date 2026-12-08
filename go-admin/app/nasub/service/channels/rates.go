@@ -108,15 +108,24 @@ func (x *RateIndex) Of(owner, admin, groupID int) (rate float64, name string) {
 	if !ok {
 		return 1, ""
 	}
-	if v, ok := x.approved[[2]int{owner, groupID}]; ok && v > 0 {
-		return v, g.Name
+	return approvedRate(x.approved, owner, admin, groupID, g.SettleRate), g.Name
+}
+
+// approvedRate is the one statement of the settle-rate precedence, shared by
+// the bills' read (RateIndex.Of) and the lists' (EffectiveRates): the owner's
+// own latest approved application for the group, else its master agent's when
+// that is somebody else, else the group's own rate. A zero application is no
+// application — rates are positive.
+func approvedRate(approved map[[2]int]float64, owner, admin, groupID int, groupRate float64) float64 {
+	if v, ok := approved[[2]int{owner, groupID}]; ok && v > 0 {
+		return v
 	}
 	if admin > 0 && admin != owner {
-		if v, ok := x.approved[[2]int{admin, groupID}]; ok && v > 0 {
-			return v, g.Name
+		if v, ok := approved[[2]int{admin, groupID}]; ok && v > 0 {
+			return v
 		}
 	}
-	return g.SettleRate, g.Name
+	return groupRate
 }
 
 // HasPending answers whether the group groupID carried a pending rate
@@ -143,71 +152,122 @@ func (x *RateIndex) HasPending(owner, admin, groupID int) bool {
 // EffectiveRates answers each mapping's channel's effective settle rate.
 // One read of the supply batches (the group each submission matched under),
 // the templates (binding sets), the enabled groups' rates and the approved
-// applications covers the whole set; rows come back in id order so the last
-// write per (owner, channel group) pair is the latest approved application —
-// the one that wins.
+// applications covers the whole set. It is a display read: a query that fails
+// is logged and reads as nothing known, so the list still answers (at the
+// face rate where it lacks a rate) — unlike LoadRateIndex, which prices
+// bills and returns the failure.
 func EffectiveRates(ctx context.Context, orm *gorm.DB, ms []Mapping) map[int]float64 {
 	out := make(map[int]float64, len(ms))
 	if len(ms) == 0 {
 		return out
 	}
-	// 渠道折扣按其批次的分组计（提交时选定，多绑定模板下与账单同口径）；
-	// 无批次的存量行落回模板绑定集合的首个启用分组。
-	tplGroups := map[int64][]int{}
-	if ts, err := ListTemplates(ctx, orm, false); err != nil {
-		logf("effective rates templates: %v", err)
-	} else {
-		for _, t := range ts {
-			tplGroups[t.ID] = t.GroupIDs
-		}
+	rc := rateContext{
+		tplGroups:   templateGroups(ctx, orm),
+		supplyGroup: supplyGroups(ctx, orm, ms),
+		groupRate:   enabledGroupRates(ctx, orm),
+		approved:    approvedRatesOf(ctx, orm, rateApplicants(ms)),
 	}
-	supplyGroup := map[int]int{}
-	supplyIDs := make([]int, 0, len(ms))
-	seenSupply := map[int]bool{}
 	for _, m := range ms {
-		if m.SupplyID > 0 && !seenSupply[m.SupplyID] {
-			seenSupply[m.SupplyID] = true
-			supplyIDs = append(supplyIDs, m.SupplyID)
+		out[m.ChannelID] = rc.of(m)
+	}
+	return out
+}
+
+// rateContext is what one EffectiveRates read gathered.
+type rateContext struct {
+	tplGroups   map[int64][]int    // 模板 → 绑定的分组集合
+	supplyGroup map[int]int        // 批次 → 提交时选定的分组
+	groupRate   map[int]float64    // 启用分组 → 折扣（停用组缺席 = 未分组）
+	approved    map[[2]int]float64 // (申请人, 分组) → 最新通过的申请折扣
+}
+
+// templateGroups answers each template's binding groups. A failed read leaves
+// the rows from before batches ungrouped.
+func templateGroups(ctx context.Context, orm *gorm.DB) map[int64][]int {
+	out := map[int64][]int{}
+	ts, err := ListTemplates(ctx, orm, false)
+	if err != nil {
+		logf("effective rates templates: %v", err)
+		return out
+	}
+	for _, t := range ts {
+		out[t.ID] = t.GroupIDs
+	}
+	return out
+}
+
+// supplyGroups answers, for the batches among ms, the group each submission
+// matched under.
+func supplyGroups(ctx context.Context, orm *gorm.DB, ms []Mapping) map[int]int {
+	out := map[int]int{}
+	ids := make([]int, 0, len(ms))
+	seen := map[int]bool{}
+	for _, m := range ms {
+		if m.SupplyID > 0 && !seen[m.SupplyID] {
+			seen[m.SupplyID] = true
+			ids = append(ids, m.SupplyID)
 		}
 	}
-	if len(supplyIDs) > 0 {
-		var srows []struct {
-			ID    int
-			Group int `gorm:"column:group_id"`
-		}
-		if err := orm.WithContext(ctx).Model(&models.Supply{}).Select("id", "group_id").
-			Where("id IN ?", supplyIDs).Scan(&srows).Error; err != nil {
-			logf("effective rates supply groups: %v", err)
-		} else {
-			for _, r := range srows {
-				supplyGroup[r.ID] = r.Group
-			}
-		}
+	if len(ids) == 0 {
+		return out
 	}
-	// 启用分组的折扣：停用组视同未分组——整组（含其上的特殊折扣申请）
-	// 不参与计价，面价 1（与 GroupRateByTemplate 同规则）
-	groupRate := map[int]float64{}
+	var rows []struct {
+		ID    int
+		Group int `gorm:"column:group_id"`
+	}
+	if err := orm.WithContext(ctx).Model(&models.Supply{}).Select("id", "group_id").
+		Where("id IN ?", ids).Scan(&rows).Error; err != nil {
+		logf("effective rates supply groups: %v", err)
+		return out
+	}
+	for _, r := range rows {
+		out[r.ID] = r.Group
+	}
+	return out
+}
+
+// enabledGroupRates answers the enabled groups' rates. A disabled group is
+// ungrouped — the whole group, the special applications on it included,
+// stays out of pricing at the face rate (as in GroupRateByTemplate).
+func enabledGroupRates(ctx context.Context, orm *gorm.DB) map[int]float64 {
+	out := map[int]float64{}
 	var groups []models.ChannelGroup
 	if err := orm.WithContext(ctx).Where("enabled = ?", true).Find(&groups).Error; err != nil {
 		logf("effective rates group rates: %v", err)
-	} else {
-		for _, g := range groups {
-			groupRate[g.Id] = g.SettleRate
-		}
+		return out
 	}
-	// 候选申请人 = 渠道 owner ∪ 其 AdminID（=owner 的 create_by，即总代；
-	// 自上号渠道两者相等）——一次查询覆盖家族两个层级。
-	owners := make([]int64, 0, len(ms))
+	for _, g := range groups {
+		out[g.Id] = g.SettleRate
+	}
+	return out
+}
+
+// rateApplicants lists the owners and master agents (the owner's creator;
+// itself for a channel it uploaded) among ms — one query then covers both
+// levels of a family.
+func rateApplicants(ms []Mapping) []int64 {
+	out := make([]int64, 0, len(ms))
 	seen := map[int64]bool{}
 	add := func(id int64) {
 		if id > 0 && !seen[id] {
 			seen[id] = true
-			owners = append(owners, id)
+			out = append(out, id)
 		}
 	}
 	for _, m := range ms {
 		add(m.OwnerUserID)
 		add(m.AdminID)
+	}
+	return out
+}
+
+// approvedRatesOf answers, per (applicant, channel group), the latest
+// approved application of the given owners: rows come back in id order, so
+// the last write per pair is the latest — the one that wins.
+func approvedRatesOf(ctx context.Context, orm *gorm.DB, owners []int64) map[[2]int]float64 {
+	out := map[[2]int]float64{}
+	if len(owners) == 0 {
+		return out
 	}
 	var rows []struct {
 		Owner int
@@ -218,44 +278,35 @@ func EffectiveRates(ctx context.Context, orm *gorm.DB, ms []Mapping) map[int]flo
 		FROM nasub_rate_apply WHERE status = ? AND owner_user_id IN ? ORDER BY id`,
 		models.RateApplyApproved, owners).Scan(&rows).Error; err != nil {
 		logf("effective rates applies: %v", err)
+		return out
 	}
-	type ownerGroup struct {
-		owner int
-		group int
-	}
-	approved := make(map[ownerGroup]float64, len(rows))
 	for _, r := range rows { // id 序：后写覆盖 = 最新通过的申请生效
-		approved[ownerGroup{r.Owner, r.Group}] = r.Rate
-	}
-	for _, m := range ms {
-		rate := 1.0
-		gid := 0
-		if m.SupplyID > 0 {
-			gid = supplyGroup[m.SupplyID]
-		}
-		if gid <= 0 && m.TemplateID != nil {
-			for _, id := range tplGroups[*m.TemplateID] { // groupRate 只装启用分组：首个命中即首个启用绑定
-				if _, ok := groupRate[id]; ok {
-					gid = id
-					break
-				}
-			}
-		}
-		if gid > 0 {
-			// 分组停用/绑定悬空 = 未分组：面价 1，其上的申请折扣一并失效
-			if r, ok := groupRate[gid]; ok {
-				rate = r
-				// 子代理自己的申请优先（更贴近自己的渠道），否则总代的家族折扣。
-				if v, ok := approved[ownerGroup{int(m.OwnerUserID), gid}]; ok && v > 0 {
-					rate = v
-				} else if m.AdminID > 0 && m.AdminID != m.OwnerUserID {
-					if v, ok := approved[ownerGroup{int(m.AdminID), gid}]; ok && v > 0 {
-						rate = v
-					}
-				}
-			}
-		}
-		out[m.ChannelID] = rate
+		out[[2]int{r.Owner, r.Group}] = r.Rate
 	}
 	return out
+}
+
+// of answers one channel's rate. It goes by the group its batch was submitted
+// under (chosen at submission — the same basis as its bills); a row from
+// before batches falls back to the first enabled group its template binds.
+// No group, or a disabled or dangling one, is ungrouped: the face rate, and
+// the applications on that group lapse with it.
+func (rc rateContext) of(m Mapping) float64 {
+	gid := 0
+	if m.SupplyID > 0 {
+		gid = rc.supplyGroup[m.SupplyID]
+	}
+	if gid <= 0 && m.TemplateID != nil {
+		for _, id := range rc.tplGroups[*m.TemplateID] { // groupRate 只装启用分组：首个命中即首个启用绑定
+			if _, ok := rc.groupRate[id]; ok {
+				gid = id
+				break
+			}
+		}
+	}
+	groupRate, ok := rc.groupRate[gid]
+	if !ok {
+		return 1
+	}
+	return approvedRate(rc.approved, int(m.OwnerUserID), int(m.AdminID), gid, groupRate)
 }

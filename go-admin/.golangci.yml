@@ -1,0 +1,39 @@
+# golangci-lint v2 配置——nasub 的最低限度门禁。原则：
+#   1) 只开标准四件套 + 一个高信噪比 linter，不加花活；
+#   2) 豁免的是「惯例性忽略」（deferred Close、测试文件里的 setup 调用），
+#      不是「查出来的问题」——查出来的要么修，要么 _ = 显式丢弃；
+#   3) staticcheck 的 QF 类是改写建议（tagged switch、去内嵌选择器），
+#      属风格而非缺陷，先关；跑出真实教训再逐条放开。
+version: "2"
+
+linters:
+  # standard = errcheck / govet / ineffassign / staticcheck / unused
+  # （govet 内含 lostcancel——cancel 泄漏纪律由它守）
+  default: standard
+  enable:
+    - misspell
+  settings:
+    staticcheck:
+      # -QF*：quickfix 改写建议（tagged switch / 去内嵌字段）不是缺陷；
+      # -ST*：命名风格类（Id vs ID——与 gorm/json 列名约定绑定的结构体
+      # 字段不为此改名）。
+      checks: ["all", "-ST*", "-QF*"]
+    errcheck:
+      # resp.Body.Close / conn.Close 的返回值在清理路径上无从处置——
+      # 语言社区惯例豁免；真需要检查的 Close 已在代码里显式 _ = 或处理。
+      exclude-functions:
+        - (io.Closer).Close
+  exclusions:
+    rules:
+      # 测试文件里的 fmt.Fprintf(httptest)、os.Setenv、test server Close
+      # 都是有意的 setup/teardown 副作用，检查返回值没有信息量。
+      - path: _test\.go
+        linters:
+          - errcheck
+          - staticcheck
+      # 测试里连续调用同一限流/读取方法靠的是副作用，SA4000（同表达式
+      # 交流）会误报这种刻意写法。
+      - path: _test\.go
+        linters:
+          - staticcheck
+        text: "SA4000"

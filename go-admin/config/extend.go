@@ -220,7 +220,7 @@ func (b ShutdownBudget) Overrun() int {
 //	    nasub:
 //	      masterkey: ""            # ≥32 bytes; env NASUB_MASTER_KEY wins over this
 //	      trustedproxies: ""       # CIDRs comma separated, for audit client IPs
-//	      channelevery: 120        # 渠道快照同步间隔（秒），60–3600，默认 120
+//	      channelevery: 60         # 渠道快照同步间隔（秒），60–3600，默认 60
 //	      siteevery: 300           # 站点巡检间隔（秒），60–3600，默认 300
 //	      boardevery: 180          # 平台看板数据包同步间隔（秒），60–3600，默认 180
 //	      auditkeepdays: 90        # 审计保留期（天），7–1095，默认 90
@@ -230,7 +230,7 @@ func (b ShutdownBudget) Overrun() int {
 //	                                 # >3 万渠道/站的站点请升级带 /api/channel/search 的版本（bulk 2000 行/页，容量 ×20）
 //	      proxyevery: 300          # 代理池心跳间隔（秒），30–3600，默认 300
 //	      proxyprobeurl: ""        # 代理池心跳探测目标 URL，默认 https://www.gstatic.com/generate_204
-//	      requestlog:             # 请求日志落库（每 10 分钟同步一轮），留空 = 开启、保留 15 天、不回填；见 RequestLog
+//	      requestlog:             # 请求日志落库（默认每 2 分钟同步一轮，requestlogevery 可调），留空 = 开启、保留 15 天、不回填；见 RequestLog
 //	        enabled: true
 //	        keepdays: 15
 //	        backfilldays: 0
@@ -280,7 +280,7 @@ type NaSub struct {
 	// 并发分片翻页——无需改动上游配置即可把十万渠道全量轮转压进 5 分钟。
 	SyncProxies []string
 	// RequestLog 是请求日志落库（「供货管理 · 请求日志」页的数据源）：worker
-	// 每 10 分钟一轮，自己发起导出把站点的请求日志抄进应用库（不搭十秒级
+	// 默认每 2 分钟一轮（requestlogevery），自己发起导出把站点的请求日志抄进应用库（不搭十秒级
 	// 实时消耗那一拍），只保留 KeepDays 天，过期直接丢弃。
 	RequestLog RequestLog
 }
@@ -320,6 +320,9 @@ const (
 // applied and the invariants checked.
 type ResolvedNaSub struct {
 	MasterKey      []byte
+	// MasterKeyFromFile：主密钥取自 settings 文件（环境变量没设）。值本身
+	// 不进日志——这个布尔只为启动时提醒一句"文件里的值该挪进环境变量"。
+	MasterKeyFromFile bool
 	TrustedProxies string
 	// 节奏与保留期，默认值已填（配置零值时）。
 	ChannelEvery  int // 秒
@@ -382,6 +385,7 @@ func (n NaSub) Resolve() (ResolvedNaSub, error) {
 		RequestLogKeepDays:     n.RequestLog.KeepDays,
 		RequestLogBackfillDays: n.RequestLog.BackfillDays,
 		RequestLogEvery:        n.RequestLogEvery}
+	out.MasterKeyFromFile = os.Getenv(MasterKeyEnv) == ""
 	if v := os.Getenv(MasterKeyEnv); v != "" {
 		out.MasterKey = []byte(v)
 	}

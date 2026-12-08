@@ -8,6 +8,7 @@ import (
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/dto"
+	"go-admin/app/nasub/service/funds"
 	"go-admin/app/nasub/service/requestlog"
 )
 
@@ -110,14 +111,8 @@ func (e RequestLogOwn) OwnList(c *gin.Context) {
 }
 
 // quotaPerUnit is the quota-per-dollar the page's figures divide by: the
-// home pool's unit, the same one the channel and batch lists price with.
+// home pool's unit (funds 包的单一读数), the same one the channel and batch
+// lists price with.
 func quotaPerUnit() float64 {
-	pools := runtime.Pools()
-	if pools == nil {
-		return 0
-	}
-	if home := pools.Home(); home != nil {
-		return home.QuotaPerUnit
-	}
-	return 0
+	return funds.QuotaPerUnit(runtime.Pools())
 }

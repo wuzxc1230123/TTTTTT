@@ -47,6 +47,16 @@ const menuTree = {
           icon: 'link',
           noCache: false,
           children: null
+        },
+        {
+          path: 'channel-groups',
+          component: '/nasub/channel-groups/index',
+          visible: '0',
+          menuName: 'NaSubChannelGroups',
+          title: '渠道分组',
+          icon: 'tree-table',
+          noCache: false,
+          children: null
         }
       ]
     }
@@ -60,11 +70,19 @@ const userInfo = {
     name: 'mock-admin',
     avatar: '',
     introduction: 'mock data viewer',
-    permissions: ['admin:*']
+    // *:*:* 是按钮级权限指令的全通配（v-permisaction）：行内开关与操作列靠它
+    permissions: ['admin:*', '*:*:*']
   }
 }
 
 const now = Math.floor(Date.now() / 1000)
+
+// ---- 渠道分组（停用确认弹窗：影响面预览 + 可选的级联停用）----
+const channelGroups = [
+  { id: 3, name: '官方直连', channelType: 1, settleRate: 0.8, models: 'gpt-4o,gpt-4o-mini', enabled: true },
+  { id: 4, name: '大厂中转', channelType: 1, settleRate: 0.9, models: 'gpt-4o', enabled: true },
+  { id: 5, name: '停用样例', channelType: 1, settleRate: 1, models: '', enabled: false }
+]
 
 // ---- 失联批次（nasub_supply 的行）----
 const lostBatches = [
@@ -82,6 +100,13 @@ const lostBatches = [
     used: 1.25,
     settlement: 0.5,
     pending: 0.75,
+    // 同步错误列：推送未送达 / 站点改动 / 换钥未送达（单列一行、标红）
+    sync_errors: [
+      { channel_id: 601, name: 'ch601', push_state: 'partial', hint_code: 'stale_key', stale_keys: 1, stale_keys_since: now - 7200 },
+      { channel_id: 603, name: 'ch603', auto_disabled: true, reason: 'HTTP 429' },
+      { channel_id: 606, name: 'ch606', hint_code: 'stale_key', stale_keys: 2, stale_keys_since: now - 5 * 3600 }
+    ],
+    sync_error_count: 3,
     created_time: 1700000000,
     owner: { user_id: 9, username: 'sup_a', admin_id: 9, admin_username: 'sup_a' }
   },
@@ -147,6 +172,8 @@ const channelRowsBySupply = {
       pool_name: '本地测试站', template_name: '官方直连模板', name: 'ch606', type: 1,
       status: 1, push_state: 'done', models: 'gpt-4o', group: 'default',
       used_quota: 0, used_dollar: 0, priority: 0,
+      // 换钥未送达：推送态已收敛，仍有站点在跑上一把密钥（状态列的旧钥胶囊）
+      stale_keys: 2, stale_keys_since: now - 5 * 3600,
       other_info: '{"supplier_publication":{"state":"published","customer_channels":[9002,9003]}}'
     }
   ],
@@ -177,12 +204,14 @@ const channelRowsBySupply = {
   ]
 }
 
-// ---- 失联对账（LostChannel 的行）：五类来源 + 来源不明；701–703 是被站点删除的场景 ----
+// ---- 失联对账（LostChannel 的行）：五类来源 + 来源不明 + 换钥未送达（606）；
+// 701–703 是被站点删除的场景 ----
 const lostRows = [
   { id: 601, name: 'ch601', supply_id: 42, supply_label: 'audit-20260101-0930-x7',
     supply_status: 1, want_status: 1, remote_status: 2, push_state: 'partial',
     pool_names: '本地测试站', attempts: 2, last_error: 'HTTP 429', updated_time: now - 500,
-    lost_source: 'push_pending' },
+    // 推送未送达 + 同时还有一站没收到新密钥：来源分类不变，旧钥胶囊并列
+    lost_source: 'push_pending', stale_keys: 1, stale_keys_since: now - 7200 },
   { id: 602, name: 'ch602', supply_id: 42, supply_status: 1, want_status: 1,
     remote_status: 2, push_state: 'done', pool_names: '本地测试站', attempts: 0,
     last_error: '', updated_time: now - 400,
@@ -204,7 +233,12 @@ const lostRows = [
   { id: 702, name: 'xiaoqi-16-OpenAI', supply_id: 43,
     supply_label: 'xiaoqi-16-测试Key-20261206-0430', supply_status: 1, want_status: 1,
     remote_status: 0, push_state: 'done', pool_names: '本地测试站', attempts: 0,
-    last_error: '', updated_time: now - 60, lost_source: 'unknown' }
+    last_error: '', updated_time: now - 60, lost_source: 'unknown' },
+  // 换钥未送达：其余全收敛，只剩仍在跑上一把密钥的站点（没有可点的裁决动作）
+  { id: 606, name: 'ch606', supply_id: 42, supply_status: 1, want_status: 1,
+    remote_status: 1, push_state: 'done', pool_names: '本地测试站', attempts: 0,
+    last_error: '', updated_time: now - 50, lost_source: 'key_stale',
+    stale_keys: 2, stale_keys_since: now - 5 * 3600 }
 ]
 
 const boardPackage = {
@@ -240,7 +274,7 @@ const server = http.createServer((req, res) => {
   }
   console.log(`${req.method} ${path}`)
 
-  if (path === '/api/v1/app-config') return send(res, { code: 200, data: { sys_app_name: 'AI 供应商系统（Mock）', sys_app_logo: '' } })
+  if (path === '/api/v1/app-config') return send(res, { code: 200, data: { sys_app_name: 'AI 供应商系统（Mock）', sys_app_logo: '' }})
   if (path === '/api/v1/captcha') return send(res, { code: 200, id: `mock-${Date.now()}`, data: CAPTCHA_PNG })
   if (path === '/api/v1/login') {
     let body = ''
@@ -257,18 +291,33 @@ const server = http.createServer((req, res) => {
   }
   if (path === '/api/v1/getinfo') return send(res, userInfo)
   if (path === '/api/v1/menurole') return send(res, menuTree)
-  if (path === '/api/v1/configKey/') return send(res, { code: 200, data: { configValue: 'Init@123' } })
+  if (path === '/api/v1/configKey/') return send(res, { code: 200, data: { configValue: 'Init@123' }})
   if (path.startsWith('/api/v1/set-config')) {
     return send(res, req.method === 'PUT'
       ? { code: 200, msg: '更新成功', data: null }
-      : { code: 200, data: { sys_app_name: 'AI 供应商系统（Mock）', sys_app_logo: '', sys_user_initPassword: 'Init@123', sys_index_skinName: 'skin-blue' } })
+      : { code: 200, data: { sys_app_name: 'AI 供应商系统（Mock）', sys_app_logo: '', sys_user_initPassword: 'Init@123', sys_index_skinName: 'skin-blue' }})
   }
   if (path.startsWith('/api/v1/nasub/board')) return send(res, boardPackage)
+  if (path === '/api/v1/nasub/channel-groups') return send(res, { code: 200, data: channelGroups })
+  if (/^\/api\/v1\/nasub\/channel-groups\/\d+\/status$/.test(path)) {
+    return send(res, { code: 200, msg: 'mock：已启停', data: null })
+  }
+  if (path === '/api/v1/nasub/type-models') return send(res, { code: 200, data: [] })
+  // 停用影响面：分组 4 名下没有在跑渠道（弹窗的「无需级联」形态），其余有
+  if (/^\/api\/v1\/nasub\/disable-impact\/.+\/\d+$/.test(path)) {
+    const id = Number(path.slice(path.lastIndexOf('/') + 1))
+    return send(res, { code: 200, data: id === 4
+      ? { channels: 0, pools: 0, supplies: 0, owners: 0, managed: 0 }
+      : { channels: 12, pools: 3, supplies: 2, owners: 4, managed: 1 }})
+  }
+  if (/^\/api\/v1\/nasub\/disable-cascade\/.+\/\d+$/.test(path)) {
+    return send(res, { code: 200, data: { channels: 12, pools: 3, supplies: 2 }})
+  }
   if (path.startsWith('/api/v1/nasub/supplies')) {
-    return send(res, { code: 200, data: { list: lostBatches, count: lostBatches.length } })
+    return send(res, { code: 200, data: { list: lostBatches, count: lostBatches.length }})
   }
   if (path === '/api/v1/nasub/channels/lost-sync') {
-    return send(res, { code: 200, data: { list: lostRows, count: lostRows.length } })
+    return send(res, { code: 200, data: { list: lostRows, count: lostRows.length }})
   }
   if (path.startsWith('/api/v1/nasub/channels/') && /\/(reassert|adopt-remote)$/.test(path)) {
     return send(res, { code: 200, msg: 'mock：已执行', data: null })
@@ -276,11 +325,11 @@ const server = http.createServer((req, res) => {
   if (path.startsWith('/api/v1/nasub/channels')) {
     const supply = Number(url.searchParams.get('supply_id') || 42)
     const rows = channelRowsBySupply[supply] ?? channelRowsBySupply[42]
-    return send(res, { code: 200, data: { list: rows, count: rows.length } })
+    return send(res, { code: 200, data: { list: rows, count: rows.length }})
   }
   // 其余 /api/v1/*：与 e2e 的 catch-all 同口径，别让任何页面等网络。
-  if (path.startsWith('/api/v1/')) return send(res, { code: 200, data: {} })
-  send(res, { code: 200, data: {} })
+  if (path.startsWith('/api/v1/')) return send(res, { code: 200, data: {}})
+  send(res, { code: 200, data: {}})
 })
 
 server.listen(PORT, () => {

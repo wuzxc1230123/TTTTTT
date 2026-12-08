@@ -35,6 +35,13 @@
         {{ $t('nasub.channels.disableFailed') }}
       </el-tag>
     </el-tooltip>
+    <!-- 旧钥未换：换密钥那天这一站没收到，补推不带密钥字段、补不上，只有
+         重新提交才收口（悬浮看站点数、已持续多久与处置） -->
+    <el-tooltip v-if="staleLine" :content="staleHint" placement="top">
+      <el-tag size="small" type="danger" disable-transitions class="status-mark">
+        {{ $t('nasub.channels.staleKey') }}
+      </el-tag>
+    </el-tooltip>
     <!-- 远端上架状态：供应商版站点的上架管线回填（同步透传 other_info.supplier_publication） -->
     <el-tooltip v-if="pubView" :content="pubHint" placement="top">
       <el-tag size="small" :type="pubView.tag" disable-transitions class="status-mark">
@@ -47,8 +54,8 @@
 <script setup lang="ts">
 /**
  * 复合状态列：一枚主状态标签（或可选的启停开关）+ 叠加小标记（平台管控 /
- * 禁用失败），替代旧列表里状态、推送、警示三处分散的信息通道（后台/工作台
- * 同用）。主状态的优先级映射见 constants/channelStatus.ts。
+ * 禁用失败 / 旧钥未换 / 上架状态），替代旧列表里状态、推送、警示三处分散的
+ * 信息通道（后台/工作台同用）。主状态的优先级映射见 constants/channelStatus.ts。
  */
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -56,7 +63,7 @@ import { useI18n } from 'vue-i18n'
 import StatusTag from '@/components/nasub/StatusTag.vue'
 import {
   channelStatusView, isPushing, autoDisabledReasonOf,
-  publicationOf, publicationView, publicationHint
+  publicationOf, publicationView, publicationHint, staleKeyLine
 } from '@/constants/channelStatus'
 import type { ChannelItem } from '@/api/nasub'
 
@@ -96,6 +103,19 @@ const pubHint = computed(() => {
   const pub = publicationOf(props.row)
   return pub ? publicationHint(pub, (key, params) => t(key, params ?? {})) : ''
 })
+
+// 旧钥未换：仍有站点在跑上一把密钥（换钥那天没送到、事后补不上）才渲染，
+// 悬浮看那一行（站点数 + 已持续多久）与处置
+const staleLine = computed(() =>
+  props.row.stale_keys
+    ? staleKeyLine(props.row.stale_keys, props.row.stale_keys_since, (key, params) => t(key, params ?? {}), Date.now(), props.row.stale_stopped ?? 0)
+    : ''
+)
+const staleHint = computed(() =>
+  staleLine.value
+    ? t('nasub.channels.staleKeyTip', { line: staleLine.value, hint: t('nasub.channels.staleKeyHint') })
+    : ''
+)
 </script>
 
 <style lang="scss" scoped>

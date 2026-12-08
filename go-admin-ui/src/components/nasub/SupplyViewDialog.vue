@@ -70,19 +70,16 @@ import { listChannelTypes, type ChannelTypeView, type SupplyRow } from '@/api/na
  * 字段，外加状态与消耗汇总。没有操作，只有关闭。分组名称按类型目录解析
  * （listChannelTypes 的 group_id→group_name），目录拉不到时退 `#id`。
  */
-const props = defineProps<{ visible: boolean; supply: SupplyRow | null }>()
-const emit = defineEmits<{ 'update:visible': [value: boolean] }>()
+const props = defineProps<{ supply: SupplyRow | null }>()
 
 const { t } = useI18n()
 
-const visible = ref(props.visible)
-watch(() => props.visible, v => { visible.value = v })
-watch(visible, v => emit('update:visible', v))
+const visible = defineModel<boolean>('visible')
 
 // ---- 类型目录（分组名称解析用；失败退 #id，不挡弹窗） ----
 const types = ref<ChannelTypeView[]>([])
 
-watch(() => props.visible, v => {
+watch(visible, v => {
   if (v && types.value.length === 0) {
     void listChannelTypes().then(res => {
       types.value = (res as unknown as { data?: ChannelTypeView[] }).data ?? []
@@ -168,11 +165,11 @@ const owner = computed(() => props.supply?.owner?.username || props.supply?.owne
 </script>
 
 <style lang="scss" scoped>
-/* 着色语义与 JsonCodeArea 同一套：浅色两套色相，暗色下换成深底可读的 */
+/* 着色语义与 JsonCodeArea 同一套：色相统一走 tokens.css 的 --ga-json-* */
 .mm {
-  --mm-str: #16833a;
-  --mm-num: #b35c00;
-  --mm-lit: #953800;
+  --mm-str: var(--ga-json-str);
+  --mm-num: var(--ga-json-num);
+  --mm-lit: var(--ga-json-lit);
 
   margin: 0;
   padding: 6px 8px;
@@ -187,9 +184,9 @@ const owner = computed(() => props.supply?.owner?.username || props.supply?.owne
 }
 
 :global(html.dark) .mm {
-  --mm-str: #7ee787;
-  --mm-num: #f2cc60;
-  --mm-lit: #ff7b72;
+  --mm-str: var(--ga-json-str);
+  --mm-num: var(--ga-json-num);
+  --mm-lit: var(--ga-json-lit);
 }
 
 :deep(.tok-key) { color: var(--el-color-primary); }

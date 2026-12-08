@@ -288,6 +288,7 @@ import {
   poolOptionsOf, templateKeptAfterPoolChange, templateOptionsOf
 } from '@/components/nasub/channel-filter-options'
 import { useTable } from '@/composables'
+import { runBatchPool } from '@/composables/useBatchPool'
 import { useVisiblePolling } from '@/composables/useVisiblePolling'
 import { fmtMinute } from '@/utils/format'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
@@ -522,33 +523,12 @@ function openDetail(row: ChannelItem) {
 const batchRunning = ref(false)
 const batchStatusRunning = ref(false)
 
-/** 并发池（批量测试/批量启停共用）：fn 返回是否成功，返回 [成功数, 失败数]。 */
-async function runPool<T>(items: T[], fn: (item: T) => Promise<boolean>): Promise<[number, number]> {
-  let ok = 0
-  let fail = 0
-  let cursor = 0
-  const CONCURRENCY = 5
-  async function worker() {
-    while (cursor < items.length) {
-      const item = items[cursor++]
-      try {
-        if (await fn(item)) ok++
-        else fail++
-      } catch {
-        fail++
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, items.length) }, worker))
-  return [ok, fail]
-}
-
 async function runBatchTest() {
   const rows = table.selection.filter(r => r.newapi_channel_id > 0)
   if (rows.length === 0) return
   batchRunning.value = true
   try {
-    const [ok, fail] = await runPool(rows, async row => {
+    const [ok, fail] = await runBatchPool(rows, async row => {
       const res = await testChannel(row.id)
       const data = (res.data ?? {}) as { success?: boolean }
       return !!data.success
@@ -569,7 +549,7 @@ async function batchSetStatus(enable: boolean) {
   if (rows.length === 0) return
   batchStatusRunning.value = true
   try {
-    const [ok, fail] = await runPool(rows, async row => {
+    const [ok, fail] = await runBatchPool(rows, async row => {
       try {
         await setChannelStatus(row.id, enable ? 1 : 2)
         if (!enable) forgetDisableFailed(row.id)
@@ -608,8 +588,6 @@ function clearFilters() {
 
 <style lang="scss" scoped>
 .channels-panel { width: 100%; }
-
-.form-hint { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.4; }
 
 // 渠道ID列的远端 id 次行：弱化小字
 .remote-id { color: var(--el-text-color-secondary); font-size: 12px; }

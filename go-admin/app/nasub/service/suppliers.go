@@ -13,11 +13,15 @@ import (
 	"gorm.io/gorm"
 
 	adminmodels "go-admin/app/admin/models"
+	"go-admin/app/nasub/dbx"
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
+	"go-admin/app/nasub/service/accounts"
+	"go-admin/app/nasub/service/accountstate"
 	"go-admin/app/nasub/service/audit"
 	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/dto"
+	"go-admin/app/nasub/service/funds"
 )
 
 // Suppliers is the supplier-identity half of the module's user management
@@ -44,14 +48,10 @@ var workspaceMenuIDs = []int{9600, 9630, 9631}
 // 的批次增量），变的只是读取口径（账单按谁的名下找）。
 
 // profileLevelOf answers the account's portal tier: 0 when it is not a
-// supplier at all, otherwise 1/2/3 (legacy rows read as plain suppliers).
+// supplier at all, otherwise 1/2/3 (legacy rows read as plain suppliers). The
+// read lives in service/accounts, shared with the channels store.
 func profileLevelOf(ctx context.Context, orm *gorm.DB, userID int64) int {
-	var lvl int
-	if err := orm.WithContext(ctx).Raw(`SELECT COALESCE(p.level, ?) FROM nasub_portal_profile p
-		WHERE p.user_id = ?`, models.LevelSupplier, userID).Scan(&lvl).Error; err != nil {
-		return 0
-	}
-	return lvl
+	return accounts.SupplierLevel(ctx, orm, userID)
 }
 
 // settleOwnerOf answers whose settlement rows carry this account's
@@ -74,20 +74,10 @@ func settleOwnerOf(ctx context.Context, orm *gorm.DB, userID int64) int64 {
 }
 
 // familyUserIDs answers the account plus its sub-suppliers: one supplier's
-// channels, or a master agent's whole family. Sub-suppliers are the tier-3
-// profiles whose sys_user.create_by is the account.
+// channels, or a master agent's whole family. The read lives in
+// service/accounts, shared with the channels store.
 func familyUserIDs(ctx context.Context, orm *gorm.DB, userID int64) []int64 {
-	out := []int64{userID}
-	var ids []int
-	if err := orm.WithContext(ctx).Raw(`SELECT u.user_id FROM sys_user u
-		JOIN nasub_portal_profile p ON p.user_id = u.user_id
-		WHERE p.level = ? AND u.create_by = ?`, models.LevelSub, userID).Scan(&ids).Error; err != nil {
-		return out
-	}
-	for _, id := range ids {
-		out = append(out, int64(id))
-	}
-	return out
+	return accounts.Family(ctx, orm, userID)
 }
 
 // ProfileLevel answers the account's supplier tier for the apis layer's
@@ -170,14 +160,12 @@ func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.Suppliers
 		MadeAt   time.Time
 		Channels int64
 	}
-	if err := base().
-		Select("u.user_id AS user_id, u.username, u.nick_name, u.status, u.create_by, " +
-			"COALESCE(p.level, 1) AS level, " +
-			"p.created_at AS made_at, " +
+	if err := dbx.PageScope(base().
+		Select("u.user_id AS user_id, u.username, u.nick_name, u.status, u.create_by, "+
+			"COALESCE(p.level, 1) AS level, "+
+			"p.created_at AS made_at, "+
 			"(SELECT COUNT(*) FROM nasub_supply sp WHERE sp.owner_user_id = u.user_id AND sp.deleted_at = 0) AS channels").
-		Order("u.user_id").
-		Limit(q.GetPageSize()).
-		Offset((q.GetPageIndex() - 1) * q.GetPageSize()).
+		Order("u.user_id"), q.GetPageIndex(), q.GetPageSize()).
 		Scan(&rows).Error; err != nil {
 		return err
 	}
@@ -230,7 +218,7 @@ func (e *Suppliers) List(ctx context.Context, c channels.Caller, q dto.Suppliers
 // master's settle dialog, whose bills agree by construction).
 func (e *Suppliers) ListSubSuppliers(ctx context.Context, caller int64, q dto.SubSuppliersGetPageReq, list *[]dto.SupplierView, count *int64) error {
 	if profileLevelOf(ctx, e.Orm, caller) != models.LevelMaster {
-		return ValidationError{errors.New("仅总供应商可以管理子供应商")}
+		return verrf("仅总供应商可以管理子供应商")
 	}
 	base := func() *gorm.DB {
 		db := e.Orm.Table("sys_user u").
@@ -260,12 +248,10 @@ func (e *Suppliers) ListSubSuppliers(ctx context.Context, caller int64, q dto.Su
 		CreateBy int
 		MadeAt   time.Time
 	}
-	if err := base().
-		Select("u.user_id AS user_id, u.username, u.nick_name, u.status AS status, u.create_by, " +
+	if err := dbx.PageScope(base().
+		Select("u.user_id AS user_id, u.username, u.nick_name, u.status AS status, u.create_by, "+
 			"p.created_at AS made_at").
-		Order("u.user_id").
-		Limit(q.GetPageSize()).
-		Offset((q.GetPageIndex() - 1) * q.GetPageSize()).
+		Order("u.user_id"), q.GetPageIndex(), q.GetPageSize()).
 		Scan(&rows).Error; err != nil {
 		return err
 	}
@@ -301,15 +287,14 @@ func (e *Suppliers) ListSubSuppliers(ctx context.Context, caller int64, q dto.Su
 var homeUnitOverride float64
 
 // homeUnitUsd turns home-pool quota into dollars (0 when the unit is unknown
-// — then the figures stay 0 rather than lie).
+// — then the figures stay 0 rather than lie). The unit comes from the funds
+// package's single home-pool read; the override stays this file's test seam.
 func homeUnitUsd() float64 {
 	if homeUnitOverride > 0 {
 		return homeUnitOverride
 	}
-	if pools := runtime.Pools(); pools != nil {
-		if home := pools.Home(); home != nil && home.QuotaPerUnit > 0 {
-			return 1 / home.QuotaPerUnit
-		}
+	if qpu := funds.QuotaPerUnit(runtime.Pools()); qpu > 0 {
+		return 1 / qpu
 	}
 	return 0
 }
@@ -403,7 +388,7 @@ func gateSupplierAt(ctx context.Context, orm *gorm.DB, c channels.Caller, userID
 		return err
 	}
 	if target.Profile == 0 {
-		return ValidationError{errors.New("所选用户不是供应商")}
+		return verrf("所选用户不是供应商")
 	}
 	if !c.AllData && int64(target.CreateBy) != c.UserID {
 		return errors.New("用户不存在") // 404-shaped: nothing about scope is confirmed
@@ -427,7 +412,7 @@ func (e *Suppliers) Reachable(ctx context.Context, c channels.Caller, userID int
 		return err
 	}
 	if int64(row.CreateBy) != c.UserID {
-		return ValidationError{errors.New("用户不存在")}
+		return verrf("用户不存在")
 	}
 	return nil
 }
@@ -590,10 +575,9 @@ func (e *Suppliers) SettleItems(ctx context.Context, c channels.Caller, userID i
 	}
 	out.FaceTotal, out.PayableTotal = totals.Face, totals.Payable
 	var rows []models.SettleBill
-	if err := base().Order("bill_date DESC, supply_id"). // 最新账单在最前，同日按批次归拢
-								Limit(q.GetPageSize()).
-								Offset((q.GetPageIndex() - 1) * q.GetPageSize()).
-								Find(&rows).Error; err != nil {
+	// 最新账单在最前，同日按批次归拢
+	if err := dbx.PageScope(base().Order("bill_date DESC, supply_id"), q.GetPageIndex(), q.GetPageSize()).
+		Find(&rows).Error; err != nil {
 		return err
 	}
 	out.PageIndex, out.PageSize = q.GetPageIndex(), q.GetPageSize()
@@ -720,10 +704,10 @@ func (e *Suppliers) MakeSupplier(ctx context.Context, id int, by int, byName str
 		return err
 	}
 	if account.Ex == 0 {
-		return ValidationError{errors.New("用户不存在")}
+		return verrf("用户不存在")
 	}
 	if account.N > 0 {
-		return ValidationError{errors.New("该用户已是供应商")}
+		return verrf("该用户已是供应商")
 	}
 	held, err := e.roleMenus(id)
 	if err != nil {
@@ -739,7 +723,7 @@ func (e *Suppliers) MakeSupplier(ctx context.Context, id int, by int, byName str
 		_ = audit.Write(ctx, e.Orm, audit.Record{ActorID: by, ActorName: byName,
 			Action: "user.supplier_role_mismatch", Target: "user", TargetID: fmt.Sprint(id),
 			Success: false, Detail: audit.Detail{"menus": outside}})
-		return ValidationError{fmt.Errorf("该账号的角色含 %d 个工作台之外的菜单，先调整角色再设为供应商", len(outside))}
+		return verrf("该账号的角色含 %d 个工作台之外的菜单，先调整角色再设为供应商", len(outside))
 	}
 	if err := e.Orm.WithContext(ctx).Create(&models.PortalProfile{UserId: id, CreatedAt: time.Now()}).Error; err != nil {
 		return err
@@ -754,11 +738,11 @@ func (e *Suppliers) MakeSupplier(ctx context.Context, id int, by int, byName str
 func supplierFormChecks(username, password, nickName string) error {
 	switch {
 	case len(username) < 3 || len(username) > 64:
-		return ValidationError{errors.New("用户名须为 3–64 个字符")}
+		return verrf("用户名须为 3–64 个字符")
 	case len(password) < 6 || len(password) > 128:
-		return ValidationError{errors.New("密码须为 6–128 个字符")}
+		return verrf("密码须为 6–128 个字符")
 	case nickName == "" || len([]rune(nickName)) > 128:
-		return ValidationError{errors.New("昵称必填且不超过 128 个字符")}
+		return verrf("昵称必填且不超过 128 个字符")
 	}
 	return nil
 }
@@ -816,7 +800,7 @@ func (e *Suppliers) CreateSupplier(ctx context.Context, req dto.SupplierCreateRe
 	switch level {
 	case models.LevelSupplier, models.LevelMaster:
 	default:
-		return 0, ValidationError{errors.New("类型只能是供应商或总供应商（子供应商由总供应商创建）")}
+		return 0, verrf("类型只能是供应商或总供应商（子供应商由总供应商创建）")
 	}
 	username := strings.TrimSpace(req.Username)
 	nickName := strings.TrimSpace(req.NickName)
@@ -828,7 +812,7 @@ func (e *Suppliers) CreateSupplier(ctx context.Context, req dto.SupplierCreateRe
 		return 0, err
 	}
 	if taken > 0 {
-		return 0, ValidationError{errors.New("用户名已存在")}
+		return 0, verrf("用户名已存在")
 	}
 	roleKey := models.RoleKeyPortal
 	if level == models.LevelMaster {
@@ -839,10 +823,10 @@ func (e *Suppliers) CreateSupplier(ctx context.Context, req dto.SupplierCreateRe
 		return 0, err
 	}
 	if roleID == 0 {
-		return 0, ValidationError{errors.New("供应商角色未配置，请先执行菜单初始化")}
+		return 0, verrf("供应商角色未配置，请先执行菜单初始化")
 	}
 	if extra == 0 {
-		return 0, ValidationError{errors.New("供应商角色还没有任何菜单授权，请先配置")}
+		return 0, verrf("供应商角色还没有任何菜单授权，请先配置")
 	}
 	id, err := e.createSupplierAccount(ctx, username, req.Password, nickName, roleID, level, by)
 	if err != nil {
@@ -862,7 +846,7 @@ func (e *Suppliers) CreateSupplier(ctx context.Context, req dto.SupplierCreateRe
 // same text (nothing about the caller's reach is confirmed).
 func (e *Suppliers) CreateSubSupplier(ctx context.Context, caller int64, req dto.SubCreateReq, byName string) (int, error) {
 	if profileLevelOf(ctx, e.Orm, caller) != models.LevelMaster {
-		return 0, ValidationError{errors.New("仅总供应商可以创建子供应商")}
+		return 0, verrf("仅总供应商可以创建子供应商")
 	}
 	username := strings.TrimSpace(req.Username)
 	nickName := strings.TrimSpace(req.NickName)
@@ -874,7 +858,7 @@ func (e *Suppliers) CreateSubSupplier(ctx context.Context, caller int64, req dto
 		return 0, err
 	}
 	if taken > 0 {
-		return 0, ValidationError{errors.New("用户名已存在")}
+		return 0, verrf("用户名已存在")
 	}
 	// 子供应商穿专用角色（nasub_portal_sub）：工作台只留 添加供货/我的渠道
 	// ——看不到结账记录、操作记录、折扣申请与子供应商管理。
@@ -883,10 +867,10 @@ func (e *Suppliers) CreateSubSupplier(ctx context.Context, caller int64, req dto
 		return 0, err
 	}
 	if roleID == 0 {
-		return 0, ValidationError{errors.New("子供应商角色未配置，请先执行角色初始化迁移")}
+		return 0, verrf("子供应商角色未配置，请先执行角色初始化迁移")
 	}
 	if extra == 0 {
-		return 0, ValidationError{errors.New("子供应商角色还没有任何菜单授权，请先执行角色初始化迁移")}
+		return 0, verrf("子供应商角色还没有任何菜单授权，请先执行角色初始化迁移")
 	}
 	id, err := e.createSupplierAccount(ctx, username, req.Password, nickName, roleID, models.LevelSub, int(caller))
 	if err != nil {
@@ -905,14 +889,14 @@ func (e *Suppliers) CreateSubSupplier(ctx context.Context, caller int64, req dto
 // change a tier. Same caller gate as CreateSubSupplier.
 func (e *Suppliers) UpdateSubSupplier(ctx context.Context, caller int64, req dto.SubUpdateReq, byName string) error {
 	if profileLevelOf(ctx, e.Orm, caller) != models.LevelMaster {
-		return ValidationError{errors.New("仅总供应商可以修改子供应商")}
+		return verrf("仅总供应商可以修改子供应商")
 	}
 	nickName := strings.TrimSpace(req.NickName)
 	if nickName == "" || len([]rune(nickName)) > 128 {
-		return ValidationError{errors.New("昵称必填且不超过 128 个字符")}
+		return verrf("昵称必填且不超过 128 个字符")
 	}
 	if req.Password != "" && (len(req.Password) < 6 || len(req.Password) > 128) {
-		return ValidationError{errors.New("密码须为 6–128 个字符")}
+		return verrf("密码须为 6–128 个字符")
 	}
 	var cur struct {
 		N       int64
@@ -927,7 +911,7 @@ func (e *Suppliers) UpdateSubSupplier(ctx context.Context, caller int64, req dto
 		return err
 	}
 	if cur.N == 0 {
-		return ValidationError{errors.New("子供应商不存在或不归属本总代")}
+		return verrf("子供应商不存在或不归属本总代")
 	}
 	fields := map[string]interface{}{"nick_name": nickName}
 	if req.Password != "" {
@@ -961,10 +945,10 @@ func (e *Suppliers) UpdateSubSupplier(ctx context.Context, caller int64, req dto
 func (e *Suppliers) UpdateSupplier(ctx context.Context, req dto.SupplierUpdateReq, by int, byName string) error {
 	nickName := strings.TrimSpace(req.NickName)
 	if nickName == "" || len([]rune(nickName)) > 128 {
-		return ValidationError{errors.New("昵称必填且不超过 128 个字符")}
+		return verrf("昵称必填且不超过 128 个字符")
 	}
 	if req.Password != "" && (len(req.Password) < 6 || len(req.Password) > 128) {
-		return ValidationError{errors.New("密码须为 6–128 个字符")}
+		return verrf("密码须为 6–128 个字符")
 	}
 	var cur struct {
 		N     int64
@@ -979,7 +963,7 @@ func (e *Suppliers) UpdateSupplier(ctx context.Context, req dto.SupplierUpdateRe
 		return err
 	}
 	if cur.N == 0 {
-		return ValidationError{errors.New("该用户不是供应商")}
+		return verrf("该用户不是供应商")
 	}
 
 	// 类型变更：1↔2 互转换角色（工作台菜单随之增减），3 不可转。
@@ -988,7 +972,7 @@ func (e *Suppliers) UpdateSupplier(ctx context.Context, req dto.SupplierUpdateRe
 	if req.Level != 0 && req.Level != cur.Level {
 		switch {
 		case cur.Level == models.LevelSub:
-			return ValidationError{errors.New("子供应商的类型不可修改（归属其总代）")}
+			return verrf("子供应商的类型不可修改（归属其总代）")
 		case req.Level == models.LevelSupplier || req.Level == models.LevelMaster:
 			roleKey := models.RoleKeyPortal
 			if req.Level == models.LevelMaster {
@@ -999,7 +983,7 @@ func (e *Suppliers) UpdateSupplier(ctx context.Context, req dto.SupplierUpdateRe
 				return err
 			}
 			if id == 0 || extra == 0 {
-				return ValidationError{errors.New("目标角色未配置或没有任何菜单授权，请先执行菜单初始化")}
+				return verrf("目标角色未配置或没有任何菜单授权，请先执行菜单初始化")
 			}
 			// 总代降回供应商：名下还有子供应商时家族结算会悬空，先移除。
 			if cur.Level == models.LevelMaster && req.Level == models.LevelSupplier {
@@ -1009,12 +993,12 @@ func (e *Suppliers) UpdateSupplier(ctx context.Context, req dto.SupplierUpdateRe
 					return err
 				}
 				if subs > 0 {
-					return ValidationError{errors.New("该总代名下还有子供应商，先移除子供应商再改回供应商")}
+					return verrf("该总代名下还有子供应商，先移除子供应商再改回供应商")
 				}
 			}
 			roleID, level = id, req.Level
 		default:
-			return ValidationError{errors.New("类型只能是供应商或总供应商（子供应商由总供应商创建）")}
+			return verrf("类型只能是供应商或总供应商（子供应商由总供应商创建）")
 		}
 	}
 
@@ -1078,17 +1062,17 @@ func (e *Suppliers) UnmakeSupplier(ctx context.Context, id int, by int, byName s
 		return err
 	}
 	if account.Profile == 0 {
-		return ValidationError{errors.New("该用户不是供应商")}
+		return verrf("该用户不是供应商")
 	}
 	switch {
 	case account.Subs > 0:
-		return ValidationError{errors.New("该总代名下还有子供应商，先移除子供应商再取消供应商身份")}
+		return verrf("该总代名下还有子供应商，先移除子供应商再取消供应商身份")
 	case account.Supplies > 0:
-		return ValidationError{errors.New("该供应商名下还有上传批次（渠道主表），不能取消供应商身份")}
+		return verrf("该供应商名下还有上传批次（渠道主表），不能取消供应商身份")
 	case account.Channels > 0:
-		return ValidationError{errors.New("该供应商名下还有渠道（含已删除的），不能取消供应商身份")}
+		return verrf("该供应商名下还有渠道（含已删除的），不能取消供应商身份")
 	case account.Settlement > 0:
-		return ValidationError{errors.New("该供应商已有结账记录，不能取消供应商身份")}
+		return verrf("该供应商已有结账记录，不能取消供应商身份")
 	}
 	// 摘身份与摘角色同一事务。只删档案会留下一个「能登录工作台、能过
 	// Casbin 的上号白名单、却没有档案」的账号：resolveOwner 对无档案的账号
@@ -1120,29 +1104,9 @@ func (e *Suppliers) UnmakeSupplier(ctx context.Context, id int, by int, byName s
 // original below zero. Reversed in full, the original takes its bills back
 // to unsettled（reopenSettledBills）；a partial reversal leaves them settled.
 func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req dto.SettlementReq, by int, byName string) error {
-	if req.AmountUsd > 1e12 || req.AmountUsd < -1e12 {
-		return ValidationError{errors.New("金额须在 -10^12 至 10^12 之间")}
-	}
-	// 汇率随流水冻结，是自动支付金额的换算依据：量级上的手滑会把折算永久
-	// 带歪且无法修正。0 = 未填（沿用旧口径），其余限 0.1–100——美元兑人民
-	// 币的现实区间留足波动余地。
-	if req.ExchangeRate != 0 && (req.ExchangeRate < 0.1 || req.ExchangeRate > 100) {
-		return ValidationError{errors.New("汇率须在 0.1 至 100 之间（0 表示未填）")}
-	}
-	if len([]rune(strings.TrimSpace(req.Note))) > 200 {
-		return ValidationError{errors.New("备注不超过 200 个字符")}
-	}
-	if req.ReversesId == 0 && req.AmountUsd < 0 {
-		return ValidationError{errors.New("金额须为非负数（负数仅用于冲销已有记录）")}
-	}
-	// 结算期间：可补记过去，不可预记未来（宽一天时钟差）
-	var paidAt *time.Time
-	if req.PaidAt > 0 {
-		t := time.Unix(req.PaidAt, 0)
-		if t.After(time.Now().Add(24 * time.Hour)) {
-			return ValidationError{errors.New("结算期间不能晚于当前时间")}
-		}
-		paidAt = &t
+	paidAt, err := validateSettlement(req)
+	if err != nil {
+		return err
 	}
 	var target struct {
 		Profile  int64
@@ -1157,7 +1121,7 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 		return err
 	}
 	if target.Profile == 0 {
-		return ValidationError{errors.New("所选用户不是供应商")}
+		return verrf("所选用户不是供应商")
 	}
 	if !c.AllData && int64(target.CreateBy) != c.UserID {
 		return errors.New("用户不存在") // 404-shaped: nothing about scope is confirmed
@@ -1179,7 +1143,7 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 	// 账单算出，实付金额（req.AmountUsd）是管理员录入的另一回事——两者的
 	// 差有多少，这里必须留下可对账的数字。
 	var billFace, billPayable float64
-	err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 并发结账串行化：锁住该供应商的用户行，两个管理员同时登记时
 		// 不会把同一批账单结算两次。SQLite（测试基座）无 FOR UPDATE，
 		// 单写连接天然串行。
@@ -1196,39 +1160,16 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 			}
 			orig = target
 		}
-		// 勾选的批次账单：必须整个属于该家族且仍是未结算（给总代结账时，名下
-		// 子供应商的账单一并勾选），全有或全无——少一条就整笔拒绝，不做部分
-		// 结算。本笔的消耗与面额由服务端从这些账单的冻结值算出，前端不传。
-		used, face := 0.0, 0.0
-		if len(req.BillIds) > 0 {
-			if req.ReversesId > 0 {
-				return ValidationError{errors.New("冲销不能同时勾选账单")}
-			}
-			billIds := uniqueIDs(req.BillIds)
-			family := familyUserIDs(ctx, tx, settleUserId)
-			var sums struct {
-				N       int64
-				Face    float64
-				Payable float64
-			}
-			if serr := tx.WithContext(ctx).Model(&models.SettleBill{}).
-				Where("id IN ? AND supply_id > 0 AND owner_user_id IN ? AND status = ?",
-					billIds, family, models.BillUnsettled).
-				Select("COUNT(*) AS n, COALESCE(SUM(face_usd), 0) AS face, COALESCE(SUM(payable_usd), 0) AS payable").
-				Scan(&sums).Error; serr != nil {
-				return serr
-			}
-			if int(sums.N) != len(billIds) {
-				return ValidationError{errors.New("勾选的账单不存在、不属于该供应商或已结算")}
-			}
-			used, face = quantize6(sums.Face), quantize6(sums.Payable)
-			billFace, billPayable = used, face
-			req.BillIds = billIds
-		} else {
-			req.BillIds = nil
+		// 勾选的批次账单：整批属于该家族且仍未结算才成，全有或全无（见
+		// settlementBills）；本笔的消耗与面额由服务端从这些账单的冻结值算出。
+		billIds, used, settle, berr := settlementBills(ctx, tx, settleUserId, req.ReversesId, req.BillIds)
+		if berr != nil {
+			return berr
 		}
+		req.BillIds = billIds
+		billFace, billPayable = used, settle
 		row = models.Settlement{UserId: int(settleUserId), AmountUsd: quantize6(req.AmountUsd),
-			UsedUsd: used, SettleUsd: face, ExchangeRate: req.ExchangeRate,
+			UsedUsd: used, SettleUsd: settle, ExchangeRate: req.ExchangeRate,
 			Note: strings.TrimSpace(req.Note), PaidAt: paidAt, ReversesId: req.ReversesId}
 		row.CreateBy = by
 		if err := tx.Create(&row).Error; err != nil {
@@ -1244,7 +1185,7 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 				return q.Error
 			}
 			if q.RowsAffected != int64(len(req.BillIds)) {
-				return ValidationError{errors.New("勾选的账单已被结算，请刷新后重试")}
+				return verrf("勾选的账单已被结算，请刷新后重试")
 			}
 		}
 		if orig != nil {
@@ -1281,6 +1222,71 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 	return nil
 }
 
+// validateSettlement checks the request's own words before anything is read.
+// It answers the period the row is dated at — nil for "when it was recorded".
+func validateSettlement(req dto.SettlementReq) (*time.Time, error) {
+	if req.AmountUsd > 1e12 || req.AmountUsd < -1e12 {
+		return nil, verrf("金额须在 -10^12 至 10^12 之间")
+	}
+	// 汇率随流水冻结，是自动支付金额的换算依据：量级上的手滑会把折算永久
+	// 带歪且无法修正。0 = 未填（沿用旧口径），其余限 0.1–100——美元兑人民
+	// 币的现实区间留足波动余地。
+	if req.ExchangeRate != 0 && (req.ExchangeRate < 0.1 || req.ExchangeRate > 100) {
+		return nil, verrf("汇率须在 0.1 至 100 之间（0 表示未填）")
+	}
+	if len([]rune(strings.TrimSpace(req.Note))) > 200 {
+		return nil, verrf("备注不超过 200 个字符")
+	}
+	if req.ReversesId == 0 && req.AmountUsd < 0 {
+		return nil, verrf("金额须为非负数（负数仅用于冲销已有记录）")
+	}
+	// 结算期间：可补记过去，不可预记未来（宽一天时钟差）
+	if req.PaidAt <= 0 {
+		return nil, nil
+	}
+	t := time.Unix(req.PaidAt, 0)
+	if t.After(time.Now().Add(24 * time.Hour)) {
+		return nil, verrf("结算期间不能晚于当前时间")
+	}
+	return &t, nil
+}
+
+// settlementBills sums the batches' bills a payment settles, on the tx that
+// holds the supplier's lock. They must all belong to the family and still be
+// unsettled (a payment for the master agent settles its sub-suppliers' bills
+// too) — all or nothing: one that is not refuses the whole payment, there is
+// no partial settlement. The payment's usage and face value are what these
+// bills froze, summed on the server; the front end sends neither. It answers
+// the deduplicated ids the row records (nil for a payment that settles no
+// bills) and the sums: face is what was consumed, payable what it comes to
+// after the rates.
+func settlementBills(ctx context.Context, tx *gorm.DB, settleUserId int64, reversesId int, picked []int) (ids []int, face, payable float64, err error) {
+	if len(picked) == 0 {
+		return nil, 0, 0, nil
+	}
+	if reversesId > 0 {
+		return nil, 0, 0, verrf("冲销不能同时勾选账单")
+	}
+	ids = uniqueIDs(picked)
+	family := familyUserIDs(ctx, tx, settleUserId)
+	var sums struct {
+		N       int64
+		Face    float64
+		Payable float64
+	}
+	if serr := tx.WithContext(ctx).Model(&models.SettleBill{}).
+		Where("id IN ? AND supply_id > 0 AND owner_user_id IN ? AND status = ?",
+			ids, family, models.BillUnsettled).
+		Select("COUNT(*) AS n, COALESCE(SUM(face_usd), 0) AS face, COALESCE(SUM(payable_usd), 0) AS payable").
+		Scan(&sums).Error; serr != nil {
+		return nil, 0, 0, serr
+	}
+	if int(sums.N) != len(ids) {
+		return nil, 0, 0, verrf("勾选的账单不存在、不属于该供应商或已结算")
+	}
+	return ids, quantize6(sums.Face), quantize6(sums.Payable), nil
+}
+
 // reversalTarget checks the row a reversal undoes, on the tx that holds the
 // supplier's lock: the amount must be negative, the target a normal row of
 // that supplier (a reversal is never reversed — undo the original), and with
@@ -1288,20 +1294,20 @@ func (e *Suppliers) RecordSettlement(ctx context.Context, c channels.Caller, req
 // 的两次冲销串行过这里，后到的看得到先到的那一行。
 func reversalTarget(tx *gorm.DB, reversesID int, settleUserID int64, amount float64) (*models.Settlement, error) {
 	if amount >= 0 {
-		return nil, ValidationError{errors.New("冲销金额须为负数")}
+		return nil, verrf("冲销金额须为负数")
 	}
 	var orig models.Settlement
 	if err := tx.First(&orig, "id = ?", reversesID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ValidationError{errors.New("被冲销的记录不存在")}
+			return nil, verrf("被冲销的记录不存在")
 		}
 		return nil, err
 	}
 	if orig.UserId != int(settleUserID) {
-		return nil, ValidationError{errors.New("被冲销的记录不属于该供应商")}
+		return nil, verrf("被冲销的记录不属于该供应商")
 	}
 	if orig.ReversesId != 0 {
-		return nil, ValidationError{errors.New("冲销记录不能再被冲销，请冲销原记录")}
+		return nil, verrf("冲销记录不能再被冲销，请冲销原记录")
 	}
 	var reversed float64
 	if err := tx.Model(&models.Settlement{}).
@@ -1314,7 +1320,7 @@ func reversalTarget(tx *gorm.DB, reversesID int, settleUserID int64, amount floa
 	// 为超额。容差按相对尺度取（reopenSettledBills 同款）：固定 1e-9 在
 	// 10^12 量级连一个 ulp 都盖不住，大额全额冲销会被"超过可冲销余额"误拒。
 	if remaining := orig.AmountUsd + reversed; -amount > remaining+1e-9*math.Max(1, math.Abs(orig.AmountUsd)) {
-		return nil, ValidationError{fmt.Errorf("冲销金额超过原记录可冲销余额（剩 %.2f）", remaining)}
+		return nil, verrf("冲销金额超过原记录可冲销余额（剩 %.2f）", remaining)
 	}
 	return &orig, nil
 }
@@ -1353,7 +1359,7 @@ func reopenSettledBills(tx *gorm.DB, orig *models.Settlement) ([]int, error) {
 		return nil, q.Error
 	}
 	if q.RowsAffected != int64(len(ids)) {
-		return nil, ValidationError{errors.New("账单状态已变更，请刷新后重试")}
+		return nil, verrf("账单状态已变更，请刷新后重试")
 	}
 	return ids, nil
 }
@@ -1389,7 +1395,7 @@ func (e *Suppliers) SetSupplierStatus(ctx context.Context, c channels.Caller, us
 		return err
 	}
 	if userID == int(c.UserID) {
-		return ValidationError{errors.New("不能停用当前登录账号")}
+		return verrf("不能停用当前登录账号")
 	}
 	return setAccountStatus(ctx, e.Orm, userID, enabled, by, byName, "supplier.status")
 }
@@ -1398,7 +1404,7 @@ func (e *Suppliers) SetSupplierStatus(ctx context.Context, c channels.Caller, us
 // 与 CreateSubSupplier 的可达口径一致）。
 func (e *Suppliers) SetSubSupplierStatus(ctx context.Context, caller int64, userID int, enabled bool, byName string) error {
 	if profileLevelOf(ctx, e.Orm, caller) != models.LevelMaster {
-		return ValidationError{errors.New("仅总供应商可以管理子供应商")}
+		return verrf("仅总供应商可以管理子供应商")
 	}
 	var row struct {
 		N int64
@@ -1410,7 +1416,7 @@ func (e *Suppliers) SetSubSupplierStatus(ctx context.Context, caller int64, user
 		return err
 	}
 	if row.N == 0 {
-		return ValidationError{errors.New("子供应商不存在或不归属本总代")}
+		return verrf("子供应商不存在或不归属本总代")
 	}
 	return setAccountStatus(ctx, e.Orm, userID, enabled, int(caller), byName, "sub.supplier_status")
 }
@@ -1429,7 +1435,7 @@ func setAccountStatus(ctx context.Context, orm *gorm.DB, userID int, enabled boo
 		return err
 	}
 	if n == 0 {
-		return ValidationError{errors.New("用户不存在")}
+		return verrf("用户不存在")
 	}
 	var cur struct {
 		Status string
@@ -1437,6 +1443,9 @@ func setAccountStatus(ctx context.Context, orm *gorm.DB, userID int, enabled boo
 	if err := orm.WithContext(ctx).Raw(`SELECT status FROM sys_user WHERE user_id = ?`, userID).Scan(&cur).Error; err != nil {
 		return err
 	}
+	// 翻完这一行，本进程的 ActiveGuard 立刻知道结论：库随后读不出来时，它按
+	// 记住的结论把关，停用的账号在故障窗口里也进不来。
+	accountstate.Remember(userID, enabled)
 	if cur.Status == status {
 		return nil
 	}
@@ -1540,9 +1549,7 @@ func (e *Suppliers) ListSettlements(ctx context.Context, c channels.Caller, user
 		return 0, err
 	}
 	var rows []models.Settlement
-	if err := base().Order("id DESC").
-		Limit(q.GetPageSize()).
-		Offset((q.GetPageIndex() - 1) * q.GetPageSize()).
+	if err := dbx.PageScope(base().Order("id DESC"), q.GetPageIndex(), q.GetPageSize()).
 		Find(&rows).Error; err != nil {
 		return 0, err
 	}
@@ -1630,18 +1637,16 @@ func (e *Suppliers) ListAllSettlements(ctx context.Context, c channels.Caller, q
 		PaidAt       *time.Time
 		By           string
 	}
-	if err = base().
-		Select("s.id, s.user_id, u.username, u.nick_name, s.amount_usd, " +
+	if err = dbx.PageScope(base().
+		Select("s.id, s.user_id, u.username, u.nick_name, s.amount_usd, "+
 			// 消耗列沿用历史列名 face_usd：别名成 used_usd 才能对上扫描字段
-			"s.face_usd AS used_usd, s.settle_usd, s.exchange_rate, s.note, s.reverses_id, " +
+			"s.face_usd AS used_usd, s.settle_usd, s.exchange_rate, s.note, s.reverses_id, "+
 			// reversed：该行已被冲销的额度（正数；冲销行为负，取反即抵扣额）。
 			// 净额 = amount − reversed，原行自身带标记，避免 +X 与 -X 被当两笔加总
-			"(SELECT COALESCE(-SUM(s2.amount_usd), 0) FROM nasub_settlement s2 WHERE s2.reverses_id = s.id) AS reversed, " +
-			"s.created_at AS created_at, s.paid_at AS paid_at, " +
+			"(SELECT COALESCE(-SUM(s2.amount_usd), 0) FROM nasub_settlement s2 WHERE s2.reverses_id = s.id) AS reversed, "+
+			"s.created_at AS created_at, s.paid_at AS paid_at, "+
 			"COALESCE((SELECT su.username FROM sys_user su WHERE su.user_id = s.create_by), '') AS `by`").
-		Order("s.id DESC").
-		Limit(q.GetPageSize()).
-		Offset((q.GetPageIndex() - 1) * q.GetPageSize()).
+		Order("s.id DESC"), q.GetPageIndex(), q.GetPageSize()).
 		Scan(&rows).Error; err != nil {
 		return
 	}

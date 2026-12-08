@@ -135,6 +135,11 @@ const POLL_MS = 180_000
 
 const pkg = ref<BoardPackage | null>(null)
 const version = ref(0)
+// 供应商视图（方案决策点 D2）：sites 只含其渠道所在站点、totals 只算这些。
+// scope 是站点清单戳，轮询时随 version 回传——渠道到达/离开站点而平台包
+// 未动时，靠它让服务端把整包重发，而不是误判「无变化」。
+const scoped = ref(false)
+const scope = ref('')
 // 最近一次成功加载里版本是否原地没动（轮询短路或整包内容相同）：文案据此
 // 区分“刚有更新”与“链路确认过无变化”，后者正是容易被读成“数据停更”的状态。
 const quiet = ref(false)
@@ -255,13 +260,16 @@ async function load(force = false) {
   loading.value = true
   const before = version.value
   try {
-    const res = await getBoard(force ? undefined : version.value || undefined)
+    const res = await getBoard(force ? undefined : version.value || undefined,
+      force ? undefined : scope.value || undefined)
     const env = res.data
     if (env.package) {
       pkg.value = env.package
     }
     workerStale.value = !!env.worker_stale
     version.value = env.generated_at
+    scoped.value = !!env.scoped
+    scope.value = env.scope ?? ''
     // 版本原地没动 = 这一轮（含手动刷新的整包）向服务端确认过内容无变化。
     // 比较的是版本本身，不碰两端时钟，静默多久都不误判。
     quiet.value = before === env.generated_at

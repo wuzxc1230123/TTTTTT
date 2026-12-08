@@ -249,6 +249,7 @@ const codeEn: Record<string, string> = {
   'channel.not_synced_yet': 'The channel was just created and new-api has not synced it yet — retry shortly',
   'channel.test_needs_key_read': 'The site does not support reading channel keys — official test unavailable',
   'channel.test_no_key_returned': 'The site did not return the channel key — official test unavailable',
+  'channel.test_key_guarded': 'The site guards its channel keys behind step-up verification (root accounts only, after a second-factor check) — official test unavailable; use “Test via New API” instead',
   'channel.test_not_online': 'The channel is not online on the site — official test unavailable',
   'channel.adopt_state_unreadable': 'The site state is not readable yet (no snapshot) — cannot adopt',
   'channel.remote_blocks_disable': 'The remote platform does not allow self-service disable/delete of this channel (supplier permissions) — contact the platform administrator',

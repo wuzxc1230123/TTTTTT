@@ -117,7 +117,9 @@ import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import Pagination from '@/components/Pagination/index.vue'
+import { useDialogList } from '@/composables/useDialogList'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
+import { rateSourceKey, rateSourceTag } from '@/constants/nasubStatusMaps'
 import {
   getUserRates, setUserRate, resetUserRate, listChannelGroups,
   type UserRateGroupRow, type ChannelGroupItem
@@ -130,15 +132,13 @@ export interface UserRatesTarget {
   nickName: string
 }
 
-const props = defineProps<{ visible: boolean; user: UserRatesTarget | null }>()
-const emit = defineEmits<{ 'update:visible': [value: boolean] }>()
+const props = defineProps<{ user: UserRatesTarget | null }>()
 
 const { t } = useI18n()
 
-const visible = ref(props.visible)
-watch(() => props.visible, v => { visible.value = v })
+const visible = defineModel<boolean>('visible')
+// 关窗即收起进行中的行内编辑
 watch(visible, v => {
-  emit('update:visible', v)
   if (!v) editing.value = null
 })
 
@@ -158,28 +158,20 @@ const groups = ref<ChannelGroupItem[]>([])
 const enabledGroups = computed(() => groups.value.filter(g => g.enabled))
 const groupId = ref<number | undefined>(undefined)
 
-const rows = ref<UserRateGroupRow[]>([])
-const loading = ref(false)
-const pageIndex = ref(1)
-const pageSize = 10
-const total = ref(0)
-
-const load = async() => {
-  if (!props.user) return
-  loading.value = true
-  try {
-    const res = await getUserRates(props.user.userId, {
-      pageIndex: pageIndex.value, pageSize, groupId: groupId.value || undefined
-    })
-    rows.value = res.data?.list ?? []
-    total.value = res.data?.count ?? 0
-  } catch {
-    // 拦截器已对失败弹过一次提示——这里不再叠第二条（双 toast），只清空行集。
-    rows.value = []
-    total.value = 0
-  } finally {
-    loading.value = false
-  }
+// 子表折扣行：状态机在 useDialogList（失败清空不叠 toast，同原口径）。
+const list = useDialogList<UserRateGroupRow>(async({ pageIndex, pageSize }) => {
+  if (!props.user) return { list: [], count: 0 }
+  const res = await getUserRates(props.user.userId, {
+    pageIndex, pageSize, groupId: groupId.value || undefined
+  })
+  return (res.data ?? {}) as { list?: UserRateGroupRow[]; count?: number }
+})
+const { rows, loading, pageIndex, pageSize, total, load } = list
+// 翻页/换筛选都清掉进行中的行内编辑（行不在本页时编辑框随行消失，残留
+// 状态会在回到该页时以旧值复现）——这是本弹窗自己的附加语义。
+const onPageChange = () => {
+  editing.value = null
+  list.onPageChange()
 }
 
 const loadGroups = async() => {
@@ -190,20 +182,14 @@ const loadGroups = async() => {
   } catch { /* 拦截器已报错：下拉留空，不挡列表 */ }
 }
 
-// 筛选变化：页码归一重查；翻页/换筛选都清掉进行中的行内编辑（行不在
-// 本页时编辑框随行消失，残留状态会在回到该页时以旧值复现）
+// 筛选变化：页码归一重查（翻页清编辑见上面 onPageChange）
 const onFilterChange = () => {
   editing.value = null
   pageIndex.value = 1
   void load()
 }
 
-const onPageChange = () => {
-  editing.value = null
-  void load()
-}
-
-watch(() => props.visible, v => {
+watch(visible, v => {
   if (v) {
     pageIndex.value = 1
     void loadGroups()
@@ -211,19 +197,9 @@ watch(() => props.visible, v => {
   }
 })
 
-// ── 来源标签：生效折扣的来路决定「恢复分组价」的可用性 ───────────────
-const sourceText = (s: number) => t(
-  s === 1 ? 'nasub.userRates.srcApply'
-    : s === 2 ? 'nasub.userRates.srcAdmin'
-      : s === 3 ? 'nasub.userRates.srcFamily'
-        : 'nasub.userRates.srcGroup'
-)
-const sourceTag = (s: number) => (
-  s === 1 ? 'primary'
-    : s === 2 ? 'warning'
-      : s === 3 ? 'danger'
-        : 'info'
-)
+// ── 来源标签：生效折扣的来路决定「恢复分组价」的可用性（映射在 constants）──
+const sourceText = (s: number) => t(rateSourceKey(s))
+const sourceTag = (s: number) => rateSourceTag(s)
 const sourceTip = (row: UserRateGroupRow) => (row.source === 3 ? t('nasub.userRates.familyTip') : '')
 
 // ── 行内编辑：设定折扣（一次只编辑一行） ─────────────────────────────
@@ -300,11 +276,6 @@ const resetRow = async(row: UserRateGroupRow) => {
 .rate-strong {
   font-weight: 600;
   color: var(--el-text-color-primary);
-}
-
-.form-hint {
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
 }
 
 .hint-line {

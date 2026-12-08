@@ -7,6 +7,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service"
 	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/newapi"
@@ -33,6 +34,11 @@ var dailyBillAt = time.Date(0, 1, 1, 0, 5, 0, 0, time.UTC)
 // committed). Two minutes keeps the day's billing inside its 00:05–00:30
 // window even after a few failed attempts.
 const dailyRetry = 2 * time.Minute
+
+// settleRetryWarn is how many freeze rounds may fail in a row between two
+// WARN lines naming it: the retry itself is quiet by design (one line per
+// round), a run of them is a day's bills not getting frozen.
+const settleRetryWarn = 5
 
 // dailyDeadline is the UTC wall-clock a day's billing must be done by.
 var dailyDeadline = time.Date(0, 1, 1, 0, 30, 0, 0, time.UTC)
@@ -83,30 +89,23 @@ func nextRoundAt(now, retryAt time.Time) time.Time {
 
 // dailyLoop runs one freeze round a day at UTC 00:05; the first round fires
 // immediately so a restarted writer catches up instead of waiting a day. A
-// round that fails is retried every dailyRetry until it goes through. Each
-// round sweeps the recently closed bill checks first (below) so the freeze
-// reads the final figures.
+// round that fails is retried every dailyRetry until it goes through. The
+// sweeps of the recently closed bill checks (below) run once per day, ahead
+// of the day's first round, so the freeze reads the final figures.
 func dailyLoop(ctx context.Context, orm *gorm.DB, pusher *Pusher) {
 	var retryAt time.Time
+	var sweeps daySweeps
+	failed := 0 // freeze rounds failed in a row
 	round := func() {
 		startedAt := time.Now()
 		rctx, cancel := context.WithTimeout(ctx, roundBudget(startedAt))
 		defer cancel()
-		// 核对行补登记先行：sweep 只扫已有的核对行，applyStatus「先改缓存
-		// 后登记」的崩溃洞要在这里补上，晚到的尾款才进得了快照列。DB-only，
-		// 失败按出账失败的同一节奏重试。
-		if n, berr := channels.BackfillDisabledBillChecks(rctx, orm, billSweepWindow); berr != nil {
-			log.Printf("nasub daily bills: backfill bill checks: %v (retrying in %s)", berr, dailyRetry)
-			retryAt = time.Now().Add(dailyRetry)
-			return
-		} else if n > 0 {
-			log.Printf("nasub daily bills: backfilled %d bill check rows", n)
-		}
-		if pusher != nil {
-			pusher.sweepRecentBillChecks(rctx)
-			// 终身兜底（3 天一次的节奏，见 sweepLifetimeBillChecks）：48h 窗外
-			// 的迟到尾款唯一还在动的自动路径。
-			pusher.sweepLifetimeBillChecks(rctx)
+		if sweeps.due(startedAt) {
+			if !sweepBeforeFreeze(rctx, orm, pusher) {
+				retryAt = time.Now().Add(dailyRetry)
+				return
+			}
+			sweeps.done(startedAt)
 		}
 		n, err := service.FreezeDailyBills(rctx, orm)
 		if err != nil {
@@ -116,10 +115,17 @@ func dailyLoop(ctx context.Context, orm *gorm.DB, pusher *Pusher) {
 					dailyDeadline.Format("15:04"), time.Since(startedAt).Round(time.Second), dailyRetry)
 			}
 			log.Printf("nasub daily bills: %v (retrying in %s)", err, dailyRetry)
+			// 重试不设上限（当天账当天尽力），所以「重试了多少轮」得是看得见的
+			// 数字：计数器常驻，连着失败每 settleRetryWarn 轮点一次名。
+			failed++
+			settleRetries.Inc()
+			if failed%settleRetryWarn == 0 {
+				log.Printf("WARN nasub daily bills: %d rounds have failed in a row — the day's bills are not frozen yet", failed)
+			}
 			retryAt = time.Now().Add(dailyRetry)
 			return
 		}
-		retryAt = time.Time{}
+		failed, retryAt = 0, time.Time{}
 		if n > 0 {
 			log.Printf("nasub daily bills: %d rows frozen", n)
 		}
@@ -146,6 +152,42 @@ func dailyLoop(ctx context.Context, orm *gorm.DB, pusher *Pusher) {
 	}
 }
 
+// daySweeps remembers the UTC day whose closed checks were swept. A freeze
+// that keeps failing — a deterministic conflict, a round cut at its wall —
+// is retried every two minutes, and each retry used to sweep again: the
+// rows a sweep reads are due again by then, so the whole 48-hour window was
+// asked of the sites once per retry, for figures the next day's sweep folds
+// in anyway, out of the read budget the targeted and realtime reads need.
+type daySweeps struct{ day string }
+
+// due reports whether the round starting at now still owes the day its sweep.
+func (d *daySweeps) due(now time.Time) bool { return d.day != now.Format("2006-01-02") }
+
+// done marks the day of now as swept.
+func (d *daySweeps) done(now time.Time) { d.day = now.Format("2006-01-02") }
+
+// sweepBeforeFreeze runs the passes the freeze reads the final figures
+// through and answers whether they went through. 核对行补登记先行：sweep 只
+// 扫已有的核对行，applyStatus「先改缓存后登记」的崩溃洞要在这里补上，晚到
+// 的尾款才进得了快照列。DB-only，失败按出账失败的同一节奏重试。
+func sweepBeforeFreeze(ctx context.Context, orm *gorm.DB, pusher *Pusher) bool {
+	n, err := channels.BackfillDisabledBillChecks(ctx, orm, billSweepWindow)
+	if err != nil {
+		log.Printf("nasub daily bills: backfill bill checks: %v (retrying in %s)", err, dailyRetry)
+		return false
+	}
+	if n > 0 {
+		log.Printf("nasub daily bills: backfilled %d bill check rows", n)
+	}
+	if pusher != nil {
+		pusher.sweepRecentBillChecks(ctx)
+		// 终身兜底（3 天一次的节奏，见 sweepLifetimeBillChecks）：48h 窗外的
+		// 迟到尾款唯一还在动的自动路径。
+		pusher.sweepLifetimeBillChecks(ctx)
+	}
+	return true
+}
+
 // billSweepWindow 是兜底复核窗口：账单核对关闭后 48h 内，每日冻结前把站点
 // log-stat 的最新值重读一遍并只向前折叠——20 分钟观察窗用尽之后的迟到入账
 // （长流式请求在禁用后很久才结算）在当日冻结前落到缓存，账单自然吸收。
@@ -167,20 +209,6 @@ const freezeReserve = 5 * time.Minute
 // 那种轮剩余小，按剩余算不出有意义的盒。
 const billSweepBudget = 3 * time.Minute
 
-// sweepRecentBillChecks re-reads the watched bills closed inside the window
-// and folds the current figures forward (WriteWatchedBill is only-forward, so
-// a sweep can never regress a snapshot). 禁用渠道的常规刷新在观察窗后被
-// StaleDisabledIDs 跳过——这里是它们的账面数字唯一仍在动的自动路径。
-//
-// 顺序是最久没复核的先来（SweepableBillChecks）：读过的行盖上这次的时
-// 刻，排到队尾。窗口里的行比一趟的时间盒读得完的多时，每一趟接上一趟
-// 往后读，没有哪一行等到滚出窗口也没轮到。
-//
-// 每一笔都走统一读预算（站点限速、代理出口、429 冷却一并生效——原来直打
-// 站点，绕过了自己的护栏契约）。预算没回来的池**只跳过它自己的行**：一个
-// 池干涸就整趟中止会让别的池一条都扫不到。被跳过的行盖了戳、明天仍在窗口
-// 内，计入 nasub_bill_sweep_left_total 让缺口可见。无预算的裸装配（测试）
-// 与读路径的兜底一致：放行。
 // sweepBox answers the context one sweep pass runs under: the round's
 // remaining budget minus freezeReserve, floored at billSweepBudget while
 // the remaining budget covers it — 常规轮里 sweep 因此一直读到 00:25（墙
@@ -204,18 +232,53 @@ func sweepBox(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, box)
 }
 
+// billSweepLag is how much older than the rows that were read a row the sweep
+// had to leave behind is stamped: the next run reaches it first. Stamped
+// alike, a run that every day reads as many rows as its budget allows would
+// read the same front rows every day and the ones behind them never.
+const billSweepLag = channels.BillCheckEvery / 2
+
+// sweepRecentBillChecks re-reads the watched bills closed inside the window
+// and folds the current figures forward (WriteWatchedBill is only-forward, so
+// a sweep can never regress a snapshot). 禁用渠道的常规刷新在观察窗后被
+// StaleDisabledIDs 跳过——这里是它们的账面数字唯一仍在动的自动路径。
+//
+// 顺序是最久没复核的先来（SweepableBillChecks）：读过的行盖上这次的时
+// 刻，排到队尾。窗口里的行比一趟的时间盒读得完的多时，每一趟接上一趟
+// 往后读，没有哪一行等到滚出窗口也没轮到。
 func (p *Pusher) sweepRecentBillChecks(ctx context.Context) {
 	ctx, cancel := sweepBox(ctx)
 	defer cancel()
 	now := time.Now()
-	since := now.Add(-billSweepWindow).Unix()
 	// 资格线只取一次：这一趟里盖的戳都晚于它，同一趟不会把读过的行再读一遍。
 	sweptBefore := now.Add(-channels.BillCheckEvery)
+	p.sweepBillChecks(ctx, "", func(ctx context.Context) []models.BillCheck {
+		return channels.SweepableBillChecks(ctx, p.DB, now.Add(-billSweepWindow).Unix(), sweptBefore, billSweepPage)
+	})
+}
+
+// sweepBillChecks is one bounded sweep pass — the body the recent-window pass
+// and the lifetime pass share. It pages the candidates page answers (least
+// recently swept first, one page after another until the box ends), re-reads
+// each row's bill on its site and folds the figure forward, then stamps what
+// it got through (markSwept). name tells the passes apart in the logs.
+//
+// 每一笔都走统一读预算（站点限速、代理出口、429 冷却一并生效——原来直打
+// 站点，绕过了自己的护栏契约）。预算没回来的池**只跳过它自己的行**：一个
+// 池干涸就整趟中止会让别的池一条都扫不到。被跳过的行盖了戳、明天仍在窗口
+// 内，计入 nasub_bill_sweep_left_total 让缺口可见。无预算的裸装配（测试）
+// 与读路径的兜底一致：放行。
+func (p *Pusher) sweepBillChecks(ctx context.Context, name string, page func(ctx context.Context) []models.BillCheck) {
+	// 日志前缀沿用旧的：recent 不带后缀，终身兜底带 (lifetime)。
+	sweep := "nasub bill sweep"
+	if name != "" {
+		sweep = "nasub bill sweep(" + name + ")"
+	}
 	gated := p.Budget != nil || p.stateRate.limit > 0
 	dry := map[int64]bool{} // 本趟预算没回来的池：余下的行不再逐行去等
 	swept, total, left := 0, 0, 0
 	for ctx.Err() == nil {
-		rows := channels.SweepableBillChecks(ctx, p.DB, since, sweptBefore, billSweepPage)
+		rows := page(ctx)
 		if len(rows) == 0 {
 			break
 		}
@@ -260,16 +323,10 @@ func (p *Pusher) sweepRecentBillChecks(ctx context.Context) {
 		p.markSwept(ctx, read, deferred)
 	}
 	if ctx.Err() != nil {
-		log.Printf("WARN nasub bill sweep: cut at the time box after %d rows", total)
+		log.Printf("WARN %s: cut at the time box after %d rows", sweep, total)
 	}
-	log.Printf("nasub bill sweep: %d/%d watched bills refreshed, %d left for the next sweep", swept, total, left)
+	log.Printf("%s: %d/%d watched bills refreshed, %d left", sweep, swept, total, left)
 }
-
-// billSweepLag is how much older than the rows that were read a row the sweep
-// had to leave behind is stamped: the next run reaches it first. Stamped
-// alike, a run that every day reads as many rows as its budget allows would
-// read the same front rows every day and the ones behind them never.
-const billSweepLag = channels.BillCheckEvery / 2
 
 // ── 终身兜底 sweep：48h 窗外迟到的尾款 ─────────────────────────────
 //
@@ -298,58 +355,9 @@ func (p *Pusher) sweepLifetimeBillChecks(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, billSweepBudget)
 	defer cancel()
 	dueBefore := time.Now().Add(-lifetimeSweepEvery).Unix()
-	gated := p.Budget != nil || p.stateRate.limit > 0
-	dry := map[int64]bool{} // 本趟预算没回来的池：余下的行不再逐行去等
-	swept, total, left := 0, 0, 0
-	for ctx.Err() == nil {
-		rows := channels.LifetimeBillChecks(ctx, p.DB, dueBefore, lifetimeSweepPage)
-		if len(rows) == 0 {
-			break
-		}
-		total += len(rows)
-		read := make([]int, 0, len(rows))
-		deferred := make([]int, 0, len(rows))
-		for _, row := range rows {
-			if ctx.Err() != nil {
-				break
-			}
-			pool := poolOf(p.Pools(), row.PoolId)
-			if pool == nil || pool.Reason != "" || pool.API == nil || dry[pool.ID] {
-				left++
-				billSweepLeft.WithLabelValues(poolLabel(row.PoolId)).Inc()
-				deferred = append(deferred, row.Id)
-				continue
-			}
-			rctx, slot := ctx, 0
-			if gated {
-				var ok bool
-				rctx, slot, ok = p.takeReadWait(ctx, pool.ID, smoothWaitCap)
-				if !ok {
-					dry[pool.ID] = true
-					left++
-					billSweepLeft.WithLabelValues(poolLabel(pool.ID)).Inc()
-					deferred = append(deferred, row.Id)
-					continue
-				}
-			}
-			stat, err := pool.API.LogStat(rctx, row.NewApiId, newapi.LogQuery{})
-			if err != nil {
-				p.noteUpstreamErr(pool.ID, slot, err)
-				deferred = append(deferred, row.Id)
-				continue
-			}
-			read = append(read, row.Id)
-			if channels.WriteWatchedBill(ctx, p.DB, p.Pools(), row.PoolId, row.ChannelId, stat.Quota, p.Fence) {
-				p.invalidateSnap(row.ChannelId)
-				swept++
-			}
-		}
-		p.markSwept(ctx, read, deferred)
-	}
-	if ctx.Err() != nil {
-		log.Printf("WARN nasub bill sweep(lifetime): cut at its box after %d rows", total)
-	}
-	log.Printf("nasub bill sweep(lifetime): %d/%d watched bills refreshed, %d left", swept, total, left)
+	p.sweepBillChecks(ctx, "lifetime", func(ctx context.Context) []models.BillCheck {
+		return channels.LifetimeBillChecks(ctx, p.DB, dueBefore, lifetimeSweepPage)
+	})
 }
 
 // markSwept stamps the rows this run got through — read ones as swept now,

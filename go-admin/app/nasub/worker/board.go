@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"log"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -43,31 +44,73 @@ func boardLoop(ctx context.Context, orm *gorm.DB) {
 type boardRunner struct {
 	orm    *gorm.DB
 	fs     *board.FetchState
-	pools  func() *connection.Pools // the live set
-	budget func() *syncinfra.Budget // the shared read budget
+	pools  func() *connection.Pools     // the live set
+	budget func() *syncinfra.Budget     // the shared read budget
+	egress func() *syncinfra.EgressPool // the shared egress routes
+
+	mu    sync.Mutex
+	slots map[int64]int // the route a pool's last call left on: Take hands it to Note
 }
 
-// newBoardRunner wires the pass to the shared read budget: every upstream
-// call of a round takes one token of the pool's direct slot before it goes,
-// and its outcome is fed back — a 429 cools that slot. Before, the pass took
-// one token per pool and then asked the site twice, and a rate limit it got
-// was only logged: while every other read of that pool backed off, the board
-// kept calling.
+// newBoardRunner wires the pass to the shared read budget the way every other
+// read is wired (Egress.TakeWait): each upstream call of a round takes one
+// token on an available egress route — the proxies included — and its
+// outcome is fed back on the route it left on, so a 429 cools that route.
+// Before, the pass asked the direct route alone through a hand-written
+// Allow, the one read the proxy pool did not carry; and earlier still it
+// took one token per pool, asked the site twice, and only logged a rate
+// limit while every other read of that pool backed off.
 func newBoardRunner(orm *gorm.DB) *boardRunner {
-	r := &boardRunner{orm: orm, pools: runtime.Pools, budget: runtime.Budget}
+	r := &boardRunner{orm: orm, pools: runtime.Pools, budget: runtime.Budget, egress: runtime.Egress,
+		slots: map[int64]int{}}
 	r.fs = &board.FetchState{
 		Take: func(ctx context.Context, poolID int64) (context.Context, bool) {
 			b := r.budget()
 			if b == nil {
 				return ctx, true
 			}
-			return ctx, b.Allow(ctx, poolID, 0, 1)
+			pctx, slot, ok := r.routes().TakeWait(ctx, b, poolID, 0)
+			if ok {
+				r.mu.Lock()
+				r.slots[poolID] = slot
+				r.mu.Unlock()
+			}
+			return pctx, ok
 		},
 		Note: func(poolID int64, err error) {
-			noteUpstreamLimit(r.budget(), poolID, 0, err)
+			r.mu.Lock()
+			slot := r.slots[poolID]
+			r.mu.Unlock()
+			noteUpstreamLimit(r.budget(), poolID, slot, err)
 		},
 	}
 	return r
+}
+
+// routes answers the egress routes, never nil: an unwired runtime (tests)
+// gets the direct route alone.
+func (r *boardRunner) routes() *syncinfra.EgressPool {
+	if r.egress != nil {
+		if e := r.egress(); e != nil {
+			return e
+		}
+	}
+	return syncinfra.NewEgressPool(nil)
+}
+
+// cooling answers whether any of the pool's routes is cooling off an upstream
+// 429 — the site asked for time, whichever route asked it.
+func (r *boardRunner) cooling(b *syncinfra.Budget, poolID int64) bool {
+	if b == nil {
+		return false
+	}
+	e := r.routes()
+	for slot := 0; slot < e.Size(); slot++ {
+		if b.IsCooling(poolID, slot) {
+			return true
+		}
+	}
+	return false
 }
 
 // round is one fetch-store pass: read the cached package (for the
@@ -86,10 +129,10 @@ func (r *boardRunner) round(ctx context.Context) {
 	if pools := r.pools(); pools != nil {
 		budget := r.budget()
 		for _, p := range pools.List() {
-			// The pool's slot is cooling off an upstream 429: this round
+			// The pool's routes are cooling off an upstream 429: this round
 			// does not ask it at all, and the board keeps its previous
 			// numbers as stale instead of dropping the site.
-			if p.Reason == "" && budget != nil && budget.IsCooling(p.ID, 0) {
+			if p.Reason == "" && r.cooling(budget, p.ID) {
 				cp := *p
 				cp.Reason = "限流退避中"
 				live = append(live, &cp)

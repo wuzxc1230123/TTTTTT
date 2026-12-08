@@ -268,8 +268,6 @@ const applyRun = async() => {
 
 .form-hint {
   margin-top: 4px;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
 }
 
 .review-note {

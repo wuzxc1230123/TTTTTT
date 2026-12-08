@@ -7,6 +7,7 @@ export default {
   board: {
     title: 'Platform Board',
     desc: 'Usage and spend aggregated across every site on the platform — not your own accounts. For your own usage, see your settlement records.',
+    descPortal: 'Usage and spend of the sites your channels sit on — the numbers are site-wide totals, not your own accounts. For your own usage, see your settlement records.',
     allSites: 'All sites',
     offline: 'offline',
     syncedAt: 'Updated at',

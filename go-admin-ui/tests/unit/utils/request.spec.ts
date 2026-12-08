@@ -21,7 +21,10 @@ type Rejected = (e: AxiosError) => unknown
 
 // hoisted: vi.mock is lifted above ordinary declarations, so the factory below
 // would otherwise close over a binding that is still in its temporal dead zone
-const captured = vi.hoisted(() => ({}) as { fulfilled?: Fulfilled, rejected?: Rejected })
+const captured = vi.hoisted(() => ({} as {
+  fulfilled?: Fulfilled, rejected?: Rejected,
+  requested?: (config: { headers: Record<string, unknown> }) => { headers: Record<string, unknown> }
+}))
 const requestSpy = vi.hoisted(() => vi.fn())
 
 vi.mock('axios', () => ({
@@ -29,7 +32,7 @@ vi.mock('axios', () => ({
     create: () => ({
       request: requestSpy,
       interceptors: {
-        request: { use: vi.fn() },
+        request: { use: (onFulfilled: NonNullable<typeof captured.requested>) => { captured.requested = onFulfilled } },
         response: {
           use: (onFulfilled: Fulfilled, onRejected: Rejected) => {
             captured.fulfilled = onFulfilled
@@ -167,6 +170,52 @@ describe('request response interceptor', () => {
         .catch((e: Error & { reported?: boolean }) => e)
 
       expect((error as { reported?: boolean }).reported).toBe(true)
+    })
+
+    it('sends a fresh X-Request-Id with every request', () => {
+      const first = captured.requested!({ headers: {}})
+      const second = captured.requested!({ headers: {}})
+
+      expect(first.headers['X-Request-Id']).toEqual(expect.any(String))
+      expect((first.headers['X-Request-Id'] as string).length).toBeGreaterThanOrEqual(16)
+      expect(second.headers['X-Request-Id']).not.toBe(first.headers['X-Request-Id'])
+    })
+
+    it('names the request id on a server-side failure, so the line can be found in the server log', async() => {
+      // axios 把请求头交回来时是 AxiosHeaders：只认 .get（不区分大小写）
+      const error = await Promise.resolve(captured.rejected!({
+        message: 'Request failed with status code 502',
+        config: { headers: { get: (name: string) => (name.toLowerCase() === 'x-request-id' ? '3f2a1b9c-1111-4222-8333-444455556666' : undefined) }}
+      } as unknown as AxiosError)).catch((e: Error & { reported?: boolean; requestId?: string }) => e)
+
+      expect((error as { requestId?: string }).requestId).toBe('3f2a1b9c-1111-4222-8333-444455556666')
+      expect(message).toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'Request failed with status code 502（请求号 3f2a1b9c）' })
+      )
+    })
+
+    it('a request that never left the browser has no server line to point at: no id', async() => {
+      const error = await Promise.resolve(captured.rejected!({
+        message: 'Network Error',
+        config: { headers: { 'X-Request-Id': '3f2a1b9c-1111-4222-8333-444455556666' }}
+      } as unknown as AxiosError)).catch((e: Error & { reported?: boolean; requestId?: string }) => e)
+
+      expect((error as { requestId?: string }).requestId).toBeUndefined()
+      expect(message).toHaveBeenCalledWith(
+        expect.objectContaining({ message: '服务器连接异常，请检查服务器！' })
+      )
+    })
+
+    it('the same failure on a polling loop is still announced once: the id does not defeat the dedupe', async() => {
+      const fail = (rid: string) => Promise.resolve(captured.rejected!({
+        message: 'Request failed with status code 502',
+        config: { headers: { 'X-Request-Id': rid }}
+      } as unknown as AxiosError)).catch((e: Error) => e)
+
+      await fail('aaaaaaaa-0000-4000-8000-000000000001')
+      await fail('bbbbbbbb-0000-4000-8000-000000000002')
+
+      expect(message).toHaveBeenCalledTimes(1)
     })
 
     it('marks a transport failure too', async() => {

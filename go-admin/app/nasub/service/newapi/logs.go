@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // 站点日志的读取：/api/log/stat 与 /api/log/ 尾页按需查（设计文档 D6：站点无
@@ -310,7 +309,7 @@ func (c *Client) ExportConsumeLogs(ctx context.Context, start, end int64) ([]Log
 }
 
 // StreamLogs is ExportConsumeLogs with every log type and one row at a time:
-// the worker's request-log sync reads its own export, on its ten-minute
+// the worker's request-log sync reads its own export, on its own
 // rhythm apart from the realtime spend's (the site lets a user run one export
 // at a time, so the worker never runs both on one pool at once). fn's error
 // ends the stream and is the answer.
@@ -324,7 +323,7 @@ func (c *Client) StreamLogs(ctx context.Context, start, end int64, fn func(LogRo
 // before the first line, and a fn that already took rows cannot take them twice.
 func (c *Client) exportLogs(ctx context.Context, start, end int64, typ int, fn func(LogRow) error) (ExportStat, error) {
 	stat, err := c.streamOnce(ctx, start, end, typ, fn)
-	if err != nil && stat.Lines == 0 && c.loginMode && strings.Contains(err.Error(), "HTTP 401") {
+	if err != nil && stat.Lines == 0 && c.loginMode && IsStatus(err, http.StatusUnauthorized) {
 		c.loginMu.Lock()
 		c.jwt = ""
 		c.loginMu.Unlock()
@@ -366,17 +365,14 @@ func (c *Client) streamOnce(ctx context.Context, start, end int64, typ int, fn f
 		return stat, ErrExportUnsupported
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		var retryAfter time.Duration
-		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
-			if secs, perr := strconv.Atoi(ra); perr == nil && secs > 0 {
-				retryAfter = time.Duration(secs) * time.Second
-			}
-		}
-		return stat, &RateLimitedError{Method: http.MethodGet, Path: path, Msg: "rate limited", RetryAfter: retryAfter}
+		return stat, &RateLimitedError{Method: http.MethodGet, Path: path, Msg: "rate limited", RetryAfter: parseRetryAfter(resp)}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		// The stream is not an envelope here: the first bytes stand for the
+		// site's answer, keys hidden.
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return stat, fmt.Errorf("new-api GET %s: HTTP %d: %s", path, resp.StatusCode, MaskKeys(strings.TrimSpace(string(raw))))
+		return stat, &StatusError{Method: http.MethodGet, Path: path, Status: resp.StatusCode,
+			Msg: MaskKeys(strings.TrimSpace(string(raw)))}
 	}
 
 	// Stream NDJSON line by line. The final line is an envelope
@@ -536,9 +532,7 @@ func (c *Client) ChannelAuditEventsPage(ctx context.Context, start, end int64, p
 	path := fmt.Sprintf("/api/audit?category=operation&success=true&start_timestamp=%d&end_timestamp=%d&p=%d&page_size=%d", start, end, page, auditPageSize)
 	env, err := c.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
-		var rej *Rejected
-		if (errors.As(err, &rej) && (rej.Status == http.StatusForbidden || rej.Status == http.StatusNotFound || rej.Status == http.StatusMethodNotAllowed)) ||
-			strings.Contains(err.Error(), "HTTP 403") || strings.Contains(err.Error(), "HTTP 404") || strings.Contains(err.Error(), "HTTP 405") {
+		if IsStatus(err, http.StatusForbidden) || IsStatus(err, http.StatusNotFound) || IsStatus(err, http.StatusMethodNotAllowed) {
 			return ChannelAuditSummary{}, false, ErrAuditUnsupported
 		}
 		return ChannelAuditSummary{}, false, err

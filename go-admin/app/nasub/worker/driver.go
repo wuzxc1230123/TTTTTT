@@ -175,25 +175,56 @@ func (d *SyncDriver) Flagged(key string) []int64 {
 
 // Do runs one pool's round under the shared singleflight: concurrent
 // triggers of the same pool collapse — the first runs (holding `lock`, the
-// caller's per-pool mutex, when non-nil), the rest inherit their result.
-// Returns the round's error.
+// caller's per-pool mutex, when non-nil), the rest inherit its result.
+// Returns the round's error — ctx's own when ctx ended while the lock was
+// still held elsewhere, in which case the round did not run.
 func (d *SyncDriver) Do(ctx context.Context, poolID int64, lock *sync.Mutex, round func(ctx context.Context) (int, error)) error {
 	if d == nil {
 		// 未接线的（测试）装配：退化为直跑，语义不变。
+		if !lockContext(ctx, lock) {
+			return ctx.Err()
+		}
 		if lock != nil {
-			lock.Lock()
 			defer lock.Unlock()
 		}
 		_, err := round(ctx)
 		return err
 	}
 	_, err, _ := d.sf.Do(strconv.FormatInt(poolID, 10), func() (any, error) {
+		if !lockContext(ctx, lock) {
+			return nil, ctx.Err()
+		}
 		if lock != nil {
-			lock.Lock()
 			defer lock.Unlock()
 		}
 		_, err := round(ctx)
 		return nil, err
 	})
 	return err
+}
+
+// lockWait is how often a round waiting for its pool's lock looks again.
+const lockWait = 20 * time.Millisecond
+
+// lockContext takes lk for the caller — nil included, a round with no lock of
+// its own — or answers false when ctx ends first: a round must not sit on the
+// lock past its own deadline. The Asynq pool-sync task used to park on it for
+// as long as a resync or a long pass held it, five minutes past its deadline
+// and again on each retry, and ran on a spent context when the lock came.
+func lockContext(ctx context.Context, lk *sync.Mutex) bool {
+	if lk == nil {
+		return true
+	}
+	tick := time.NewTicker(lockWait)
+	defer tick.Stop()
+	for {
+		if lk.TryLock() {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-tick.C:
+		}
+	}
 }

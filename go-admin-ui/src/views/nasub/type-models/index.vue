@@ -496,7 +496,4 @@ onMounted(async() => {
   gap: 8px;
 }
 
-.hint-bad { color: var(--el-color-danger); }
-
-.form-hint { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.4; }
-</style>
+.hint-bad { color: var(--el-color-danger); }</style>

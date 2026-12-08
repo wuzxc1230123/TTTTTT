@@ -142,6 +142,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import ProTable from '@/components/ProTable/index.vue'
 import { useTable } from '@/composables'
 import { useVisiblePolling } from '@/composables/useVisiblePolling'
+import { proxySchemeTag } from '@/constants/nasubStatusMaps'
 import { fmtMinute } from '@/utils/format'
 import {
   listProxyPool, addProxyPool, deleteProxyPool, type ProxyPoolItem, type ProxyPoolAddItem, type ProxyPoolAddResult
@@ -161,8 +162,8 @@ const { t } = useI18n()
 
 const formatTime = (sec?: number) => (sec ? fmtMinute(sec * 1000) : '—')
 
-// 协议 tag 配色：socks 系一色、http 系一色，扫一眼能分出池子构成
-const schemeTag = (scheme: string) => (scheme === 'http' || scheme === 'https' ? 'success' : 'primary')
+// 协议 tag 配色（映射在 constants/nasubStatusMaps）：socks 系一色、http 系一色
+const schemeTag = (scheme: string) => proxySchemeTag(scheme)
 
 const table = useTable<ProxyPoolItem, { label?: string; status?: string }>({
   api: async q => {
@@ -300,12 +301,6 @@ defineExpose({ refresh })
 
 <style lang="scss" scoped>
 .hint { margin-bottom: 12px; }
-
-.form-hint {
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-  line-height: 1.4;
-}
 
 .muted { color: var(--el-text-color-secondary); }
 

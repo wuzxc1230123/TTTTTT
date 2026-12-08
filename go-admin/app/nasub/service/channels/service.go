@@ -16,8 +16,10 @@ import (
 
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
+	"go-admin/app/nasub/service/accounts"
 	"go-admin/app/nasub/service/audit"
 	"go-admin/app/nasub/service/connection"
+	"go-admin/app/nasub/service/funds"
 	"go-admin/app/nasub/service/newapi"
 	"go-admin/app/nasub/service/secret"
 )
@@ -93,6 +95,15 @@ type ListItem struct {
 	PushState     string          `json:"push_state"`
 	Placements    []PlacementView `json:"placements"`
 	StatusPending bool            `json:"status_pending,omitempty"`
+	// StaleKeys/StaleKeysSince：仍在跑上一把密钥的投放数与其中最早一条被
+	// 留下的时刻（Unix 秒；SupplySyncError 的同名字段同义）——带新密钥的修改
+	// 没送到的站点，事后补推补不上密钥，处置只有重新提交。供应商照发：密钥
+	// 在供应商手里，重新提交正是它要做的事。
+	StaleKeys      int   `json:"stale_keys,omitempty"`
+	StaleKeysSince int64 `json:"stale_keys_since,omitempty"`
+	// StaleStopped 是其中已被恢复轮停投的站点数（方案决策点 D3C）：站点恢复
+	// 后旧钥不再服务，重新提交密钥即按 want_status 恢复。
+	StaleStopped int `json:"stale_stopped,omitempty"`
 	// PlatformManaged：所属站点为登录凭据接入（用户名:密码）——该渠道的
 	// 禁用/删除会被远端平台拒绝（供应商角色策略），前端状态列动态提示
 	// 联系平台。与状态/连通性一样由后端实时计算下发。
@@ -180,6 +191,7 @@ func item(c Caller, pools *connection.Pools, m Mapping, found map[PoolChannel]ne
 	ch, exists := merged(pools, t)
 	it := ListItem{Channel: ch, Label: m.Label, Exists: exists, DeletedAt: m.DeletedAt, TemplateID: m.TemplateID,
 		PushState: pushState(m.Placements), Placements: placementsView(c, pools, m.Placements)}
+	it.StaleKeys, it.StaleKeysSince, it.StaleStopped = t.staleKeys()
 	it.SupplyID = m.SupplyID
 	if m.SupplyID > 0 {
 		it.SupplyCfg = cfgs[m.SupplyID]
@@ -468,39 +480,10 @@ func (s Service) List(ctx context.Context, c Caller, q ListQuery) ([]ListItem, i
 // else narrows to that one account. UserIDs first, UserID second; the pair
 // assigns Filter so exactly one form is ever set (see Filter's doc).
 func adminOwnerSet(ctx context.Context, orm *gorm.DB, userID int64) ([]int64, int64) {
-	if profileLevelOf(ctx, orm, userID) == models.LevelMaster {
-		return familyUserIDs(ctx, orm, userID), 0
+	if accounts.SupplierLevel(ctx, orm, userID) == models.LevelMaster {
+		return accounts.Family(ctx, orm, userID), 0
 	}
 	return nil, userID
-}
-
-// profileLevelOf reads the account's supplier tier (0 = not a supplier).
-func profileLevelOf(ctx context.Context, orm *gorm.DB, userID int64) int {
-	var level int
-	if err := orm.WithContext(ctx).
-		Raw(`SELECT level FROM nasub_portal_profile WHERE user_id = ?`, userID).
-		Scan(&level).Error; err != nil {
-		return 0
-	}
-	return level
-}
-
-// familyUserIDs answers the account's family owner set: a master agent's =
-// itself plus its sub-suppliers, otherwise [self]. Same shape as
-// service.familyUserIDs — that package imports this one, so the handful of
-// lines are duplicated rather than reversing the dependency.
-func familyUserIDs(ctx context.Context, orm *gorm.DB, userID int64) []int64 {
-	out := []int64{userID}
-	var ids []int
-	if err := orm.WithContext(ctx).Raw(`SELECT u.user_id FROM sys_user u
-		JOIN nasub_portal_profile p ON p.user_id = u.user_id
-		WHERE p.level = ? AND u.create_by = ?`, models.LevelSub, userID).Scan(&ids).Error; err != nil {
-		return out
-	}
-	for _, id := range ids {
-		out = append(out, int64(id))
-	}
-	return out
 }
 
 // usageSummaryOf sums the snapshot used quota of every channel matching f —
@@ -519,24 +502,8 @@ func usageSummaryOf(ctx context.Context, orm *gorm.DB, pools *connection.Pools, 
 		sum.Stale = true
 		return &sum
 	}
-	sum.UsedDollar = snapshotDollar(pools, snap)
+	sum.UsedDollar = funds.QuotaToUSD(pools, snap)
 	return &sum
-}
-
-// snapshotDollar turns a snapshot-quota sum into the home-unit dollar figure;
-// 0 when the home pool's unit is unknown (the figure is unreadable anyway).
-func snapshotDollar(pools *connection.Pools, quota float64) float64 {
-	if home := homePool(pools); home != nil && home.QuotaPerUnit > 0 {
-		return quota / home.QuotaPerUnit
-	}
-	return 0
-}
-
-func homePool(pools *connection.Pools) *connection.Pool {
-	if pools == nil {
-		return nil
-	}
-	return pools.Home()
 }
 
 // SupplyRollup is one 上传主表 (nasub_supply) row's 子表汇总 — 主表的
@@ -588,7 +555,7 @@ func supplyRollups(ctx context.Context, orm *gorm.DB, pools *connection.Pools, m
 	settled := supplySettled(ctx, orm, ids)
 	out := make([]SupplyRollup, 0, len(supplies))
 	for _, sp := range supplies {
-		usedUsd := snapshotDollar(pools, used[sp.Id])
+		usedUsd := funds.QuotaToUSD(pools, used[sp.Id])
 		pending := usedUsd - settled[sp.Id]
 		if pending < 0 { // 列表口径：预付结余不显示为负待结（工作台口径不截）
 			pending = 0
@@ -765,15 +732,8 @@ func (s Service) Test(ctx context.Context, c Caller, channelID, poolID int, opts
 	if err != nil {
 		return false, "", 0, err
 	}
-	if sp := parseSpec(t.m.Spec); len(sp.ProxySealed) > 0 && runtime.Box() != nil {
-		if plain, perr := runtime.Box().ChannelKey.Open(ProxyField, sp.ProxySealed); perr == nil {
-			if withCtx, werr := newapi.WithProxy(ctx, string(plain)); werr == nil {
-				ctx = withCtx
-			}
-		}
-		// 解密或解析失败不拦测试：代理只是路由偏好，测试本身照常直连，
-		// 出口有问题时结果会自己说话。
-	}
+	// 模板出口代理只是路由偏好：解不开就直连，测试结果会自己说话。
+	ctx = withTemplateProxy(ctx, parseSpec(t.m.Spec).ProxySealed)
 	ok, msg, secs, err = l.pool.API.TestChannel(ctx, l.p.NewAPIID, opts)
 	if err != nil {
 		return false, "", 0, UpstreamErr(err)
@@ -825,7 +785,9 @@ func (s Service) SetStatus(ctx context.Context, c Caller, channelID, status int,
 // SetKey replaces the channel's key on every live placement — 方案 B: the key
 // is never stored, the new key exists only inside this request; a placement
 // that was down at edit time keeps its old key until the key is submitted
-// again while it is reachable. The SetStatus order (remote first, local
+// again while it is reachable, and is marked so for as long (key_stale_at:
+// the push worker's catch-up carries no key, so it never clears that mark).
+// The SetStatus order (remote first, local
 // bookkeeping after) still holds: the spec lands after the pushes.
 // SetKey is the 修改：the key when one was given (empty = every site keeps
 // its current credential), the type-additional config (extra) when the request carried
@@ -932,6 +894,11 @@ func maskPoolProxy(it *ListItem, mask map[string]bool) {
 	}
 }
 
+// SetKey edits an existing channel on every pool that has it: a new key
+// (方案 B：只在这次请求里走一趟，不落库), the extra config, the relay exit
+// (proxy / RPM) and the model range — each only when the request carries it.
+// The stages run in a fixed order, each in its own function (edit.go); this
+// body is the order, the push to the pools, and what is recorded after it.
 func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey string, rawModels *string, rawExtra json.RawMessage, pol RelayPolicy, by int, byName string) ([]int64, error) {
 	key := CleanKey(rawKey)
 	if key == "" && rawModels == nil && len(rawExtra) == 0 && !pol.present() {
@@ -949,159 +916,30 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 		return nil, err
 	}
 	sp := ParseSpec(t.m.Spec)
-	// Azure 的三段式密钥（资源段|密钥|API版本）：先拆出纯密钥与渠道级的上游
-	// 地址、API 版本——地址与版本随新密钥换装，是这两个字段的权威来源（编辑
-	// 表单不再渲染它们，合并出的旧值以密钥覆盖）；key 为空（只改附加配置/
-	// 出口/模型）时不动，留空 = 保持现值。资源段解析失败按 400 拒。
-	keyBase, keyVer := "", ""
-	if sp.Type == typeAzure && key != "" {
-		pure, base, ver, perr := parseAzureKey(key)
-		if perr != nil {
-			return nil, perr
-		}
-		key = pure
-		keyBase, keyVer = base, ver
+	// Azure 的三段式密钥（资源段|密钥|API版本）与 AWS Claude 代理的
+	// 「密钥,BaseURL」：先拆出纯密钥与随密钥换装的地址（地址与版本是这两个
+	// 字段的权威来源——编辑表单不再渲染它们，合并出的旧值以密钥覆盖）；key
+	// 为空（只改附加配置/出口/模型）时不动，留空 = 保持现值。
+	kc, err := takeKeyApart(ctx, sp.Type, key)
+	if err != nil {
+		return nil, err
 	}
-	// AWS Claude 代理形态的换密钥：密钥行含逗号即「密钥,BaseURL」——拆出纯
-	// 密钥与渠道级 Base URL（白名单三个 AWS 官方地址），随密钥换装（同
-	// Azure 三段式）；不含逗号按 Bedrock 形态原样（AK/SK 或 ABSK 系统探测）。
-	awsKeyMode, keyBaseURL := "", ""
-	if sp.Type == typeAWS && key != "" && strings.Contains(key, ",") {
-		pure, base, perr := parseAwsClaudeProxyKey(key)
-		if perr != nil {
-			return nil, perr
-		}
-		key = pure
-		awsKeyMode, keyBaseURL = "claude_proxy", base
-	}
-	extra := sp.Extra // 未提交 extra 时沿用 spec 里的现值（patch 重放无害）
-	if len(rawExtra) > 0 {
-		parsed, perr := newapi.ParseExtra(rawExtra)
-		if perr != nil {
-			return nil, errf(http.StatusBadRequest, "%s", perr)
-		}
-		// 与上号同一治理口径：代理/RPM 走编辑表单的专用字段（RelayPolicy），
-		// 不接受客户端直接写 setting。
-		if parsed.Setting != "" {
-			return nil, errf(http.StatusBadRequest, "出口代理与 RPM 保护请用编辑表单的专用字段（proxy / rpm），不接受 extra.setting")
-		}
-		// Azure 的地址对供应商端是隐藏的（EditExtra 不回传），留空提交时
-		// 回填 spec 里的现值——「留空 = 不动」；管理员清空则按必填报错。
-		if sp.Type == typeAzure && strings.TrimSpace(parsed.BaseURL) == "" {
-			parsed.BaseURL = sp.BaseURL
-		}
-		// 动态字段（other/settings/组织/地址）以提交为准（可清空）；
-		// 基线字段（映射/覆盖/标签）——管理员按请求键替换，供应商一律保留
-		// spec 冻结值（模板基线不能被供应商改掉或抹掉）。
-		merged := overlayEditExtra(sp.Extra, parsed)
-		if !c.Supplier {
-			merged = mergeEditExtra(sp.Extra, parsed, editExtraKeys(rawExtra))
-		}
-		// Azure：表单已不渲染地址与版本（都随三段式密钥走）。无新密钥的
-		// extra 编辑按「留空 = 不动」回填渠道现值——提交里的空值是字段
-		// 不存在的形状，不是要清掉；有新密钥则下面整体以密钥为准。
-		if sp.Type == typeAzure && keyBase == "" {
-			if strings.TrimSpace(merged.BaseURL) == "" {
-				merged.BaseURL = sp.BaseURL
-			}
-			if strings.TrimSpace(merged.Other) == "" {
-				merged.Other = sp.Extra.Other
-			}
-		}
-		if keyBase != "" {
-			merged.BaseURL, merged.Other = keyBase, keyVer
-		}
-		if keyBaseURL != "" {
-			merged.BaseURL = keyBaseURL
-		}
-		out, oerr := extraRules(sp.Type, merged, sp.BaseURL, awsKeyMode)
-		if oerr != nil {
-			return nil, oerr
-		}
-		extra = out.extra
-		sp.BaseURL = out.baseURL
-		sp.Extra = extra
-	}
-	// 有新密钥：地址与版本无条件随密钥换装（覆盖上面从 spec/表单合出来的值）。
-	if keyBase != "" {
-		sp.BaseURL = keyBase
-		sp.Extra.BaseURL = keyBase
-		sp.Extra.Other = keyVer
-		extra = sp.Extra
-	}
-	// AWS claude_proxy 换密钥：Base URL 随密钥行换装；bedrock 换密钥保持
-	// 渠道级地址（sp.BaseURL 权威），只同步 extra 镜像。
-	if keyBaseURL != "" {
-		sp.BaseURL = keyBaseURL
-		sp.Extra.BaseURL = keyBaseURL
-		extra = sp.Extra
+	extra, err := applyExtraEdit(&sp, kc, rawExtra, c.Supplier)
+	if err != nil {
+		return nil, err
 	}
 	// 出口代理 / RPM：与 extra 同为 patch 语义——字段出现才改（nil = 不动），
 	// 显式空 = 清除。值组合进渠道的 new-api setting（relay 出口）。
-	var proxyWas, proxyNow string
-	if pol.present() {
-		cur := parseSettingPublic(sp.Extra.Setting)
-		proxyWas = cur.Proxy
-		if pol.Proxy != nil {
-			// 掩码回显的往返：供应商拿到的是去掉凭据的池代理（maskPoolProxy），
-			// 编辑表单原样提交回来 = 没改——照单全收会把凭据抹掉、把渠道的
-			// 出口改坏。清空（空串）与换成别的地址都照常生效。
-			submitted := strings.TrimSpace(*pol.Proxy)
-			if cur.Proxy == "" || submitted != maskProxy(cur.Proxy) {
-				cur.Proxy = submitted
-			}
-		}
-		if pol.RpmLimit != nil {
-			cur.RpmLimit = *pol.RpmLimit
-		}
-		if pol.RpmRampMinutes != nil {
-			cur.RpmRampMinutes = *pol.RpmRampMinutes
-		}
-		if cur.Proxy != "" {
-			if err := validRelayProxy(cur.Proxy); err != nil {
-				return nil, err
-			}
-		}
-		if cur.RpmLimit < 0 {
-			return nil, errf(http.StatusBadRequest, "RPM 上限不能为负数")
-		}
-		if cur.RpmRampMinutes < 0 || cur.RpmRampMinutes > 60 {
-			return nil, errf(http.StatusBadRequest, "RPM 爬坡时间须在 0–60 分钟")
-		}
-		if cur.RpmRampMinutes > 0 && cur.RpmLimit <= 0 {
-			return nil, errf(http.StatusBadRequest, "配置了爬坡时间就必须启用 RPM 上限")
-		}
-		sp.Extra.Setting = composeSetting(cur.Proxy, cur.RpmLimit, cur.RpmRampMinutes)
-		proxyNow = cur.Proxy
-		// extra 是 sp.Extra 的值拷贝(上面的 rawExtra 分支),本块只改了
-		// sp.Extra.Setting——不同步的话 fanOut 发的还是旧 setting:RPM/代理
-		// 的修改会落本地 spec 却不推远端(reconcile 也不补,因为 config_dirty
-		// 只对送达失败置位)。这里对齐,让远端与本轮落库的 spec 一致。
-		extra = sp.Extra
+	proxyWas, proxyNow, err := applyRelayEdit(&sp, &extra, pol)
+	if err != nil {
+		return nil, err
 	}
-	// 可用模型范围：请求带了才改（nil = 不动）。校验与上号同一把尺子
-	// （pickModels：至少一个、不出模板清单、按模板顺序回排），范围改动
-	// 随 fan-out 推到全部在投站点，未送达的由 worker 按 spec 补推。
+	// 可用模型范围：请求带了才改（nil = 不动）。范围改动随 fan-out 推到全部
+	// 在投站点，未送达的由 worker 按 spec 补推。
 	if rawModels != nil {
-		tpls, terr := ListTemplates(ctx, orm, false)
-		if terr != nil {
-			return nil, terr
+		if sp.Models, err = editModels(ctx, orm, t.m.TemplateID, *rawModels); err != nil {
+			return nil, err
 		}
-		var tplModels string
-		for _, tp := range tpls {
-			if t.m.TemplateID != nil && tp.ID == *t.m.TemplateID {
-				tplModels = tp.Models
-				break
-			}
-		}
-		if strings.TrimSpace(tplModels) == "" {
-			return nil, errf(http.StatusBadRequest, "渠道模板已删除或未配置模型，无法调整模型范围")
-		}
-		picked, perr := pickModels(tplModels, *rawModels)
-		if perr != nil {
-			return nil, perr
-		}
-		sp.Models = picked
 	}
 	wctx := withoutCancel(ctx)
 	pending, err := t.fanOut(func(l live) error {
@@ -1112,11 +950,15 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 			name = t.m.Name
 		}
 		// key 为空串时 new-api 的 patch 不带 key 字段：只改附加配置。
-		if err := l.pool.API.SetKey(wctx, l.p.NewAPIID, key, name, sp.Models, extra); err != nil {
+		if err := l.pool.API.SetKey(wctx, l.p.NewAPIID, kc.key, name, sp.Models, extra); err != nil {
 			return UpstreamErr(err) // UpstreamErr 读 err.Error()：nil 也会进，成功时必须跳过
 		}
 		return nil
 	})
+	// 换钥的痕迹先落，再谈成败：没收到新密钥的站点仍在跑上一把密钥，而它
+	// 事后补不上去（见 recordKeyRotation）——这条修改被拒时也一样，站点的
+	// 实况不随本地回滚。
+	recordKeyRotation(wctx, orm, t, kc.key, pending, err == nil)
 	if err != nil {
 		return nil, translateRemotePolicy(err)
 	}
@@ -1132,13 +974,15 @@ func (s Service) SetKey(ctx context.Context, c Caller, channelID int, rawKey str
 	// 未能送达的站点标 config_dirty：reconcile 会按新 spec（附加配置与模型）
 	// 重推——patch 不带 key 字段，站点保留其现有密钥（方案 B：密钥不落库，
 	// 轮换的新密钥对当时离线的站点无法自动补达，恢复后需重新提交密钥）。
+	// 补推清得掉 config_dirty，清不掉「密钥是旧的」——那件事记在
+	// key_stale_at 上（recordKeyRotation），失联页与同步错误列读它。
 	if len(pending) > 0 {
 		if derr := MarkDirty(wctx, orm, t.m.ChannelID, pending, false, true, false); derr != nil {
 			log.Printf("channel %d: mark config_dirty for %v: %v", t.m.ChannelID, pending, derr)
 		}
 	}
 	s.audit(ctx, by, byName, "channel.edit", t.m.ChannelID,
-		audit.Detail{"pools": len(t.lives), "pending": pending, "key_changed": key != "",
+		audit.Detail{"pools": len(t.lives), "pending": pending, "key_changed": kc.key != "",
 			"extra_changed": len(rawExtra) > 0, "models_changed": rawModels != nil})
 	// pending：未能送达的站点（down 或缓存未及），如实带回给 API 层上报，
 	// 不再静默成功——密钥轮换对离线站点未生效时操作者必须知道。
@@ -1332,23 +1176,51 @@ func (s Service) Types(ctx context.Context, c Caller) ([]map[string]any, error) 
 	return out, nil
 }
 
-// PoolNames lists every pool by id, name, whether it takes new channels and
-// whether it is enabled (usable: no Reason), for the pool filters of any role
-// (the portal has no /pools read; the channel form's pool select is this too).
-func (s Service) PoolNames(ctx context.Context) []map[string]any {
+// SupplierSites answers the pools a supplier's channels sit on — nil for any
+// other caller, who is not narrowed. The supplier's board and site filter
+// read it (方案决策点 D2): what they can see is where their own channels are.
+// A supplier's scope that resolved to nothing reads as no sites, never as
+// the whole table.
+func SupplierSites(ctx context.Context, orm *gorm.DB, c Caller) (map[int64]struct{}, error) {
+	if !c.Supplier {
+		return nil, nil
+	}
+	f := c.Scope()
+	if len(f.UserIDs) == 0 && f.UserID == 0 {
+		return map[int64]struct{}{}, nil
+	}
+	return PlacedPoolIDs(ctx, orm, f)
+}
+
+// PoolNames lists pools by id, name, whether they take new channels and
+// whether they are enabled (usable: no Reason), for the channel list's site
+// filter. Admins get every pool; a supplier only the sites their own
+// channels sit on (方案决策点 D2) — their list holds nobody else's channels,
+// so no other site can ever yield a row, and the platform's site list is
+// not theirs to read.
+func (s Service) PoolNames(ctx context.Context, c Caller) ([]map[string]any, error) {
 	pools := runtime.Pools()
 	out := []map[string]any{}
 	if pools == nil {
-		return out
+		return out, nil
+	}
+	placed, err := SupplierSites(ctx, runtime.Orm(), c)
+	if err != nil {
+		return nil, err
 	}
 	// login-mode 站点标记（凭据为 用户名:密码）：其渠道受远端平台管控，
 	// 禁用/删除会被远端拒绝——前端据此在渠道行上提示联系平台。
 	loginPools := connection.LoginModePoolIDs(ctx, runtime.Orm(), runtime.Box())
 	for _, p := range pools.List() {
+		if placed != nil {
+			if _, ok := placed[p.ID]; !ok {
+				continue
+			}
+		}
 		out = append(out, map[string]any{"id": p.ID, "name": p.Name, "accept_new": p.AcceptNew,
 			"enabled": p.Reason == "", "login_mode": loginPools[p.ID]})
 	}
-	return out
+	return out, nil
 }
 
 func (s Service) audit(ctx context.Context, by int, byName, action string, target int, d audit.Detail) {

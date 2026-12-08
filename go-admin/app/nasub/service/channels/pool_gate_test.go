@@ -161,8 +161,8 @@ func TestRetryPlacementPoolGate(t *testing.T) {
 }
 
 // EnabledTemplates：模板禁用 = 只退出「新增匹配」的选择面（上号/上传表单）。
-// 存量渠道的测试/修改/结算/同步不经过模板的 enabled 位（Service.Test 与
-// TestDirect 只走渠道冻结的 spec + 站点投放，EffectiveRates 用全量清单），
+// 存量渠道的测试/修改/结算/同步不经过模板的 enabled 位（Service.Test 只走
+// 渠道冻结的 spec + 站点投放，EffectiveRates 用全量清单），
 // 照常工作——这里钉匹配侧的闸：停用模板不再命中。
 func TestEnabledTemplatesExcludesDisabled(t *testing.T) {
 	db := gateDB(t)

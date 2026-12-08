@@ -10,11 +10,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"log"
 	"time"
 
 	"github.com/go-admin-team/go-admin-core/v2/sdk"
-	"github.com/go-admin-team/go-admin-core/v2/sdk/pkg"
 )
 
 // lockName is the advisory lock's key: the same on every replica.
@@ -46,7 +44,7 @@ func acquire(ctx context.Context, wait time.Duration) (*singleWriter, error) {
 	case "mysql":
 		var res sql.NullString
 		if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, ?)", lockName, int(wait.Seconds())).Scan(&res); err != nil {
-			conn.Close()
+			_ = conn.Close()
 			return nil, err
 		}
 		got = res.Valid && res.String == "1"
@@ -54,15 +52,15 @@ func acquire(ctx context.Context, wait time.Duration) (*singleWriter, error) {
 		// pg_try_advisory_lock: no wait server-side; the caller's retry loop
 		// is the wait, which keeps the whole thing cancelable.
 		if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock(hashtext($1))", lockName).Scan(&got); err != nil {
-			conn.Close()
+			_ = conn.Close()
 			return nil, err
 		}
 	default:
-		conn.Close()
+		_ = conn.Close()
 		return nil, fmt.Errorf("worker lock: driver %q has no advisory lock", sdk.Runtime.GetDbByTenant("*").Dialector.Name())
 	}
 	if !got {
-		conn.Close()
+		_ = conn.Close()
 		return nil, nil
 	}
 	return &singleWriter{conn: conn}, nil
@@ -74,11 +72,11 @@ func (s *singleWriter) release(ctx context.Context) {
 	defer cancel()
 	switch sdk.Runtime.GetDbByTenant("*").Dialector.Name() {
 	case "mysql":
-		s.conn.ExecContext(ctx, "SELECT RELEASE_LOCK(?)", lockName)
+		_, _ = s.conn.ExecContext(ctx, "SELECT RELEASE_LOCK(?)", lockName)
 	case "postgres":
-		s.conn.ExecContext(ctx, "SELECT pg_advisory_unlock(hashtext($1))", lockName)
+		_, _ = s.conn.ExecContext(ctx, "SELECT pg_advisory_unlock(hashtext($1))", lockName)
 	}
-	s.conn.Close()
+	_ = s.conn.Close()
 }
 
 // lockPingTimeout bounds one liveness ping: the monitor pings and renews the
@@ -95,6 +93,3 @@ func (s *singleWriter) held(ctx context.Context) bool {
 	defer cancel()
 	return s.conn.PingContext(pctx) == nil
 }
-
-var _ = pkg.GenerateMsgIDFromContext
-var _ = log.Print

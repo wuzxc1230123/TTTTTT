@@ -27,6 +27,8 @@
             type="primary"
             @click="openCreate"
           >{{ $t('common.add') }}</el-button>
+          <!-- 上游域名特批（方案决策点 D5）：官方域之外的地址逐 host 放行，事由留痕 -->
+          <el-button @click="grantsVisible = true">{{ $t('nasub.upstreamGrants.title') }}</el-button>
         </template>
 
         <el-table-column :label="$t('nasub.templates.name')" prop="name" min-width="140" show-overflow-tooltip />
@@ -302,6 +304,12 @@
       <el-button type="primary" :loading="saving" :disabled="!ready" @click="save">{{ $t('nasub.templates.saveTpl') }}</el-button>
     </template>
   </el-dialog>
+
+  <!-- 停用确认：名下还在跑的渠道 + 可选的级联停用（不勾 = 只挡新上号） -->
+  <DisableConfirmDialog v-model:visible="disabling" :targets="disableTargets" @done="table.getList()" />
+
+  <!-- 上游域名特批（方案决策点 D5）：官方域之外逐 host 放行，事由留痕 -->
+  <UpstreamGrantsDialog v-model="grantsVisible" />
 </template>
 
 <script setup lang="ts">
@@ -311,13 +319,15 @@ import { ElMessage } from 'element-plus'
 
 import ProTable from '@/components/ProTable/index.vue'
 import CodeJsonEditor from '@/components/nasub/CodeJsonEditor.vue'
+import DisableConfirmDialog from '@/components/nasub/DisableConfirmDialog.vue'
+import UpstreamGrantsDialog from '@/components/nasub/UpstreamGrantsDialog.vue'
 import { useTable } from '@/composables'
 import { guardJsonFields, type JsonFieldRef } from '@/composables/jsonFieldGuard'
 import { MAPPING_EXAMPLE } from '@/constants/jsonField'
 import { channelTypeOf } from '@/constants/nasubChannelTypes'
 import {
   listTemplates, listPools, listPoolGroups, listPoolDialects, listChannelGroups, addTemplate, updateTemplate, setTemplateStatus,
-  type TemplateItem, type TemplateControl, type PoolDialect, type PoolView, type ChannelGroupItem
+  type TemplateItem, type TemplateControl, type PoolDialect, type PoolView, type ChannelGroupItem, type DisableTarget
 } from '@/api/nasub'
 
 /**
@@ -327,6 +337,9 @@ import {
  * 新建表单的站点锁死为本站点。不置位即整页场景，行为与原页面一致。
  */
 defineOptions({ name: 'NaSubTemplatesPanel' })
+
+// 特批弹窗的开关（工具栏入口）：模板页即后台页面，供应商本就不在此。
+const grantsVisible = ref(false)
 
 const props = withDefaults(defineProps<{ poolId?: number; poolName?: string }>(), {
   poolId: 0, poolName: ''
@@ -697,8 +710,16 @@ const save = async() => {
 
 // 启停开关：期间禁用，失败/取消都回读不错位（同渠道页）
 const toggling = ref(false)
+// 停用确认弹窗（见 DisableConfirmDialog）：开关关掉时先出它，不直接调接口
+const disabling = ref(false)
+const disableTargets = ref<DisableTarget[]>([])
 
 const toggleEnabled = async(row: TemplateItem, enabled: boolean) => {
+  if (!enabled) {
+    disableTargets.value = [{ kind: 'template', id: row.id, name: row.name }]
+    disabling.value = true
+    return
+  }
   toggling.value = true
   try {
     await setTemplateStatus(row.id, enabled)
@@ -713,8 +734,6 @@ defineExpose({ refresh: () => table.getList() })
 </script>
 
 <style lang="scss" scoped>
-.form-hint { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.4; }
-
 // Tab 分区：表单网格里占满一行；内容区上边距收紧（表单项自带边距）
 .tpl-tabs {
   width: 100%;

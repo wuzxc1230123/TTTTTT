@@ -111,7 +111,7 @@ nasub 功能必须 MySQL/PostgreSQL(站点日志副本也落应用库,无需 Mon
 - `nasub_channel` 渠道(本地 id 从 10000 起,防与站点自身渠道 id 混淆)+ `nasub_channel_placement` 推送状态(复合主键 ChannelId+PoolId)
 - `nasub_supply` 上传批次(渠道主表:提交配置 + 分组 + 出账水位 billed_quota/billed_at)——渠道必挂批次,每批次一行
 - `nasub_settle_bill` 批次账单(批次 × 账单日,面额/折扣/应付在 UTC 00:05 出账时冻结)+ `nasub_settle_run` 出账运行台账 / `nasub_settlement` 结账流水(append-only)+ `nasub_settlement_item` 旧冻结明细
-- `nasub_pool_sync` 同步游标 + `nasub_sync_conflict` 冲突队列
+- `nasub_channel_anomaly` 同步异常台账(消耗变少 / 站点模型超出配置 / 远端已删,按指纹并成一行累计)
 - `nasub_portal_profile` 供应商档案 / `nasub_api_token` ptl_ 令牌 / `nasub_audit_log` 审计 / `nasub_auth_flow` proof / `nasub_auth_factor` 两步因子
 
 演进史直接写在迁移文件名里:`cmd/migrate/migration/version/1794*.go` 与

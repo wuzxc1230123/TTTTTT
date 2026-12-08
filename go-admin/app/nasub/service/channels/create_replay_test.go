@@ -64,13 +64,21 @@ type submissionAPI struct {
 	next       int
 	failKey    bool
 	failCreate bool
-	hideList   bool
-	failRead   bool
-	pointReads int
-	gate       *pushGate
+	// panicCreate 建渠道直接 panic（适配器/响应解码炸了）：只烧掉这一条命中；
+	// panicAsks 数它被问了几次。
+	panicCreate bool
+	panicAsks   atomic.Int32
+	hideList    bool
+	failRead    bool
+	pointReads  int
+	gate        *pushGate
 }
 
 func (f *submissionAPI) CreateChannel(_ context.Context, req newapi.CreateRequest) ([]int, error) {
+	if f.panicCreate {
+		f.panicAsks.Add(1)
+		panic("a site adapter that blew up") // 锁外 panic：只烧掉这一条命中
+	}
 	if f.gate != nil {
 		f.gate.enter()
 		defer f.gate.leave()
@@ -127,7 +135,8 @@ func (f *submissionAPI) DeleteChannel(_ context.Context, id int) error {
 func (f *submissionAPI) SetKey(_ context.Context, id int, key, name, models string, extra newapi.Extra) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.setKeys = append(f.setKeys, fmt.Sprintf("id=%d key=%q proxy=%q", id, key, extra.Setting))
+	f.setKeys = append(f.setKeys, fmt.Sprintf("id=%d key=%q proxy=%q base=%q other=%q models=%q",
+		id, key, extra.Setting, extra.BaseURL, extra.Other, models))
 	if f.failKey {
 		return errors.New("upstream 502")
 	}

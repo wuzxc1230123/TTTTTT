@@ -1,13 +1,12 @@
 <template>
   <el-dialog
-    :model-value="visible"
+    v-model="visible"
     :title="$t('nasub.editors.batchTitle')"
     width="640px"
     top="6vh"
     append-to-body
     :close-on-click-modal="false"
     class="ga-dlg json-batch-dialog"
-    @update:model-value="emit('update:visible', $event)"
     @open="reset"
   >
     <p class="batch__sub">{{ $t('nasub.editors.batchIntro', { name }) }}</p>
@@ -97,7 +96,7 @@
     </div>
 
     <template #footer>
-      <el-button @click="emit('update:visible', false)">{{ $t('common.dialogCancel') }}</el-button>
+      <el-button @click="visible = false">{{ $t('common.dialogCancel') }}</el-button>
       <el-button type="primary" :disabled="!derivation.pairs.length" @click="apply">
         {{ $t('nasub.editors.batchApply', { count: derivation.pairs.length }) }}
       </el-button>
@@ -121,20 +120,20 @@ import { i18n } from '@/lang'
  * 每次打开都从零开始、默认一个都不勾：批量动作不该替用户做主选哪些模型。
  */
 const props = withDefaults(defineProps<{
-  visible?: boolean
   /** 可选的名字（模板/分组的模型清单）。 */
   candidates?: string[]
   /** 现有映射文本（并进去的那一份）。 */
   current?: string
   /** 字段名，说明文案里用。 */
   name?: string
-}>(), { visible: false, candidates: () => [], current: '', name: '' })
+}>(), { candidates: () => [], current: '', name: '' })
 
 const emit = defineEmits<{
-  'update:visible': [value: boolean]
   /** 并好的新映射文本。 */
   apply: [value: string]
 }>()
+
+const visible = defineModel<boolean>('visible', { default: false })
 
 const { t } = i18n.global
 
@@ -171,8 +170,8 @@ const someVisiblePicked = computed(() =>
 
 /** 全选/取消全选只作用于「看得见的」那些——搜索框里滤掉的保持原状。 */
 function toggleAll(on: unknown) {
-  const visible = new Set(visibleCandidates.value)
-  const kept = selected.value.filter(name => !visible.has(name))
+  const shown = new Set(visibleCandidates.value)
+  const kept = selected.value.filter(name => !shown.has(name))
   selected.value = on === true ? [...kept, ...visibleCandidates.value] : kept
 }
 
@@ -199,7 +198,7 @@ function apply() {
     return
   }
   emit('apply', merged)
-  emit('update:visible', false)
+  visible.value = false
 }
 </script>
 

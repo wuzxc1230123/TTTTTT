@@ -135,7 +135,44 @@ export function publicationHint(pub: SupplierPublication, t: Translate): string 
 // ---- 主表「同步错误」列（SuppliesPanel，批次行的子渠道同步问题汇总）----
 // 后端 supplySyncErrors 按 SupplyRow.sync_errors 下发（每渠道一条，封顶 20），
 // 这里只做文案拼装与标签配色；推送态/上架/自动禁用的文案键全部复用渠道
-// 状态列（channelStatusView / publicationView / publicationHint）的那一套。
+// 状态列（channelStatusView / publicationView / publicationHint）的那一套；
+// 处置提示按后端下发的名字翻译，旧钥（换钥未送达）单列一行并标红。
+
+// ---- 处置提示（后端按名字下发，页面按名字翻译；没有名字的旧后端退回原文）----
+const hintKeys: Record<string, string> = {
+  resubmit_key: 'nasub.channels.hintResubmitKey',
+  stale_key: 'nasub.channels.staleKeyHint'
+}
+
+/** 处置提示的文案：已知名字走语言包，否则原样透传后端文本。 */
+export function syncHintText(code: string | undefined, hint: string | undefined, t: Translate): string {
+  const key = code ? hintKeys[code] : undefined
+  return key ? t(key) : (hint ?? '')
+}
+
+/** 已持续多久：不满一分钟「刚刚」，之后按分钟/小时/天取整（只报最大的一档）。 */
+export function elapsedText(seconds: number, t: Translate): string {
+  if (seconds < 60) return t('nasub.channels.elapsedNow')
+  if (seconds < 3600) return t('nasub.channels.elapsedMinutes', { n: Math.floor(seconds / 60) })
+  if (seconds < 86400) return t('nasub.channels.elapsedHours', { n: Math.floor(seconds / 3600) })
+  return t('nasub.channels.elapsedDays', { n: Math.floor(seconds / 86400) })
+}
+
+/** 旧钥那一行：还在跑上一把密钥的站点数 + 已持续多久（since 缺省只报站点数）。
+ *  stopped>0 时带上「其中 N 个站点已停投」后缀（方案决策点 D3C）：站点恢复
+ *  后恢复轮把旧钥投放停了，重新提交密钥才恢复。 */
+export function staleKeyLine(count: number, since: number | undefined, t: Translate, now = Date.now(), stopped = 0): string {
+  const sites = t('nasub.channels.staleKeySites', { count })
+  const base = since
+    ? t('nasub.channels.staleKeyLine', { sites, elapsed: elapsedText(Math.max(0, Math.floor(now / 1000 - since)), t) })
+    : t('nasub.channels.staleKeyLineNoSince', { sites })
+  return stopped > 0 ? `${base} · ${t('nasub.channels.staleKeyStoppedLine', { count: stopped })}` : base
+}
+
+/** 修改渠道的应答里没收到新密钥的站点数（没带密钥或全部收到得 0）。 */
+export function keyMissedCount(data: { pending_pools?: number[]; key_pending_pools?: number[] } | null | undefined): number {
+  return data?.key_pending_pools?.length ?? 0
+}
 
 const syncPushStateKeys: Record<string, string> = {
   failed: 'nasub.channels.pushFailed',
@@ -149,14 +186,19 @@ export function supplySyncIssueCount(row: Pick<SupplyRow, 'sync_errors' | 'sync_
   return row.sync_error_count ?? row.sync_errors?.length ?? 0
 }
 
-/** 一条问题的行内文案：推送态（+处置提示/站点报错原文）、上架状态说明、自动禁用（+远端原因）。 */
-export function supplySyncIssueText(e: SupplySyncError, t: Translate): string {
+/** 一条问题的行内文案：推送态（+处置提示/站点报错原文）、上架状态说明、自动禁用
+ *  （+远端原因）、仍在跑旧钥的站点。 */
+export function supplySyncIssueText(e: SupplySyncError, t: Translate, now = Date.now()): string {
   const parts: string[] = []
   if (e.push_state) {
     parts.push(t(syncPushStateKeys[e.push_state] ?? 'nasub.channels.pushState'))
-    // hint 是系统自己的处置提示（创建失败须重新提交密钥），供应商也看得到；
-    // error 是站点报错原话（仅管理员），两者可同时在场。
-    if (e.hint) parts.push(e.hint)
+    // hint 是系统自己的处置提示（按名字翻译：创建失败须重新提交密钥），供应商
+    // 也看得到；error 是站点报错原话（仅管理员），两者可同时在场。旧钥的提示
+    // 归下面那一行说（带站点数与时长），这里不重复。
+    if (e.hint_code !== 'stale_key') {
+      const hint = syncHintText(e.hint_code, e.hint, t)
+      if (hint) parts.push(hint)
+    }
     if (e.error) parts.push(e.error)
   }
   if (e.publication) {
@@ -168,6 +210,13 @@ export function supplySyncIssueText(e: SupplySyncError, t: Translate): string {
   if (e.auto_disabled) {
     parts.push(e.reason ? `${t('nasub.channels.autoDisabledBrief')}：${e.reason}` : t('nasub.channels.autoDisabled'))
   }
+  if (e.stale_keys && e.stale_keys > 0) {
+    parts.push(staleKeyLine(e.stale_keys, e.stale_keys_since, t, now, e.stale_stopped ?? 0))
+  } else if (e.hint_code === 'stale_key') {
+    // 站点数没跟下来（旧后端的形状）：退回提示原文，不让这一条静默消失
+    const hint = syncHintText(e.hint_code, e.hint, t)
+    if (hint) parts.push(hint)
+  }
   return parts.join('；')
 }
 
@@ -176,11 +225,13 @@ export function supplySyncIssueLines(row: Pick<SupplyRow, 'sync_errors'>, t: Tra
   return (row.sync_errors ?? []).map(e => `${e.name || `#${e.channel_id}`}：${supplySyncIssueText(e, t)}`)
 }
 
-/** 标签配色：有处置提示 / 站点报错原文 / 自动禁用 / 上架失败·重复 → danger（红），其余 warning。 */
+/** 标签配色：有处置提示 / 站点报错原文 / 自动禁用 / 换钥未送达 / 上架失败·重复
+ *  → danger（红），其余 warning。 */
 export function supplySyncIssueDanger(row: Pick<SupplyRow, 'sync_errors'>): boolean {
   return (row.sync_errors ?? []).some(
     e =>
       !!e.hint ||
+      !!e.stale_keys ||
       !!e.error ||
       !!e.auto_disabled ||
       e.publication?.state === 'publication_failed' ||

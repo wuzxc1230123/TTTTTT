@@ -104,16 +104,12 @@ import type { SettlementDetailLike, SettlementItemRow } from '@/api/nasub'
  * payment 是流水行本身（SettlementRow / SettlementLogRow 的公共字段），
  * 明细随行下发；每次打开回到第一页。
  */
-const props = withDefaults(defineProps<{ visible: boolean; payment: SettlementDetailLike | null; enableBillDetail?: boolean }>(), {
+const props = withDefaults(defineProps<{ payment: SettlementDetailLike | null; enableBillDetail?: boolean }>(), {
   enableBillDetail: false
 })
-const emit = defineEmits<{ 'update:visible': [value: boolean]; 'bill-open': [item: SettlementItemRow] }>()
+const emit = defineEmits<{ 'bill-open': [item: SettlementItemRow] }>()
 
-const visible = ref(props.visible)
-watch(() => props.visible, v => { visible.value = v })
-watch(visible, v => {
-  emit('update:visible', v)
-})
+const visible = defineModel<boolean>('visible')
 
 const { t } = useI18n()
 
@@ -146,11 +142,5 @@ const hasTemplate = computed(() => items.value.some(it => it.kind !== 'supply' &
 <style lang="scss" scoped>
 .detail-desc { margin-bottom: 12px; }
 
-.form-hint { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.5; }
-
 .items-detail { margin-top: 12px; }
-
-.time-link {
-  font-weight: 500;
-}
 </style>

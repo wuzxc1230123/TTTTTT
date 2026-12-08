@@ -6,7 +6,7 @@
     top="6vh"
     append-to-body
     destroy-on-close
-    class="ga-dlg supply-detail-dialog"
+    :class="['ga-dlg', 'supply-detail-dialog', { 'ga-dlg--lg': readonly }]"
   >
     <!-- 主表金额条：已用 = 名下渠道（含软删）消耗实时汇总，已结 = 主表
          落库列（结账回写），待结 = 已用 − 已结；子表渠道行只记消耗。
@@ -22,13 +22,13 @@
     </div>
 
     <el-table v-loading="loading" :data="rows" row-key="id" size="small">
-      <el-table-column :label="$t('nasub.channels.channelId')" min-width="110">
+      <el-table-column :label="$t('nasub.channels.channelId')" min-width="100">
         <template #default="{ row }">
           <div>{{ row.id }}</div>
           <div v-if="row.newapi_channel_id" class="remote-id">{{ $t('nasub.channels.remoteId') }} {{ row.newapi_channel_id }}</div>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.channels.name')" min-width="200" show-overflow-tooltip>
+      <el-table-column :label="$t('nasub.channels.name')" min-width="180" show-overflow-tooltip>
         <template #default="{ row }">
           <div>{{ row.name }}</div>
           <div v-if="row.label" class="label-line">{{ row.label }}</div>
@@ -43,7 +43,7 @@
       <!-- 上传模型 = 上号冻结的交集（models_upload，编辑/同步不改），清单
            全量铺开不再折叠计数；次行「当前」= 最近同步的现值
            （models_synced），只在两者分叉时显示 -->
-      <el-table-column :label="$t('nasub.channels.uploadedModels')" min-width="160">
+      <el-table-column :label="$t('nasub.channels.uploadedModels')" min-width="140">
         <template #default="{ row }">
           <template v-if="row.uploaded_models">
             <div class="models-line">{{ row.uploaded_models }}</div>
@@ -69,17 +69,31 @@
           />
         </template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.channels.usedQuota')" min-width="100">
+      <el-table-column :label="$t('nasub.channels.usedQuota')" min-width="90">
         <template #default="{ row }">${{ Number(row.used_dollar ?? 0).toFixed(5) }}</template>
       </el-table-column>
-      <!-- 失联渠道页（readonly）：来源列 + 裁决动作（以站点为准 / 以本系统为准） -->
-      <el-table-column v-if="readonly" :label="$t('nasub.channels.lostSource')" min-width="160">
+      <!-- 失联渠道页（readonly）：来源列 + 裁决动作（以站点为准 / 以本系统为准）。
+           这一视图比批次页多一列，列宽合计约 1260，超过统一大窗的 1200：
+           弹窗挂 ga-dlg--lg 加宽（见 element-plus.scss），否则来源列几乎整列
+           滚到固定的操作列底下，旧钥胶囊被挤成一字一行 -->
+      <el-table-column v-if="readonly" :label="$t('nasub.channels.lostSource')" min-width="240">
         <template #default="{ row }">
           <template v-if="lostOf(row)">
             <el-tag :type="lostTagType(lostOf(row)!.lost_source)" size="small">{{ lostLabel(lostOf(row)!.lost_source) }}</el-tag>
             <div v-if="lostOf(row)!.external_by" class="label-line">
               {{ $t('nasub.channels.lostBy') }} {{ lostOf(row)!.external_by }}
               <span v-if="lostOf(row)!.external_at"> · {{ formatAt(lostOf(row)!.external_at) }}</span>
+            </div>
+            <!-- 旧钥未换：不管来源是什么，只要还有站点在跑上一把密钥就单列
+                 出来（它是唯一同时是安全敞口、且不会自愈的同步问题） -->
+            <div v-if="staleText(lostOf(row)!)" class="label-line">
+              <div>
+                <el-tag type="danger" size="small" disable-transitions>{{ $t('nasub.channels.staleKey') }}</el-tag>
+              </div>
+              <span>{{ staleText(lostOf(row)!) }}</span>
+            </div>
+            <div v-if="lostOf(row)!.lost_source === 'key_stale'" class="label-line">
+              {{ $t('nasub.channels.staleKeyRemedy') }}
             </div>
           </template>
           <span v-else>—</span>
@@ -95,7 +109,15 @@
               size="small"
               @click="adopt(row)"
             >{{ $t('nasub.channels.adoptRemote') }}</el-button>
-            <el-button link type="primary" size="small" @click="reassert(row)">
+            <!-- 换钥未送达的行没有「以本系统为准」可点：重申意图补的是配置，
+                 补不上密钥，处置只有到渠道管理重新提交 -->
+            <el-button
+              v-if="lostOf(row)!.lost_source !== 'key_stale'"
+              link
+              type="primary"
+              size="small"
+              @click="reassert(row)"
+            >
               {{ $t('nasub.channels.reassertIntent') }}
             </el-button>
           </template>
@@ -134,6 +156,9 @@ import { ElMessage } from 'element-plus'
 import ChannelStatusCell from '@/components/nasub/ChannelStatusCell.vue'
 import ChannelTestDialog from '@/components/nasub/ChannelTestDialog.vue'
 import Pagination from '@/components/Pagination/index.vue'
+import { useDialogList } from '@/composables/useDialogList'
+import { lostSourceKey, lostSourceTag, type NasubTagType } from '@/constants/nasubStatusMaps'
+import { staleKeyLine } from '@/constants/channelStatus'
 import { fmtMinute } from '@/utils/format'
 import {
   listChannels, setChannelStatus, listLostSync, adoptRemoteChannel, reassertChannelStatus,
@@ -147,17 +172,16 @@ import {
  * changed，让主表行的金额汇总跟着刷新。readonly（失联渠道页）时整弹窗
  * 只读：状态列退为标签、无测试按钮、不挂测试弹窗。
  */
-const props = withDefaults(defineProps<{ visible: boolean; supply: SupplyRow | null; readonly?: boolean }>(), {
+const props = withDefaults(defineProps<{ supply: SupplyRow | null; readonly?: boolean }>(), {
   readonly: false
 })
-const emit = defineEmits<{ 'update:visible': [value: boolean]; changed: [] }>()
+const emit = defineEmits<{ changed: [] }>()
 
 const { t } = useI18n()
 
-const visible = ref(props.visible)
-watch(() => props.visible, v => { visible.value = v })
+const visible = defineModel<boolean>('visible')
+// 打开（父级置 visible = true）：子表回第一页重读；失联视图连同对账清单一起刷新
 watch(visible, v => {
-  emit('update:visible', v)
   if (v && props.supply) {
     pageIndex.value = 1
     void load()
@@ -181,27 +205,13 @@ const statusSummary = computed(() => {
   return parts.join(' · ')
 })
 
-// ---- 子表渠道（服务端分页） ----
-const rows = ref<ChannelItem[]>([])
-const loading = ref(false)
-const pageIndex = ref(1)
-const pageSize = 10
-const total = ref(0)
-
-async function load() {
-  if (!props.supply) return
-  loading.value = true
-  try {
-    const res = await listChannels({
-      supply_id: props.supply.id, pageIndex: pageIndex.value, pageSize
-    })
-    const data = (res.data as unknown as { list?: ChannelItem[]; count?: number }) ?? {}
-    rows.value = data.list ?? []
-    total.value = data.count ?? 0
-  } catch { /* 拦截器已报错，弹窗内留空态 */ } finally {
-    loading.value = false
-  }
-}
+// ---- 子表渠道（服务端分页；状态机在 useDialogList） ----
+const list = useDialogList<ChannelItem>(async({ pageIndex, pageSize }) => {
+  if (!props.supply) return { list: [], count: 0 }
+  const res = await listChannels({ supply_id: props.supply.id, pageIndex, pageSize })
+  return ((res.data as unknown as { list?: ChannelItem[]; count?: number }) ?? {})
+})
+const { rows, loading, pageIndex, pageSize, total, load } = list
 
 function onMutated() {
   // The switch reads row.status off these rows: without a reload it kept
@@ -230,22 +240,20 @@ function lostOf(row: ChannelItem): LostChannel | undefined {
 }
 
 function lostLabel(s: string): string {
-  const key = ({ push_pending: 'sourcePushPending', external: 'sourceExternal',
-    auto_disabled: 'sourceAutoDisabled', batch_diverged: 'sourceBatchDiverged' } as Record<string, string>)[s]
-  return t(`nasub.channels.${key || 'sourceUnknown'}`)
+  return t(lostSourceKey(s))
 }
 
-function lostTagType(s: string): 'warning' | 'danger' | 'primary' | 'info' {
-  switch (s) {
-    case 'push_pending': return 'warning'
-    case 'external': return 'danger'
-    case 'batch_diverged': return 'primary'
-    default: return 'info'
-  }
+function lostTagType(s: string): NasubTagType {
+  return lostSourceTag(s)
 }
 
 function formatAt(ts?: number): string {
   return ts ? fmtMinute(ts * 1000) : ''
+}
+
+// 旧钥那一行（站点数 + 已持续多久）：失联清单随行带 stale_keys 才有
+function staleText(lost: LostChannel): string {
+  return lost.stale_keys ? staleKeyLine(lost.stale_keys, lost.stale_keys_since, (key, params) => t(key, params ?? {})) : ''
 }
 
 async function adopt(row: ChannelItem) {

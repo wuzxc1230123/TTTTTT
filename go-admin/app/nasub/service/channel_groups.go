@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -79,7 +78,7 @@ func (e *ChannelGroups) Update(ctx context.Context, req dto.ChannelGroupIdReq, b
 		var g models.ChannelGroup
 		if err := tx.First(&g, req.Id).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ValidationError{errors.New("分组不存在或已删除")}
+				return verrf("分组不存在或已删除")
 			}
 			return err
 		}
@@ -139,7 +138,7 @@ func (e *ChannelGroups) SetEnabled(ctx context.Context, req dto.ChannelGroupStat
 		return db.Error
 	}
 	if db.RowsAffected == 0 {
-		return ValidationError{errors.New("分组不存在或已删除")}
+		return verrf("分组不存在或已删除")
 	}
 	_ = audit.Write(ctx, e.Orm, audit.Record{ActorID: by, ActorName: byName, Action: "channel_groups.status",
 		Target: "channel_group", TargetID: itoa(req.Id), Success: true, Detail: audit.Detail{"to": req.Enabled}})
@@ -154,7 +153,7 @@ func (e *ChannelGroups) Remove(ctx context.Context, req dto.ChannelGroupIdReq, b
 		var g models.ChannelGroup
 		if err := tx.First(&g, req.Id).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ValidationError{errors.New("分组不存在或已删除")}
+				return verrf("分组不存在或已删除")
 			}
 			return err
 		}
@@ -192,10 +191,10 @@ func (e *ChannelGroups) Remove(ctx context.Context, req dto.ChannelGroupIdReq, b
 func (e *ChannelGroups) validate(req dto.ChannelGroupSaveReq, exclude int) (string, []string, error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		return "", nil, ValidationError{errors.New("分组名不能为空")}
+		return "", nil, verrf("分组名不能为空")
 	}
 	if utf8.RuneCountInString(name) > 40 {
-		return "", nil, ValidationError{errors.New("分组名不能超过 40 个字符")}
+		return "", nil, verrf("分组名不能超过 40 个字符")
 	}
 	var dup int64
 	q := e.Orm.Model(&models.ChannelGroup{}).Where("name = ?", name)
@@ -206,13 +205,13 @@ func (e *ChannelGroups) validate(req dto.ChannelGroupSaveReq, exclude int) (stri
 		return "", nil, err
 	}
 	if dup > 0 {
-		return "", nil, ValidationError{fmt.Errorf("分组名 %s 已被使用", name)}
+		return "", nil, verrf("分组名 %s 已被使用", name)
 	}
 	if !slices.Contains(models.AllowedChannelTypes, req.ChannelType) {
-		return "", nil, ValidationError{errors.New("不支持的渠道类型（仅 OpenAI/Azure/Anthropic/OpenRouter/Gemini/AWS/VertexAI）")}
+		return "", nil, verrf("不支持的渠道类型（仅 OpenAI/Azure/Anthropic/OpenRouter/Gemini/AWS/VertexAI）")
 	}
 	if req.SettleRate <= 0 || req.SettleRate > 1000 {
-		return "", nil, ValidationError{errors.New("折扣须在 0 至 1000 之间（1 = 按面额结算）")}
+		return "", nil, verrf("折扣须在 0 至 1000 之间（1 = 按面额结算）")
 	}
 	// 一个类型可挂多个分组（多套口径并存）：不再做占用互斥校验。
 	scoped := channels.ModelList(req.Models)
@@ -224,7 +223,7 @@ func (e *ChannelGroups) validate(req dto.ChannelGroupSaveReq, exclude int) (stri
 	if len(scoped) == 0 {
 		// 模型范围必选（「不限制」已下线）：组内类型下模板可选模型完全由
 		// 分组的范围决定，空范围等于没配置口径
-		return "", nil, ValidationError{errors.New("可用模型范围不能为空：至少选择一个模型")}
+		return "", nil, verrf("可用模型范围不能为空：至少选择一个模型")
 	}
 	// 范围与类型级停用名单对齐：「可选模型」页停用即不可选，范围是口径数据
 	// （模板声明经此校验），入库不得把停用名带进来——存量分组不回溯，下次
@@ -233,7 +232,7 @@ func (e *ChannelGroups) validate(req dto.ChannelGroupSaveReq, exclude int) (stri
 		return "", nil, err
 	}
 	if len(scoped) > maxTypeModels {
-		return "", nil, ValidationError{fmt.Errorf("模型数超过上限 %d", maxTypeModels)}
+		return "", nil, verrf("模型数超过上限 %d", maxTypeModels)
 	}
 	return name, scoped, nil
 }

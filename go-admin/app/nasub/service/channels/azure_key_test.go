@@ -68,7 +68,7 @@ func TestParseAzureKey(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			key, base, ver, err := parseAzureKey(tc.raw)
+			key, base, ver, err := parseAzureKey(tc.raw, nil)
 			if tc.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 					t.Fatalf("parseAzureKey(%q) err = %v, want contains %q", tc.raw, err, tc.wantError)

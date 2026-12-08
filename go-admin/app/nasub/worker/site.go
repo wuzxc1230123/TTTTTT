@@ -9,6 +9,7 @@ import (
 	"gorm.io/gorm"
 
 	"go-admin/app/nasub/models"
+	"go-admin/app/nasub/naslog"
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/connection"
 	"go-admin/app/nasub/service/syncinfra"
@@ -106,7 +107,7 @@ func probeSitePool(ctx context.Context, orm *gorm.DB, lease *syncinfra.LeaseGuar
 	if err != nil {
 		noteUpstreamLimit(budget, p.ID, slot, err)
 		if ctx.Err() == nil {
-			log.Printf("site pass: read the unit of pool %d: %v", p.ID, err)
+			log.Printf("site pass: read the unit %s: %v", naslog.KV("pool", p.ID), err)
 		}
 		return
 	}
@@ -130,8 +131,8 @@ func probeSitePool(ctx context.Context, orm *gorm.DB, lease *syncinfra.LeaseGuar
 	})
 	switch {
 	case errors.Is(err, syncinfra.ErrLeaseLost):
-		log.Printf("site pass: pool %d unit write aborted, worker lease lost", p.ID)
+		log.Printf("site pass: unit write aborted %s, worker lease lost", naslog.KV("pool", p.ID))
 	case err != nil:
-		log.Printf("site pass: save the unit of pool %d: %v", p.ID, err)
+		log.Printf("site pass: save the unit %s: %v", naslog.KV("pool", p.ID), err)
 	}
 }
