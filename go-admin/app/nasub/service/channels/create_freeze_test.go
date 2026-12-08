@@ -23,17 +23,19 @@ import (
 
 var createFreezeDBRun atomic.Int64
 
-// createFreezeAPI 是一个站点的替身：建渠道时记下请求里的模型清单，按次
-// 序发远端 id。读回（回填缓存用：列表读不到就按 id 点读）让它失败——那里
-// 只记日志，不碰落库。
+// createFreezeAPI 是一个站点的替身：建渠道时记下请求里的模型清单与标签，
+// 按次序发远端 id。读回（回填缓存用：列表读不到就按 id 点读）让它失败——
+// 那里只记日志，不碰落库。
 type createFreezeAPI struct {
 	newapi.PoolAPI
-	pushed []string
-	next   int
+	pushed    []string
+	pushedTag []string
+	next      int
 }
 
 func (f *createFreezeAPI) CreateChannel(_ context.Context, req newapi.CreateRequest) ([]int, error) {
 	f.pushed = append(f.pushed, req.Channel.Models)
+	f.pushedTag = append(f.pushedTag, req.Channel.Tag)
 	f.next++
 	return []int{f.next}, nil
 }
@@ -137,5 +139,18 @@ func TestCreateFreezesEachChannelsOwnIntersection(t *testing.T) {
 	}
 	if supply.Models != "c,a,b" {
 		t.Errorf("the batch's models = %q, want the request as submitted (c,a,b)", supply.Models)
+	}
+	// Both sites were asked with the generated batch name in the tag column:
+	// one submission, one tag, every channel it created carries it.
+	if len(home.pushedTag) != 1 || home.pushedTag[0] != res.Label {
+		t.Errorf("the home site was asked with tag %v, want the batch name %q", home.pushedTag, res.Label)
+	}
+	if len(far.pushedTag) != 1 || far.pushedTag[0] != res.Label {
+		t.Errorf("the far site was asked with tag %v, want the batch name %q", far.pushedTag, res.Label)
+	}
+	// The tag rides the frozen spec too: a re-push or a site-side config edit
+	// carries it (spec.Extra is what those paths send).
+	if got := ParseSpec(rows[0].Spec).Extra.Tag; got != res.Label {
+		t.Errorf("the frozen spec tag = %q, want the batch name %q", got, res.Label)
 	}
 }

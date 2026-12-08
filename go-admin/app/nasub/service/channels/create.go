@@ -607,11 +607,14 @@ type Owner struct {
 }
 
 // withoutOperatorExtra takes the operator-side baseline fields out of a
-// supplier's submission: 状态码映射 / header 覆盖 / 参数覆盖 / 自动禁用 / 标签
-// 只认模板，模板没配就是没有。修改路径早就这么管（overlayEditExtra：供应商
-// 一律保留 spec 冻结值，header_override 可能含上游凭据，不随编辑泄漏），
-// 上号却让请求逐字段覆盖模板基线——同一条红线两个口径，重新上一次号就绕
-// 过了它。动态字段（other/settings/组织/模型映射/Azure 地址）仍由请求决定。
+// supplier's submission: 状态码映射 / header 覆盖 / 参数覆盖 / 自动禁用 /
+// 标签不随提交者的请求走——只认模板（模板没配就是没有）。修改路径早就这么
+// 管（overlayEditExtra：供应商一律保留 spec 冻结值，header_override 可能含
+// 上游凭据，不随编辑泄漏），上号却让请求逐字段覆盖模板基线——同一条红线
+// 两个口径，重新上一次号就绕过了它。动态字段（other/settings/组织/模型
+// 映射/Azure 地址）仍由请求决定。标签列另有系统盖章：上号在 prepareMatch
+// 把批次名称盖进 tag（见彼处注释），这里的剥离保证的是提交者带不进自己
+// 的标签。
 func withoutOperatorExtra(extra newapi.Extra) newapi.Extra {
 	extra.StatusCodeMapping, extra.HeaderOverride = "", ""
 	extra.ParamOverride, extra.Tag, extra.AutoBan = "", "", nil
@@ -1136,6 +1139,15 @@ func prepareMatch(ctx context.Context, orm *gorm.DB, req CreateRequest, label, k
 	// 批次名称按「标识-日期-时间-随机码」生成（主表自己的名字，一次提交
 	// 一个）；标识是种子。命中的渠道随后各自再调 PushName——同名规则、
 	// 独立的时间与随机码。
+	batchLabel := PushName(label)
+	// 批次名称随渠道进标签列：new-api 的 tag（带索引）是站点上按批次找
+	// 渠道、批量操作渠道的把手。一次提交一枚批次名称，同批命中的每个渠道
+	// 带同一枚标签；请求与模板基线里的标签被它覆盖——标签列说的是「这些
+	// 渠道来自哪个批次」，比模板口径更近一层。剥请求侧标签的红线不变
+	// （withoutOperatorExtra，提交者带不进标签），批次名称是系统生成的
+	// 提交级字段，与渠道名同源，不是提交者的额外输入。标签随 extra 冻结
+	// 进 spec：站点侧改配置与重推都带着它。
+	reqExtra.Tag = batchLabel
 	return &matchPrep{
 		req:        req,
 		label:      label,
@@ -1147,7 +1159,7 @@ func prepareMatch(ctx context.Context, orm *gorm.DB, req CreateRequest, label, k
 		proxyLines: proxyLines,
 		mode:       mode,
 		keyCount:   keyCount,
-		batchLabel: PushName(label),
+		batchLabel: batchLabel,
 		templates:  enabled,
 	}, nil
 }
