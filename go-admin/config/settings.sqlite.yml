@@ -24,12 +24,12 @@ settings:
   jwt:
     # token 密钥，生产环境时及的修改
     secret: go-admin
-    # token 过期时间 单位：秒——空闲时效；活跃用户滑动续期
+    # token 过期时间 单位：秒——空闲时效（3 天）；活跃用户滑动续期
     # （响应头 New-Token，见 common/middleware/sliding_token.go）
-    timeout: 7200
+    timeout: 259200
     # 滑动续期绝对上限 单位：秒：自首次签发起算，超过必须重登；
     # 0/缺省时后端兜底 7 天
-    maxrefresh: 604800
+    maxrefresh: 259200
   database:
     # 数据库类型 mysql，sqlite3， postgres
     driver: sqlite3
