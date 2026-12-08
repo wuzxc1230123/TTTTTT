@@ -57,8 +57,11 @@ interface Panel {
   ready: boolean
   requestId: string
   submitting: boolean
-  result: { visible: boolean; replayed: boolean; replayedCount: number }
+  result: { visible: boolean; replayed: boolean; replayedCount: number; lines: number; keptLines: number }
+  loop: { active: boolean; done: number; total: number }
+  submit: () => Promise<void>
   runSubmit: () => Promise<void>
+  runSubmitLines: (lines: string[]) => Promise<void>
 }
 
 beforeAll(() => {
@@ -317,5 +320,133 @@ describe('UploadPanel 密钥占位随类型（Azure 三段式）', () => {
     await nextTick()
     expect(w.find('.key-format-error').exists()).toBe(false)
     w.unmount()
+  })
+})
+
+/** 单个上传 Tab 的逐行提交：多行密钥一行一行解析，每行各走一次单个上号
+ *  （mode=single）——每行各成一个批次（主表行）、每行的命中模板各落一把该
+ *  行密钥的子渠道。顺序执行，成功行就地清出输入框；失败的行与其后未试的
+ *  行留在框里，修好后可直接重提，失败行沿用旧幂等键（服务端按它去重）。
+ *  Vertex JSON（整段凭据）与强制单个的类型不逐行：整段原样一次提交。 */
+describe('UploadPanel 单个上传逐行提交', () => {
+  it('多行密钥逐行单独提交：每行一次单个上号、独立幂等键，成功后输入框清空并弹逐行回执', async() => {
+    const w = await mountPanel()
+    const vm = w.vm as unknown as Panel
+    await fillForm(vm)
+    vm.keyRaw = 'sk-ant-a\nsk-ant-b\nsk-ant-c'
+    await nextTick()
+
+    mocks.addChannel.mockResolvedValue(okResponse('batch', [11]))
+    await vm.runSubmitLines(['sk-ant-a', 'sk-ant-b', 'sk-ant-c'])
+
+    expect(mocks.addChannel).toHaveBeenCalledTimes(3)
+    expect(sent(0).key).toBe('sk-ant-a')
+    expect(sent(1).key).toBe('sk-ant-b')
+    expect(sent(2).key).toBe('sk-ant-c')
+    for (const n of [0, 1, 2]) expect(sent(n).mode).toBe('single')
+    const ids = [0, 1, 2].map(n => sent(n).request_id as string)
+    expect(new Set(ids).size).toBe(3) // 一行一键
+    expect(vm.loop.total).toBe(3)
+    expect(vm.loop.active).toBe(false)
+    // 全部成功：输入框清空，回执按逐行口径说话
+    expect(vm.keyRaw).toBe('')
+    expect(vm.result.visible).toBe(true)
+    expect(vm.result.lines).toBe(3)
+    expect(vm.result.keptLines).toBe(0)
+    const html = w.html()
+    expect(html).toContain(i18n.global.t('nasub.upload.resultLoopBatch', { label: 'batch', lines: 3 }))
+    expect(html).toContain(i18n.global.t('nasub.upload.resultKeyCleared'))
+  })
+
+  it('submit 入口按行数分流：多行去重后逐行提交，单行走原路径原样提交', async() => {
+    const w = await mountPanel()
+    const vm = w.vm as unknown as Panel
+    await fillForm(vm)
+    // 多行（含重复行）：scanKeys 去重保序后逐行提交
+    vm.keyRaw = 'sk-ant-a\nsk-ant-a\nsk-ant-b'
+    await nextTick()
+    mocks.addChannel.mockResolvedValue(okResponse('batch', [11]))
+    await vm.submit()
+    await flushPromises()
+    expect(mocks.addChannel).toHaveBeenCalledTimes(2)
+    expect(sent(0).key).toBe('sk-ant-a')
+    expect(sent(1).key).toBe('sk-ant-b')
+
+    // 单行：走原路径，原文原样一次提交（trim 交给后端 CleanKey）
+    mocks.addChannel.mockClear()
+    vm.keyRaw = '  sk-ant-single  '
+    await vm.submit()
+    await flushPromises()
+    expect(mocks.addChannel).toHaveBeenCalledTimes(1)
+    expect(sent(0).key).toBe('  sk-ant-single  ')
+  })
+
+  it('中途失败：失败行与其后未试行留框，成功行弹逐行回执；重提时失败行沿用旧幂等键', async() => {
+    const w = await mountPanel()
+    const vm = w.vm as unknown as Panel
+    await fillForm(vm)
+    mocks.addChannel.mockResolvedValueOnce(okResponse('batch-1', [11]))
+      .mockRejectedValueOnce(new Error('boom'))
+    await vm.runSubmitLines(['sk-a', 'sk-b', 'sk-c'])
+
+    expect(mocks.addChannel).toHaveBeenCalledTimes(2)
+    // 成功的 sk-a 清出；sk-b（失败）与 sk-c（未试）留在框里
+    expect(vm.keyRaw).toBe('sk-b\nsk-c')
+    expect(vm.result.visible).toBe(true)
+    expect(vm.result.lines).toBe(3)
+    expect(vm.result.keptLines).toBe(2)
+    const html = w.html()
+    expect(html).toContain(i18n.global.t('nasub.upload.resultLoopBatch', { label: 'batch', lines: 3 }))
+    expect(html).toContain(i18n.global.t('nasub.upload.resultLinesKept', { n: 2 }))
+
+    // 重提留框的行：失败行沿用旧幂等键（超时场景服务端按它去重，不会重复建）
+    const failedId = sent(1).request_id
+    mocks.addChannel.mockResolvedValue(okResponse('batch-2', [21]))
+    await vm.runSubmitLines(['sk-b', 'sk-c'])
+    expect(sent(2).request_id).toBe(failedId)
+  })
+
+  it('首个行就失败：不弹回执（错误已由 request 层弹过），整框留原行', async() => {
+    const w = await mountPanel()
+    const vm = w.vm as unknown as Panel
+    await fillForm(vm)
+    mocks.addChannel.mockRejectedValueOnce(new Error('boom'))
+    await vm.runSubmitLines(['sk-a', 'sk-b'])
+    expect(mocks.addChannel).toHaveBeenCalledTimes(1)
+    expect(vm.keyRaw).toBe('sk-a\nsk-b')
+    expect(vm.result.visible).toBe(false)
+    expect(vm.submitting).toBe(false)
+  })
+
+  it('Vertex JSON 与强制单个的类型不逐行：整段原样一次提交', async() => {
+    const w = await mountPanel()
+    const vm = w.vm as unknown as Panel
+    await fillForm(vm)
+    // Vertex（41）默认服务账号 JSON 口径：多行是整段凭据的缩进，不是多把
+    vm.pickedType = 41
+    await nextTick() // 换分类会重置分组/模型/密钥，之后再摆
+    vm.pickedGroup = 3
+    await nextTick()
+    vm.pickedModels = ['gemini-x']
+    vm.label = 'batch'
+    mocks.addChannel.mockResolvedValue(okResponse('batch', [11]))
+    vm.keyRaw = '{"a":1}\n{"b":2}'
+    await vm.submit()
+    await flushPromises()
+    expect(mocks.addChannel).toHaveBeenCalledTimes(1)
+    expect(sent(0).key).toBe('{"a":1}\n{"b":2}')
+
+    // Codex（57）强制单个：多行原文一次提交（整段 JSON 是一把）
+    mocks.addChannel.mockClear()
+    vm.pickedType = 57
+    await nextTick()
+    vm.pickedGroup = 3
+    await nextTick()
+    vm.pickedModels = ['codex-x']
+    vm.keyRaw = '{"codex":1}\ntrailing'
+    await vm.submit()
+    await flushPromises()
+    expect(mocks.addChannel).toHaveBeenCalledTimes(1)
+    expect(sent(0).key).toBe('{"codex":1}\ntrailing')
   })
 })

@@ -21,7 +21,12 @@
     </template>
     <template v-else>
       <div class="result-batch">
-        {{ $t('nasub.upload.resultBatch', { label }) }}
+        <template v-if="(lines ?? 0) > 1">
+          <!-- 逐行口径：一次提交拆成多行、每行各成一个批次（主表行），与单发
+               的「批次 {label}」口径分开说 -->
+          {{ $t('nasub.upload.resultLoopBatch', { label, lines }) }}
+        </template>
+        <template v-else>{{ $t('nasub.upload.resultBatch', { label }) }}</template>
         <template v-if="failedCount > 0">
           · {{ $t('nasub.upload.resultFailed', { failed: failedCount }) }}
         </template>
@@ -35,7 +40,11 @@
         </div>
       </div>
       <div class="result-batch">{{ $t('nasub.upload.resultMainOnly') }}</div>
-      <div class="result-batch">{{ $t('nasub.upload.resultKeyCleared') }}</div>
+      <!-- 逐行提交有失败留框的行时，不说「密钥已清空」：留了几行、怎么办 -->
+      <div v-if="(keptLines ?? 0) > 0" class="result-batch">
+        {{ $t('nasub.upload.resultLinesKept', { n: keptLines }) }}
+      </div>
+      <div v-else class="result-batch">{{ $t('nasub.upload.resultKeyCleared') }}</div>
     </template>
 
     <template #footer>
@@ -51,10 +60,12 @@ import type { ChannelMatchOutcome } from '@/api/nasub'
 
 /**
  * 上号回执弹窗（上号面板与两侧入口共用）：只读展示，状态由调用方持有——
- * 回放（replayed）如实说明「返回的是已有批次」，不报成「提交了 0 个渠道」。
+ * 回放（replayed）如实说明「返回的是已有批次」，不报成「提交了 0 个渠道」；
+ * 逐行提交（lines>1）说明「每行各成一个批次」，失败留框的行（keptLines>0）
+ * 不说「密钥已清空」。
  */
 const props = defineProps<{
-  /** 批次名称（主表）。 */
+  /** 批次名称（主表）；逐行口径下是提交时的标识。 */
   label: string
   /** 命中结果：每条一个模板的推送结果。 */
   matches: ChannelMatchOutcome[]
@@ -62,6 +73,10 @@ const props = defineProps<{
   replayed: boolean
   /** 回放带回的原批次渠道数。 */
   replayedCount: number
+  /** 逐行提交的行数（>1 时按逐行口径说话）；单发路径缺省 0。 */
+  lines?: number
+  /** 失败/未试而留在输入框的行数（>0 时不说「密钥已清空」）。 */
+  keptLines?: number
 }>()
 
 const visible = defineModel<boolean>('visible')

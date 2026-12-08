@@ -215,7 +215,8 @@
             />
           </div>
 
-          <!-- 密钥在分类与模型之后（先定目标，再贴账号）；批量=多行聚合，单个=单行 -->
+          <!-- 密钥在分类与模型之后（先定目标，再贴账号）；批量=多行聚合，
+               单个=每行一把、逐行单独提交（多行各成一个批次） -->
           <div class="mode-row">
             <span class="mode-label">{{ activeTab === 'batch' ? $t('nasub.upload.keyListLabel') : $t('nasub.upload.keySingleLabel') }}</span>
             <!-- 类型格式说明只在上方的类型提示框出现一次（typeHint），
@@ -271,6 +272,10 @@
       </div>
 
       <div class="submit-row">
+        <!-- 逐行提交的进度读数：行多时每次单个上号要等站点回应，给个走到哪了的数 -->
+        <span v-if="loop.active" class="muted loop-progress">
+          {{ $t('nasub.upload.loopProgress', { done: loop.done, total: loop.total }) }}
+        </span>
         <el-button :disabled="submitting" @click="resetForm">{{ $t('nasub.upload.reset') }}</el-button>
         <el-button type="primary" :loading="submitting" :disabled="!ready" @click="submit">
           {{ $t('nasub.upload.submit') }}
@@ -279,13 +284,16 @@
     </div>
 
     <!-- 提交成功弹窗：展示交给 UploadResultDialog，回执状态留在本面板
-         （提交后密钥就地清空，表单保留，可接着贴下一批） -->
+         （提交后密钥就地清空，表单保留，可接着贴下一批；逐行提交时弹窗
+         说明行数与各成批次，失败留框的行单独说明） -->
     <UploadResultDialog
       v-model:visible="result.visible"
       :label="result.label"
       :matches="result.matches"
       :replayed="result.replayed"
       :replayed-count="result.replayedCount"
+      :lines="result.lines"
+      :kept-lines="result.keptLines"
     />
   </div>
 </template>
@@ -303,7 +311,8 @@ import CodeJsonEditor from '@/components/nasub/CodeJsonEditor.vue'
 import PillChoices from '@/components/nasub/PillChoices.vue'
 import ProviderFields from '@/components/nasub/ProviderFields.vue'
 import UploadResultDialog from '@/components/nasub/UploadResultDialog.vue'
-import { buildMatchPayload, groupOptions, modelsOfGroup, vertexJsonBadAt } from '@/constants/channelKeyMode'
+import { buildMatchPayload, groupOptions, modelsOfGroup, scanKeys, vertexJsonBadAt } from '@/constants/channelKeyMode'
+import type { UploadMode } from '@/constants/channelKeyMode'
 import {
   blankProviderModel, buildExtra, channelTypeOf, providerFieldsReady, providerJsonFields
 } from '@/constants/nasubChannelTypes'
@@ -318,9 +327,12 @@ import {
 /**
  * 添加供货/上号共享面板（匹配口径）：Tab 双口径与 new-api 渠道创建对齐——
  * 批量上传（聚合）= 多密钥并成一把（multi_to_single，随机/轮询策略），单个
- * 上传 = 一把密钥（single）。目标选择只剩渠道分类（启用模板跨站点聚合的
- * 类型卡片）+ 模型多选（该分类启用模板模型的并集）；提交后由后端按「请求
- * 模型 ∩ 启用模板模型」挑模板，每个交集非空的模板落一条渠道：配置存主表
+ * 上传 = 每行一把密钥：单行走原路径，多行在前端逐行拆开、每行各自走一次
+ * 单个上号（mode=single）——每行各成一个批次（nasub_supply 行）、每行的
+ * 命中模板各落一把该行密钥的子渠道，失败行与其后未试的行留在输入框，修
+ * 好后可直接重提。目标选择只剩渠道分类（启用模板跨站点聚合的类型卡片）+
+ * 模型多选（该分类启用模板模型的并集）；提交后由后端按「请求模型 ∩ 启用
+ * 模板模型」挑模板，每个交集非空的模板落一条渠道：配置存主表
  * （nasub_supply），渠道挂 supply_id 作子表，回执走成功弹窗。治理红线
  * 不变：没有地址输入（Azure 的地址与版本编进三段式密钥 资源段|密钥|API版本）、
  * 模型只能选启用模板清单里出现过的名字、提交体由后端按命中模板合并基线。
@@ -422,8 +434,9 @@ watch(singleOnly, only => {
 })
 
 watch(activeTab, () => {
-  // 换 Tab 即换密钥口径（聚合多行 ↔ 单行单把），已贴内容不作跨口径沿用
+  // 换 Tab 即换密钥口径（聚合多行 ↔ 单个逐行），已贴内容不作跨口径沿用
   keyRaw.value = ''
+  clearLineRequestIds()
 })
 
 /** 类型附加字段：随所选分类的 schema；模板基线由后端按命中模板合并。 */
@@ -436,6 +449,37 @@ const typeHint = computed(() => {
 
 // ---- 密钥（无模式切换：模式由 Tab 决定） ----
 const keyRaw = ref('')
+
+// ---- 单个上传的逐行口径：多行密钥一行一行解析，每行各自上传 ----
+// 多行（去重后 >1 行）在前端逐行拆开，每行各走一次单个上号（mode=single）：
+// 每行各成一个批次（主表行）、每行的命中模板各落一把该行密钥的子渠道。
+// 三处例外不逐行（内容原样一次提交，与旧路径一致）：Vertex JSON（整段服务
+// 账号凭据，多行是缩进不是多把）、强制单个的类型（Vertex API 密钥 / Codex，
+// 输入框只收一行）、补齐模式（retry 挂回原批次，一次提交才对得上批次的缺漏）。
+const singleLines = computed(() => {
+  if (activeTab.value !== 'single' || vertexJsonMode.value || singleOnly.value || retryOfSupply.value > 0) return []
+  return scanKeys(keyRaw.value).keys
+})
+
+// 逐行提交的进度读数：提交按钮 loading 之外，给个走到哪了的数（行多时每行
+// 都要等站点回应，全程可能要一阵）
+const loop = reactive({ active: false, done: 0, total: 0 })
+
+// 逐行提交的幂等键：一行一键。没拿到成功响应的行沿用旧键（重试时服务端按
+// 它去重，超时场景不会重复建渠道），拿到成功响应即弃——同一行文案再贴是
+// 新批次。换 Tab / 换分类 / 重置一并作废。
+const lineRequestIds = new Map<string, string>()
+function clearLineRequestIds() {
+  lineRequestIds.clear()
+}
+function requestIdOfLine(line: string): string {
+  let id = lineRequestIds.get(line)
+  if (!id) {
+    id = nextRequestId()
+    lineRequestIds.set(line, id)
+  }
+  return id
+}
 
 /** AWS 的密钥形态（配置区胶囊二选一）：所选形态决定提示/占位/校验；未选
  *  或类型没有 keyModes 时回退类型顶层字段（OpenAI/Gemini 等单形态类型）。 */
@@ -504,6 +548,7 @@ watch(pickedType, () => {
     providerModel.other = VERTEX_REGION_PREFILL
   }
   keyRaw.value = ''
+  clearLineRequestIds()
   modelMapping.value = ''
   resetRelay()
 })
@@ -534,27 +579,32 @@ const ready = computed(() =>
   pickedType.value > 0 && pickedGroup.value > 0 && modelsOk.value && labelOk.value && keyOk.value &&
   providerFieldsReady(channelFields.value, providerModel))
 
+/** 提交体的公共部分：类型附加配置 + 高级选项的模型映射（模板基线由服务端
+ *  按命中模板补缺）。逐行提交的每一行共用同一份（目标与高级选项是整次的）。 */
+function buildCommonPayload(key: string, mode: UploadMode) {
+  const extra = { ...(buildExtra(channelFields.value, providerModel) ?? {}) }
+  const mm = modelMapping.value.trim()
+  if (mm) extra.model_mapping = mm
+  return buildMatchPayload({
+    type: pickedType.value,
+    groupId: pickedGroup.value,
+    label: label.value,
+    key,
+    mode,
+    // 聚合密钥的分流策略固定随机（UI 不再暴露）；AWS 随形态胶囊下发
+    // key_mode（bedrock / claude_proxy），其余类型空串不携带
+    multiKeyMode: 'random',
+    models: pickedModels.value,
+    key_mode: activeKeyMode.value?.key ?? '',
+    ...relayFields.value,
+    extra
+  })
+}
+
 async function runSubmit() {
   submitting.value = true
   try {
-    // 类型附加配置 + 高级选项的模型映射（模板基线由服务端按命中模板补缺）
-    const extra = { ...(buildExtra(channelFields.value, providerModel) ?? {}) }
-    const mm = modelMapping.value.trim()
-    if (mm) extra.model_mapping = mm
-    const payload = buildMatchPayload({
-      type: pickedType.value,
-      groupId: pickedGroup.value,
-      label: label.value,
-      key: keyRaw.value,
-      mode: mode.value,
-      // 聚合密钥的分流策略固定随机（UI 不再暴露）；AWS 随形态胶囊下发
-      // key_mode（bedrock / claude_proxy），其余类型空串不携带
-      multiKeyMode: 'random',
-      models: pickedModels.value,
-      key_mode: activeKeyMode.value?.key ?? '',
-      ...relayFields.value,
-      extra
-    })
+    const payload = buildCommonPayload(keyRaw.value, mode.value)
     // 提交幂等键：同一次填写的重复提交（双击/网络重试）带着同一个键，服务端
     // 命中即返回原批次，不再建出第二份渠道。成功后换新键（见 runSubmit）。
     payload.request_id = requestId.value
@@ -568,6 +618,69 @@ async function runSubmit() {
     startResult(data.matches ?? [], data.label ?? label.value.trim(), data)
   } finally {
     submitting.value = false
+  }
+}
+
+/** 单个上传 Tab 的逐行提交：多行密钥一行一行解析，每行一次单个上号
+ *  （mode=single）——每行各成一个批次，每行的命中模板各落一把该行密钥的
+ *  子渠道。顺序执行：一次提交本身已在后端并行推送各命中站点，这里不再叠
+ *  并发。成功行就地清出输入框（重提不会重复建）；失败的行与其后未试的行
+ *  留在框里，修好后可直接重提，失败行沿用旧幂等键（requestIdOfLine）。
+ *  已有新建成功的行就弹聚合回执（各行 matches 拼在一起，弹窗按逐行口径
+ *  说话）；全部行都是幂等回放时按回放口径如实说明；一行都没成不弹（错误
+ *  已由 request 层弹过）。 */
+async function runSubmitLines(lines: string[]) {
+  submitting.value = true
+  loop.active = true
+  loop.done = 0
+  loop.total = lines.length
+  const allMatches: ChannelMatchOutcome[] = []
+  let okLines = 0
+  let replayedChannels = 0
+  let failedAt = -1
+  try {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!
+      const payload = buildCommonPayload(line, 'single')
+      payload.request_id = requestIdOfLine(line)
+      const data = (await addChannel(payload)).data ?? {}
+      // 拿到成功响应（含幂等回放）：这一行的键用完即弃
+      lineRequestIds.delete(line)
+      if (data.replayed === true) {
+        // 回放：该行与之前一次提交重复，没新建渠道——渠道数照实累计
+        replayedChannels += data.ids?.length ?? 0
+      } else {
+        okLines++
+        allMatches.push(...(data.matches ?? []))
+      }
+      loop.done = i + 1
+    }
+  } catch {
+    // 首个没成功的行下标（0 起）：它与其后未试的行留框
+    failedAt = loop.done
+  } finally {
+    loop.active = false
+    submitting.value = false
+  }
+  keyRaw.value = failedAt >= 0 ? lines.slice(failedAt).join('\n') : ''
+  if (okLines > 0) {
+    result.visible = true
+    result.matches = allMatches
+    result.label = label.value.trim()
+    result.replayed = false
+    result.replayedCount = 0
+    result.lines = lines.length
+    result.keptLines = failedAt >= 0 ? lines.length - loop.done : 0
+  } else if (replayedChannels > 0) {
+    // 全部成功行都是回放（同文案重贴且之前都提交过）：如实说明，不报
+    // 「已提交 0 个渠道」；失败留框的行数没有新建行可对照，不单列
+    result.visible = true
+    result.matches = []
+    result.label = label.value.trim()
+    result.replayed = true
+    result.replayedCount = replayedChannels
+    result.lines = 0
+    result.keptLines = 0
   }
 }
 
@@ -597,6 +710,17 @@ async function submit() {
     ElMessage.error(t('nasub.upload.tooMany'))
     return
   }
+  // 单个上传的多行密钥：逐行拆开逐个提交，行数上限与聚合同口径（50 行）
+  const lines = singleLines.value
+  if (lines.length > 1) {
+    if (lines.length > 50) {
+      ElMessage.error(t('nasub.upload.tooMany'))
+      return
+    }
+    if (!await guardJsonFields(jsonFields())) return
+    void runSubmitLines(lines)
+    return
+  }
   // JSON 字段的闸门：编辑器是所见即所存的，写坏的文本就留在表单里——提交
   // 这一步逐个校验，有一处不合法就拦下并带到它面前，不拿坏值去请求
   if (!await guardJsonFields(jsonFields())) return
@@ -623,7 +747,11 @@ const result = reactive({
   matches: [] as ChannelMatchOutcome[],
   // replayed：服务端判定本次是重复提交（同 request_id 的重试），没有新建
   // 渠道，带回的是原批次的渠道数——如实说明，不报成「提交了 0 个」。
-  replayed: false, replayedCount: 0
+  replayed: false, replayedCount: 0,
+  // 逐行口径：lines = 本次逐行提交的行数（>1 时弹窗按逐行口径说话，每行
+  // 各成一个批次）；keptLines = 失败/未试而留在输入框的行数（>0 时回执
+  // 不再说「密钥已清空」）
+  lines: 0, keptLines: 0
 })
 
 function startResult(
@@ -635,6 +763,9 @@ function startResult(
   result.label = label
   result.replayed = meta.replayed === true
   result.replayedCount = meta.ids?.length ?? 0
+  // 单发路径没有逐行的行数与留框可言
+  result.lines = 0
+  result.keptLines = 0
   // 弹窗提示的同时清空密钥输入（换 Tab / 换分类的清空口径一致）
   keyRaw.value = ''
 }
@@ -642,6 +773,7 @@ function startResult(
 // ---- 结果弹窗与重置 ----
 function resetForm() {
   keyRaw.value = ''
+  clearLineRequestIds()
   label.value = ''
   modelMapping.value = ''
   resetRelay()
@@ -885,10 +1017,17 @@ const requestId = ref(nextRequestId())
 .submit-row {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
   gap: 8px;
   margin-top: 20px;
   padding-top: 16px;
   border-top: 1px solid var(--el-border-color-lighter);
+}
+
+// 逐行提交的进度读数：顶到按钮行左侧，与按钮拉开
+.loop-progress {
+  margin-right: auto;
+  font-size: 12px;
 }
 
 .muted { color: var(--el-text-color-secondary); }

@@ -24,9 +24,10 @@
       </span>
     </div>
 
-    <!-- 批量页 = 常驻多行（一行一把）；单个 = 明文单行（密钥就地可见，便于核对） -->
+    <!-- 批量页 = 常驻多行（一行一把）；单个 = 多行文本框（多行逐个提交，
+         单行单把照常显示，密钥就地可见便于核对）；强制单个的类型仍是单行 -->
     <el-input
-      v-if="!batchOnly && mode === 'single' && !multiline"
+      v-if="!batchOnly && mode === 'single' && multiline"
       :model-value="content"
       clearable
       :placeholder="keyPlaceholder"
@@ -83,9 +84,10 @@ import type { UploadMode } from '@/constants/channelKeyMode'
 /**
  * 上号密钥输入：模式分段（单个 / 批量 / 多密钥聚合）+ 明文单行 / 多行
  * 文本框切换 + 实时行数与去重计数 + Vertex JSON 凭据上传。聚合密钥的
- * 分流策略不在这里（固定 random，页面层决定）。模式本身可被页面按粘贴
- * 内容自动切换（autoMode）；用户手动点选后由页面停止自动切换
- * （pick-mode 事件）。
+ * 分流策略不在这里（固定 random，页面层决定）。单个上传同样收多行（页面
+ * 逐行拆开逐个提交），只有页面强制单行的类型（Vertex API 密钥）保持单行。
+ * 模式本身可被页面按粘贴内容自动切换（autoMode）；用户手动点选后由页面
+ * 停止自动切换（pick-mode 事件）。
  */
 const props = withDefaults(defineProps<{
   content: string

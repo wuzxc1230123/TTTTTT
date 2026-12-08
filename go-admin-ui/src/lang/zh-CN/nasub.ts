@@ -469,7 +469,7 @@ Base URL 只能是以下格式之一（{'{'}region{'}'} 填 AWS 地区）：bedr
     tabBatch: '批量上传（聚合）',
     tabSingle: '单个上传',
     tabBatchHint: '多把密钥聚合为一把多密钥，按模型交集匹配启用模板，每个命中模板生成一条聚合渠道',
-    tabSingleHint: '一把密钥按模型交集匹配启用模板，每个命中模板生成一条渠道',
+    tabSingleHint: '每行一把密钥，逐行单独提交；每行按模型交集匹配启用模板，每个命中模板各生成一条渠道（多行时每行各成一个批次）',
     modelsPicker: '模型',
     modelsPh: '请选择模型（可多选）',
     modelsRequired: '请至少选择一个模型',
@@ -482,7 +482,7 @@ Base URL 只能是以下格式之一（{'{'}region{'}'} 填 AWS 地区）：bedr
     modeMulti: '多密钥聚合',
     detected: '已识别 {count} 个密钥',
     detectedDedup: '已识别 {count} 个密钥（去重 {deduped} 行）',
-    singleOnlyNote: '该类型只支持单个添加（一行一把也一样，逐个提交）',
+    singleOnlyNote: '该类型只支持单个添加，一次一把密钥',
     // 策略选择器已从上号表单下线（固定 random 随请求下发）；这三个键留给
     // 批次详情弹窗展示存量批次的策略
     strategy: '密钥策略',
@@ -520,6 +520,8 @@ Base URL 只能是以下格式之一（{'{'}region{'}'} 填 AWS 地区）：bedr
     vxJsonBad: 'JSON 不合法，请修正后再切回可视化',
     fillExample: '填入示例',
     tooMany: '一次最多 50 个密钥，请分批提交',
+    // ── 单个上传的逐行提交（多行密钥一行一行解析，每行各走一次单个上号） ──
+    loopProgress: '正在逐行提交 {done}/{total}…',
     // ── Azure 三段式密钥的实时校验（类型注册表 keyValidator='azure' 启用） ──
     azureOk: '可上传 {n} 条',
     azureBad: '格式错误 {n} 条',
@@ -532,8 +534,10 @@ Base URL 只能是以下格式之一（{'{'}region{'}'} 填 AWS 地区）：bedr
     resultFailed: '另有 {failed} 个目标推送失败',
     resultFailedList: '失败命中（{failed}）',
     resultBatch: '批次 {label}',
+    resultLoopBatch: '标识 {label}：{lines} 行密钥已逐行提交，每行各成一个批次',
     resultMainOnly: '渠道状态由系统后台收敛，稍后可在渠道列表查看',
     resultKeyCleared: '表单已保留，密钥输入已清空，可直接继续添加下一批',
+    resultLinesKept: '未提交的 {n} 行已留在输入框：修正后可直接重新提交（已成功的行不会重复提交）',
     replayTitle: '重复提交，返回的是已有批次',
     replayBody: '本次提交与之前的一次重复，未新建渠道；批次 {label} 现有 {count} 个渠道',
     replayHint: '表单已就绪，直接粘贴下一批密钥再提交即可',
