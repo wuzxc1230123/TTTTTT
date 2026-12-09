@@ -1,4 +1,4 @@
-# AGENTS.md — NaSub 后端
+# AGENTS.md — go-admin 后端（框架 RBAC + 播报）
 
 > 给 AI 编码工具与新贡献者的约定。**只写"不遵守就会出错"的规则**;技术栈版本以
 > `go.mod` 为准,命令以 `Makefile` 为准,此处不复述,避免与代码脱节。
@@ -50,7 +50,7 @@ r := v1.Group("/example-items").Use(authMiddleware.MiddlewareFunc()).Use(middlew
 模块要继续遵守它。
 
 仅当业务超出单表 CRUD(跨表事务、外部调用、复杂校验)时才手写 Api 与
-Service——本仓的 `app/nasub/` 全部是手写,照它的结构写。
+Service——本仓的 `app/nasub/`(播报)与 `app/admin/` 都是手写,照它们的结构写。
 
 ## Api 层(手写时)
 
@@ -72,8 +72,9 @@ func (e SysRole) GetPage(c *gin.Context) {
 ```
 
 响应一律走 `e.OK` / `e.PageOK` / `e.Error`,不要自行 `c.JSON`。
-nasub 的 handler 另有统一错误分类(ValidationError→400、UpstreamError→502、
-其余→500),见 `app/nasub/apis/nasub_err.go`。
+nasub 的 handler 另有统一错误分类(ValidationError→400、其余→500),见
+`app/nasub/apis/nasub_err.go`;文案能反查稳定错误码时随响应头下发
+(`X-Nasub-Error-Code`,注册表 `app/nasub/service/errcode.go`)。
 
 ## Service 层(手写时)
 
@@ -154,14 +155,14 @@ func registerSysRoleRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddle
 | 对象 | 规则 | 示例 |
 |---|---|---|
 | 框架表 | `sys_` 前缀 + 下划线 | `sys_role` |
-| nasub 表 | `nasub_` 前缀 + 下划线 | `nasub_channel` |
-| API 路径 | `/api/v1/` + kebab-case | `/api/v1/nasub/settle-items` |
+| nasub 表 | `nasub_` 前缀 + 下划线 | `nasub_broadcast` |
+| API 路径 | `/api/v1/` + kebab-case | `/api/v1/nasub/broadcasts` |
 | DTO | `{Model}{Action}Req` | `SysRolePageReq` |
-| 权限标识 | `模块:资源:操作` | `nasub:channels:add` |
+| 权限标识 | `模块:资源:操作` | `nasub:broadcasts:add` |
 
 权限标识需与前端 `v-permisaction` 一致,并写入 `sys_menu` 种子数据——完整可运行
-的参照见 `cmd/migrate/migration/version/1796200000000_nasub_data_alert.go`(sys_api /
-sys_menu / casbin_rule 如何配齐,幂等 upsert,可直接照抄结构)。
+的参照见 `cmd/migrate/migration/version/1809000000000_nasub_broadcast_only.go`
+(sys_api / sys_menu / sys_role_menu 如何配齐,幂等 upsert,可直接照抄结构)。
 
 ## Swagger
 
@@ -186,7 +187,7 @@ go run -tags sqlite3 . server  -c config/settings.sqlite.yml
 
 原因:`common/database/open.go` 带 `//go:build !sqlite3`,不加标签时编进的版本
 没有 sqlite3 驱动。MySQL / PostgreSQL 无此问题。对应 `Makefile` 的
-`build-sqlite`。注意 sqlite 配置没有 nasub 节,跑不了完整业务。
+`build-sqlite`。
 
 ## 数据库迁移
 
@@ -220,55 +221,24 @@ version/ | grep <版本前缀>` 查重;字面量 id(如 sys_api 的 `Id: 9590`)�
 
 ## nasub 专区
 
-改 `app/nasub/` 前必知的机制,设计背景见 `docs/architecture.md`:
+nasub 收缩后只剩**播报(broadcast)**。改 `app/nasub/` 前必知的机制:
 
-- **proof 二次确认**:敏感写操作(站点/模板/渠道保存、启停、改价、改密钥、结算)
-  要挂 `middleware.RequireProof(purpose)`,purpose 白名单见 `middleware/proof.go`
-  (pool.save / template.save / channel.save / pool.sync_reset / settlement.save…)。
-  前端先 `POST /nasub/security/proof` 用登录密码换 60 秒一次性令牌,随
-  `X-NaSub-Proof` 头发送。**新增敏感路由时:后端挂中间件 + 前端弹密码框,两边都要**。
-- **SupplierGuard**:有供应商档案的调用者在一切后台管理 API 上被拒
-  (`middleware/supplier_guard.go`),与角色/Casbin 配置无关。新加后台路由组时
-  挂上它,不要靠角色名判断。
-- **主密钥盒**(`service/secret/`):站点凭据、渠道密钥、TOTP 密文都经它
-  AES-GCM 加密,密文绑定 AAD(如 `channel:<id>:key`)。**改字段名/格式等于
-  作废对应密文**;masterkey 不可轮换。
-- **worker 单写者**(`worker/`):渠道推送、站点重试只在拿到数据库
-  锁(GET_LOCK / pg_try_advisory_lock)的副本上跑,拿不到锁的副本只读。
-  改推送/同步逻辑要考虑"任意时刻可能有另一副本持有锁"。
-- **渠道推送是异步的**:上号只落库 + 写 placement(`service/channels/store.go`
-  的状态机 pending→pushing→created/failed),推送由 worker 按站点限速执行。
-  不要在 Api 里同步调站点写接口。
-- **站点类型只有 newapi,扩展走 PoolAPI**:业务层只面向 `newapi.PoolAPI`
-  接口面。新增站点类型 = 实现 PoolAPI + 在 `connection/dialect.go` 的
-  `dialectRegistry`/`buildPoolAPI` 注册(注册表同时决定该类型模板可选的
-  渠道类型)+ 前端 `CHANNEL_TYPE_CATALOG` 补 schema。描述符框架与 sub2api
-  方言已退役,不要再引入"改 JSON 加方言"的路径。
-- **账单的粒度是上传批次**(`nasub_supply`,渠道主表):渠道必挂批次(无主表
-  的存量渠道已由迁移 `1803400000000` 清理),主表的 `billed_quota`/`billed_at`
-  是出账水位;worker 每天 UTC 00:05(`worker/daily.go`)调
-  `service.FreezeDailyBills`,把「批次下全部渠道(含软删)快照合计 − 水位」
-  记成一条账单,账单落库与水位推进同事务(带比较的 UPDATE)。台账
-  `nasub_settle_run` 按账单日唯一、游标续跑——同一天不要给一个批次出两次
-  账,也不要在别处推进水位。
-- **结算 append-only**:`nasub_settlement` 只有插入,没有更新/删除路径;冲正
-  写负数行(`ReversesId` 指向原行);登记结账勾选的是批次账单(`billIds`),
-  全有或全无,消耗/面额由服务端从账单冻结值算出(前端不传)。不要给结算加
-  "编辑"能力。
-- **请求日志是只读副本**(`service/requestlog/`):只落**有归属的消费日志**
-  (类型 2,且站点渠道 id 对得上本系统的投放),错误/退款/充值/管理日志与
-  别人渠道的日志入库前就丢;不进任何金额口径(结算与对账的「已用」仍是
-  渠道快照)。同步是 worker 里**独立的 10 分钟一轮**,实时消耗那一拍照旧走
-  自己的消费导出——不要把同步并回十秒级的实时循环,也不要在实时循环里逐行
-  拉流。
-- **单模板上号已下线**:`POST /nasub/channels` 只接受按渠道分组匹配
-  (`group_id`;`template_id` 须为 0,非 0 直接 400)。不要再给
-  `channels.Create` 加无批次的落库路径——`createChannels` 对 nil 批次返回
-  `ErrNoBatch`。
-- **本地渠道 id 从 10000 起**(迁移设的 AUTO_INCREMENT 起点),防止与站点自身的
-  new-api 渠道 id 混淆。任何 id 比较逻辑都要记得这两个 id 空间不同。
-- **programapi 挂在引擎根**(不在 `/api/v1` 下),`ptl_` Bearer 自鉴权——
-  这是为了兼容 new-api 生态的程序。别把它挪进鉴权路由组。
+- **SupplierGuard**:有供应商档案(`nasub_portal_profile`)的调用者在一切后台
+  管理 API 上被拒(`middleware/supplier_guard.go`),与角色/Casbin 配置无关。
+  新加后台路由组时挂上它,不要靠角色名判断。
+- **ActiveGuard**:`sys_user.status` 非 `'2'` 的账号(已停用)一律拒绝——JWT 无
+  吊销机制,滑动续期会让旧 token 长活,此守卫按请求即时查库挡住它。
+- **Audit**(`middleware/audit.go`):组级写操作兜底审计,落 `nasub_audit_log`;
+  映射表 `auditRoutes` 可为路由配更精确的动作名,未映射路由降级记
+  `http.<method>`。
+- **错误码注册表**(`service/errcode.go`):业务文案反查稳定错误码进
+  `X-Nasub-Error-Code` 响应头,前端 `utils/errorI18n.ts` 按码出英文——
+  改文案两侧同步,`errcode_test` 防漂移。
+- **路由表钉**(`router/router_test.go`):新增路由必须同步 sys_api 种子与
+  授权,并在 want 表登记——路由变更在这里被点名。
+- **菜单种子对账**:`cmd/migrate/migration/version/menu_seed_manifest_test.go`
+  静态重放迁移链推导存活菜单,与 `go-admin-ui/scripts/menu-seed.json` 黄金
+  清单比对;加删菜单后跑 `-update-menu-seed` 重生成。
 
 ## 静默失败校验
 
@@ -290,8 +260,6 @@ docker stop 截断关停、菜单名与前端组件名不一致(WARN,需指定
 
 - 不使用全局 DB 变量,一律用 `e.Orm`(来自请求上下文)
 - 不在 Service 中引用 `gin.Context`
-- 生产部署前确认 `mode: prod` 且 `jwt.secret` 已换(弱密钥在非 dev 模式拒绝启动)
-- `NASUB_MASTER_KEY` 只经环境变量注入,不进文件、不进仓库、不进日志;不可轮换
+- 生产部署前确认 `mode: prod` 且 `jwt.secret` 已换(弱密钥在非 dev 模式拒绝启动;
+  `GOADMIN_JWT_SECRET` 环境变量优先于配置文件)
 - 不提交 `config/settings.yml` 中的真实凭据
-- 不给结算表加更新/删除路径
-- 不在 `database.databases` 配多租户(nasub 启动校验直接拒绝)

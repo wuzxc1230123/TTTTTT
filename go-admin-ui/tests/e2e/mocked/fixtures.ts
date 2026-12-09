@@ -125,30 +125,6 @@ export const menuTree = {
           children: null
         }
       ]
-    },
-    {
-      // 失联渠道页（真实部署挂在 /nasub 目录下，菜单 9536
-      // NaSubAdminLostChannels）。这里给 e2e 一个独立根，避免与既有菜单
-      // 断言耦合；lost-channels.spec 用它驱动动态路由。
-      path: '/nasub',
-      component: 'Layout',
-      visible: '0',
-      menuName: 'NasubAdminRoot',
-      title: 'NaSub',
-      icon: 'star',
-      noCache: false,
-      children: [
-        {
-          path: 'admin/lost-channels',
-          component: '/nasub/admin/lost-channels/index',
-          visible: '0',
-          menuName: 'NaSubAdminLostChannels',
-          title: '失联渠道',
-          icon: 'link',
-          noCache: false,
-          children: null
-        }
-      ]
     }
   ]
 }
@@ -424,57 +400,6 @@ export async function installApiMocks(page: Page) {
     await route.fulfill(json({ code: 200, data: { configValue: 'Init@123' }}))
   })
 
-  // The home page's platform board: one cached-package payload, mirrored on
-  // the Go board.Package json tags (service/board/board.go) inside the
-  // handler's { generated_at, unchanged, package } envelope. The page polls
-  // with a version and gets the payload only when it changes, so tests that
-  // count requests see exactly one fetch. The hour/day buckets are computed
-  // relative to "now": the page clips the hourly series to the last-24h
-  // window and the daily series to the selected range, so fixed timestamps
-  // would age into an empty chart.
-  await page.route('**/api/v1/nasub/board*', async route => {
-    const nowSec = Math.floor(Date.now() / 1000)
-    const generatedAt = Math.floor(nowSec / 60) * 60
-    const hourNow = Math.floor(nowSec / 3_600) * 3_600
-    const today = new Date()
-    today.setHours(0, 0, 0, 0)
-    const dayNow = Math.floor(today.getTime() / 1000)
-    await route.fulfill(json({ code: 200, msg: 'ok', data: {
-      generated_at: generatedAt,
-      unchanged: false,
-      package: {
-        generated_at: generatedAt,
-        window_hours: 48,
-        sites: [
-          {
-            pool_id: 1, name: '主站', up: true, stale: false,
-            requests: 345_600, tokens: 2_498_310_000, quota_usd: 131_743.48,
-            rpm: 2_030, tpm: 679_000_000, online_accounts: 3_714,
-            series: [
-              { hour: hourNow - 3 * 3_600, model: 'claude-sonnet-4-5', count: 200, tokens: 900_000, quota_usd: 5_000.5 },
-              { hour: hourNow - 3 * 3_600, model: 'gpt-5.1', count: 100, tokens: 400_000, quota_usd: 3_000.25 },
-              { hour: hourNow - 3600, model: 'claude-sonnet-4-5', count: 20, tokens: 90_000, quota_usd: 500.5 }
-            ],
-            daily: [
-              { hour: dayNow, model: 'claude-sonnet-4-5', count: 2_200, tokens: 9_900_000, quota_usd: 55_000.5 },
-              { hour: dayNow, model: 'gpt-5.1', count: 1_100, tokens: 4_400_000, quota_usd: 33_000.25 },
-              { hour: dayNow - 86_400, model: 'claude-sonnet-4-5', count: 220, tokens: 990_000, quota_usd: 5_500.5 }
-            ]
-          },
-          {
-            pool_id: 2, name: '备用站', up: false, stale: true,
-            requests: 0, tokens: 0, quota_usd: 0, rpm: 0, tpm: 0,
-            online_accounts: 0, series: [], daily: []
-          }
-        ],
-        totals: {
-          requests: 345_600, tokens: 2_498_310_000, quota_usd: 131_743.48,
-          rpm: 2_030, tpm: 679_000_000, online_accounts: 3_714
-        }
-      }
-    }}))
-  })
-
   await page.route('**/api/v1/roleMenuTreeselect/*', async route => {
     await route.fulfill(json({
       code: 200,
@@ -502,6 +427,54 @@ export async function installApiMocks(page: Page) {
     extra.pwdSet++
     extra.pwdSetBody = route.request().postData() ?? ''
     await route.fulfill(json({ code: 200, msg: '密码修改成功', data: null }))
+  })
+
+  // 控制台的平台看板：一份缓存包载荷，镜像 Go board.Package 的 json tags
+  // （service/board/board.go），外层是 handler 的
+  // { generated_at, unchanged, package } 信封。页面带 version 轮询、内容
+  // 未变只拿空响应，数请求的用例看到的正好是一次取数。小时/天桶按「现在」
+  // 相对计算：页面会把小时序列裁进近 24h 窗口、把日序列裁进所选范围，写
+  // 死的时间戳会老化成空图。
+  await page.route('**/api/v1/nasub/board*', async route => {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const generatedAt = Math.floor(nowSec / 60) * 60
+    const hourNow = Math.floor(nowSec / 3_600) * 3_600
+    const today = new Date()
+    today.setHours(0, 0, 0, 0)
+    const dayNow = Math.floor(today.getTime() / 1000)
+    await route.fulfill(json({ code: 200, msg: 'ok', data: {
+      generated_at: generatedAt,
+      unchanged: false,
+      package: {
+        generated_at: generatedAt,
+        window_hours: 48,
+        sites: [
+          {
+            site_id: 1, name: '主站', up: true, stale: false,
+            requests: 345_600, tokens: 2_498_310_000, quota_usd: 131_743.48,
+            rpm: 2_030, tpm: 679_000_000,
+            series: [
+              { hour: hourNow - 3 * 3_600, model: 'claude-sonnet-4-5', count: 200, tokens: 900_000, quota_usd: 5_000.5 },
+              { hour: hourNow - 3 * 3_600, model: 'gpt-5.1', count: 100, tokens: 400_000, quota_usd: 3_000.25 },
+              { hour: hourNow - 3600, model: 'claude-sonnet-4-5', count: 20, tokens: 90_000, quota_usd: 500.5 }
+            ],
+            daily: [
+              { hour: dayNow, model: 'claude-sonnet-4-5', count: 2_200, tokens: 9_900_000, quota_usd: 55_000.5 },
+              { hour: dayNow, model: 'gpt-5.1', count: 1_100, tokens: 4_400_000, quota_usd: 33_000.25 },
+              { hour: dayNow - 86_400, model: 'claude-sonnet-4-5', count: 220, tokens: 990_000, quota_usd: 5_500.5 }
+            ]
+          },
+          {
+            site_id: 2, name: '备用站', up: false, stale: true,
+            requests: 0, tokens: 0, quota_usd: 0, rpm: 0, tpm: 0, series: [], daily: []
+          }
+        ],
+        totals: {
+          requests: 345_600, tokens: 2_498_310_000, quota_usd: 131_743.48,
+          rpm: 2_030, tpm: 679_000_000
+        }
+      }
+    }}))
   })
 
   const calls = {

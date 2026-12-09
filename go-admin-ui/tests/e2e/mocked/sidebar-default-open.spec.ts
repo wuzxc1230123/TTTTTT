@@ -44,31 +44,21 @@ const twoRoots = {
       ]
     },
     {
-      path: '/nasub',
+      path: '/nasub-ops',
       component: 'Layout',
       visible: '0',
-      menuName: 'NasubRoot',
-      title: '供货管理',
-      icon: 'link',
+      menuName: 'NaSubAdminOpsDir',
+      title: '配置与运维',
+      icon: 'tool',
       noCache: false,
       children: [
         {
-          path: 'lost-channels',
-          component: '/nasub/admin/lost-channels/index',
+          path: 'admin/broadcasts',
+          component: '/nasub/admin/broadcasts/index',
           visible: '0',
-          menuName: 'NaSubAdminLostChannels',
-          title: '失联渠道',
-          icon: 'link',
-          noCache: false,
-          children: null
-        },
-        {
-          path: 'pools',
-          component: '/nasub/pools/index',
-          visible: '0',
-          menuName: 'NaSubPools',
-          title: '站点管理',
-          icon: 'star',
+          menuName: 'NaSubAdminBroadcasts',
+          title: '播报管理',
+          icon: 'message',
           noCache: false,
           children: null
         }
@@ -98,7 +88,7 @@ test.describe('sidebar menus default to expanded', () => {
     await page.waitForSelector('.el-menu')
 
     await expect(page.locator('.sidebar-container .el-sub-menu.is-opened')).toHaveCount(2)
-    for (const title of ['用户管理', '角色管理', '失联渠道', '站点管理']) {
+    for (const title of ['用户管理', '角色管理', '播报管理']) {
       await expect(page.locator('.sidebar-container').getByText(title, { exact: true })).toBeVisible()
     }
   })
@@ -108,11 +98,11 @@ test.describe('sidebar menus default to expanded', () => {
     await page.waitForSelector('.el-menu')
     await expect(page.locator('.sidebar-container .el-sub-menu.is-opened')).toHaveCount(2)
 
-    // 收起 系统管理：供货管理 必须仍是展开的
+    // 收起 系统管理：配置与运维 必须仍是展开的
     await page.locator('.el-sub-menu__title', { hasText: '系统管理' }).click()
     await expect(page.locator('.sidebar-container .el-sub-menu', { hasText: '系统管理' }))
       .not.toHaveClass(/is-opened/)
-    await expect(page.locator('.sidebar-container .el-sub-menu', { hasText: '供货管理' }))
+    await expect(page.locator('.sidebar-container .el-sub-menu', { hasText: '配置与运维' }))
       .toHaveClass(/is-opened/)
 
     // 再点开：两个都回到展开态

@@ -24,13 +24,13 @@ test.describe('the dashboard (platform board)', () => {
     await expect(page.locator('.board-panel')).toBeVisible({ timeout: 15000 })
   })
 
-  test('renders the six metric cards from the cached package', async({ page }) => {
+  test('renders the five metric cards from the cached package', async({ page }) => {
     // 万/亿缩写是展示口径的一部分（对齐参考看板）：34.56万 / $131,743.48 / 24.98亿。
-    await expect(page.locator('.stat-card')).toHaveCount(6)
+    await expect(page.locator('.stat-card')).toHaveCount(5)
     await expect(page.locator('.stat-card').nth(0)).toContainText('34.56万')
     await expect(page.locator('.stat-card').nth(1)).toContainText('$131,743.48')
     await expect(page.locator('.stat-card').nth(2)).toContainText('24.98亿')
-    await expect(page.locator('.stat-card').nth(5)).toContainText('3,714')
+    await expect(page.locator('.stat-card').nth(3)).toContainText('2,030')
   })
 
   test('draws the spend distribution chart', async({ page }) => {
@@ -85,8 +85,8 @@ test.describe('the dashboard (platform board)', () => {
         package: {
           generated_at: 1, window_hours: 48,
           sites: [{
-            pool_id: 1, name: '主站', up: true, stale: false,
-            requests: 3, tokens: 3, quota_usd: 7, rpm: 0, tpm: 0, online_accounts: 0,
+            site_id: 1, name: '主站', up: true, stale: false,
+            requests: 3, tokens: 3, quota_usd: 7, rpm: 0, tpm: 0,
             series: [
               { hour: hourNow - 72 * 3600, model: 'gpt-5.1', count: 1, tokens: 1, quota_usd: 99 },
               { hour: hourNow - 2 * 3600, model: 'gpt-5.1', count: 1, tokens: 1, quota_usd: 4 },
@@ -94,7 +94,7 @@ test.describe('the dashboard (platform board)', () => {
             ],
             daily: []
           }],
-          totals: { requests: 3, tokens: 3, quota_usd: 7, rpm: 0, tpm: 0, online_accounts: 0 }
+          totals: { requests: 3, tokens: 3, quota_usd: 7, rpm: 0, tpm: 0 }
         }
       }}))
     })

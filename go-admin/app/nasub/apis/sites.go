@@ -1,0 +1,354 @@
+package apis
+
+import (
+	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
+	"github.com/go-admin-team/go-admin-core/v2/jwtauth/user"
+	"github.com/go-admin-team/go-admin-core/v2/sdk/api"
+
+	"go-admin/app/nasub/service"
+	"go-admin/app/nasub/service/dto"
+)
+
+// Sites 站点管理（「配置与运维 · 站点管理」页）：登记待对接的 New API
+// 站点，后台专用（SupplierGuard 在路由组上）。凭据只写不读——列表/详情
+// 只有 credentialSet 布尔；探测与测试的实时联网动作在 Create/Update/Test。
+type Sites struct {
+	api.Api
+}
+
+// List
+//
+//	@Summary      站点清单（分页）
+//	@Description  名称模糊匹配与启用状态过滤；凭据只报已设置与否
+//	@Tags         nasub-sites
+//	@Param        name       query  string  false  "名称包含"
+//	@Param        status     query  string  false  "enabled / disabled；空 = 全部"
+//	@Param        pageIndex  query  int     false  "页码，从 1 起"
+//	@Param        pageSize   query  int     false  "每页条数"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/sites [get]
+func (e Sites) List(c *gin.Context) {
+	s := service.Sites{}
+	req := dto.SiteGetPageReq{}
+	list := make([]dto.SiteView, 0)
+	var count int64
+	if err := e.MakeContext(c).MakeOrm().Bind(&req, binding.Query).MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := s.List(c.Request.Context(), req, &list, &count); err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.PageOK(list, int(count), req.GetPageIndex(), req.GetPageSize(), "ok")
+}
+
+// Create
+//
+//	@Summary      新建站点
+//	@Description  现场探测凭据，失败拒绝保存；名称与地址全局唯一；账号密码站点的登录会话随保存持久化（Token 复用）
+//	@Tags         nasub-sites
+//	@Accept       json
+//	@Param        body  body  dto.SiteControl  true  "站点表单"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/sites [post]
+func (e Sites) Create(c *gin.Context) {
+	s := service.Sites{}
+	req := dto.SiteControl{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	view, err := s.Create(c.Request.Context(), req, user.GetUserId(c), user.GetUserName(c))
+	if err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(view, "ok")
+}
+
+// Update
+//
+//	@Summary      修改站点
+//	@Description  凭据留空保持原值；地址变更需同时提交新凭据并现场探测；平台类型创建后不可修改
+//	@Tags         nasub-sites
+//	@Accept       json
+//	@Param        id    path  int              true  "站点 id"
+//	@Param        body  body  dto.SiteControl  true  "站点表单"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/sites/{id} [put]
+func (e Sites) Update(c *gin.Context) {
+	s := service.Sites{}
+	id := dto.SiteIdReq{}
+	req := dto.SiteControl{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindUri(&id); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	if err := s.Update(c.Request.Context(), id.Id, req, user.GetUserId(c), user.GetUserName(c)); err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(nil, "ok")
+}
+
+// Status
+//
+//	@Summary      站点启停
+//	@Description  停用立即退出推送目标清单（推送方按 enabled 取目标）
+//	@Tags         nasub-sites
+//	@Accept       json
+//	@Param        id    path  int  true  "站点 id"
+//	@Param        body  body  object  true  "{ \"enabled\": bool }"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/sites/{id}/status [post]
+func (e Sites) Status(c *gin.Context) {
+	s := service.Sites{}
+	req := dto.SiteStatusReq{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindUri(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	if err := s.SetStatus(c.Request.Context(), req.Id, req.Enabled, user.GetUserId(c), user.GetUserName(c)); err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(nil, "ok")
+}
+
+// Test
+//
+//	@Summary      测试站点连接
+//	@Description  开已存凭据走认证链（复用/刷新/登录）后探测读渠道；账号密码站点由此建立的会话落库复用
+//	@Tags         nasub-sites
+//	@Param        id  path  int  true  "站点 id"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/sites/{id}/test [post]
+func (e Sites) Test(c *gin.Context) {
+	s := service.Sites{}
+	id := dto.SiteIdReq{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindUri(&id); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	if err := s.Test(c.Request.Context(), id.Id); err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(nil, "连接成功")
+}
+
+// ListRules
+//
+//	@Summary      站点推送规则清单
+//	@Description  每渠道分类一行；行数为 0 时补建默认规则（覆盖存量站点）
+//	@Tags         nasub-sites
+//	@Param        id  path  int  true  "站点 id"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/sites/{id}/push-rules [get]
+func (e Sites) ListRules(c *gin.Context) {
+	s := service.Sites{}
+	id := dto.SiteIdReq{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindUri(&id); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	rules, err := s.ListRules(c.Request.Context(), id.Id)
+	if err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(gin.H{"list": rules}, "ok")
+}
+
+// AddRule
+//
+//	@Summary      添加一条推送规则
+//	@Description  channelType 须在启用目录内且该站点尚未添加过同分类（重复拒绝）；启用状态出厂为关闭
+//	@Tags         nasub-sites
+//	@Accept       json
+//	@Param        id    path  int                       true  "站点 id"
+//	@Param        body  body  dto.SitePushRuleAddReq    true  "channelType + 分组/分流/折扣"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/sites/{id}/push-rules [post]
+func (e Sites) AddRule(c *gin.Context) {
+	s := service.Sites{}
+	req := dto.SitePushRuleAddReq{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindUri(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	if err := s.AddRule(c.Request.Context(), req.Id, req); err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(nil, "ok")
+}
+
+// UpdateRule
+//
+//	@Summary      修改一条推送规则
+//	@Description  分组/分流/折扣/黑名单/模型折扣；分类落库即定，不在表单里
+//	@Tags         nasub-sites
+//	@Accept       json
+//	@Param        id    path  int                        true  "站点 id"
+//	@Param        rid   path  int                        true  "规则 id"
+//	@Param        body  body  dto.SitePushRuleUpdateReq  true  "规则字段"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/sites/{id}/push-rules/{rid} [put]
+func (e Sites) UpdateRule(c *gin.Context) {
+	s := service.Sites{}
+	req := dto.SitePushRuleUpdateReq{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindUri(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	if err := s.UpdateRule(c.Request.Context(), req.Id, req.Rid, req); err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(nil, "ok")
+}
+
+// SiteModels
+//
+//	@Summary      站点可用模型清单
+//	@Description  经站点凭据实时拉取站点登录账号可用的模型名（模型明细的取数来源）
+//	@Tags         nasub-sites
+//	@Param        id    path  int  true  "站点 id"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/sites/{id}/models [get]
+func (e Sites) SiteModels(c *gin.Context) {
+	s := service.Sites{}
+	id := dto.SiteIdReq{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindUri(&id); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	view, err := s.SiteModels(c.Request.Context(), id.Id, c.Query("channelType"))
+	if err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(view, "ok")
+}
+
+// RuleStatus
+//
+//	@Summary      推送规则启停
+//	@Description  按 channelType 定位；行不存在则按默认规则物化。启用 = 同意该渠道分类向此站点推送；立即生效
+//	@Tags         nasub-sites
+//	@Accept       json
+//	@Param        id    path  int  true  "站点 id"
+//	@Param        body  body  object  true  "{ \"channelType\": \"anthropic\", \"enabled\": bool }"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/sites/{id}/push-rules/status [post]
+func (e Sites) RuleStatus(c *gin.Context) {
+	s := service.Sites{}
+	req := dto.SitePushRuleTypeStatusReq{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindUri(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	if err := s.SetRuleStatus(c.Request.Context(), req.Id, req.ChannelType, req.Enabled); err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(nil, "ok")
+}
+
+// Groups
+//
+//	@Summary      站点上游分组
+//	@Description  真实分组接口的缓存（refresh=1 强制现场拉取并回存）
+//	@Tags         nasub-sites
+//	@Param        id       path  int  true  "站点 id"
+//	@Param        refresh  query  bool  false  "强制刷新"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/sites/{id}/groups [get]
+func (e Sites) Groups(c *gin.Context) {
+	s := service.Sites{}
+	id := dto.SiteIdReq{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindUri(&id); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	view, err := s.Groups(c.Request.Context(), id.Id, c.Query("refresh") == "1")
+	if err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(view, "ok")
+}

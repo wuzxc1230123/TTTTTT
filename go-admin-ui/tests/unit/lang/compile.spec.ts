@@ -6,9 +6,9 @@ import enUS from '@/lang/en-US'
 /**
  * 语言包的每条消息都要能过 vue-i18n 的消息编译器。`|` 是复数分隔符、
  * `{...}` 是插值占位、`@` 是链接修饰符——文案要显示这些字面量必须用
- * `{'|'}` 一类的字面量转义。Azure 三段式密钥提示曾因裸的 `|` 和
- * `{资源名}` 让上号页选类型即整块白屏（渲染期 SyntaxError），这里是
- * 同一类问题的总闸：任何键、任何语言，编译不过就是失败。
+ * `{'|'}` 一类的字面量转义。曾经的 Azure 三段式密钥提示因裸的 `|` 和
+ * `{资源名}` 让页面选类型即整块白屏（渲染期 SyntaxError）；这里是同类
+ * 问题的总闸：任何键、任何语言，编译不过就是失败。
  */
 
 const flatKeys = (tree: Record<string, unknown>, prefix = ''): string[] =>
@@ -46,14 +46,4 @@ describe('语言包消息可编译（vue-i18n 特殊字符已转义）', () => {
       expect(broken).toEqual([])
     })
   }
-
-  it('Azure 三段式提示按字面量渲染：竖线与花括号原样可见，条款逐行排布', () => {
-    const i18n = makeI18n('zh-CN', locales[0]![1])
-    const hint = i18n.t('nasub.channels.tf.azureKeyHint')
-    expect(hint).toContain('Resource|ApiKey|ApiVersion')
-    expect(hint).toContain('{resource}')
-    expect(hint).toContain('\n• 资源名：')
-    expect(hint).toContain('\n• 只填地区：')
-    expect(i18n.t('nasub.templates.baseUrlInChannelHint')).toContain('资源段|密钥|API版本')
-  })
 })

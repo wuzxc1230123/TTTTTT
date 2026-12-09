@@ -207,18 +207,12 @@ const MODEL_ALIASES = {
  * this catches is a field on no struct the page lists; reading one table's
  * field off the other's rows is past what a page-level check can tell.
  */
-const EXTRA_ROW_TYPES = {
-  'nasub/channel-groups/index.vue': ['TemplateItem'],
-  'nasub/portal/rate-applies/index.vue': ['RateGroupRow']
-}
+const EXTRA_ROW_TYPES = {}
 
 /**
  * Fields a page works out itself and hangs on a row.
  */
-const PAGE_COMPOSED_FIELDS = {
-  // each template's bound channel groups, and how many of them are enabled
-  'nasub/channel-groups/index.vue': ['groupCount', 'groupEnabled']
-}
+const PAGE_COMPOSED_FIELDS = {}
 
 /** Where a resource's DTO may live. */
 const DTO_DIRS = [

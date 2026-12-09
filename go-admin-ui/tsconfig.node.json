@@ -7,10 +7,6 @@
     "lib": ["ESNext", "DOM"],
 
     "strict": true,
-    // Many evaluate/locator callbacks in the e2e suite leave parameters
-    // unannotated, and annotating each one buys little. With implicit any off,
-    // real type errors (such as the ConsoleMessage 'warning' spelling) are
-    // still caught.
     "noImplicitAny": false,
     "esModuleInterop": true,
     "allowSyntheticDefaultImports": true,
@@ -22,7 +18,6 @@
   },
   "include": [
     "tests/e2e/**/*.ts",
-    "playwright.config.ts",
-    "*.config.mjs"
+    "playwright.config.ts"
   ]
 }

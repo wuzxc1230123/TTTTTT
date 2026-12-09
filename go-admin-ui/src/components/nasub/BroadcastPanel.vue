@@ -6,7 +6,7 @@
     <el-row :gutter="16">
       <el-col :span="24" :xs="24">
         <!-- 布局与代理池页同构：搜索面板 + 工具栏走 ProTable 插槽 -->
-        <ProTable :table="table" row-key="id" :actions-width="130">
+        <ProTable :table="table" row-key="id" :actions-width="80">
           <template #search>
             <el-form-item :label="$t('nasub.broadcast.searchLabel')">
               <el-input v-model="table.query.keyword" clearable :placeholder="$t('nasub.broadcast.keywordPh')" />
@@ -46,7 +46,6 @@
 
           <template #actions="{ row }">
             <el-button link type="primary" @click="openEdit(row)">{{ $t('common.edit') }}</el-button>
-            <el-button link type="danger" @click="removeRow(row)">{{ $t('common.delete') }}</el-button>
           </template>
 
           <template #empty>
@@ -95,21 +94,21 @@
 import { reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { FormInstance, FormRules } from 'element-plus'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 
 import ProTable from '@/components/ProTable/index.vue'
 import { useTable } from '@/composables'
 import { useBroadcastStore } from '@/stores/broadcast'
 import { fmtMinute } from '@/utils/format'
 import {
-  listBroadcasts, addBroadcast, updateBroadcast, setBroadcastStatus, deleteBroadcast, type BroadcastItem
+  listBroadcasts, addBroadcast, updateBroadcast, setBroadcastStatus, type BroadcastItem
 } from '@/api/nasub'
 
 /**
  * 播报管理面板（/nasub/admin/broadcasts，配置与运维目录下）：发布/修改/
- * 启停/删除全站公告。状态列是开关——停用立即从导航栏播报条撤下；启停、
- * 发布与修改都会反映到 store，让布局里的播报条即时跟上（本页改完，回主
- * 工作区下一条刷新就是新文案）。
+ * 启停全站公告，不提供删除——下架只走停用，历史记录保留可查。状态列是
+ * 开关——停用立即从当日播报弹窗撤下；启停、发布与修改都会反映到 store，
+ * 让弹窗即时跟上（本页改完，回主工作区下一条刷新就是新文案）。
  */
 defineOptions({ name: 'NaSubBroadcastPanel' })
 
@@ -199,22 +198,6 @@ async function toggleStatus(row: BroadcastItem) {
   }
 }
 
-// ---- 删除：先确认再删；播报条下一轮取用即不再出现 ----
-function removeRow(row: BroadcastItem) {
-  ElMessageBox.confirm(t('nasub.broadcast.deleteConfirm', { title: row.title }), {
-    confirmButtonText: t('common.dialogConfirm'),
-    cancelButtonText: t('common.dialogCancel'),
-    type: 'warning'
-  }).then(async() => {
-    try {
-      await deleteBroadcast(row.id)
-      ElMessage.success(t('nasub.broadcast.deleteOk'))
-    } finally {
-      await table.getList()
-      void broadcastStore.fetchActive()
-    }
-  }).catch(() => {})
-}
 </script>
 
 <style lang="scss" scoped>

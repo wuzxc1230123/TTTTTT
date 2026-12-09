@@ -7,17 +7,35 @@
   <el-dialog
     v-model="visible"
     :title="$t('nasub.broadcastDialog.title')"
-    width="560px"
     append-to-body
     :close-on-click-modal="false"
     :close-on-press-escape="false"
     :show-close="false"
-    class="ga-dlg"
+    class="ga-dlg ga-dlg--xs"
   >
+    <!-- 说明行：喇叭徽标（new-api 公告面板的 IconBadge 位）+ 待确认计数，
+         一眼看清有几条、确认的后果 -->
+    <div class="dialog-sub">
+      <span class="sub-badge" aria-hidden="true"><el-icon><Bell /></el-icon></span>
+      <span>{{ $t('nasub.broadcastDialog.pendingCount', { count: pending.length }) }}</span>
+    </div>
     <div class="broadcast-list">
-      <div v-for="item in pending" :key="item.id" class="broadcast-item">
-        <div class="item-title">{{ item.title }}</div>
-        <div v-if="item.content" class="item-content">{{ item.content }}</div>
+      <div v-for="(item, idx) in pending" :key="item.id" class="broadcast-item">
+        <!-- 左侧要点圆点 + 标题/「新」标/时间同行：行形取自 new-api 公告
+             列表（状态点 + 标题 + 日期），正文随标题铺开可换行 -->
+        <span class="item-dot" aria-hidden="true" />
+        <div class="item-body">
+          <div class="item-head">
+            <span class="item-title">{{ item.title }}</span>
+            <el-tag v-if="isFresh(item)" class="item-new" type="danger" size="small" effect="light" round>
+              {{ $t('nasub.broadcastDialog.newTag') }}
+            </el-tag>
+            <time v-if="item.createdAt" class="item-time">
+              <span class="time-idx">{{ idx + 1 }}.</span> {{ formatTime(item.createdAt) }}
+            </time>
+          </div>
+          <div v-if="item.content" class="item-content">{{ item.content }}</div>
+        </div>
       </div>
     </div>
     <template #footer>
@@ -28,9 +46,12 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { Bell } from '@element-plus/icons-vue'
 
 import { useBroadcastStore } from '@/stores/broadcast'
 import { useVisiblePolling } from '@/composables/useVisiblePolling'
+import { fmtMinute } from '@/utils/format'
 
 /**
  * 播报弹窗：显隐自己驱动——watch「未确认集合」，有就经 v-model 弹开，
@@ -43,6 +64,8 @@ import { useVisiblePolling } from '@/composables/useVisiblePolling'
  * 任何一拍都会把弹窗再顶回来。
  */
 defineOptions({ name: 'NaSubBroadcastDialog' })
+
+const { t } = useI18n()
 
 const visible = defineModel<boolean>('visible', { default: false })
 
@@ -74,8 +97,35 @@ const confirmed = ref<Set<number>>(readLedger())
 
 const store = useBroadcastStore()
 
-/** 还没确认过的生效播报：弹窗正文与显隐都按它算。 */
-const pending = computed(() => store.items.filter(b => !confirmed.value.has(b.id)))
+/** 还没确认过的生效播报：弹窗正文与显隐都按它算。展示按发布时间倒序
+ * （最新的在最上，同秒按 id 倒序兜底）——与后端 id 倒序互为保险。 */
+const pending = computed(() =>
+  store.items
+    .filter(b => !confirmed.value.has(b.id))
+    .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0) || b.id - a.id)
+)
+
+/** 当天发布的播报标「新」：不是今天发的条目不给标，旧公告重弹不打新标。 */
+const isFresh = (item: { createdAt?: number }) => {
+  if (!item.createdAt) return false
+  const d = new Date(item.createdAt * 1000)
+  const now = new Date()
+  return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()
+}
+
+/** 发布时间标签（unix 秒）：今天发只说钟点，今年发省年份，跨年带全日期——
+ * 常态只看「今天几点发的」，旧播报一眼分得清新旧。 */
+const formatTime = (sec?: number) => {
+  if (!sec) return ''
+  const d = new Date(sec * 1000)
+  const now = new Date()
+  const whole = fmtMinute(d)
+  if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) {
+    return `${t('nasub.broadcastDialog.todayLabel')} ${whole.slice(11)}`
+  }
+  if (d.getFullYear() === now.getFullYear()) return whole.slice(5)
+  return whole
+}
 
 // 显隐跟着未确认集合走：首拉到位、轮询拉到新条都从这弹开；确认或管理员
 // 停用后集合空了就收起。immediate 兜住「store 已载入、账本有漏」时弹窗
@@ -101,27 +151,100 @@ useVisiblePolling(REFRESH_MS, () => { void store.fetchActive() })
 </script>
 
 <style lang="scss" scoped>
-/* 原播报条的红色沿用：标题仍是「要紧事」的信号，正文退回常规色好长读。 */
+/* 说明行：喇叭徽标 + 计数（new-api 公告面板的 badge + description 位）。 */
+.dialog-sub {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+
+  .sub-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+    background: var(--el-color-warning-light-9);
+    color: var(--el-color-warning);
+    font-size: 15px;
+  }
+}
+
+/* 列表滚动区封顶，条多在弹窗内滚（new-api 公告面板 max-h 同口径）。 */
 .broadcast-list {
-  max-height: 60vh;
+  max-height: min(60vh, 520px);
   overflow: auto;
 }
 
+/* 行形取自 new-api 公告列表：要点圆点 + 标题/日期同行 + 分隔线。 */
 .broadcast-item {
-  padding: 12px 0;
+  display: flex;
+  gap: 10px;
+  padding: 12px 2px;
+  border-radius: 4px;
 
   &:first-child {
     padding-top: 0;
+  }
+
+  &:last-child {
+    padding-bottom: 4px;
   }
 
   & + .broadcast-item {
     border-top: 1px solid var(--el-border-color-lighter);
   }
 
+  .item-dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    margin-top: 7px;
+    border-radius: 50%;
+    background: var(--el-color-warning);
+  }
+
+  .item-body {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .item-head {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    /* 窄弹窗里标题过长时时间折到下一行右对齐，不挤压标题 */
+    flex-wrap: wrap;
+  }
+
+  /* 配色口径：标题用主文字色（不再红），加粗即重点；暖橙圆点是唯一的
+       行级强调，红只留给「新」标——红从「整条都急」收敛成「标记一件事」。 */
   .item-title {
-    color: var(--el-color-danger);
+    color: var(--el-text-color-primary);
     font-weight: 700;
     line-height: 22px;
+    word-break: break-word;
+  }
+
+  /* 当天新发布的播报带「新」标（el-tag 基线对齐随 head 的 baseline）。 */
+  .item-new {
+    flex: none;
+  }
+
+  .item-time {
+    flex: none;
+    margin-left: auto;
+    font-size: 12px;
+    color: var(--el-text-color-secondary);
+    white-space: nowrap;
+
+    /* 序号：倒序排好后第 1 条就是最新的，读起来有序。 */
+    .time-idx {
+      color: var(--el-text-color-placeholder);
+    }
   }
 
   .item-content {

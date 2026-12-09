@@ -20,50 +20,37 @@
  * operator would look for -- not as word-for-word renderings of the Chinese.
  */
 export default {
-  // ── 顶级分组 ───────────────────────────────────────────────
-  NaSubAdmin: 'Overview', // 总览与账户
-  NaSubAdminChannelDir: 'Channels', // 渠道管理
-  NaSubAdminBillingDir: 'Billing', // 消费与结算
-  NaSubAdminOpsDir: 'Config & Ops', // 配置与运维
-  Admin: 'System Admin', // 系统管理
-  NaSubPortal: 'Channels', // 渠道管理(供应商门户)
-  NaSubPortalBillingDir: 'Billing', // 消费与结算(供应商门户)
-  NaSubPortalAccountDir: 'Overview', // 总览与账户(供应商门户)
-
   // ── 总览与账户 ─────────────────────────────────────────────
-  NaSubUsers: 'Suppliers', // 供应商管理
-  SysUserManage: 'Users', // 用户管理
-  SysRoleManage: 'Roles', // 角色管理
-
-  // ── 渠道管理 ───────────────────────────────────────────────
-  NaSubAdminChannels: 'Channel List', // 渠道管理
-  NaSubAdminUpload: 'Upload Keys', // 上传密钥
-  NaSubTemplates: 'Channel Templates', // 渠道模板(隐藏)
-
-  // ── 消费与结算 ─────────────────────────────────────────────
-  NaSubSettlementLog: 'Settlement Logs', // 结账日志
-  NaSubRateApplies: 'Rate Approvals', // 折扣审批
-  NaSubAdminRequestLogs: 'Usage Logs', // 消费日志
-
-  // ── 配置与运维 ─────────────────────────────────────────────
-  NaSubTypeModels: 'Model Config', // 模型配置
-  NaSubChannelGroups: 'Channel Groups', // 渠道分组
-  NaSubPools: 'Sites', // 站点管理
-  NaSubAdminProxyPool: 'Proxy Pools', // 代理池
-  NaSubAdminLostChannels: 'Lost Channels', // 失联渠道
-  NaSubAdminBroadcasts: 'Broadcasts', // 播报管理
+  OverviewDir: 'Overview & Account', // 总览与账户
+  Dashboard: 'Dashboard', // 控制台
 
   // ── 系统管理 ───────────────────────────────────────────────
+  Admin: 'System Admin', // 系统管理
+  SysUserManage: 'Users', // 用户管理
+  SysRoleManage: 'Roles', // 角色管理
+  SysMenuManage: 'Menu Management', // 菜单管理
   SysApiManage: 'API Management', // 接口管理
   SysConfigSet: 'Settings', // 参数设置
-  SysMenuManage: 'Menu Management', // 菜单管理
-  NaSubAdminAnomalies: 'Sync Anomalies', // 同步异常
-  NaSubAdminAuditLogs: 'Operation Logs', // 操作日志
 
-  // ── 供应商门户 ─────────────────────────────────────────────
-  NaSubPortalUpload: 'Add Supply', // 添加供货
-  NaSubPortalChannels: 'My Channels', // 我的渠道
-  NaSubPortalRateApplies: 'Rate Requests', // 折扣申请
-  NaSubPortalRequestLogs: 'Usage Logs', // 消费日志
-  NaSubPortalSubs: 'Sub-Suppliers' // 子供应商管理
+  // ── 配置与运维 ─────────────────────────────────────────────
+  NaSubAdminOpsDir: 'Config & Ops', // 配置与运维
+  NaSubAdminBroadcasts: 'Broadcasts', // 播报管理
+  NaSubAdminModels: 'Model Configs', // 模型配置
+  NaSubAdminSites: 'Sites', // 站点管理
+  NaSubAdminChannelTypes: 'Channel Types', // 渠道分类
+  NaSubAdminKeys: 'Supply Keys', // 密钥管理
+  NaSubAdminChannels: 'Channels', // 渠道管理
+  NaSubAdminLogs: 'Request Logs', // 请求日志管理
+  NaSubPortalRequestLogs: 'My Request Logs', // 请求日志
+  NaSubPortalKeys: 'My Keys', // 密钥管理
+  NaSubAdminSubSuppliers: 'Sub Suppliers', // 子供应商管理
+  NaSubAdminDiscountGroups: 'Discount Groups', // 折扣分组
+  NaSubAdminSuppliers: 'Suppliers', // 供应商管理
+  NaSubAdminSettlements: 'Settlements', // 结算记录
+
+  // ── 渠道（供应商工作台）───────────────────────────────────
+  NaSubChannelDir: 'Channels', // 渠道
+  NaSubPortalUploadKeys: 'Upload Keys', // 上传密钥
+  NaSubPortalSubSuppliers: 'Sub Suppliers', // 子供应商
+  NaSubPortalSettlements: 'My Settlements' // 结算记录
 }

@@ -6,9 +6,9 @@
         <el-option :label="t('dashboard.board.allSites')" :value="0" />
         <el-option
           v-for="s in pkg?.sites ?? []"
-          :key="s.pool_id"
+          :key="s.site_id"
           :label="siteLabel(s)"
-          :value="s.pool_id"
+          :value="s.site_id"
         >
           <span class="site-option">
             <span class="dot" :class="s.up ? 'up' : 'down'" />
@@ -28,7 +28,7 @@
       />
     </div>
 
-    <!-- 指标卡：上排 请求数/消耗/Token 数，下排 RPM/TPM/在线账号 -->
+    <!-- 指标卡：上排 请求数/消耗/Token 数，下排 RPM/TPM -->
     <el-row v-if="view" :gutter="12" class="stat-row">
       <el-col v-for="card in cards" :key="card.key" :xs="12" :sm="8" :md="8">
         <el-card shadow="never" class="stat-card">
@@ -110,7 +110,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
-  Ticket, Coin, Histogram, Odometer, Lightning, Avatar, Refresh
+  Ticket, Coin, Histogram, Odometer, Lightning, Refresh
 } from '@element-plus/icons-vue'
 import { getBoard, type BoardModelHour, type BoardPackage, type BoardSite } from '@/api/nasub'
 import { useVisiblePolling } from '@/composables/useVisiblePolling'
@@ -135,11 +135,6 @@ const POLL_MS = 180_000
 
 const pkg = ref<BoardPackage | null>(null)
 const version = ref(0)
-// 供应商视图（方案决策点 D2）：sites 只含其渠道所在站点、totals 只算这些。
-// scope 是站点清单戳，轮询时随 version 回传——渠道到达/离开站点而平台包
-// 未动时，靠它让服务端把整包重发，而不是误判「无变化」。
-const scoped = ref(false)
-const scope = ref('')
 // 最近一次成功加载里版本是否原地没动（轮询短路或整包内容相同）：文案据此
 // 区分“刚有更新”与“链路确认过无变化”，后者正是容易被读成“数据停更”的状态。
 const quiet = ref(false)
@@ -183,7 +178,7 @@ const view = computed(() => {
       daily: sites.flatMap(s => s.daily ?? [])
     }
   }
-  const site = sites.find(s => s.pool_id === selected.value)
+  const site = sites.find(s => s.site_id === selected.value)
   return site
     ? { name: site.name, ...metricsOf(site), series: site.series, daily: site.daily ?? [] }
     : null
@@ -218,8 +213,7 @@ const cards = computed(() => {
     { key: 'spend', icon: Coin, tone: 'green', name: t('dashboard.board.spend'), value: formatUsd(v.quota_usd), sub: last24 },
     { key: 'tokens', icon: Histogram, tone: 'purple', name: t('dashboard.board.tokens'), value: formatCompact(v.tokens), sub: last24 },
     { key: 'rpm', icon: Odometer, tone: 'blue', name: t('dashboard.board.rpm'), value: formatCount(v.rpm), sub: t('dashboard.board.rpmDesc') },
-    { key: 'tpm', icon: Lightning, tone: 'orange', name: t('dashboard.board.tpm'), value: formatCompact(v.tpm), sub: t('dashboard.board.tpmDesc') },
-    { key: 'online', icon: Avatar, tone: 'pink', name: t('dashboard.board.online'), value: formatCount(v.online_accounts), sub: t('dashboard.board.current') }
+    { key: 'tpm', icon: Lightning, tone: 'orange', name: t('dashboard.board.tpm'), value: formatCompact(v.tpm), sub: t('dashboard.board.tpmDesc') }
   ]
 })
 
@@ -245,7 +239,7 @@ const syncText = computed(() => {
 function metricsOf(s: BoardSite) {
   return {
     requests: s.requests, tokens: s.tokens, quota_usd: s.quota_usd,
-    rpm: s.rpm, tpm: s.tpm, online_accounts: s.online_accounts
+    rpm: s.rpm, tpm: s.tpm
   }
 }
 
@@ -260,16 +254,13 @@ async function load(force = false) {
   loading.value = true
   const before = version.value
   try {
-    const res = await getBoard(force ? undefined : version.value || undefined,
-      force ? undefined : scope.value || undefined)
+    const res = await getBoard(force ? undefined : version.value || undefined)
     const env = res.data
     if (env.package) {
       pkg.value = env.package
     }
     workerStale.value = !!env.worker_stale
     version.value = env.generated_at
-    scoped.value = !!env.scoped
-    scope.value = env.scope ?? ''
     // 版本原地没动 = 这一轮（含手动刷新的整包）向服务端确认过内容无变化。
     // 比较的是版本本身，不碰两端时钟，静默多久都不误判。
     quiet.value = before === env.generated_at

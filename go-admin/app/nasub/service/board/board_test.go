@@ -2,298 +2,200 @@ package board
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"go-admin/app/nasub/service/connection"
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+
+	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service/newapi"
 )
 
-// 聚合口径是页面对用户的承诺：请求/token 是 quota_data 的 24h 和、金额按
-// 站点单位换算、超 Top-N 的模型并入 其他、两个调用都失败的站点保留旧值标
-// stale。fakeAPI 是 newapi.PoolAPI 的最小实现，只回答看板用到的两个方法
-// （嵌套接口补齐其余）。
-type fakeAPI struct {
-	newapi.PoolAPI
-	stat     newapi.LogStat
-	statErr  error
-	rows     []newapi.QuotaDataRow
-	quotaErr error
+// The event-driven board round: a site whose stat fingerprint did not move,
+// in the same hour, keeps its usage series (the expensive 29-day read is
+// skipped), anything that moves it — or the hour rolling — reads again, and
+// the content guard decides whether anything is stored at all. 与旧体系同款
+// 用例，适配新 Target（nil Client = 本轮打不开的站点）。
+
+var boardRun atomic.Int64
+
+// countingClient answers stat and usage, counting the calls.
+type countingClient struct {
+	stat      newapi.LogStat
+	rows      []newapi.QuotaDataRow
+	statCalls int
+	dataCalls int
 }
 
-func (f *fakeAPI) SiteStat(ctx context.Context, q newapi.LogQuery) (newapi.LogStat, error) {
-	return f.stat, f.statErr
+func (f *countingClient) SiteStat(ctx context.Context, q newapi.LogQuery) (newapi.LogStat, error) {
+	f.statCalls++
+	return f.stat, nil
 }
 
-func (f *fakeAPI) QuotaData(ctx context.Context, start, end int64) ([]newapi.QuotaDataRow, error) {
-	if f.quotaErr != nil {
-		return nil, f.quotaErr
-	}
+func (f *countingClient) QuotaData(ctx context.Context, start, end int64) ([]newapi.QuotaDataRow, error) {
+	f.dataCalls++
 	return f.rows, nil
 }
 
-func pool(id int64, name string, api newapi.PoolAPI) *connection.Pool {
-	return &connection.Pool{ID: id, Name: name, QuotaPerUnit: 500000, API: api}
+func target(id int64, name string, c SiteReader) Target {
+	return Target{Id: id, Name: name, Unit: 500_000, Client: c}
 }
 
-func TestRoundAggregates(t *testing.T) {
-	hour := int64(1_800_000_000) // 任意整点
-	up := pool(2, "主站", &fakeAPI{
-		stat: newapi.LogStat{Quota: 1_000_000, Rpm: 120, Tpm: 340_000},
-		rows: []newapi.QuotaDataRow{
-			{CreatedAt: hour, ModelName: "claude-sonnet-4-5", Count: 100, TokenUsed: 90_000, Quota: 400_000},
-			{CreatedAt: hour, ModelName: "gpt-5.1", Count: 50, TokenUsed: 40_000, Quota: 300_000},
-			{CreatedAt: hour + 3600, ModelName: "claude-sonnet-4-5", Count: 10, TokenUsed: 9_000, Quota: 100_000},
-		},
-	})
-	down := pool(3, "停摆站", &fakeAPI{statErr: fmt.Errorf("down"), quotaErr: fmt.Errorf("down")})
+func TestQuietRoundSkipsTheUsageRead(t *testing.T) {
+	hour := time.Now().Add(-2 * time.Hour).Truncate(time.Hour).Unix()
+	api := &countingClient{
+		stat: newapi.LogStat{Quota: 500_000, Rpm: 4, Tpm: 900},
+		rows: []newapi.QuotaDataRow{{CreatedAt: hour, ModelName: "gpt-5", Count: 30, TokenUsed: 40_000, Quota: 500_000}},
+	}
+	tgt := target(2, "站", api)
+	fs := &FetchState{}
 
-	pkg := RoundWith(context.Background(), nil, []*connection.Pool{up, down}, nil, nil)
-	if len(pkg.Sites) != 2 {
-		t.Fatalf("sites = %d, want 2", len(pkg.Sites))
-	}
-	main := findSite(t, pkg, 2)
-	if !main.Up || main.Stale {
-		t.Fatalf("main site up/stale = %v/%v, want true/false", main.Up, main.Stale)
-	}
-	if main.Requests != 160 || main.Tokens != 139_000 {
-		t.Fatalf("requests/tokens = %d/%d, want 160/139000", main.Requests, main.Tokens)
-	}
-	// quota = (400000+300000+100000)/500000 = 1.6
-	if main.QuotaUsd != 1.6 {
-		t.Fatalf("quota_usd = %v, want 1.6", main.QuotaUsd)
-	}
-	if main.Rpm != 120 || main.Tpm != 340_000 {
-		t.Fatalf("rpm/tpm = %d/%d, want 120/340000", main.Rpm, main.Tpm)
-	}
-	if len(main.Series) != 3 {
-		t.Fatalf("series rows = %d, want 3", len(main.Series))
-	}
-	dead := findSite(t, pkg, 3)
-	if dead.Up || !dead.Stale {
-		t.Fatalf("dead site up/stale = %v/%v, want false/true", dead.Up, dead.Stale)
-	}
-	if pkg.Totals.Requests != 160 || pkg.Totals.OnlineAccounts != 0 {
-		t.Fatalf("totals = %+v, want requests 160, online 0", pkg.Totals)
+	p1 := RoundWith(context.Background(), []Target{tgt}, nil, fs)
+	if api.dataCalls != 1 {
+		t.Fatalf("round 1 read the usage series %d times, want 1", api.dataCalls)
 	}
 
-	// 停摆站下一轮仍无答案：整行保留并标 stale，数值不归零——先给它一份旧值。
-	prev := &Package{Sites: []SiteBoard{{PoolID: 3, Name: "停摆站", Requests: 77, Tokens: 88, QuotaUsd: 9.9}}}
-	pkg = RoundWith(context.Background(), nil, []*connection.Pool{down}, prev, nil)
-	if len(pkg.Sites) != 1 {
-		t.Fatalf("sites = %d, want 1", len(pkg.Sites))
+	// Round two, nothing moved: the stat answer is the fingerprint, and it
+	// did not budge — the previous series is exactly what a fresh read would
+	// compute, so the 29-day aggregation is not asked for again.
+	p2 := RoundWith(context.Background(), []Target{tgt}, p1, fs)
+	if api.dataCalls != 1 {
+		t.Fatalf("the quiet round read the usage series %d times, want the single read of round 1", api.dataCalls)
 	}
-	kept := pkg.Sites[0]
-	if kept.PoolID != 3 || kept.Up || !kept.Stale || kept.Requests != 77 || kept.QuotaUsd != 9.9 {
-		t.Fatalf("kept site = %+v, want stale down row carrying the old numbers", kept)
+	if api.statCalls != 2 {
+		t.Fatalf("stat read %d times, want 2 (it is the always-on probe)", api.statCalls)
+	}
+	if !SameContent(p1, p2) {
+		t.Fatalf("the quiet round changed the package: %+v vs %+v", p1.Sites, p2.Sites)
+	}
+
+	// The fingerprint moved (new spend in the window): read again, and the
+	// refetched rows carry the new numbers.
+	api.stat.Quota = 900_000
+	api.rows = []newapi.QuotaDataRow{{CreatedAt: hour, ModelName: "gpt-5", Count: 30, TokenUsed: 40_000, Quota: 500_000},
+		{CreatedAt: hour + 3600, ModelName: "gpt-5", Count: 25, TokenUsed: 30_000, Quota: 400_000}}
+	p3 := RoundWith(context.Background(), []Target{tgt}, p2, fs)
+	if api.dataCalls != 2 {
+		t.Fatalf("the round after the fingerprint moved read the usage series %d times, want 2", api.dataCalls)
+	}
+	if SameContent(p2, p3) {
+		t.Fatalf("moved stat and moved rows should have changed the package")
 	}
 }
 
-func TestRoundFoldsModelsBeyondTop(t *testing.T) {
-	hour := int64(1_800_000_000)
-	rows := make([]newapi.QuotaDataRow, 0, topModels+3)
-	for i := 0; i < topModels; i++ {
-		rows = append(rows, newapi.QuotaDataRow{CreatedAt: hour, ModelName: fmt.Sprintf("model-%02d", i),
-			Count: 1, TokenUsed: 1, Quota: int64(topModels - i)}) // model-00 最贵
-	}
-	rows = append(rows,
-		newapi.QuotaDataRow{CreatedAt: hour, ModelName: "tiny-a", Count: 1, TokenUsed: 1, Quota: 1},
-		newapi.QuotaDataRow{CreatedAt: hour, ModelName: "tiny-b", Count: 1, TokenUsed: 1, Quota: 1})
-	site := pool(1, "站", &fakeAPI{rows: rows})
+func TestQuietNoHistorySiteSkipsTheUsageRead(t *testing.T) {
+	// A site with zero history (fresh row, no traffic): the previous row
+	// carries no numbers, which the first cut of the reuse guard read as
+	// "nothing worth carrying" and re-fetched every round — found on the
+	// real rig. An empty series is exactly what a fresh read returns.
+	api := &countingClient{stat: newapi.LogStat{Quota: 0, Rpm: 0, Tpm: 0}}
+	tgt := target(7, "空站", api)
+	fs := &FetchState{}
 
-	pkg := RoundWith(context.Background(), nil, []*connection.Pool{site}, nil, nil)
-	main := findSite(t, pkg, 1)
-	names := map[string]bool{}
-	for _, m := range main.Series {
-		names[m.Model] = true
+	p1 := RoundWith(context.Background(), []Target{tgt}, nil, fs)
+	if api.dataCalls != 1 {
+		t.Fatalf("round 1 read the usage series %d times, want 1", api.dataCalls)
 	}
-	if len(names) != topModels+1 {
-		t.Fatalf("series models = %v, want %d named + 其他", names, topModels)
+	p2 := RoundWith(context.Background(), []Target{tgt}, p1, fs)
+	if api.dataCalls != 1 {
+		t.Fatalf("the quiet no-history round read the usage series %d times, want the single read of round 1", api.dataCalls)
 	}
-	if !names[otherModel] || names["tiny-a"] {
-		t.Fatalf("tiny models should fold into %q", otherModel)
+	if !SameContent(p1, p2) {
+		t.Fatalf("the quiet round changed the package")
 	}
 }
 
-func TestRoundStatFallbackKeepsCards(t *testing.T) {
-	// 站点不认 /api/data/（老版本）：log/stat 独自撑卡片，序列为空，站点不标 stale。
-	site := pool(5, "老站", &fakeAPI{
-		stat:     newapi.LogStat{Quota: 2_500_000, Rpm: 10, Tpm: 5_000},
-		quotaErr: fmt.Errorf("404"),
-	})
-	pkg := RoundWith(context.Background(), nil, []*connection.Pool{site}, nil, nil)
-	main := findSite(t, pkg, 5)
-	if !main.Up || main.Stale {
-		t.Fatalf("up/stale = %v/%v, want true/false", main.Up, main.Stale)
+func TestHourRollRereadsTheSeries(t *testing.T) {
+	hour := time.Now().Add(-2 * time.Hour).Truncate(time.Hour).Unix()
+	api := &countingClient{
+		stat: newapi.LogStat{Quota: 500_000, Rpm: 4, Tpm: 900},
+		rows: []newapi.QuotaDataRow{{CreatedAt: hour, ModelName: "gpt-5", Count: 30, TokenUsed: 40_000, Quota: 500_000}},
 	}
-	if main.QuotaUsd != 5 || main.Requests != 0 || len(main.Series) != 0 {
-		t.Fatalf("fallback cards = %+v, want quota 5, no requests, no series", main)
+	tgt := target(5, "站", api)
+	// Seeded as though the series was read under a stat answer equal to this
+	// round's — but an hour ago: every slice boundary has moved, so the
+	// carried series would slice against stale floors. The hour is part of
+	// the reuse condition.
+	fs := &FetchState{stat: map[int64]statTriple{5: {500_000, 4, 900}}, hour: map[int64]int64{5: 1}}
+	prev := &Package{Sites: []SiteBoard{{SiteID: 5, Requests: 30, Tokens: 40_000, QuotaUsd: 1,
+		Series: []ModelHour{{Hour: hour, Model: "gpt-5", Count: 30, Tokens: 40_000, QuotaUsd: 1}}}}}
+
+	RoundWith(context.Background(), []Target{tgt}, prev, fs)
+	if api.dataCalls != 1 {
+		t.Fatalf("the hour roll read the usage series %d times, want a fresh read", api.dataCalls)
 	}
 }
 
-func TestPackageJSONRoundTrip(t *testing.T) {
-	pkg := Package{GeneratedAt: 1_800_000_000, WindowHours: WindowHours,
-		Sites: []SiteBoard{{PoolID: 1, Name: "站", Up: true, Requests: 3, Tokens: 4, QuotaUsd: 1.5,
-			Rpm: 7, Tpm: 8, OnlineAccounts: 9,
-			Series: []ModelHour{{Hour: 1, Model: "gpt-5.1", Count: 1, Tokens: 2, QuotaUsd: 0.5}}}},
-		Totals: Totals{Requests: 3}}
-	raw, err := json.Marshal(pkg)
+// 打不开的站点（凭据/主密钥失败 → nil Client）：携带上一行标 stale，而不是
+// 静默消失；新站点则给一行空的 stale 行。
+func TestUnopenableSiteCarriesItsRowStale(t *testing.T) {
+	dead := target(3, "失联站", nil)
+	fs := &FetchState{}
+
+	prev := &Package{WindowHours: ChartHours, Sites: []SiteBoard{{SiteID: 3, Name: "失联站",
+		Up: true, Requests: 42, Tokens: 9_000, QuotaUsd: 1.5}}}
+	p := RoundWith(context.Background(), []Target{dead}, prev, fs)
+	s := p.Sites[0]
+	if s.Up || !s.Stale || s.Requests != 42 || s.Tokens != 9_000 || s.QuotaUsd != 1.5 || s.Name != "失联站" {
+		t.Fatalf("carried row = %+v, want previous numbers preserved verbatim and flagged stale", s)
+	}
+
+	// 从未见过的新站点：空 stale 行，页面能标出「离线」而不是丢行。
+	fresh := RoundWith(context.Background(), []Target{target(9, "新站", nil)}, nil, fs)
+	if fresh.Sites[0].SiteID != 9 || !fresh.Sites[0].Stale || fresh.Sites[0].Up {
+		t.Fatalf("fresh dead row = %+v, want an empty stale row", fresh.Sites[0])
+	}
+}
+
+func TestSameContentIgnoresTheStamp(t *testing.T) {
+	a := &Package{GeneratedAt: 100, WindowHours: ChartHours, Sites: []SiteBoard{{SiteID: 1, Requests: 5}}}
+	b := &Package{GeneratedAt: 900, WindowHours: ChartHours, Sites: []SiteBoard{{SiteID: 1, Requests: 5}}}
+	if !SameContent(a, b) {
+		t.Fatalf("stamps aside, the packages are the same")
+	}
+	b.Totals.Rpm = 3
+	if SameContent(a, b) {
+		t.Fatalf("a moved total is a content change")
+	}
+	if !SameContent(nil, nil) || SameContent(nil, b) || SameContent(a, nil) {
+		t.Fatalf("nil compares only to nil")
+	}
+}
+
+// 缓存行的 Save/Load/Touch 心跳：内容不变只碰心跳（updated_at 前移），
+// 版本与载荷原样；读侧据此分辨「安静但活着」与「死透」。
+func TestSaveTouchAndHeartbeat(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s-%d?mode=memory&cache=shared", t.Name(), boardRun.Add(1))), &gorm.Config{})
 	if err != nil {
-		t.Fatalf("marshal: %v", err)
+		t.Fatalf("open db: %v", err)
 	}
-	var back Package
-	if err := json.Unmarshal(raw, &back); err != nil {
-		t.Fatalf("unmarshal: %v", err)
+	if err := db.AutoMigrate(&models.BoardCache{}); err != nil {
+		t.Fatalf("migrate: %v", err)
 	}
-	if back.Sites[0].QuotaUsd != 1.5 || back.Sites[0].Series[0].Model != "gpt-5.1" ||
-		back.GeneratedAt != pkg.GeneratedAt || back.Totals.Requests != 3 {
-		t.Fatalf("round trip lost data: %+v", back)
+	ctx := context.Background()
+	pkg := &Package{GeneratedAt: 1765000000, WindowHours: ChartHours, Sites: []SiteBoard{}}
+	if err := Save(ctx, db, pkg); err != nil {
+		t.Fatalf("save: %v", err)
 	}
-	// 前端契约字段名固定（check:api 以 json tag 为准），钉住关键几个。
-	for _, key := range []string{`"generated_at"`, `"window_hours"`, `"pool_id"`, `"online_accounts"`, `"quota_usd"`, `"daily"`} {
-		if !strings.Contains(string(raw), key) {
-			t.Fatalf("package json missing %s", key)
-		}
+	loaded, beat1, ok := Load(ctx, db)
+	if !ok || loaded.GeneratedAt != pkg.GeneratedAt {
+		t.Fatalf("load = %+v ok=%v, want the saved package", loaded, ok)
 	}
-}
 
-func TestRoundSlicesHourlyAndDaily(t *testing.T) {
-	// 天/周粒度的时间轴（对齐 new-api 看板）从同一份 29 天抓取里切出来：
-	// 卡片与小时序列只算近 24 小时的桶，天序列按本地日历日聚全部数据。
-	now := time.Now()
+	time.Sleep(5 * time.Millisecond) // 心跳前移需要 updated_at 真的动
+	if err := Touch(ctx, db); err != nil {
+		t.Fatalf("touch: %v", err)
+	}
+	_, beat2, ok := Load(ctx, db)
+	if !ok || !beat2.After(beat1) {
+		t.Fatalf("heartbeat did not move: %v -> %v", beat1, beat2)
+	}
 
-	thisHour := now.Truncate(time.Hour)
-	oldDay := midnight(now.AddDate(0, 0, -3))
-	site := pool(7, "站", &fakeAPI{rows: []newapi.QuotaDataRow{
-		{CreatedAt: thisHour.Unix(), ModelName: "claude-sonnet-4-5", Count: 10, TokenUsed: 100, Quota: 500_000},
-		{CreatedAt: thisHour.Unix(), ModelName: "gpt-5.1", Count: 5, TokenUsed: 50, Quota: 250_000},
-		{CreatedAt: thisHour.Add(-2 * time.Hour).Unix(), ModelName: "claude-sonnet-4-5", Count: 1, TokenUsed: 1, Quota: 100},
-		{CreatedAt: oldDay.Add(5 * time.Hour).Unix(), ModelName: "claude-sonnet-4-5", Count: 40, TokenUsed: 400, Quota: 400_000},
-		{CreatedAt: oldDay.Add(6 * time.Hour).Unix(), ModelName: "gpt-5.1", Count: 20, TokenUsed: 200, Quota: 200_000},
-	}})
-
-	pkg := RoundWith(context.Background(), nil, []*connection.Pool{site}, nil, nil)
-	main := findSite(t, pkg, 7)
-
-	// 卡片：只有近 24 小时桶计入（10+5+1 次，500000+250000+100 quota）
-	if main.Requests != 16 {
-		t.Fatalf("requests = %d, want 16 (24h only)", main.Requests)
+	// Settled：版本对得上才 unchanged。
+	if !Settled("1765000000", loaded) || Settled("1765000001", loaded) || Settled("", loaded) {
+		t.Fatalf("settled misjudged")
 	}
-	if main.QuotaUsd != 1.5002 {
-		t.Fatalf("quota_usd = %v, want 1.5002", main.QuotaUsd)
-	}
-	// 小时序列：只有 24h 窗口的两根
-	if len(main.Series) != 3 {
-		t.Fatalf("series rows = %d, want 3", len(main.Series))
-	}
-		// 天序列：全部对齐本地零点（凌晨 00:00–01:59 时 -2h 落在昨天，多出一个昨日桶）
-		prev2h := thisHour.Add(-2 * time.Hour)
-		wantToday := midnight(now).Unix()
-		wantPrev2hDay := midnight(prev2h).Unix()
-		wantOld := oldDay.Unix()
-		wantDaily := 4
-		if wantPrev2hDay != wantToday {
-			wantDaily = 5
-		}
-		if len(main.Daily) != wantDaily {
-			t.Fatalf("daily rows = %d, want %d", len(main.Daily), wantDaily)
-		}
-		for _, d := range main.Daily {
-			if d.Hour != wantToday && d.Hour != wantPrev2hDay && d.Hour != wantOld {
-				t.Fatalf("daily bucket %d not aligned to local midnight (%d/%d/%d)", d.Hour, wantToday, wantPrev2hDay, wantOld)
-			}
-		}
-	var todayClaude, oldTotal float64
-	for _, d := range main.Daily {
-		if d.Hour == wantToday && d.Model == "claude-sonnet-4-5" {
-			todayClaude = d.QuotaUsd
-		}
-		if d.Hour == wantOld {
-			oldTotal += d.QuotaUsd
-		}
-	}
-	if todayClaude < 0.999 || todayClaude > 1.001 || oldTotal < 1.199 || oldTotal > 1.201 {
-		t.Fatalf("daily usd today-claude=%v old-total=%v, want 1.0/1.2", todayClaude, oldTotal)
-	}
-	// 停摆站整行续传时天序列也一并保留
-	prev := &Package{Sites: []SiteBoard{{PoolID: 3, Name: "停摆站", Daily: []ModelHour{{Hour: wantOld, Model: "gpt-5.1", QuotaUsd: 2}}}}}
-	down := pool(3, "停摆站", &fakeAPI{statErr: fmt.Errorf("down"), quotaErr: fmt.Errorf("down")})
-	pkg = RoundWith(context.Background(), nil, []*connection.Pool{down}, prev, nil)
-	if len(pkg.Sites[0].Daily) != 1 || pkg.Sites[0].Daily[0].QuotaUsd != 2 {
-		t.Fatalf("stale carry lost daily: %+v", pkg.Sites[0].Daily)
-	}
-}
-
-func TestRoundHourlySeriesReaches48h(t *testing.T) {
-	// 小时序列铺到近 48 小时（页面的 24/36/48 小时档），卡片仍只算近 24
-	// 小时的桶：30 小时前的消耗进序列、不进卡片。
-	now := time.Now()
-	thisHour := now.Truncate(time.Hour)
-	oldHour := thisHour.Add(-30 * time.Hour)
-	site := pool(8, "站", &fakeAPI{rows: []newapi.QuotaDataRow{
-		{CreatedAt: thisHour.Unix(), ModelName: "gpt-5.1", Count: 2, TokenUsed: 20, Quota: 100_000},
-		{CreatedAt: oldHour.Unix(), ModelName: "gpt-5.1", Count: 9, TokenUsed: 90, Quota: 450_000},
-	}})
-
-	pkg := RoundWith(context.Background(), nil, []*connection.Pool{site}, nil, nil)
-	main := findSite(t, pkg, 8)
-
-	// 卡片：近 24 小时切片，只有当前桶
-	if main.Requests != 2 || main.Tokens != 20 {
-		t.Fatalf("requests/tokens = %d/%d, want 2/20 (24h slice only)", main.Requests, main.Tokens)
-	}
-	if main.QuotaUsd != 0.2 {
-		t.Fatalf("quota_usd = %v, want 0.2", main.QuotaUsd)
-	}
-	// 小时序列：24h 外的 30h 前的桶也在
-	if len(main.Series) != 2 {
-		t.Fatalf("series rows = %d, want 2 (chart window is 48h)", len(main.Series))
-	}
-	sawOld := false
-	for _, m := range main.Series {
-		if m.Hour == oldHour.Unix() && m.Count == 9 {
-			sawOld = true
-		}
-	}
-	if !sawOld {
-		t.Fatalf("30h-old bucket missing from series: %+v", main.Series)
-	}
-	if pkg.WindowHours != ChartHours {
-		t.Fatalf("window_hours = %d, want %d", pkg.WindowHours, ChartHours)
-	}
-}
-
-func TestRoundKeepsSubCentAmounts(t *testing.T) {
-	// 150 quota 在 500000 单位下只有 $0.0003——两位小数曾把它抹成 $0.00，
-	// 卡片读零、图表零高。金额精度钉在 6 位。
-	hour := time.Now().Truncate(time.Hour).Unix()
-	site := pool(9, "站", &fakeAPI{rows: []newapi.QuotaDataRow{
-		{CreatedAt: hour, ModelName: "gpt-test", Count: 3, TokenUsed: 9, Quota: 150},
-	}})
-
-	pkg := RoundWith(context.Background(), nil, []*connection.Pool{site}, nil, nil)
-	main := findSite(t, pkg, 9)
-	if main.QuotaUsd != 0.0003 {
-		t.Fatalf("quota_usd = %v, want 0.0003", main.QuotaUsd)
-	}
-	if len(main.Series) != 1 || main.Series[0].QuotaUsd != 0.0003 {
-		t.Fatalf("series = %+v, want one $0.0003 bucket", main.Series)
-	}
-	if pkg.Totals.QuotaUsd != 0.0003 {
-		t.Fatalf("totals quota_usd = %v, want 0.0003", pkg.Totals.QuotaUsd)
-	}
-}
-
-func findSite(t *testing.T, pkg *Package, id int64) SiteBoard {
-	t.Helper()
-	for _, s := range pkg.Sites {
-		if s.PoolID == id {
-			return s
-		}
-	}
-	t.Fatalf("site %d not in package", id)
-	return SiteBoard{}
 }

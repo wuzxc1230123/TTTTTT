@@ -105,8 +105,7 @@ func countCacheKey(tableName string, p *DataPermission, rawQuery string) string 
 	if err != nil {
 		return tableName + "|" + dpKey(p) + "|" + rawQuery
 	}
-	// 分页不改变总数;snake/camel 两种写法都剥(core 的 Pagination 与
-	// nasub 的分页参数形态可能不同)。
+	// 分页不改变总数;snake/camel 两种写法都剥(core 的 Pagination 形态)。
 	for _, k := range []string{
 		"pageIndex", "pageSize", "page_index", "page_size", "page", "size", "limit", "offset",
 	} {

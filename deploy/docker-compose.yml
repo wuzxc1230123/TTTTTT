@@ -1,0 +1,107 @@
+name: nasub
+
+services:
+  mysql:
+    image: mysql:8
+    container_name: nasub-mysql
+    restart: always
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: goadmin
+      TZ: Asia/Shanghai
+    # 宿主机用 3307,避免与本地开发数据库(127.0.0.1:3306)抢端口
+    ports:
+      - "3307:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    networks:
+      - nasub-net
+
+  goadmin:
+    build:
+      context: ../go-admin
+      dockerfile: ../deploy/goadmin.Dockerfile
+    image: nasub/goadmin:deploy
+    container_name: nasub-goadmin
+    restart: always
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      GOADMIN_JWT_SECRET: ${GOADMIN_JWT_SECRET}
+      # 站点管理（nasub_site）凭据密封主密钥：≥32 字节；换了它，已存的
+      # 站点凭据/登录会话解不开（页面会提示重新填写连接信息）
+      NASUB_MASTER_KEY: ${NASUB_MASTER_KEY}
+      TZ: Asia/Shanghai
+    volumes:
+      - ./config/settings.yml:/config/settings.yml:ro
+    ports:
+      - "8000:8000"
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:8000/api/v1/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - nasub-net
+
+  ui:
+    build:
+      context: ../go-admin-ui
+      dockerfile: ../deploy/ui.Dockerfile
+      additional_contexts:
+        deployconf: .
+    image: nasub/ui:deploy
+    container_name: nasub-ui
+    restart: always
+    depends_on:
+      goadmin:
+        condition: service_started
+    ports:
+      - "80:80"
+    networks:
+      - nasub-net
+
+  # new-api 站点：nasub_site 里「真实站-令牌」的 base_url 是
+  # http://nasub-newapi-site:3000 —— 网络别名随服务声明（手动 docker run
+  # 的容器没有别名，goadmin 推送时 DNS 解析失败）。SQLite 落 /data 卷
+  # （沿用现容器同款卷名 nasub_newapi-data/logs，数据延续）。
+  newapi:
+    image: calciumion/new-api:latest
+    container_name: nasub-newapi
+    restart: always
+    command: ["--log-dir", "/app/logs"]
+    environment:
+      TZ: Asia/Shanghai
+    ports:
+      - "3000:3000"
+    volumes:
+      - newapi-data:/data
+      - newapi-logs:/app/logs
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:3000/api/status || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      nasub-net:
+        aliases:
+          - nasub-newapi-site
+
+volumes:
+  mysql-data:
+  newapi-data:
+  newapi-logs:
+
+networks:
+  nasub-net:
+    driver: bridge

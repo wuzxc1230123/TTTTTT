@@ -12,7 +12,7 @@ import { listActiveBroadcasts } from '@/api/nasub'
  */
 export const useBroadcastStore = defineStore('broadcast', {
   state: () => ({
-    items: [] as { id: number; title: string; content: string }[],
+    items: [] as { id: number; title: string; content: string; createdAt?: number }[],
     /** 首拉是否完成：失败后允许重试，成功后布局内切页不再重复拉。 */
     loaded: false,
     loading: false
@@ -23,8 +23,9 @@ export const useBroadcastStore = defineStore('broadcast', {
       this.loading = true
       try {
         const res = await listActiveBroadcasts()
-        // 倒序（最新在前）是后端给的展示顺序，原样存，弹窗按它列条目。
-        this.items = (res.data?.list || []).map(b => ({ id: b.id, title: b.title, content: b.content }))
+        // 倒序（最新在前）是后端给的展示顺序，原样存，弹窗按它列条目；
+        // createdAt（unix 秒）带上，弹窗每条标发布时间。
+        this.items = (res.data?.list || []).map(b => ({ id: b.id, title: b.title, content: b.content, createdAt: b.createdAt }))
         this.loaded = true
       } finally {
         this.loading = false

@@ -31,6 +31,8 @@ const dayOffset = (days: number) => {
 
 const maintenance = { id: 1, title: '例行维护', content: '今晚 02:00-03:00 停机维护', enabled: true, createdAt: 1700000000 }
 const newModel = { id: 2, title: '新模型上线', content: '', enabled: true, createdAt: 1700000100 }
+/** 今天刚发布的播报（unix 秒，取当前钟点）：验证「新」标与今天时间标签。 */
+const freshNow = (id: number) => ({ id, title: '限时活动', content: '今日充值 9 折', enabled: true, createdAt: Math.floor(Date.now() / 1000) })
 
 const activeList = (items: { id: number }[]) => ({ code: 200, data: { list: items }})
 
@@ -79,6 +81,42 @@ describe('BroadcastDialog 每日播报弹窗', () => {
     expect(wrapper.find('.el-dialog').text()).toContain('例行维护')
     expect(wrapper.find('.el-dialog').text()).toContain('新模型上线')
     expect(localStorage.getItem(LEDGER_KEY)).toBeNull()
+  })
+
+  it('弹窗头下带待确认计数与发布时间：两条待确认 + 每条一行时间', async() => {
+    const wrapper = await mountDialog()
+
+    expect(wrapper.find('.dialog-sub').text()).toContain('2 条待确认')
+    const times = wrapper.findAll('.broadcast-item .item-time').map(t => t.text())
+    expect(times).toHaveLength(2)
+    expect(times[0]).toMatch(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/)
+    // 行形：每条播报带左侧要点圆点
+    expect(wrapper.findAll('.broadcast-item .item-dot').length).toBe(2)
+  })
+
+  it('列表按发布时间倒序：后端给的顺序再乱，最新的也排最上', async() => {
+    // 后端倒序兜底失效时（旧库/手工插行），前端仍按 createdAt 倒序展示
+    mocks.listActiveBroadcasts.mockResolvedValue(activeList([maintenance, newModel]))
+    const wrapper = await mountDialog()
+
+    const titles = wrapper.findAll('.broadcast-item .item-title').map(t => t.text())
+    expect(titles).toEqual(['新模型上线', '例行维护'])
+    // 序号细节：时间前带 1. / 2.
+    expect(wrapper.find('.broadcast-item .time-idx').text()).toBe('1.')
+  })
+
+  it('当天新发布的播报带「新」标与今天时间标签；旧播报不带', async() => {
+    mocks.listActiveBroadcasts.mockResolvedValue(activeList([freshNow(3), maintenance]))
+    const wrapper = await mountDialog()
+
+    const freshRow = wrapper.findAll('.broadcast-item')[0]
+    expect(freshRow.text()).toContain('限时活动')
+    expect(freshRow.find('.item-new').exists()).toBe(true)
+    expect(freshRow.find('.item-time').text()).toContain('今天')
+
+    const oldRow = wrapper.findAll('.broadcast-item')[1]
+    expect(oldRow.find('.item-new').exists()).toBe(false)
+    expect(oldRow.find('.item-time').text()).not.toContain('今天')
   })
 
   it('点确认：账本按今天 + 全部 id 落盘，弹窗收起；同数据再挂不再弹', async() => {

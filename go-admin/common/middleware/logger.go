@@ -89,9 +89,6 @@ func LoggerToFile() gin.HandlerFunc {
 			log.Fields(map[string]interface{}{})
 		}()
 		if c.Request.Method != "OPTIONS" && config.LoggerConfig.EnabledDB && statusCode != 404 {
-			if sensitiveBodyPath(reqUri) {
-				result = "" // the answer holds secrets in the clear: out too
-			}
 			SetDBOperLog(c, clientIP, statusCode, reqUri, reqMethod, latencyTime, body, result, statusBus)
 		}
 	}
@@ -103,22 +100,6 @@ func LoggerToFile() gin.HandlerFunc {
 // write a log row - a 16MB upload allocated about 67MB. The limit also keeps
 // the value inside the column, which is TEXT.
 const operParamLimit = 32 << 10
-
-// sensitiveBodyPath reports whether the request targets an endpoint whose
-// body or answer holds secrets in the clear: pool save (the pool PAT) and
-// channel submission (supplier keys). Even with logger.enableddb switched
-// back on, none of these may reach the operation log.
-func sensitiveBodyPath(uri string) bool {
-	for _, p := range []string{
-		"/nasub/pools",    // body: pool PAT on save
-		"/nasub/channels", // body: supplier keys on submit
-	} {
-		if strings.Contains(uri, p) {
-			return true
-		}
-	}
-	return false
-}
 
 // readOperParam copies the start of the request body for the operation log and
 // leaves the request readable by the handler.
@@ -134,9 +115,6 @@ func readOperParam(c *gin.Context, log *logger.Helper) string {
 	}
 	if c.Request.Body == nil {
 		return ""
-	}
-	if sensitiveBodyPath(c.Request.RequestURI) {
-		return "" // secrets in the clear: never into the operation log
 	}
 
 	rest := c.Request.Body

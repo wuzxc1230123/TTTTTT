@@ -9,8 +9,10 @@ import (
 // BoardCache is the platform board's cached data package (首页数据看板).
 // One row, id fixed at 1: the worker's board round rewrites the whole
 // package every sync, and the read API serves exactly this row — readers
-// never touch the pools, however many pages poll at once. GeneratedAt is
-// both the freshness stamp and the version the front end polls with.
+// never touch the sites, however many pages poll at once. GeneratedAt is
+// both the freshness stamp and the version the front end polls with, and
+// the row's updated_at (touched every round) is the heartbeat that tells a
+// quiet-but-alive writer from a dead one.
 type BoardCache struct {
 	models.Model
 	GeneratedAt int64           // Unix seconds of the round that wrote it

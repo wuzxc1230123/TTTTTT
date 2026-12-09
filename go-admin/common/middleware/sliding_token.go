@@ -55,8 +55,8 @@ func SlidingToken(mw *jwt.GinJWTMiddleware) gin.HandlerFunc {
 //     Timeout + MaxRefresh.
 //
 // Claims are copied verbatim (identity, role, ...) — every claims consumer
-// (nasub supplier_guard, audit) reads the context copy, not the string, so a
-// byte-identical payload keeps them compatible.
+// reads the context copy, not the string, so a byte-identical payload keeps
+// them compatible.
 func reissueToken(mw *jwt.GinJWTMiddleware, c *gin.Context) string {
 	// This app signs symmetrically (AuthInit sets Key only, core defaults the
 	// algorithm to HS256); a public-key setup would need privKey here, which

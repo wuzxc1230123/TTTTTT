@@ -1,0 +1,798 @@
+package service
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/go-admin-team/go-admin-core/v2/logger"
+	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
+	"gorm.io/gorm"
+
+	adminmodels "go-admin/app/admin/models"
+	"go-admin/app/nasub/models"
+	"go-admin/app/nasub/runtime"
+	"go-admin/app/nasub/service/dto"
+)
+
+// keysDB 给密钥测试装库：站点与规则之外，还要模型目录与两张密钥表。
+func keysDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db := siteDB(t)
+	if err := db.AutoMigrate(&models.ModelConfig{}, &models.SupplyKey{}, &models.SupplyKeyChannel{},
+		&models.KeyRequestLog{}, &models.KeyLogCursor{}, &adminmodels.SysUser{}); err != nil {
+		t.Fatalf("migrate supply keys: %v", err)
+	}
+	return db
+}
+
+func keysSvc(db *gorm.DB) *Keys {
+	return &Keys{Service: service.Service{Orm: db, Log: logger.NewHelper(logger.DefaultLogger)}}
+}
+
+func keyPushSvc(db *gorm.DB) *KeyPush {
+	return &KeyPush{Service: service.Service{Orm: db, Log: logger.NewHelper(logger.DefaultLogger)}}
+}
+
+func logSvc(db *gorm.DB) service.Service {
+	return service.Service{Orm: db, Log: logger.NewHelper(logger.DefaultLogger)}
+}
+
+// typeCode 给测试库的一类分类补类型码（生产里由迁移 1831000000000 播种）。
+func typeCode(t *testing.T, db *gorm.DB, value string, code int) {
+	t.Helper()
+	if err := db.Model(&models.ChannelType{}).Where("value = ?", value).
+		Update("type_code", code).Error; err != nil {
+		t.Fatalf("seed type code %s: %v", value, err)
+	}
+}
+
+// seedModelList 给一个分类播两条启用模型。
+func seedModelList(t *testing.T, db *gorm.DB, channelType string, names ...string) {
+	t.Helper()
+	for _, n := range names {
+		if err := db.Create(&models.ModelConfig{ChannelType: channelType, Name: n, Enabled: true}).Error; err != nil {
+			t.Fatalf("seed model %s: %v", n, err)
+		}
+	}
+}
+
+// fakeChannelSite 是一台接受建渠道的站点：记录每次 create 的请求体，可按
+// 需要回复 4xx（确认拒绝）/5xx（歧义失败），search 按需回行（按名找回），
+// /api/log/ 按需回消费日志清单（按页切，新在前），/api/channel/ 清单按需
+// 回渠道行（状态回读对账），status/delete 计数可见。日志同步面另有开关：
+// exportStream 打开导出流（NDJSON），exportTruncate 演练流被截（行交半
+// 数、信封照报全数），exportFailAt 演练流第 N 次请求 500，bareList 演练无
+// items/total 信封的裸数组老部署。
+type fakeChannelSite struct {
+	*httptest.Server
+	mu             sync.Mutex
+	creates        []newapiCreateBody
+	puts           []fakePutBody // 换钥/摘接/配置重推的请求体（钥串断言用）
+	status         int           // create 的应答 HTTP 码（0 = 200 带 ids）
+	bizRefuse      bool          // create 回 HTTP 200 + success=false（new-api 业务拒绝的信封形态）
+	refusePut      bool          // 换钥/配置重推回 HTTP 200 + success=false
+	search         []listedChannelShape
+	logs           []keyLogShape
+	channels       []channelRowShape // 渠道清单（状态回读对账）
+	sets           int               // SetStatus 调用计数
+	deletes        int               // DeleteChannel 调用计数
+	setKeys        int               // SetKey 调用计数
+	nextID         int
+	listHits       int
+	exportStream   bool // /api/log/export 回 NDJSON 流（false = 404，客户端回退分页清单）
+	exportTruncate bool // 导出流只交半数行、信封 count 照报全数
+	exportFailAt   int  // 导出流第 N 次请求回 500（0 = 不失败）
+	bareList       bool // /api/log/ 回裸数组（无 items/total 信封）
+	exportHits     int  // 导出流被请求的次数
+}
+
+// fakePutBody 是 PUT /api/channel/ 请求体的测试解码（SetKey/UpdateChannel）。
+type fakePutBody struct {
+	ID     int    `json:"id"`
+	Name   string `json:"name"`
+	Models string `json:"models"`
+	Key    string `json:"key"`
+	Tag    string `json:"tag"`
+}
+
+// channelRowShape 是渠道清单的一行（状态回读读 status/used_quota）。
+type channelRowShape struct {
+	ID        int    `json:"id"`
+	Name      string `json:"name"`
+	Status    int    `json:"status"`
+	UsedQuota int64  `json:"used_quota"`
+}
+
+// newapiCreateBody 是 create 请求体的测试解码（结构与 newapi.CreateRequest
+// 一致，避免测试包直接依赖客户端内部类型之外的别名）。
+type newapiCreateBody struct {
+	Mode         string `json:"mode"`
+	MultiKeyMode string `json:"multi_key_mode"`
+	Channel      struct {
+		Type    int    `json:"type"`
+		Key     string `json:"key"`
+		Name    string `json:"name"`
+		BaseURL string `json:"base_url"`
+		Models  string `json:"models"`
+		Group   string `json:"group"`
+		Status  int    `json:"status"`
+		Remark  string `json:"remark"`
+		Tag     string `json:"tag"`
+	} `json:"channel"`
+}
+
+type listedChannelShape struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+// keyLogShape 是站点日志清单的一行（与 newapi.LogRow 同形，测试独立解码）。
+type keyLogShape struct {
+	ID               int64  `json:"id"`
+	CreatedAt        int64  `json:"created_at"`
+	Type             int    `json:"type"`
+	Content          string `json:"content"`
+	TokenName        string `json:"token_name"`
+	ModelName        string `json:"model_name"`
+	Quota            int64  `json:"quota"`
+	PromptTokens     int64  `json:"prompt_tokens"`
+	CompletionTokens int64  `json:"completion_tokens"`
+	UseTime          int64  `json:"use_time"`
+	ChannelID        int    `json:"channel"`
+}
+
+// filterLogs 就地过滤出谓词命中的行。
+func filterLogs(all []keyLogShape, keep func(keyLogShape) bool) []keyLogShape {
+	out := all[:0]
+	for _, l := range all {
+		if keep(l) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func newFakeChannelSite(t *testing.T) *fakeChannelSite {
+	t.Helper()
+	f := &fakeChannelSite{nextID: 100}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/channel", func(w http.ResponseWriter, r *http.Request) {
+		f.handleChannel(w, r)
+	})
+	mux.HandleFunc("/api/channel/", func(w http.ResponseWriter, r *http.Request) {
+		f.handleChannel(w, r)
+	})
+	mux.HandleFunc("/api/channel/search", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		rows := f.search
+		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": rows})
+	})
+	// 消费日志清单：按窗口与分页过滤（真站点口径——start/end 闭区间，新在前）
+	mux.HandleFunc("/api/log/export", func(w http.ResponseWriter, r *http.Request) {
+		if !f.exportStream {
+			// fake 不提供导出流：404 = 客户端回退分页清单
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer sk-1" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		f.mu.Lock()
+		f.exportHits++
+		hit := f.exportHits
+		fail := f.exportFailAt > 0 && hit == f.exportFailAt
+		truncate := f.exportTruncate
+		f.mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		all := f.windowLogs(r)
+		total := len(all)
+		if truncate && len(all) > 1 {
+			// 流被截：只交半数行，信封 count 照报全数——同步侧该发现答数
+			// 对不上并回退分页清单
+			all = all[:len(all)/2]
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		bw := bufio.NewWriter(w)
+		for _, l := range all {
+			line, _ := json.Marshal(l)
+			bw.Write(line)
+			bw.WriteByte('\n')
+		}
+		_ = json.NewEncoder(bw).Encode(map[string]any{"success": true, "data": map[string]any{"count": total}})
+		bw.Flush()
+	})
+	mux.HandleFunc("/api/log/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sk-1" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "message": "bad token"})
+			return
+		}
+		all := f.windowLogs(r)
+		page, size := 1, 100
+		if v, err := strconv.Atoi(r.URL.Query().Get("p")); err == nil && v > 0 {
+			page = v
+		}
+		if v, err := strconv.Atoi(r.URL.Query().Get("page_size")); err == nil && v > 0 {
+			size = v
+		}
+		lo := (page - 1) * size
+		if lo > len(all) {
+			lo = len(all)
+		}
+		hi := lo + size
+		if hi > len(all) {
+			hi = len(all)
+		}
+		if f.bareList {
+			// 裸数组形态：信封的 data 直接是数组（无 items/total 字段）
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": all[lo:hi]})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true,
+			"data": map[string]any{"items": all[lo:hi], "total": len(all)}})
+	})
+	f.Server = httptest.NewServer(mux)
+	t.Cleanup(f.Server.Close)
+	return f
+}
+
+// windowLogs 按请求的窗口参数过滤日志（start/end 闭区间，新在前）——
+// /api/log/ 与 /api/log/export 两条路共用同一份真站点口径。
+func (f *fakeChannelSite) windowLogs(r *http.Request) []keyLogShape {
+	f.mu.Lock()
+	all := append([]keyLogShape(nil), f.logs...)
+	f.mu.Unlock()
+	start, _ := strconv.ParseInt(r.URL.Query().Get("start_timestamp"), 10, 64)
+	end, _ := strconv.ParseInt(r.URL.Query().Get("end_timestamp"), 10, 64)
+	if start > 0 {
+		all = filterLogs(all, func(l keyLogShape) bool { return l.CreatedAt >= start })
+	}
+	if end > 0 {
+		all = filterLogs(all, func(l keyLogShape) bool { return l.CreatedAt <= end })
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].CreatedAt > all[j].CreatedAt })
+	return all
+}
+
+func (f *fakeChannelSite) handleChannel(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer sk-1" {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "message": "bad token"})
+		return
+	}
+	// 状态下发（POST /api/channel/<id>/status）
+	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/status") {
+		f.mu.Lock()
+		f.sets++
+		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": true})
+		return
+	}
+	// 渠道测试（GET /api/channel/test/<id>）
+	if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/test/") {
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "message": "测试通过", "time": 1.2})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet: // 清单/探测（Ping）/状态回读翻页
+		f.mu.Lock()
+		f.listHits++
+		all := append([]channelRowShape(nil), f.channels...)
+		f.mu.Unlock()
+		pageSize := 1
+		if v, err := strconv.Atoi(r.URL.Query().Get("page_size")); err == nil && v > 0 {
+			pageSize = v
+		}
+		lo := 0
+		if v, err := strconv.Atoi(r.URL.Query().Get("p")); err == nil && v > 1 {
+			lo = (v - 1) * pageSize
+		}
+		if lo > len(all) {
+			lo = len(all)
+		}
+		hi := lo + pageSize
+		if hi > len(all) {
+			hi = len(all)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true,
+			"data": map[string]any{"items": all[lo:hi], "total": len(all)}})
+	case http.MethodDelete: // 撤下（幂等，缺 id 也不报错）
+		f.mu.Lock()
+		f.deletes++
+		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": nil})
+	case http.MethodPut: // 换钥/配置重推（PATCH 语义）
+		var body fakePutBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.mu.Lock()
+		refuse := f.refusePut
+		f.puts = append(f.puts, body)
+		f.setKeys++
+		f.mu.Unlock()
+		if refuse {
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "message": "无权进行该操作"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": nil})
+	case http.MethodPost:
+		var body newapiCreateBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.mu.Lock()
+		status := f.status
+		bizRefuse := f.bizRefuse
+		f.creates = append(f.creates, body)
+		f.nextID++
+		id := f.nextID
+		f.mu.Unlock()
+		if status != 0 {
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "message": "refused by fake"})
+			return
+		}
+		if bizRefuse {
+			// new-api 业务拒绝的信封形态：HTTP 200 + success=false（Rejected Status 0）
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "message": "分组不存在或不合法"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"ids": []int{id}}})
+	}
+}
+
+func (f *fakeChannelSite) snapshot() (body []newapiCreateBody, status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]newapiCreateBody(nil), f.creates...), f.status
+}
+
+// snapshotPuts 换钥/摘接重写的请求体清单（钥串断言用）。
+func (f *fakeChannelSite) snapshotPuts() []fakePutBody {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakePutBody(nil), f.puts...)
+}
+
+// enabledSiteWithRule 造一台启用站点 + 一条启用规则（分组/分流/明细按参），
+// 返回站点 id。
+func enabledSiteWithRule(t *testing.T, db *gorm.DB, url, group string, split int,
+	modelsLine []dto.SiteRuleModel) int {
+	t.Helper()
+	s := siteSvc(db)
+	view, err := s.Create(context.Background(), dto.SiteControl{
+		Name: "密钥站-" + strings.TrimPrefix(url, "http://"), BaseUrl: url,
+		Platform: models.PlatformNewAPIToken, Token: "sk-1",
+	}, 1, "a")
+	if err != nil {
+		t.Fatalf("create site: %v", err)
+	}
+	if err := s.AddRule(context.Background(), view.Id, dto.SitePushRuleAddReq{
+		ChannelType: "anthropic", GroupName: group, Split: split, Models: modelsLine,
+	}); err != nil {
+		t.Fatalf("add rule: %v", err)
+	}
+	if err := s.SetRuleStatus(context.Background(), view.Id, "anthropic", true); err != nil {
+		t.Fatalf("enable rule: %v", err)
+	}
+	return view.Id
+}
+
+// 上传：批量逐行去重、自动标签、冻结规则口径、子表任务面、幂等回放。
+func TestSupplyKeysCreateLifecycle(t *testing.T) {
+	f := newFakeChannelSite(t)
+	db := keysDB(t)
+	typeCode(t, db, "anthropic", 14)
+	seedModelList(t, db, "anthropic", "claude-opus-4-5", "glm-4")
+	// 规则明细：opus 启用（0.8 折扣），glm 停用（不推）——可推模型只剩 opus
+	enabledSiteWithRule(t, db, f.URL, "vip", 2, []dto.SiteRuleModel{
+		{Model: "claude-opus-4-5", Rate: 0.8, Enabled: true},
+		{Model: "glm-4", Rate: 0, Enabled: false},
+	})
+
+	s := keysSvc(db)
+	ctx := context.Background()
+	res, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
+		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		Key: "sk-a\nsk-b\n\nsk-a\n", RequestID: "req-1",
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if res.KeyCount != 2 {
+		t.Fatalf("key count = %d, want 2（空行丢弃、重复行去重）", res.KeyCount)
+	}
+	if res.Replayed {
+		t.Fatal("first submit must not be a replay")
+	}
+	// 自动标签：PushName 口径「-YYYYMMDD-HHMMSS-rand4」
+	if res.Label == "" || len(res.Label) < len("20060102-150405")+5 {
+		t.Fatalf("auto label = %q, want timestamp+rand shape", res.Label)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].SiteName == "" || res.Matches[0].Group != "vip" ||
+		res.Matches[0].Split != 2 || res.Matches[0].Models != 1 || res.Matches[0].Keys != 2 {
+		t.Fatalf("matches = %+v, want one rule with group vip/split 2/1 model/2 keys", res.Matches)
+	}
+	if res.Tasks != 2 || len(res.Skipped) != 0 {
+		t.Fatalf("tasks = %d skipped = %+v, want 2 tasks no skips", res.Tasks, res.Skipped)
+	}
+
+	// 主表与子表：密文不是明文且可解封；子表冻结 group/split/模型、pending
+	var keyRows []models.SupplyKey
+	if err := db.Find(&keyRows).Error; err != nil {
+		t.Fatalf("load keys: %v", err)
+	}
+	if len(keyRows) != 2 {
+		t.Fatalf("key rows = %d, want 2", len(keyRows))
+	}
+	box, err := runtime.MasterBox()
+	if err != nil {
+		t.Fatalf("master box: %v", err)
+	}
+	plain := map[string]bool{}
+	for i := range keyRows {
+		if keyRows[i].OwnerUserId != 7 || keyRows[i].SubmitId != "req-1" || keyRows[i].Label != res.Label {
+			t.Fatalf("key row %d = %+v", i, keyRows[i])
+		}
+		raw, err := box.Open("supply_key", keyRows[i].KeySealed)
+		if err != nil {
+			t.Fatalf("open sealed key: %v", err)
+		}
+		plain[string(raw)] = true
+		if strings.Contains(string(keyRows[i].KeySealed), "sk-a") {
+			t.Fatalf("sealed key leaks plaintext: %q", keyRows[i].KeySealed)
+		}
+	}
+	if !plain["sk-a"] || !plain["sk-b"] {
+		t.Fatalf("sealed roundtrip lost keys: %v", plain)
+	}
+
+	var subs []models.SupplyKeyChannel
+	if err := db.Order("id ASC").Find(&subs).Error; err != nil {
+		t.Fatalf("load subs: %v", err)
+	}
+	if len(subs) != 2 {
+		t.Fatalf("sub rows = %d, want 2", len(subs))
+	}
+	for i := range subs {
+		if subs[i].State != models.SupplyKeyChannelPending || subs[i].Split != 2 ||
+			subs[i].GroupName != "vip" || subs[i].ChannelName == "" || subs[i].Remark == "" {
+			t.Fatalf("sub row %d = %+v", i, subs[i])
+		}
+		if subs[i].Models != `["claude-opus-4-5"]` {
+			t.Fatalf("sub row %d models = %s, want rule-blocked glm dropped", i, subs[i].Models)
+		}
+	}
+
+	// 幂等回放：同 requestId 再交 = 回放，不新增行
+	res2, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
+		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		Key: "sk-a\nsk-b\n", RequestID: "req-1",
+	})
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if !res2.Replayed || res2.KeyCount != 2 || res2.Label != res.Label {
+		t.Fatalf("replay result = %+v", res2)
+	}
+	var n int64
+	db.Model(&models.SupplyKey{}).Count(&n)
+	if n != 2 {
+		t.Fatalf("rows after replay = %d, want 2", n)
+	}
+}
+
+// 停用规则与空模型面进 skipped；无任何命中整单拒绝。
+func TestSupplyKeysCreateSkipsAndNoMatch(t *testing.T) {
+	f := newFakeChannelSite(t)
+	db := keysDB(t)
+	typeCode(t, db, "anthropic", 14)
+	seedModelList(t, db, "anthropic", "claude-opus-4-5")
+	s := siteSvc(db)
+	ctx := context.Background()
+	view, err := s.Create(ctx, dto.SiteControl{
+		Name: "规则站", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken, Token: "sk-1",
+	}, 1, "a")
+	if err != nil {
+		t.Fatalf("create site: %v", err)
+	}
+	// 规则未启用（出厂态）
+	if err := s.AddRule(ctx, view.Id, dto.SitePushRuleAddReq{
+		ChannelType: "anthropic", GroupName: "default", Split: 1,
+	}); err != nil {
+		t.Fatalf("add rule: %v", err)
+	}
+	ks := keysSvc(db)
+	// 规则未启用：不落库，整单拒绝且原因带上「推送规则未启用」
+	_, err = ks.Create(ctx, 1, dto.SupplyKeyCreateReq{
+		ChannelType: "anthropic", Mode: models.SupplyKeyModeSingle, Key: "sk-x", RequestID: "r0",
+	})
+	if err == nil || !strings.Contains(err.Error(), "推送规则未启用") {
+		t.Fatalf("disabled rule: err = %v", err)
+	}
+
+	// 启用规则但模型明细把目录名单全停：无可推模型 → 拒绝且原因点名
+	if err := s.AddRule(ctx, view.Id, dto.SitePushRuleAddReq{
+		ChannelType: "openai", GroupName: "default", Split: 1,
+		Models: []dto.SiteRuleModel{{Model: "gpt-4o", Rate: 1, Enabled: false}},
+	}); err != nil {
+		t.Fatalf("add openai rule: %v", err)
+	}
+	typeCode(t, db, "openai", 1)
+	seedModelList(t, db, "openai", "gpt-4o")
+	if err := s.SetRuleStatus(ctx, view.Id, "openai", true); err != nil {
+		t.Fatalf("enable openai rule: %v", err)
+	}
+	_, err = ks.Create(ctx, 1, dto.SupplyKeyCreateReq{
+		ChannelType: "openai", Mode: models.SupplyKeyModeSingle, Key: "sk-y", RequestID: "r1",
+	})
+	if err == nil || !strings.Contains(err.Error(), "无可推模型") {
+		t.Fatalf("starved rule: err = %v", err)
+	}
+
+	// 分类停用：整单拒绝
+	if err := db.Model(&models.ChannelType{}).Where("value = ?", "openai").
+		Update("enabled", false).Error; err != nil {
+		t.Fatalf("disable openai: %v", err)
+	}
+	_, err = ks.Create(ctx, 1, dto.SupplyKeyCreateReq{
+		ChannelType: "openai", Mode: models.SupplyKeyModeSingle, Key: "sk-z", RequestID: "r2",
+	})
+	if err == nil || !strings.Contains(err.Error(), "渠道分类不存在或已停用") {
+		t.Fatalf("disabled type: err = %v", err)
+	}
+
+	// 类型码缺失：整单拒绝
+	_, err = ks.Create(ctx, 1, dto.SupplyKeyCreateReq{
+		ChannelType: "vertexai_claude", Mode: models.SupplyKeyModeSingle, Key: "sk-w", RequestID: "r3",
+	})
+	if err == nil || !strings.Contains(err.Error(), "未配置类型码") {
+		t.Fatalf("missing type code: err = %v", err)
+	}
+
+	// 全部规则都不接单（该分类无任何规则行）：整单拒绝
+	typeCode(t, db, "awsb", 33)
+	_, err = ks.Create(ctx, 1, dto.SupplyKeyCreateReq{
+		ChannelType: "awsb", Mode: models.SupplyKeyModeSingle, Key: "sk-v", RequestID: "r4",
+	})
+	if err == nil || !strings.Contains(err.Error(), "没有启用的站点规则") {
+		t.Fatalf("no rules: err = %v", err)
+	}
+}
+
+// 表单边界：mode、single 多行、批量行数上限、标签长度。
+func TestSupplyKeysParseAndValidate(t *testing.T) {
+	if _, err := parseSubmitKeys("bogus", "sk-a"); err == nil || !strings.Contains(err.Error(), "mode 只能") {
+		t.Fatalf("bogus mode: err = %v", err)
+	}
+	if _, err := parseSubmitKeys(models.SupplyKeyModeSingle, "sk-a\nsk-b"); err == nil ||
+		!strings.Contains(err.Error(), "单个上传只能填一个密钥") {
+		t.Fatalf("single multi-line: err = %v", err)
+	}
+	keys, err := parseSubmitKeys(models.SupplyKeyModeSingle, "{\n  \"key\": \"v\"\n}")
+	if err != nil || len(keys) != 1 {
+		t.Fatalf("single JSON credential: keys = %v err = %v", keys, err)
+	}
+	many := make([]string, models.SupplyKeyMaxLines+1)
+	for i := range many {
+		many[i] = "sk-" + string(rune('a'+i%26)) + string(rune('0'+i/26))
+	}
+	_, err = parseSubmitKeys(models.SupplyKeyModeBatch, strings.Join(many, "\n"))
+	if err == nil || !strings.Contains(err.Error(), "一次最多上传 50 把密钥") {
+		t.Fatalf("over cap: err = %v", err)
+	}
+	if _, err = parseSubmitKeys(models.SupplyKeyModeBatch, ""); err == nil ||
+		!strings.Contains(err.Error(), "请粘贴密钥") {
+		t.Fatalf("empty: err = %v", err)
+	}
+	if _, err = validSubmitLabel(strings.Repeat("标", models.SupplyKeyLabelMax+1)); err == nil ||
+		!strings.Contains(err.Error(), "标签须为") {
+		t.Fatalf("long label: err = %v", err)
+	}
+	if label, err := validSubmitLabel(" 七月批次 "); err != nil || label != "七月批次" {
+		t.Fatalf("trim label = %q err = %v", label, err)
+	}
+	if label, err := validSubmitLabel(""); err != nil || label != "" {
+		t.Fatalf("empty label = %q err = %v", label, err)
+	}
+}
+
+// PushName：唯一性（随机段）、格式与空标签口径。
+func TestPushName(t *testing.T) {
+	a, b := PushName("七月"), PushName("七月")
+	if a == b {
+		t.Fatalf("push names collide: %s", a)
+	}
+	// 「标签-日期-时间-随机码」四段，随机段 6 位
+	parts := strings.Split(a, "-")
+	if len(parts) != 4 || parts[0] != "七月" || len(parts[3]) != 6 {
+		t.Fatalf("push name shape = %q", a)
+	}
+	// 空标签 = 纯「日期-时间-随机码」三段，不挂前导连接符
+	empty := PushName("")
+	eParts := strings.Split(empty, "-")
+	if len(eParts) != 3 || eParts[0] == "" || len(eParts[2]) != 6 {
+		t.Fatalf("empty-seed name = %q, want date-time-rand6 without leading dash", empty)
+	}
+	// 满长标签（40 字符）生成名 ≤63：落 new-api 128 与 label 列 64 之内
+	long := PushName(strings.Repeat("标", models.SupplyKeyLabelMax))
+	if n := len([]rune(long)); n > 63 {
+		t.Fatalf("long-label name = %d runes, want ≤63", n)
+	}
+}
+
+// 查询：清单按提交聚合（计数现查）、过滤、分页；渠道明细归属校验与状态过滤。
+func TestSupplyKeysListAndChannels(t *testing.T) {
+	f := newFakeChannelSite(t)
+	db := keysDB(t)
+	typeCode(t, db, "anthropic", 14)
+	seedModelList(t, db, "anthropic", "claude-opus-4-5")
+	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
+
+	s := keysSvc(db)
+	ctx := context.Background()
+	// 提交一：三把密钥 → 3 个任务；提交二：一把 → 1 个任务
+	res1, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
+		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		Key: "sk-a\nsk-b\nsk-c", RequestID: "req-1", Label: "七月批次",
+	})
+	if err != nil {
+		t.Fatalf("submit 1: %v", err)
+	}
+	res2, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
+		ChannelType: "anthropic", Mode: models.SupplyKeyModeSingle,
+		Key: "sk-d", RequestID: "req-2",
+	})
+	if err != nil {
+		t.Fatalf("submit 2: %v", err)
+	}
+	// 模拟 worker 推进：提交一 1 建 1 败 1 待
+	var subs1 []models.SupplyKeyChannel
+	if err := db.Joins("JOIN nasub_supply_key k ON k.id = nasub_supply_key_channel.supply_key_id").
+		Where("k.submit_id = ?", "req-1").Order("nasub_supply_key_channel.id ASC").
+		Find(&subs1).Error; err != nil {
+		t.Fatalf("load subs: %v", err)
+	}
+	if len(subs1) != 3 {
+		t.Fatalf("subs of req-1 = %d, want 3", len(subs1))
+	}
+	states := map[int]string{subs1[0].Id: models.SupplyKeyChannelCreated, subs1[1].Id: models.SupplyKeyChannelFailed}
+	for id, st := range states {
+		if err := db.Model(&models.SupplyKeyChannel{}).Where("id = ?", id).Update("state", st).Error; err != nil {
+			t.Fatalf("set state: %v", err)
+		}
+	}
+
+	// 清单：按提交聚合，最新在前；计数现查
+	list := make([]dto.SupplyKeyItem, 0)
+	var count int64
+	if err := s.List(ctx, 7, dto.SupplyKeyGetPageReq{}, &list, &count); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if count != 2 || len(list) != 2 {
+		t.Fatalf("count=%d len=%d, want 2/2", count, len(list))
+	}
+	first, second := list[0], list[1]
+	if first.SubmitId != "req-2" || first.KeyCount != 1 || first.Tasks != 1 || first.Pending != 1 {
+		t.Fatalf("row(req-2) = %+v, want 1 key 1 task pending", first)
+	}
+	if second.SubmitId != "req-1" || second.Label != res1.Label || second.KeyCount != 3 ||
+		second.Tasks != 3 || second.Pending != 1 || second.Pushed != 1 || second.Failed != 1 {
+		t.Fatalf("row(req-1) = %+v, want 3 keys / 1待1建1败", second)
+	}
+	_ = res2
+
+	// 状态聚合：一把停用整批按停用（保守口径），全启用才算启用
+	if err := db.Model(&models.SupplyKey{}).Where("submit_id = ? AND line_no = ?", "req-1", 1).
+		Update("status", models.SupplyKeyStatusOff).Error; err != nil {
+		t.Fatalf("disable one key: %v", err)
+	}
+	list = make([]dto.SupplyKeyItem, 0)
+	if err := s.List(ctx, 7, dto.SupplyKeyGetPageReq{}, &list, &count); err != nil {
+		t.Fatalf("relist: %v", err)
+	}
+	if list[1].Status != models.SupplyKeyStatusOff || list[0].Status != models.SupplyKeyStatusOn {
+		t.Fatalf("status = %d/%d, want req-1 off（混合批次）/ req-2 on", list[1].Status, list[0].Status)
+	}
+
+	// 过滤：分类精确、标签模糊
+	list = make([]dto.SupplyKeyItem, 0)
+	if err := s.List(ctx, 7, dto.SupplyKeyGetPageReq{ChannelType: "openai"}, &list, &count); err != nil {
+		t.Fatalf("list by type: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("openai filter count = %d, want 0", count)
+	}
+	if err := s.List(ctx, 7, dto.SupplyKeyGetPageReq{Label: "七月"}, &list, &count); err != nil {
+		t.Fatalf("list by label: %v", err)
+	}
+	if count != 1 || list[0].SubmitId != "req-1" {
+		t.Fatalf("label filter = %d rows, want only req-1", count)
+	}
+
+	// 分页：pageSize=1 只回最新一条，总数仍 2
+	list = make([]dto.SupplyKeyItem, 0)
+	page := dto.SupplyKeyGetPageReq{}
+	page.PageIndex, page.PageSize = 1, 1
+	if err := s.List(ctx, 7, page, &list, &count); err != nil {
+		t.Fatalf("paged list: %v", err)
+	}
+	if count != 2 || len(list) != 1 || list[0].SubmitId != "req-2" {
+		t.Fatalf("paged = count %d rows %d first %s", count, len(list), list[0].SubmitId)
+	}
+
+	// 渠道明细：全部 3 行，站点名带上；state 过滤只回命中行
+	channels := make([]dto.SupplyKeyChannelItem, 0)
+	pageReq := dto.SupplyKeyChannelGetReq{SubmitId: "req-1"}
+	if err := s.KeyChannels(ctx, 7, pageReq, &channels, &count); err != nil {
+		t.Fatalf("channels: %v", err)
+	}
+	if count != 3 || len(channels) != 3 || channels[0].SiteName == "" ||
+		channels[0].Models != 1 || channels[0].GroupName != "vip" {
+		t.Fatalf("channels = count %d first %+v", count, channels[0])
+	}
+	pageReq.State = models.SupplyKeyChannelFailed
+	if err := s.KeyChannels(ctx, 7, pageReq, &channels, &count); err != nil {
+		t.Fatalf("channels by state: %v", err)
+	}
+	if count != 1 || channels[0].State != models.SupplyKeyChannelFailed {
+		t.Fatalf("failed filter = %d rows state %s", count, channels[0].State)
+	}
+
+	// 归属：别人的提交查不到（同一口径「提交不存在」）
+	pageReq = dto.SupplyKeyChannelGetReq{SubmitId: "req-1"}
+	if err := s.KeyChannels(ctx, 8, pageReq, &channels, &count); err == nil ||
+		!strings.Contains(err.Error(), "提交不存在") {
+		t.Fatalf("foreign submit: err = %v", err)
+	}
+	// 清单同理只回自己的
+	if err := s.List(ctx, 8, dto.SupplyKeyGetPageReq{}, &list, &count); err != nil {
+		t.Fatalf("foreign list: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("foreign list count = %d, want 0", count)
+	}
+}
+
+// 上号选项：只有「启用站点 × 启用规则 × 有可推模型 × 有类型码」的分类
+// 进候选（工作台门 /upload-options 的口径），groups/models 是命中并集
+// （glm 停用行剔除）；目录里其余分类无类型码/无规则，一个都进不来。
+func TestSupplyKeysUploadOptions(t *testing.T) {
+	f := newFakeChannelSite(t)
+	db := keysDB(t)
+	typeCode(t, db, "anthropic", 14)
+	seedModelList(t, db, "anthropic", "claude-opus-4-5", "glm-4")
+	enabledSiteWithRule(t, db, f.URL, "vip", 2, []dto.SiteRuleModel{
+		{Model: "claude-opus-4-5", Rate: 0.8, Enabled: true},
+		{Model: "glm-4", Rate: 0, Enabled: false},
+	})
+
+	s := keysSvc(db)
+	list := make([]dto.SupplyKeyUploadOption, 0)
+	if err := s.UploadOptions(context.Background(), &list); err != nil {
+		t.Fatalf("upload options: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("options = %+v, want exactly the anthropic row", list)
+	}
+	got := list[0]
+	if got.Value != "anthropic" || got.TypeCode != 14 || got.Name == "" {
+		t.Fatalf("option = %+v, want anthropic with type code 14", got)
+	}
+	if len(got.Groups) != 1 || got.Groups[0] != "vip" {
+		t.Fatalf("groups = %v, want [vip]", got.Groups)
+	}
+	if len(got.Models) != 1 || got.Models[0] != "claude-opus-4-5" {
+		t.Fatalf("models = %v, want [claude-opus-4-5] (disabled glm dropped)", got.Models)
+	}
+}

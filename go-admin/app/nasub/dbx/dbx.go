@@ -1,13 +1,17 @@
-// Package dbx is the nasub-wide query-shape vocabulary: the pagination and
-// enabled-filter scopes every hand-written list shares. Both service and
-// service/channels import it — a leaf on purpose (it must never grow a
-// dependency back into either).
+// Package dbx is the nasub-wide query-shape vocabulary: the pagination,
+// enabled-filter scopes and LIKE escaping every hand-written list shares.
+// It is a leaf on purpose (it must never grow a dependency back into the
+// business packages).
 //
-// nasub 各手写列表共用的查询形状：分页与启用过滤 scope。service 与
-// service/channels 两边都引它——刻意保持叶子包（不得反向依赖任何业务包）。
+// nasub 各手写列表共用的查询形状：分页、启用过滤 scope 与 LIKE 转义。
+// 刻意保持叶子包（不得反向依赖任何业务包）。
 package dbx
 
-import "gorm.io/gorm"
+import (
+	"strings"
+
+	"gorm.io/gorm"
+)
 
 // PageScope applies the server-side page window: LIMIT pageSize OFFSET
 // (pageIndex-1)*pageSize. The dto's GetPageIndex/GetPageSize carry the
@@ -56,4 +60,13 @@ func ToggleScope(q *gorm.DB, col, v string) *gorm.DB {
 		return q.Where(col+" = ?", false)
 	}
 	return q
+}
+
+// EscapeLike 把用户输入收进 LIKE 的字面义：通配符 % 与 _ 和转义符本身都转
+// 义（反斜杠必须翻倍 \\——不翻倍时输入里的 \ 会与后随字符组成转义序列，
+// a\b 被读成字面 ab、a\% 丢掉反斜杠），SQL 侧每处 LIKE 带 ESCAPE '\'（MySQL
+// 的默认转义符即反斜杠；sqlite 需显式子句）。不转义时用户输入的 % _ 会当通
+// 配符生效——模糊匹配变成噪音滤镜，输入 "_" 会命中一切单字符位。
+func EscapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.TrimSpace(s))
 }

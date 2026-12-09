@@ -1,13 +1,12 @@
 /**
- * The home page: the platform data board. A background worker aggregates the
- * sites into a cached package the page polls; the copy covers the board's
- * title, metric cards and chart toggles only.
+ * Console: the platform board. Data is aggregated by the backend worker on
+ * a timer (one cached package); the page only polls that cache. The copy
+ * covers the board's title, metric cards and chart toggles.
  */
 export default {
   board: {
     title: 'Platform Board',
-    desc: 'Usage and spend aggregated across every site on the platform — not your own accounts. For your own usage, see your settlement records.',
-    descPortal: 'Usage and spend of the sites your channels sit on — the numbers are site-wide totals, not your own accounts. For your own usage, see your settlement records.',
+    desc: 'Usage and spend aggregated across every enabled site: the cards read the last 24 hours, the chart goes back by hour/day/week. Synced by the backend on a timer; disabled sites are no longer counted.',
     allSites: 'All sites',
     offline: 'offline',
     syncedAt: 'Updated at',
@@ -19,9 +18,7 @@ export default {
     tokens: 'Tokens',
     rpm: 'Avg RPM',
     tpm: 'Avg TPM',
-    online: 'Online accounts',
     last24: 'Last 24h',
-    current: 'Now',
     rpmDesc: 'requests per minute',
     tpmDesc: 'tokens per minute',
     modelSpend: 'Spend by model',

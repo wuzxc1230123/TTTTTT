@@ -35,38 +35,46 @@ type auditRoute struct {
 }
 
 var auditRoutes = map[string]auditRoute{
-	// key = "METHOD " + gin 路由模板（c.FullPath()）
-	// channels（后台与工作台共用；六条主写路径服务层已记）
-	"POST /api/v1/nasub/channels":                                {action: "channel.create", target: "channel", covered: true},
-	"POST /api/v1/nasub/channels/:id/test":                       {action: "channel.test", target: "channel", idParam: "id", covered: true},
-	"POST /api/v1/nasub/channels/:id/status":                     {action: "channel.status", target: "channel", idParam: "id", covered: true},
-	"PUT /api/v1/nasub/channels/:id/key":                         {action: "channel.edit", target: "channel", idParam: "id", covered: true},
-	"POST /api/v1/nasub/channels/:id/placements/:pool_id/retry":  {action: "channel.placement_retry", target: "channel", idParam: "id", covered: true},
-	// 特殊折扣申请（发起=工作台侧写，审批服务层已记 covered）
-	"POST /api/v1/nasub/portal/rate-applies":                     {action: "rate.apply", target: "rate_apply", covered: true},
-	"POST /api/v1/nasub/rate-applies/:id/review":                 {action: "rate.review", target: "rate_apply", idParam: "id", covered: true},
-	// pools（后台）
-	"POST /api/v1/nasub/pools":      {action: "pool.create", target: "pool", covered: true},
-	"PUT /api/v1/nasub/pools/:id":   {action: "pool.update", target: "pool", idParam: "id", covered: true},
-	"POST /api/v1/nasub/pools/test": {action: "pool.test", target: "pool"},
-	// templates（后台）
-	"POST /api/v1/nasub/templates":           {action: "template.create", target: "template", covered: true},
-	"PUT /api/v1/nasub/templates/:id":        {action: "template.update", target: "template", idParam: "id", covered: true},
-	"PUT /api/v1/nasub/templates/:id/status": {action: "template.status", target: "template", idParam: "id", covered: true},
-	// users（供应商身份/结算，后台）
-	"POST /api/v1/nasub/users":            {action: "user.create_supplier", target: "user", covered: true},
-	"POST /api/v1/nasub/users/:id/supplier":   {action: "user.supplier", target: "user", idParam: "id", covered: true},
-	"DELETE /api/v1/nasub/users/:id/supplier": {action: "user.unsupplier", target: "user", idParam: "id", covered: true},
-	"POST /api/v1/nasub/users/:id/settlements": {action: "settlement.create", target: "settlement", covered: true},
-	// 折扣直调（供应商管理页折扣弹窗）：设定/恢复都动计价，服务层已记
-	// （rate.grant / rate.revoke，detail 带用户/分组/折扣/作废条数）
-	"PUT /api/v1/nasub/users/:id/rates":              {action: "rate.grant", target: "rate_apply", idParam: "id", covered: true},
-	"DELETE /api/v1/nasub/users/:id/rates/:groupId":  {action: "rate.revoke", target: "rate_apply", idParam: "id", covered: true},
-	// type-models（后台）
-	"PUT /api/v1/nasub/type-models/:channel_type": {action: "type_models.save", target: "type_model", idParam: "channel_type", covered: true},
-	// proxy-pool（后台）：入库/删除服务层已记（proxy_pool.save/delete）
-	"POST /api/v1/nasub/proxy-pool":       {action: "proxy_pool.save", target: "proxy", covered: true},
-	"DELETE /api/v1/nasub/proxy-pool/:id": {action: "proxy_pool.delete", target: "proxy", idParam: "id", covered: true},
+	// key = "METHOD " + gin 路由模板（c.FullPath()）。播报与模型配置的写
+	// 操作都无服务层埋点，全部走中间件兜底；这里只给动作起更精确的名，
+	// covered 保持 false——成功与失败都由中间件记账。
+	"POST /api/v1/nasub/model-configs":        {action: "modelconfig.add", target: "modelconfig"},
+	"POST /api/v1/nasub/model-configs/status": {action: "modelconfig.status", target: "modelconfig"},
+	// sites（后台）：站点的写与测试（test 会触发对站点的真实联网）都走
+	// 中间件兜底记账——探测失败被拒的写同样留痕。
+	"POST /api/v1/nasub/sites":            {action: "site.create", target: "site"},
+	"PUT /api/v1/nasub/sites/:id":         {action: "site.update", target: "site", idParam: "id"},
+	"POST /api/v1/nasub/sites/:id/status": {action: "site.status", target: "site", idParam: "id"},
+	"POST /api/v1/nasub/sites/:id/test":   {action: "site.test", target: "site", idParam: "id"},
+	// 推送规则（后台）：保存与启停都记账（目标记到规则行所属的站点）。
+	"PUT /api/v1/nasub/sites/:id/push-rules":              {action: "site.rule_save", target: "site_rule", idParam: "id"},
+	"POST /api/v1/nasub/sites/:id/push-rules/:rid/status": {action: "site.rule_status", target: "site_rule", idParam: "rid"},
+	// 子账号（后台）：写路径都记账——账号凭据在 body 里，中间件不读。
+	"POST /api/v1/nasub/sub-suppliers":            {action: "subsupplier.create", target: "sub_supplier"},
+	"PUT /api/v1/nasub/sub-suppliers/:id":         {action: "subsupplier.update", target: "sub_supplier", idParam: "id"},
+	"POST /api/v1/nasub/sub-suppliers/:id/status": {action: "subsupplier.status", target: "sub_supplier", idParam: "id"},
+	// 子账号（工作台）：供应商自己养名下子供应商——同口径的三个写路径，
+	// 与后台那组分流只差路由前缀，审计动作名共用（actor 区分了两边）。
+	"POST /api/v1/nasub/portal/sub-suppliers":            {action: "subsupplier.create", target: "sub_supplier"},
+	"PUT /api/v1/nasub/portal/sub-suppliers/:id":         {action: "subsupplier.update", target: "sub_supplier", idParam: "id"},
+	"POST /api/v1/nasub/portal/sub-suppliers/:id/status": {action: "subsupplier.status", target: "sub_supplier", idParam: "id"},
+	// 供应商（后台）：创建与启停记账（同子供应商口径——账号凭据在 body 里）。
+	"POST /api/v1/nasub/suppliers":            {action: "supplier.create", target: "supplier"},
+	"POST /api/v1/nasub/suppliers/:id/status": {action: "supplier.status", target: "supplier", idParam: "id"},
+	// 折扣分组（后台）：组的写与明细整批替换都记账。
+	"POST /api/v1/nasub/discount-groups":            {action: "discountgroup.create", target: "discount_group"},
+	"PUT /api/v1/nasub/discount-groups/:id":         {action: "discountgroup.update", target: "discount_group", idParam: "id"},
+	"POST /api/v1/nasub/discount-groups/:id/status": {action: "discountgroup.status", target: "discount_group", idParam: "id"},
+	"PUT /api/v1/nasub/discount-groups/:id/details": {action: "discountgroup.details", target: "discount_group", idParam: "id"},
+	// 上传密钥（工作台）：密钥在 body 里，中间件不读——只记谁传了、成功与否。
+	"POST /api/v1/nasub/keys": {action: "supplykey.create", target: "supply_key"},
+	// 密钥生命周期（工作台）：停用启用/换钥/撤下/重推/测试都记账（body
+	// 里的密钥不读）。
+	"POST /api/v1/nasub/keys/status":       {action: "supplykey.status", target: "supply_key"},
+	"PUT /api/v1/nasub/keys/content":       {action: "supplykey.content", target: "supply_key"},
+	"POST /api/v1/nasub/keys/offline":      {action: "supplykey.offline", target: "supply_key"},
+	"POST /api/v1/nasub/keys/repush":       {action: "supplykey.repush", target: "supply_key"},
+	"POST /api/v1/nasub/keys/channel-test": {action: "supplykey.test", target: "supply_key_channel"},
 }
 
 // auditPrefix 是 nasub 路由模板的公共前缀：中间件只看本模块的路由。

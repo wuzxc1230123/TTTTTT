@@ -1,11 +1,11 @@
-# AGENTS.md — NaSub 前端
+# AGENTS.md — go-admin 前端（框架 + 播报）
 
 > 给 AI 编码工具与新贡献者的约定。**只写"不遵守就会出错"的规则**;依赖版本以
 > `package.json` 为准,命令以其 `scripts` 为准,此处不复述,避免与代码脱节。
 >
-> 列表页参照物:`src/views/nasub/pools/index.vue`(标准形态)与
-> `src/views/admin/sys-user/index.vue`(复杂形态);面板类参照
-> `src/components/nasub/ChannelsPanel.vue`。本文与代码冲突时,以代码为准。
+> 列表页参照物:`src/views/admin/sys-user/index.vue`(标准形态)与
+> `src/views/nasub/admin/broadcasts/index.vue`(薄壳 + 面板形态);面板类参照
+> `src/components/nasub/BroadcastPanel.vue`。本文与代码冲突时,以代码为准。
 
 ## 页面结构
 
@@ -145,17 +145,17 @@ export function listUser(query: SysUserQuery & PageQuery) {
 ```
 
 类型参数描述**信封**(`{ code, data, msg }`),拦截器返回的就是这层。
-nasub 的 api 集中在 `src/api/nasub/index.ts`。
+nasub 的 api 集中在 `src/api/nasub/index.ts`(目前只有播报一组)。
 
 **上传文件必须传 `FormData`**——拦截器据此跳过 Content-Type,交浏览器写
 boundary;手工设头文件会被序列化成 JSON 丢失。
-**下载带鉴权的文件**(CSV 导出)用裸 axios + Bearer 拿 Blob——`window.open`
-带不了 Authorization 头,参照 `src/api/nasub/index.ts` 的 `downloadLogs`。
+**下载带鉴权的文件**用裸 axios + Bearer 拿 Blob——`window.open`
+带不了 Authorization 头。
 
 ## 权限
 
 ```vue
-<el-button v-permisaction="['nasub:channels:add']">上号</el-button>
+<el-button v-permisaction="['nasub:broadcasts:add']">发布</el-button>
 ```
 
 标识 `模块:资源:操作`,与后端 `sys_menu.permission` 完全一致,错了不报错、
@@ -178,10 +178,10 @@ boundary;手工设头文件会被序列化成 JSON 丢失。
 `i18n.global.t(...)`。
 
 - 语言包在 `src/lang/{语言}/`,目录结构与 `src/views/` 一一对应;nasub 文案
-  在 `nasub.ts`(pools/users/channels/logs/settlements/settlementLog/templates/proof)
+  在 `nasub.ts`(broadcast/broadcastDialog)
 - 高频公共词先查 `common.ts`,有就复用;`pnpm check:i18n` 会把只用一次的
   公共词报成死键
-- key 分层命名(`nasub.pools.name`),不要拿中文原文当 key
+- key 分层命名(`nasub.broadcast.title`),不要拿中文原文当 key
 - **菜单和字典的文案不走 `t()`**(来自数据库,查不到回退原值是正常状态);
   `zh-CN` 下没有也不要加 `menu.ts` / `dict.ts`——那是给同一批文案造第二个源头
 - 加语言:复制 `src/lang/en-US/` 改译文,`locales.ts` 的 `LOCALES` 加一行;
@@ -208,28 +208,21 @@ boundary;手工设头文件会被序列化成 JSON 丢失。
 
 ## nasub 专区
 
-改 nasub 页面/组件前必知:
+nasub 收缩后只剩**播报(broadcast)**。改播报相关页面/组件前必知:
 
-- **proof 流**:所有敏感写操作(站点/模板/渠道保存、启停、折扣、改密钥、结算、
-  冲销)先弹密码框,`issueProof({ purpose, password })` 换 60 秒一次性令牌,
-  随请求头 `X-NaSub-Proof` 发送。现有 purpose:`pool.save` `template.save`
-  `channel.save` `settlement.save`。**新增敏感操作时前端弹框 + 后端挂
-  `RequireProof`,两边都要**
-- **后台/门户共享面板**:`ChannelsPanel` 通过 `admin` prop 区分
-  (归属列、数据范围、操作集不同);`views/nasub/admin/*` 与 `views/nasub/portal/*`
-  是薄壳入口,别在壳里写业务。数据范围由后端 scope 决定,前端不做权限裁剪
-- **上号是异步的**:`addChannel` 落库即返回 ids,推送状态看 `push_state`
-  (pending/pushing/done/failed/partial);ChannelsPanel 30 秒自动刷新,
-  **任一弹窗打开或操作进行中要跳过**,照抄现有判断
-- **禁用失败警示**存 localStorage(`nasub-disable-failed`),远端平台拒绝禁用时
-  给持久提示,别随手清掉
-- **站点↔模板联动**规则在 `channel-filter-options.ts` 的三个纯函数里,
-  规则钉死在 `tests/unit/components/channel-filter-options.spec.ts`——改联动
-  先改测试
-- 渠道类型目录在 `src/constants/nasubChannelTypes.ts`(含 deprecated 标记),
-  上号表单按类型出的动态字段在 ChannelsPanel 的 `TYPE_FIELDS` 表
-- **e2e 不覆盖 nasub 页面**(mock 的是框架页面);改完至少 `pnpm dev` 手过,
-  跑 `pnpm test:ci`
+- **薄壳 + 面板分工**:`views/nasub/admin/broadcasts/index.vue` 是薄壳,
+  业务在共享面板 `components/nasub/BroadcastPanel.vue`;别在壳里写业务
+- **每日弹窗**(`components/nasub/BroadcastDialog.vue`)挂 `layout/index.vue`,
+  `v-model:visible` 走 defineModel 约定;「点了确认才不弹」的承诺靠
+  localStorage 账本(`nasub.broadcast.confirmed` = `{day, ids}`)兑现,
+  5 分钟轮询(`useVisiblePolling`)拉当天新播报
+- **错误码映射**:`utils/errorI18n.ts` 的 `codeEn` 与后端
+  `app/nasub/service/errcode.go` 的 ErrCodes 注册表同码——后端改文案两侧同步
+- **菜单种子对账**:后端 `TestMenuSeedManifest` 生成
+  `scripts/menu-seed.json`,前端 `check:i18n` 拿它核对 `en-US/menu.ts` 的键;
+  加删菜单从后端迁移走,前端只同步键
+- **e2e 只保留基础套件**(登录/重定向/菜单行为/播报弹窗四个 spec);
+  改完播报至少 `pnpm dev` 手过,跑 `pnpm test:ci` 与 `pnpm e2e`
 
 ## 图标
 
@@ -251,4 +244,5 @@ boundary;手工设头文件会被序列化成 JSON 丢失。
   受 `VUE_APP_GA_ID` 开关控制且有单测守着)
 - 不在业务代码写死后端地址,一律 `VUE_APP_BASE_API`
 - 删除组件前确认零引用(文件路径、标签名、全局注册三处)
-- 提交前跑 `pnpm run lint` 与 `pnpm run test:unit`;改 nasub 页面加跑手动回归
+- 提交前跑 `pnpm run lint` 与 `pnpm run test:unit`;改播报页面加跑
+  `pnpm e2e` 与手动回归

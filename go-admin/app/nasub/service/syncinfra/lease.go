@@ -1,182 +1,96 @@
+// lease.go is the single-writer lease for the nasub background rounds: one
+// holder per deployment, CAS-claimed with a TTL, so N app instances run one
+// sync fleet instead of N (the push CAS claims stay per-row safe regardless —
+// the lease exists to stop duplicated site calls and cursor interleaving,
+// not to fix correctness).
 package syncinfra
 
 import (
-	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"errors"
+	"fmt"
 	"time"
 
+	plog "github.com/go-admin-team/go-admin-core/v2/logger"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
-// ErrLeaseLost answers a Fence that failed: this process's lease was taken
-// over (or expired) while it worked, so the write it was about to make must
-// not happen — the new writer is already writing.
-var ErrLeaseLost = errors.New("nasub worker lease lost: another writer took over")
-
-// LeaseGuard is the DB-side fencing lease over nasub_worker_lease (one row,
-// id = 1). The advisory lock elects the writer; this guard proves, atomically
-// at write time, that the election still stands. All statements are portable
-// SQL (no FOR UPDATE, no NOW()): the row's primary key makes every CAS a
-// single-row UPDATE, and DB row locking is the serialization point — so the
-// same code runs on MySQL, PostgreSQL and the sqlite test databases.
-//
-// Clock note: comparisons run on the writer's own clock (time.Now). Replicas
-// are expected NTP-synchronized, the same assumption the placement
-// NextAttemptAt lease already makes; a skew over the TTL breaks fencing the
-// same way it breaks the push lease.
-type LeaseGuard struct {
-	DB  *gorm.DB
-	id  string // the fencing token, fresh per Claim
-	ttl time.Duration
-	Now func() time.Time
-}
-
-// LeaseTTL is how long an un-renewed lease stays claimable-proof: a writer
-// gone silent this long is presumed dead (or demoted), and a replacement may
-// steal the lease. Renewals run five times inside a TTL.
+// LeaseTTL is the lease's lifetime without a heartbeat; a holder refreshes
+// it every round, a crashed holder loses it within the TTL.
 const LeaseTTL = 30 * time.Second
 
-// NewLeaseGuard builds a guard with a fresh random fencing token and the
-// default TTL.
-func NewLeaseGuard(db *gorm.DB) *LeaseGuard {
-	buf := make([]byte, 16)
-	if _, err := rand.Read(buf); err != nil {
-		// A non-random token weakens fencing (two replicas could mint the
-		// same id and both pass the CAS); randomness must not be skipped.
-		panic("lease guard: no randomness: " + err.Error())
-	}
-	return &LeaseGuard{DB: db, id: hex.EncodeToString(buf), ttl: LeaseTTL,
-		Now: time.Now}
+// LeaseSlot 是租约行的槽位：每个后台舰队占一行，互不挤占。共抢一行时，
+// 节拍快的舰队每轮续租，节拍慢的几乎总在 TTL 内撞墙——整轮整轮地让路。
+// 行 id 即槽位号（nasub_worker_lease 按行分槽，无列变更、无迁移）。
+const (
+	LeaseSlotPush   int64 = 1 // 渠道推送（sweep 与生命周期对账）
+	LeaseSlotKeyLog int64 = 2 // 密钥请求日志同步
+	LeaseSlotSettle int64 = 3 // 结算出账（每日按天按模型重算对账）
+)
+
+// ErrLeaseLost is answered by Refresh when another instance took over —
+// the holder must drop its round mid-flight.
+var ErrLeaseLost = fmt.Errorf("worker lease lost to another instance")
+
+// WorkerLease is the DB-backed fencing row (nasub_worker_lease, 一行一舰
+// 队，id = 槽位号). all columns are unix seconds; HeldUntil is the CAS pivot.
+type WorkerLease struct {
+	ID        int64  `gorm:"primaryKey;autoIncrement:false"`
+	HeldUntil int64  // 租约到期时刻（unix 秒）
+	Holder    string // 持有者标识（主机名+pid+舰队名）
 }
 
-// Claim takes the lease: the row is created if missing, then stolen only when
-// free — expired, released, or already ours (a restarted writer on the same
-// process gets a new token, so "already ours" means an expired row we just
-// wrote). true when this guard now holds it; false means another writer's
-// lease is still fresh and the caller must stay a reader.
-func (g *LeaseGuard) Claim(ctx context.Context) (bool, error) {
-	now := g.Now().Unix()
-	// The row is created when missing (OnConflict DoNothing keeps the race
-	// between two first-time replicas to one winner per statement); the
-	// UPDATE that follows is the real CAS.
-	if err := g.DB.WithContext(ctx).
-		Clauses(clause.OnConflict{DoNothing: true}).
-		Create(&workerLeaseRow{ID: 1}).Error; err != nil {
-		return false, err
+func (*WorkerLease) TableName() string { return "nasub_worker_lease" }
+
+// Lease is the per-process handle: identity is fixed, held-ness is checked
+// against the DB every round.
+type Lease struct {
+	orm  *gorm.DB
+	who  string
+	row  int64
+	held bool
+}
+
+// NewLease builds the handle for one fleet slot; identity distinguishes
+// holders within the row.
+func NewLease(orm *gorm.DB, who string, slot int64) *Lease {
+	return &Lease{orm: orm, who: who, row: slot}
+}
+
+// Acquire tries to take (or extend) the lease for this round. true = this
+// process is the writer for the next TTL; false = someone else holds it.
+// The CAS update is the whole protocol: exactly one UPDATE moves HeldUntil.
+// 轮内随时可再调（持有者命中 holder = 自己即续期）——长轮用它续租，别让
+// 一轮跑过 TTL 被别的实例截胡。
+func (l *Lease) Acquire(now int64) bool {
+	until := now + int64(LeaseTTL/time.Second)
+	// 空行自举：先补行（主键防并发双插），再 CAS
+	if err := l.orm.Where("id = ?", l.row).FirstOrCreate(&WorkerLease{ID: l.row, HeldUntil: 0}).Error; err != nil {
+		// 读不了库：沿用进程内的旧结论，别抖——但要喊出来：租约表缺失/库
+		// 不可用时整支舰队每轮静默让路（推送不推、日志不同步），没有这行
+		// 日志就只剩「worker 好像没跑」的谜面。
+		plog.Errorf("nasub worker lease %d bootstrap: %s", l.row, err)
+		return l.held
 	}
-	res := g.DB.WithContext(ctx).Exec(
-		`UPDATE nasub_worker_lease SET writer_id = ?, lease_until = ?
-		 WHERE id = 1 AND (writer_id = ? OR lease_until < ?)`,
-		g.id, now+int64(g.ttl.Seconds()), g.id, now)
+	res := l.orm.Model(&WorkerLease{}).
+		Where("id = ? AND (held_until <= ? OR holder = ?)", l.row, now, l.who).
+		Updates(map[string]interface{}{"held_until": until, "holder": l.who})
 	if res.Error != nil {
-		return false, res.Error
+		plog.Errorf("nasub worker lease %d acquire: %s", l.row, res.Error)
+		return l.held
 	}
-	return res.RowsAffected > 0, nil
-}
-
-// renew extends the lease and reports whether the row changed. The last
-// predicate leaves out a row already at that expiry, on purpose: the two
-// readers below then see the same "unchanged" answer on every database —
-// MySQL counts a same-value UPDATE as zero rows, SQLite and PostgreSQL as one
-// — and both fall back to asking the row.
-func (g *LeaseGuard) renew(ctx context.Context, db *gorm.DB) (bool, error) {
-	until := g.Now().Unix() + int64(g.ttl.Seconds())
-	res := db.WithContext(ctx).Exec(
-		`UPDATE nasub_worker_lease SET lease_until = ?
-		 WHERE id = 1 AND writer_id = ? AND lease_until > ? AND lease_until <> ?`,
-		until, g.id, g.Now().Unix(), until)
-	if res.Error != nil {
-		return false, res.Error
+	// 判定不看 RowsAffected：MySQL 的 affected rows 是「变更行数」——同
+	// 一秒内的续租写的是同值（held_until/holder 都没变），恒报 0 行，拿它
+	// 当「租约易主」读，日志同步舰队的站点级续租（与轮首续租同秒、同值）
+	// 就在第一个站点前整轮让路，一行日志没有（SQLite 报「匹配行数」恒为
+	// 1，单测永远踩不中）。回读一行让行本身说话：现在是不是我们持有，与
+	// SQL 方言无关。
+	var row WorkerLease
+	if err := l.orm.Where("id = ?", l.row).Take(&row).Error; err != nil {
+		plog.Errorf("nasub worker lease %d verify: %s", l.row, err)
+		return l.held
 	}
-	return res.RowsAffected > 0, nil
+	l.held = row.Holder == l.who && row.HeldUntil >= until
+	return l.held
 }
 
-// Heartbeat is the monitor's renewal. false means the lease is no longer this
-// guard's — expired and stolen, or released — and the writer must step down.
-//
-// An unchanged row is not read as that: a Fence landing in the same
-// wall-clock second computed the same expiry (see renew), and a writer taking
-// that for "stolen" stood down while it still held the lease. So the row is
-// asked, and one still carrying our token with a live expiry keeps the writer;
-// a stolen one fails on the writer_id, an expired one on the expiry. A failed
-// statement comes back as the error it is — the monitor decides how many of
-// those it tolerates before stepping down.
-func (g *LeaseGuard) Heartbeat(ctx context.Context) (bool, error) {
-	ok, err := g.renew(ctx, g.DB)
-	if err != nil {
-		return false, err
-	}
-	if ok {
-		return true, nil
-	}
-	return g.held(ctx, g.DB)
-}
-
-// Fence is the write gate: it renews the lease atomically and true answers
-// "you may write". false means ErrLeaseLost territory: abort the write.
-//
-// An unchanged row (the same-second case Heartbeat describes) or a failed
-// renewal falls back to asking the row, so the blind spot passes and a stolen
-// or expired lease still fails.
-func (g *LeaseGuard) Fence(ctx context.Context) bool {
-	return g.FenceOn(ctx, g.DB)
-}
-
-// FenceOn is Fence on db — the caller's transaction. There the renewal is
-// that transaction's own statement: it commits (or rolls back) together with
-// the writes it gates, and a successor's Claim, which has to update the same
-// row, waits until they have. Renewed outside the transaction, the lease is
-// extended for a writer whose transaction then stalls past the TTL: the
-// successor claims, the stalled writer commits all the same, and both wrote.
-func (g *LeaseGuard) FenceOn(ctx context.Context, db *gorm.DB) bool {
-	ok, err := g.renew(ctx, db)
-	if err == nil && ok {
-		return true
-	}
-	held, _ := g.held(ctx, db) // asked inside the same transaction as the write
-	return held
-}
-
-// Held reports whether the lease is this guard's right now — a read, no
-// renewal (Heartbeat and Fence remain the authorities).
-func (g *LeaseGuard) Held(ctx context.Context) bool {
-	held, _ := g.held(ctx, g.DB)
-	return held
-}
-
-// held asks the row whether the lease is this guard's right now: our token
-// and an expiry still in the future.
-func (g *LeaseGuard) held(ctx context.Context, db *gorm.DB) (bool, error) {
-	var row workerLeaseRow
-	if err := db.WithContext(ctx).Raw(
-		`SELECT writer_id, lease_until FROM nasub_worker_lease WHERE id = 1`).
-		Scan(&row).Error; err != nil {
-		return false, err
-	}
-	return row.WriterID == g.id && row.LeaseUntil > g.Now().Unix(), nil
-}
-
-// Release drops the lease early so a replacement writer (the same process
-// after demotion, or another replica) claims without waiting out the TTL.
-// Best-effort: a lost race here costs the successor at most one TTL.
-func (g *LeaseGuard) Release(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	_ = g.DB.WithContext(ctx).Exec(
-		`UPDATE nasub_worker_lease SET lease_until = 0 WHERE id = 1 AND writer_id = ?`,
-		g.id).Error
-}
-
-// workerLeaseRow mirrors models.WorkerLease for the guard's statements; the
-// model stays the migration's source of truth. Kept local so syncinfra does
-// not import models (both are leaves; the table name is the contract).
-type workerLeaseRow struct {
-	ID         uint8
-	WriterID   string
-	LeaseUntil int64
-}
-
-func (*workerLeaseRow) TableName() string { return "nasub_worker_lease" }
+// Held answers the last Acquire's verdict (a cheap guard between rounds).
+func (l *Lease) Held() bool { return l.held }

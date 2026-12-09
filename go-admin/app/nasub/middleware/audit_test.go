@@ -82,18 +82,16 @@ func TestAuditMiddleware(t *testing.T) {
 		t.Fatalf("GET recorded %d rows, want 0 (只记写操作)", n)
 	}
 
-	// 服务层已埋点的路由（映射表 covered）跳过：上号/测试由 domain 行负责
+	// nasub 只剩播报，映射表为空：所有写路由都走兜底行（动作降级 http.post）
 	do("POST", "/api/v1/nasub/channels")
 	do("POST", "/api/v1/nasub/channels/9/test")
-	if n := count(t); n != 0 {
-		t.Fatalf("covered routes recorded %d rows, want 0 (避免一操作两行)", n)
+	if n := count(t); n != 2 {
+		t.Fatalf("unmapped writes recorded %d rows, want 2", n)
 	}
 
-	// 未埋点路由（pool.test）与完全未映射的新写路由都要有行
-	do("POST", "/api/v1/nasub/pools/test")
 	do("POST", "/api/v1/nasub/other?x=1")
-	if n := count(t); n != 2 {
-		t.Fatalf("uncovered writes recorded %d rows, want 2", n)
+	if n := count(t); n != 3 {
+		t.Fatalf("writes recorded %d rows, want 3", n)
 	}
 
 	rows := []models.AuditLog{}
@@ -103,14 +101,11 @@ func TestAuditMiddleware(t *testing.T) {
 	if rows[0].ActorId != 7 || rows[0].ActorName != "tester" {
 		t.Errorf("actor = %d/%q, want 7/tester", rows[0].ActorId, rows[0].ActorName)
 	}
-	if rows[0].Action != "pool.test" || rows[0].TargetType != "pool" {
-		t.Errorf("pool.test row = %s/%s, want pool.test/pool", rows[0].Action, rows[0].TargetType)
-	}
-	if rows[1].Action != "http.post" {
-		t.Errorf("unmapped action = %s, want http.post (降级)", rows[1].Action)
+	if rows[0].Action != "http.post" {
+		t.Errorf("unmapped action = %s, want http.post (降级)", rows[0].Action)
 	}
 	var d map[string]any
-	if err := json.Unmarshal(rows[1].Detail, &d); err != nil {
+	if err := json.Unmarshal(rows[2].Detail, &d); err != nil {
 		t.Fatalf("detail json: %v", err)
 	}
 	if d["http_route"] != "/api/v1/nasub/other" || d["query"] != "x=1" {
@@ -160,9 +155,26 @@ func TestAuditMiddlewareTargetIDAndFailure(t *testing.T) {
 }
 
 // covered 路由（服务层已埋点）的失败由中间件补记：服务层只在成功时落笔，
-// 连失败一并跳过的话，被拒的敏感写——改密钥被远端拒、越权 404、参数校验
-// 不过——在审计表里查无此事。成功照旧只留服务层那一行。
+// 连失败一并跳过的话，被拒的敏感写——越权 404、参数校验不过——在审计表里
+// 查无此事。成功照旧只留服务层那一行。nasub 只剩播报、映射表为空，covered
+// 机制由本测试自备条目验证（测完恢复）。
 func TestAuditMiddlewareRecordsCoveredFailures(t *testing.T) {
+	installed := []string{
+		"POST /api/v1/nasub/channels",
+		"POST /api/v1/nasub/channels/:id/test",
+		"PUT /api/v1/nasub/channels/:id/key",
+		"PUT /api/v1/nasub/users/:id/rates",
+	}
+	auditRoutes[installed[0]] = auditRoute{action: "channel.create", target: "channel", covered: true}
+	auditRoutes[installed[1]] = auditRoute{action: "channel.test", target: "channel", idParam: "id", covered: true}
+	auditRoutes[installed[2]] = auditRoute{action: "channel.edit", target: "channel", idParam: "id", covered: true}
+	auditRoutes[installed[3]] = auditRoute{action: "rate.grant", target: "rate_apply", idParam: "id", covered: true}
+	t.Cleanup(func() {
+		for _, k := range installed {
+			delete(auditRoutes, k)
+		}
+	})
+
 	gin.SetMode(gin.TestMode)
 	db, err := gorm.Open(sqlite.Open(testAuditDSN(t)), &gorm.Config{})
 	if err != nil {

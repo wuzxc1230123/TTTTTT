@@ -18,8 +18,6 @@ import (
 
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service"
-	"go-admin/app/nasub/service/connection"
-	"go-admin/app/nasub/service/dto"
 )
 
 // answer is what one fail() wrote: the envelope's code and message, and the
@@ -49,76 +47,53 @@ func answered(t *testing.T, write func(e *api.Api)) answer {
 	return answer{code: body.Code, msg: body.Msg, errCode: rec.Header().Get("X-Nasub-Error-Code")}
 }
 
+// failDBRun 让每次开库都拿一份全新的共享内存库（-count=N 重跑不撞旧行）。
 var failDBRun atomic.Int64
 
-// templateService wires a template service to a fresh library holding one
-// group and a pool row that is not live in the runtime (a unit test loads no
-// pool set). It is how the two failures the service layer marks by kind are
-// had for real — they cannot be built outside the service package: reading a
-// missing template is a ValidationError, saving a template for a pool whose
-// site cannot be asked is an UpstreamError.
-func templateService(t *testing.T) (*service.Templates, int) {
+// broadcastService wires the broadcast service to a fresh in-memory library.
+// It is how a real ValidationError is had for real — the kind cannot be built
+// outside the service package: removing a missing broadcast is the service's
+// own rule rejection.
+func broadcastService(t *testing.T) *service.Broadcasts {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s-%d?mode=memory&cache=shared", t.Name(), failDBRun.Add(1))), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	for _, m := range []any{&models.Template{}, &models.ChannelGroup{}, &models.Pool{}, &models.TypeModels{}} {
-		if err := db.AutoMigrate(m); err != nil {
-			t.Fatalf("migrate %T: %v", m, err)
-		}
+	if err := db.AutoMigrate(&models.Broadcast{}); err != nil {
+		t.Fatalf("migrate: %v", err)
 	}
-	group := models.ChannelGroup{Name: "A", ChannelType: 1, Models: "gpt-4o", Enabled: true}
-	if err := db.Create(&group).Error; err != nil {
-		t.Fatalf("seed group: %v", err)
-	}
-	if err := db.Create(&models.Pool{Id: 7, Name: "p7", BaseUrl: "https://p7.example", AcceptNew: true}).Error; err != nil {
-		t.Fatalf("seed pool: %v", err)
-	}
-	return &service.Templates{Service: sdkservice.Service{Orm: db}}, group.Id
+	return &service.Broadcasts{Service: sdkservice.Service{Orm: db}}
 }
 
-// 三个出口（渠道族 clientErr、服务族 nasubBizErr、站点自己的那份）合成一个
+// 两个出口（带自己的措辞的 clientErr、用通用措辞的 nasubBizErr）合成一个
 // fail：错误按种类归类，同一种失败不再因为落在哪个 handler 而答得不一样。
-// 站点那一族从前不写 X-Nasub-Error-Code——现在与其它出口同一条防线。
 func TestFailSortsAServiceFailureByItsKind(t *testing.T) {
-	s, groupID := templateService(t)
-	validation := s.Get(999, &dto.TemplateView{})
-	if validation == nil {
-		t.Fatal("reading a missing template must fail")
+	s := broadcastService(t)
+	validation := s.Remove(context.Background(), 999) // 播报不存在或已删除
+	if !errors.As(validation, &service.ValidationError{}) {
+		t.Fatalf("removing a missing broadcast = %v; want the service's ValidationError", validation)
 	}
-	_, upstream := s.Insert(context.Background(), dto.TemplateControl{Name: "t", GroupIds: []int{groupID},
-		PoolId: 7, Models: "gpt-4o", GroupName: "g"}, 1, "tester")
-	if !errors.As(upstream, &service.UpstreamError{}) {
-		t.Fatalf("a template for a pool that is not live = %v; want the service's UpstreamError", upstream)
-	}
-
-	named := &connection.Error{Status: http.StatusNotFound, Msg: "站点不存在"}
-	conflict := fmt.Errorf("save: %w", connection.ErrConflict)
-	internal := errors.New("sql: connection is closed")
 
 	cases := []struct {
 		name string
 		err  error
-		want answer // through clientErr, with the handler's wording
+		want answer
 	}{
-		{"the service decided: its code and text go out", named, answer{http.StatusNotFound, "站点不存在", "pool.not_found"}},
-		{"wrapped, the kind still reads", fmt.Errorf("update: %w", named), answer{http.StatusNotFound, "站点不存在", "pool.not_found"}},
-		{"the caller's own mistake", validation, answer{http.StatusBadRequest, "模板不存在", "template.not_found"}},
-		{"the bound pool's side", upstream, answer{http.StatusBadGateway, "站点连接不可用，无法校验分组，请稍后重试", ""}},
-		{"a save that lost a race", conflict, answer{http.StatusConflict, "名称或地址已被使用", ""}},
-		{"an internal error quotes nothing", internal, answer{http.StatusInternalServerError, "获取站点列表失败", ""}},
+		{"the caller's own mistake", validation, answer{http.StatusBadRequest, "播报不存在或已删除", "broadcast.not_found"}},
+		{"a wrapped rule rejection", fmt.Errorf("update: %w", validation), answer{http.StatusBadRequest, "播报不存在或已删除", "broadcast.not_found"}},
+		{"an internal error quotes nothing", errors.New("sql: connection is closed"), answer{http.StatusInternalServerError, genericFail, ""}},
 	}
 	for _, tc := range cases {
-		if got := answered(t, func(e *api.Api) { clientErr(e, tc.err, "获取站点列表失败") }); got != tc.want {
-			t.Errorf("%s: clientErr = %+v, want %+v", tc.name, got, tc.want)
+		if got := answered(t, func(e *api.Api) { nasubBizErr(e, tc.err) }); got != tc.want {
+			t.Errorf("%s: nasubBizErr = %+v, want %+v", tc.name, got, tc.want)
 		}
 		want := tc.want
-		if want.code == http.StatusInternalServerError {
-			want.msg = genericFail // the service family has no wording of its own
+		if want.msg == genericFail {
+			want.msg = "获取播报列表失败" // clientErr's own wording stands in for the fallback
 		}
-		if got := answered(t, func(e *api.Api) { nasubBizErr(e, tc.err) }); got != want {
-			t.Errorf("%s: nasubBizErr = %+v, want %+v", tc.name, got, want)
+		if got := answered(t, func(e *api.Api) { clientErr(e, tc.err, "获取播报列表失败") }); got != want {
+			t.Errorf("%s: clientErr = %+v, want %+v", tc.name, got, want)
 		}
 	}
 }

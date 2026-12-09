@@ -29,7 +29,7 @@ settings:
     enableddb: false
   jwt:
     # token 签名密钥：须 >=32 字节随机值（openssl rand -hex 32）。留此默认值
-    # 或过短时非 dev 模式拒绝启动；环境变量 NASUB_JWT_SECRET 优先于本值，
+    # 或过短时非 dev 模式拒绝启动；环境变量 GOADMIN_JWT_SECRET 优先于本值，
     # 生产部署建议只走环境变量，密钥不落配置文件
     secret: go-admin
     # token 过期时间 单位：秒——空闲时效：最后一次请求 3 天后过期。
@@ -71,24 +71,6 @@ settings:
     # 代码生成是使用前端代码存放位置，需要指定到src文件夹，相对路径
     frontpath: ../go-admin-ui/src
   extend: # 扩展项使用说明
-    # nasub（app/nasub，供应商上号系统）的运行前提。masterKey 建议只经
-    # 环境变量 NASUB_MASTER_KEY 注入（≥32 字节，openssl rand -hex 32），
-    # 不随配置文件落盘；不可轮换，丢失即丢失全部密文。站点的请求日志副本
-    # 落在应用库 nasub_request_log 表（MySQL 上按天分区，只保留 requestlog
-    # .keepdays 天、默认 15，worker 维护并整段丢弃过期分区），不需要独立的
-    # MongoDB；只落有归属的消费日志，不进任何金额口径。
-    # trustedProxies 是逗号分隔的 CIDR，审计里的真实客户端 IP 从这里
-    # 信任的代理解析。
-    nasub:
-      #masterKey: ""
-      #trustedProxies: ""
-      # 请求日志落库（「供货管理 · 请求日志」页的数据源，worker 每 10 分钟同步
-      # 一轮）。留空 = 开启、保留 15 天、不回填；backfilldays 只对某个站点的
-      # 首次同步生效。
-      #requestlog:
-      #  enabled: true
-      #  keepdays: 15
-      #  backfilldays: 0
     # rateLimit 全局入站限流。不配置时为 200 QPS，与此前写死在
     # common/middleware/sentinel.go 里的值一致，升级不会改变行为。
     # 填 0 关闭限流——部署在自带限流的网关后面时用得上。
@@ -130,6 +112,14 @@ settings:
       # times apart, and a fixed threshold would warn about correct
       # configurations.
       #grace: 30
+    # nasub 上传密钥的异步推送队列（Asynq over Redis）。addr 留空 = 不启用，
+    # 推送退回数据库对账 sweep（每 30 秒扫到期渠道任务）——最终一致不受影响，
+    # 只是触发变慢；配上 Redis 后，上传受理即投递 kick，推送在秒级跟上。
+    #nasub:
+    #  redis:
+    #    addr: 127.0.0.1:6379
+    #    password: xxxxxx
+    #    db: 3
   cache:
 #    redis:
 #      addr: 127.0.0.1:6379

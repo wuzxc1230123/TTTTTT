@@ -62,7 +62,7 @@ func AuthInit() (*jwt.GinJWTMiddleware, error) {
 }
 
 // GetAuthMiddleware returns the shared JWT middleware instance InitMiddleware
-// built at startup. Application modules (app/admin, app/nasub, app/other)
+// built at startup. Application modules (app/admin, app/other)
 // call this instead of AuthInit so their router chains - which
 // still need the instance itself for authMiddleware.MiddlewareFunc() and
 // authMiddleware.LoginHandler, not just the bound closure registered under
@@ -81,11 +81,10 @@ func GetAuthMiddleware() *jwt.GinJWTMiddleware {
 }
 
 // JwtSecretEnv overrides settings.jwt.secret, so a deployment can keep the
-// signing key out of the configuration file entirely - the same arrangement
-// the nasub master key has (config.MasterKeyEnv).
-const JwtSecretEnv = "NASUB_JWT_SECRET"
+// signing key out of the configuration file entirely.
+const JwtSecretEnv = "GOADMIN_JWT_SECRET"
 
-// jwtSecret answers the signing key: NASUB_JWT_SECRET wins over settings.
+// jwtSecret answers the signing key: GOADMIN_JWT_SECRET wins over settings.
 func jwtSecret() string {
 	if v := os.Getenv(JwtSecretEnv); v != "" {
 		return v
@@ -98,7 +97,7 @@ func jwtSecret() string {
 // long enough to pass the length check below — so a deployment that forgot to
 // set JwtSecretEnv would silently boot on it and let anyone mint admin
 // tokens. It is therefore blacklisted like the template default.
-const deployJwtPlaceholder = "please-override-via-NASUB_JWT_SECRET-env-0123456789abcdef"
+const deployJwtPlaceholder = "please-override-via-GOADMIN_JWT_SECRET-env-0123456789abcdef"
 
 // guardJwtSecret refuses to serve on a JWT secret anyone can guess: the
 // upstream template's default ("go-admin"), the repository-visible deploy

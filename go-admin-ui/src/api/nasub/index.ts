@@ -1,16 +1,25 @@
 /**
- * nasub（供应商上号）endpoints——按域拆分后的 barrel。
- *
- * 原单文件 1364 行、69 个导出，检索与 review 都要翻全文件；现在按后端服务
- * 边界分域（站点/供应商/结账/折扣/渠道/模板配置/只读数据），本文件只做
- * 再导出——所有 `from '@/api/nasub'` 的既有导入点保持不变。新增接口放进
- * 对应域文件；跨域类型不复制，从归属域 import。
+ * nasub endpoints 的 barrel——播报（broadcast）在 ./reads.ts，模型配置
+ * （modelConfigs）在 ./modelConfigs.ts，站点（sites）在 ./sites.ts，看板
+ * （board）在 ./board.ts，子供应商（subSuppliers）在 ./subSuppliers.ts，
+ * 供应商（suppliers）在 ./suppliers.ts，折扣分组（discountGroups）在
+ * ./discountGroups.ts，渠道分类（channelTypes）在 ./channelTypes.ts，
+ * 上传密钥（keys）在 ./keys.ts，后台密钥管理（adminKeys）在
+ * ./adminKeys.ts，后台渠道管理（adminChannels）在 ./adminChannels.ts，
+ * 后台请求日志管理（adminLogs）在 ./adminLogs.ts，结算记录（settlements）
+ * 在 ./settlements.ts；本文件只做再导出，`from '@/api/nasub'` 的既有导入
+ * 点保持不变。新增接口放进对应域文件。
  */
-export * from './pools'
-export * from './suppliers'
-export * from './settlement'
-export * from './rates'
-export * from './channels'
-export * from './templates'
-export * from './upstreamGrants'
 export * from './reads'
+export * from './modelConfigs'
+export * from './sites'
+export * from './board'
+export * from './subSuppliers'
+export * from './suppliers'
+export * from './discountGroups'
+export * from './channelTypes'
+export * from './keys'
+export * from './adminKeys'
+export * from './adminChannels'
+export * from './adminLogs'
+export * from './settlements'

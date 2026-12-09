@@ -8,7 +8,6 @@ import (
 
 	"go-admin/app/nasub/dbx"
 	"go-admin/app/nasub/models"
-	"go-admin/app/nasub/service/channels"
 	"go-admin/app/nasub/service/dto"
 )
 
@@ -36,7 +35,7 @@ type Broadcasts struct {
 func (e *Broadcasts) List(ctx context.Context, c dto.BroadcastGetPageReq, list *[]dto.BroadcastView, count *int64) error {
 	q := e.Orm.WithContext(ctx).Model(&models.Broadcast{})
 	if kw := strings.TrimSpace(c.Keyword); kw != "" {
-		like := "%" + channels.EscapeLike(kw) + "%"
+		like := "%" + dbx.EscapeLike(kw) + "%"
 		q = q.Where("title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\'", like, like)
 	}
 	q = dbx.ToggleScope(q, "enabled", c.Status)

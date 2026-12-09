@@ -62,44 +62,12 @@ func TestPaginationBindsFromTwoNestedLevels(t *testing.T) {
 func TestPagedRequestsEmbedTheCappedPagination(t *testing.T) {
 	var (
 		_ page = (*Pagination)(nil)
-		_ page = (*PoolsGetPageReq)(nil)
-		_ page = (*ChannelsGetPageReq)(nil)
-		_ page = (*SuppliesGetPageReq)(nil)
-		_ page = (*AnomaliesGetPageReq)(nil)
-		_ page = (*ProxyPoolGetPageReq)(nil)
-		_ page = (*TemplateGetPageReq)(nil)
-		_ page = (*RateAppliesGetPageReq)(nil)
-		_ page = (*OwnRateAppliesGetPageReq)(nil)
-		_ page = (*RateTypesGetReq)(nil)
-		_ page = (*SuppliersGetPageReq)(nil)
-		_ page = (*SubSuppliersGetPageReq)(nil)
-		_ page = (*SettlementsGetPageReq)(nil)
-		_ page = (*SettlementsAllGetPageReq)(nil)
-		_ page = (*SettleItemsReq)(nil)
+		_ page = (*BroadcastGetPageReq)(nil)
 
-		pools, channels     = &PoolsGetPageReq{}, &ChannelsGetPageReq{}
-		supplies, anomalies = &SuppliesGetPageReq{}, &AnomaliesGetPageReq{}
-		proxies, templates  = &ProxyPoolGetPageReq{}, &TemplateGetPageReq{}
-		applies, own, types = &RateAppliesGetPageReq{}, &OwnRateAppliesGetPageReq{}, &RateTypesGetReq{}
-		users, subs         = &SuppliersGetPageReq{}, &SubSuppliersGetPageReq{}
-		settlements, ledger = &SettlementsGetPageReq{}, &SettlementsAllGetPageReq{}
-		items               = &SettleItemsReq{}
+		broadcasts = &BroadcastGetPageReq{}
 	)
 	for name, p := range map[string]*Pagination{
-		"PoolsGetPageReq":          &pools.Pagination,
-		"ChannelsGetPageReq":       &channels.Pagination,
-		"SuppliesGetPageReq":       &supplies.Pagination,
-		"AnomaliesGetPageReq":      &anomalies.Pagination,
-		"ProxyPoolGetPageReq":      &proxies.Pagination,
-		"TemplateGetPageReq":       &templates.Pagination,
-		"RateAppliesGetPageReq":    &applies.Pagination,
-		"OwnRateAppliesGetPageReq": &own.Pagination,
-		"RateTypesGetReq":          &types.Pagination,
-		"SuppliersGetPageReq":      &users.Pagination,
-		"SubSuppliersGetPageReq":   &subs.Pagination,
-		"SettlementsGetPageReq":    &settlements.Pagination,
-		"SettlementsAllGetPageReq": &ledger.Pagination,
-		"SettleItemsReq":           &items.Pagination,
+		"BroadcastGetPageReq": &broadcasts.Pagination,
 	} {
 		p.PageSize = 5_000_000
 		if got := p.GetPageSize(); got != MaxPageSize {

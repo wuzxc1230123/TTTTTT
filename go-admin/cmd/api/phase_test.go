@@ -10,8 +10,6 @@ import (
 	"github.com/go-admin-team/go-admin-core/v2/sdk"
 	"github.com/go-admin-team/go-admin-core/v2/sdk/config"
 	"github.com/go-admin-team/go-admin-core/v2/sdk/runtime"
-
-	ext "go-admin/config"
 )
 
 // freePort returns a port nothing is listening on. It is inherently a guess -
@@ -121,14 +119,6 @@ func TestBeforeRouterRunsWhileThereIsNoEngine(t *testing.T) {
 	// not called.
 	config.ApplicationConfig.Mode = "dev"
 	config.JwtConfig.Secret = "test-secret-for-the-router-build"
-
-	// buildRouter mounts the real routers, nasub's included, and nasub
-	// fail-fasts (log.Fatalf) unless its master key is configured. This is
-	// an inert test value: nothing connects anywhere while routes are only
-	// being registered.
-	prevNasub := ext.ExtConfig.NaSub
-	ext.ExtConfig.NaSub.MasterKey = "test-master-key-0123456789abcdef0123456789"
-	t.Cleanup(func() { ext.ExtConfig.NaSub = prevNasub })
 
 	type observation struct {
 		ran        int

@@ -17,9 +17,9 @@ describe('backend error message translation', () => {
 
   it('translates known static messages to English', () => {
     const sample: [string, string][] = [
-      ['用户不存在', 'Account not found'],
-      ['勾选的账单不存在、不属于该供应商或已结算', 'Selected bills not found, not owned by this supplier, or already settled'],
-      ['折扣须在 0 至 1000 之间（1 = 按面额结算）', 'Rate must be within (0, 1000]; 1 = face value'],
+      ['播报不存在或已删除', 'Broadcast not found or deleted'],
+      ['请填写播报标题', 'Please fill in the broadcast title'],
+      ['标题最多 64 个字符', 'Title is limited to 64 characters'],
       ['账号已停用，请联系管理员', 'Account disabled — contact an administrator']
     ]
     for (const [zh, en] of sample) {
@@ -34,15 +34,15 @@ describe('backend error message translation', () => {
 
   it('prefers the stable error code when present', () => {
     // code 命中即按码翻译——即使中文文案与 zh 表不一致（后端演进后的新文案）
-    expect(translateBackendMessage('用户已被停用，无法登录', 'user.not_found')).toBe('Account not found')
+    expect(translateBackendMessage('播报已被管理员删除', 'broadcast.not_found')).toBe('Broadcast not found or deleted')
     // 未收录的 code 回退中文串映射
-    expect(translateBackendMessage('用户不存在', 'unknown.code')).toBe('Account not found')
+    expect(translateBackendMessage('播报不存在或已删除', 'unknown.code')).toBe('Broadcast not found or deleted')
     expect(translateBackendMessage('未收录消息', 'unknown.code')).toBe('未收录消息')
   })
 
   it('keeps zh-CN untouched', () => {
     i18n.global.locale.value = 'zh-CN'
-    expect(translateBackendMessage('用户不存在')).toBe('用户不存在')
-    expect(translateBackendMessage('用户不存在', 'user.not_found')).toBe('用户不存在')
+    expect(translateBackendMessage('播报不存在或已删除')).toBe('播报不存在或已删除')
+    expect(translateBackendMessage('播报不存在或已删除', 'broadcast.not_found')).toBe('播报不存在或已删除')
   })
 })

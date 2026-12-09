@@ -1,11 +1,10 @@
-// Package secret encrypts what the system must read back, under keys derived
-// from the nasub master key (env NASUB_MASTER_KEY, or
-// settings.extend.nasub.masterkey). A ciphertext is bound to its field, so one
-// cannot stand in for another. Rotating the master key is not supported.
+// Package secret encrypts what the system must read back (站点凭据与登录
+// 会话), under a subkey derived from the nasub master key (env
+// NASUB_MASTER_KEY). A ciphertext is bound to its field (AAD), so one cannot
+// stand in for another. Rotating the master key is not supported.
 //
-// Migrated unchanged from new-api-sub internal/secret: the subkey layout and
-// the AAD scheme are load-bearing — ciphertexts written by the old system must
-// open here under the same master key.
+// 子钥标签 "new-api-sub/newapi" 沿用旧站点体系的取值——label 进 KDF 与
+// AAD，是承重结构，换了就打不开已落库的密文。
 package secret
 
 import (
@@ -38,30 +37,12 @@ type Key struct {
 	id   [idLen]byte
 }
 
-// Box holds the subkeys of a master key. TOTP fields are totp:<realm>:<id>, so
-// two accounts cannot swap secrets; NewAPI fields are pool:<id>:<column> (a
-// pool copied from before pools: newapi.<column>); ChannelKey fields are
-// channel:<id>:key.
-type Box struct{ TOTP, NewAPI, ChannelKey *Key }
-
-// New derives the subkeys.
-func New(master []byte) (*Box, error) {
+// New derives the subkey.
+func New(master []byte) (*Key, error) {
 	if len(master) < 32 {
 		return nil, errors.New("master key must be at least 32 bytes")
 	}
-	totp, err := derive(master, "totp")
-	if err != nil {
-		return nil, err
-	}
-	newapi, err := derive(master, "newapi")
-	if err != nil {
-		return nil, err
-	}
-	channelKey, err := derive(master, "channelkey")
-	if err != nil {
-		return nil, err
-	}
-	return &Box{TOTP: totp, NewAPI: newapi, ChannelKey: channelKey}, nil
+	return derive(master, "newapi")
 }
 
 func derive(master []byte, label string) (*Key, error) {

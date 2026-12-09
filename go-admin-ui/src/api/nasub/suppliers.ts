@@ -1,98 +1,68 @@
 /**
- * 供应商/子供应商账号 endpoints —— 从 api/nasub/index.ts 按域拆出。
+ * nasub 供应商域 endpoints —— 供应商（管理员创建的后台登录账号，固定挂
+ * 默认「供应商」角色，创建时必选折扣分组，清单只含自己创建的）。凭据
+ * （密码哈希）永不回显。
  */
-import axios from 'axios'
-
 import request from '@/utils/request'
-import { useUserStore } from '@/stores/user'
-import { getToken } from '@/utils/auth'
-import type { ApiResponse, PageResult } from '@/types/api'
+import type { ApiResponse } from '@/types/api'
 
-// ---- 供应商 ----
-
-export interface SupplierView {
-  userId: number
+/** 一行供应商：enabled 是 status("2"/"1") 的布尔投影；roleName 服务端解析
+ * （恒为「供应商」）；discountGroup* 是档案上的折扣分组绑定与组名。 */
+export interface SupplierItem {
+  id: number
   username: string
   nickName: string
-  status: string
-  createBy: number
-  /** 供应商类型：1 供应商 / 2 总代 / 3 子供应商（0/缺省按供应商读）。 */
-  level: number
-  madeAt: number
-  /** 名下渠道数（含软删）；总代行 = 家族合计（自己+子供应商）。 */
-  channels: number
-  /** 总消耗（美元）= 名下渠道用量读数合计×额度单价（含软删，对账单「全周期已用」同源）；总代行 = 家族合计。 */
-  usedUsd: number
+  roleId: number
+  roleName: string
+  discountGroupId: number
+  discountGroupName: string
+  enabled: boolean
+  /** unix 秒 */
+  createdAt: number
 }
 
-/** Supplier list, server-paged; username and nickname match fuzzily, level 1/2/3 filters the tier. */
-export function listSuppliers(params?: Record<string, unknown>) {
-  return request<ApiResponse<PageResult<SupplierView>>>({ url: '/api/v1/nasub/users', method: 'get', params })
+/** 创建表单：角色由服务端固定为默认「供应商」，表单里没有角色位；折扣
+ * 分组必选（服务端校验存在且启用）。 */
+export interface SupplierCreate {
+  username: string
+  nickName?: string
+  password: string
+  discountGroupId: number
 }
 
-/** Creates the account and marks it a supplier in one step (workspace role);
- *  level 1 供应商 / 2 总代，子供应商由总代在工作台创建。 */
-export function createSupplier(data: { username: string; password: string; nickName: string; level?: number }) {
-  return request<ApiResponse<{ id: number }>>({ url: '/api/v1/nasub/users', method: 'post', data })
+/** 编辑表单：昵称随时可改；密码留空 = 不修改；折扣分组可换（同样须存在
+ * 且启用）。用户名与角色不可改。 */
+export interface SupplierUpdate {
+  nickName?: string
+  password?: string
+  discountGroupId: number
 }
 
-/** 修改供应商账号：昵称必填；密码空 = 不改；level 0 = 不变、1↔2 可互转
- *  （联动工作台角色），3 子供应商的类型不可改。 */
-export function updateSupplier(id: number, data: { nickName: string; password?: string; level?: number }) {
-  return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/users/${id}`, method: 'put', data })
-}
-
-/** 子供应商列表（总代工作台）：名下（create_by 链）level=3 的子供应商，
- *  渠道数/已用/已结/待结按总代的结账水位（与总代结算弹窗同口径）。 */
-export function listSubSuppliers(params?: Record<string, unknown>) {
-  return request<ApiResponse<PageResult<SupplierView>>>({ url: '/api/v1/nasub/portal/subs', method: 'get', params })
-}
-
-/** 总代创建子供应商：建号（工作台角色，归属本总代）+ level=3 档案，一步完成。 */
-export function createSubSupplier(data: { username: string; password: string; nickName: string }) {
-  return request<ApiResponse<{ id: number }>>({ url: '/api/v1/nasub/portal/subs', method: 'post', data })
-}
-
-/** 总代修改自己的子供应商：昵称必填，密码空 = 不改；类型不可改。 */
-export function updateSubSupplier(id: number, data: { nickName: string; password?: string }) {
-  return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/portal/subs/${id}`, method: 'put', data })
-}
-
-/** 供应商账号启停（管理面）：翻 sys_user.status——框架登录按 status='2' 过滤，
- *  停用即登录被拒；已签发的旧 JWT 由后端工作台路由的 ActiveGuard 拦下。 */
-export function setSupplierStatus(id: number, enabled: boolean) {
-  return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/users/${id}/status`, method: 'post', data: { enabled }})
-}
-
-/** 总代启停自己的子供应商（工作台面）；停用即登录被拒。 */
-export function setSubSupplierStatus(id: number, enabled: boolean) {
-  return request<ApiResponse<unknown>>({ url: `/api/v1/nasub/portal/subs/${id}/status`, method: 'post', data: { enabled }})
-}
-
-/**
- * Download one supplier's period statement as CSV: the route sits behind the
- * JWT middleware, and window.open cannot carry the Authorization header, so
- * this fetches with the same header the shared client sends and hands back
- * the blob for the caller to save.
- */
-export async function downloadStatement(id: number, params: { start: number; end: number }): Promise<Blob> {
-  const headers: Record<string, string> = {}
-  if (useUserStore().token) {
-    headers.Authorization = 'Bearer ' + getToken()
-  }
-  const res = await axios.get(process.env.VUE_APP_BASE_API + `/api/v1/nasub/users/${id}/statement`, {
-    params, responseType: 'blob', headers
+/** 供应商列表（服务端分页，仅当前管理员创建且挂供应商角色的）；keyword
+ * 对用户名/昵称模糊匹配，status 取 2（启用）/ 1（停用）。 */
+export function listSuppliers(params?: { keyword?: string; status?: string; pageIndex?: number; pageSize?: number }) {
+  return request<ApiResponse<{ list: SupplierItem[]; count: number }>>({
+    url: '/api/v1/nasub/suppliers', method: 'get', params
   })
-  const blob = res.data as Blob
-  if (blob.type && !blob.type.includes('csv')) {
-    const text = await blob.text()
-    let msg = text
-    try {
-      msg = (JSON.parse(text) as { msg?: string }).msg || text
-    } catch {
-      // not a JSON envelope; the raw text is the message
-    }
-    throw new Error(msg)
-  }
-  return blob
+}
+
+/** 创建供应商：同时登记供应商档案（Level 1 + 分组绑定）；状态直接启用。 */
+export function addSupplier(data: SupplierCreate) {
+  return request<ApiResponse<SupplierItem>>({
+    url: '/api/v1/nasub/suppliers', method: 'post', data
+  })
+}
+
+/** 编辑供应商：昵称、密码（留空不改）与折扣分组。 */
+export function updateSupplier(id: number, data: SupplierUpdate) {
+  return request<ApiResponse<SupplierItem>>({
+    url: `/api/v1/nasub/suppliers/${id}`, method: 'put', data
+  })
+}
+
+/** 启停：停用后登录链直接拒登（旧 JWT 由后端守卫挡住）。 */
+export function setSupplierStatus(id: number, enabled: boolean) {
+  return request<ApiResponse<unknown>>({
+    url: `/api/v1/nasub/suppliers/${id}/status`, method: 'post', data: { enabled }
+  })
 }

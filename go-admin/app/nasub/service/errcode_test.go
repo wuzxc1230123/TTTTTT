@@ -9,25 +9,22 @@ import (
 
 // 注册表防线：code 唯一且非空、中文文案非空，且**每条中文仍存在于源码中**——
 // 服务端改文案/删错误而忘了同步注册表时，这里会点名陈旧条目（这正是
-// 「映射需人工同步」风险的自动化守门）。遍历 service 与 channels 两个目录。
+// 「映射需人工同步」风险的自动化守门）。
 func TestErrCodesStaysAlignedWithSource(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob: %v", err)
+	}
 	var buf strings.Builder
-	dirs := []string{".", "channels"}
-	for _, dir := range dirs {
-		files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(f)
 		if err != nil {
-			t.Fatalf("glob %s: %v", dir, err)
+			t.Fatalf("read %s: %v", f, err)
 		}
-		for _, f := range files {
-			if strings.HasSuffix(f, "_test.go") {
-				continue
-			}
-			raw, err := os.ReadFile(f)
-			if err != nil {
-				t.Fatalf("read %s: %v", f, err)
-			}
-			buf.Write(raw)
-		}
+		buf.Write(raw)
 	}
 	src := buf.String()
 	if src == "" {
@@ -51,8 +48,8 @@ func TestErrCodesStaysAlignedWithSource(t *testing.T) {
 
 // 反查：收录文案命中 code；未收录返回空串。
 func TestErrorCodeOf(t *testing.T) {
-	if got := ErrorCodeOf("用户不存在"); got != "user.not_found" {
-		t.Fatalf("ErrorCodeOf(用户不存在) = %q, want user.not_found", got)
+	if got := ErrorCodeOf("播报不存在或已删除"); got != "broadcast.not_found" {
+		t.Fatalf("ErrorCodeOf(播报不存在或已删除) = %q, want broadcast.not_found", got)
 	}
 	if got := ErrorCodeOf("从未收录的文案"); got != "" {
 		t.Fatalf("uncatalogued message should reverse to empty, got %q", got)

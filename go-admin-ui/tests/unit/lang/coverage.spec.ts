@@ -47,13 +47,6 @@ const KNOWN: Record<string, number> = {
   'src/router/index.js': 3,
   'src/components/Breadcrumb/index.vue': 1,
 
-  // Trailing `//` comments after code -- the stripper only removes whole-line
-  // comments, and these lines are code first, note second.
-  'src/components/nasub/ChannelsPanel.vue': 2,
-  // The template management moved wholesale into this shared panel (the route
-  // page became a thin wrapper); the two trailing `//` notes came with it.
-  'src/components/nasub/TemplatesPanel.vue': 3,
-
   // Not user-facing: a console banner, a developer-facing throw, and comments
   // the stripper below does not reach (see its note).
   'src/main.js': 1,

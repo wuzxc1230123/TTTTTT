@@ -1,0 +1,127 @@
+package service
+
+import (
+	"sync"
+	"time"
+)
+
+// site_guard.go —— 每站点的调用守门：最小间隔限流 + 连续失败熔断。进程内
+// 一份（配合单写者租约足够），不加锁的 map 读写都在持锁方法里。
+//
+// 限流：同站点的管理调用（推送/对账/日志）至少间隔 MinCallInterval——一
+// 轮内的并发分组不会挤在同一毫秒打站点。熔断：连续 Fail 到阈值即跳闸，
+// OpenFor 指数加倍封顶，期间 Allow 直接拒绝（站点歇，我们不敲）——成功
+// 一次即复位。
+const (
+	siteMinCallInterval = 1 * time.Second
+	siteFailTripAt      = 5
+	siteOpenBase        = 30 * time.Second
+	siteOpenMax         = 10 * time.Minute
+)
+
+type siteGuardState struct {
+	lastCall  time.Time
+	fails     int
+	openUntil time.Time
+	openFor   time.Duration
+}
+
+// SiteGuard 限流与熔断的进程内状态。
+type SiteGuard struct {
+	mu    sync.Mutex
+	sites map[int]*siteGuardState
+}
+
+func newSiteGuard() *SiteGuard {
+	return &SiteGuard{sites: map[int]*siteGuardState{}}
+}
+
+var (
+	// siteGuard 是推送/生命周期对账的守门状态。
+	siteGuard = newSiteGuard()
+	// logGuard 是请求日志同步的守门状态：限流同款，熔断分列——日志侧
+	// 连续失败只停日志同步，不把同站点的推送也挡掉（一个导出慢但推送
+	// 正常的站点，不该被日志侧的超时连坐）。
+	logGuard = newSiteGuard()
+)
+
+// AllowSite 报「现在能不能敲这个站点」：熔断打开 = false；距上次调用不
+// 足最小间隔 = false（本轮放弃，下轮再来——限流宁可慢不可压站点）。
+func AllowSite(siteId int, now time.Time) bool { return siteGuard.allow(siteId, now) }
+
+// ReportSite 记一次站点调用的结果：成功复位熔断；失败计数到阈值即跳闸
+// （开放时长指数加倍封顶）。
+func ReportSite(siteId int, ok bool, now time.Time) { siteGuard.report(siteId, ok, now) }
+
+// AllowLogSite/ReportLogSite 是请求日志同步专用的同款守门（熔断独立）。
+func AllowLogSite(siteId int, now time.Time) bool      { return logGuard.allow(siteId, now) }
+func ReportLogSite(siteId int, ok bool, now time.Time) { logGuard.report(siteId, ok, now) }
+
+// allow 报「现在能不能敲这个站点」（见包级 AllowSite 注释）。
+func (g *SiteGuard) allow(siteId int, now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.sites[siteId]
+	if st == nil {
+		g.sites[siteId] = &siteGuardState{lastCall: now}
+		return true
+	}
+	if now.Before(st.openUntil) {
+		return false
+	}
+	if now.Sub(st.lastCall) < siteMinCallInterval {
+		return false
+	}
+	st.lastCall = now
+	return true
+}
+
+// report 记一次站点调用的结果（见包级 ReportSite 注释）。
+func (g *SiteGuard) report(siteId int, ok bool, now time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.sites[siteId]
+	if st == nil {
+		st = &siteGuardState{}
+		g.sites[siteId] = st
+	}
+	if ok {
+		st.fails = 0
+		st.openUntil = time.Time{}
+		return
+	}
+	st.fails++
+	if st.fails >= siteFailTripAt {
+		if st.openFor == 0 {
+			st.openFor = siteOpenBase
+		} else {
+			st.openFor *= 2
+			if st.openFor > siteOpenMax {
+				st.openFor = siteOpenMax
+			}
+		}
+		st.openUntil = now.Add(st.openFor)
+		st.fails = 0 // 开放期结束重新计数
+	}
+}
+
+// containsInt 报 id 是否在清单里（生命周期与推送两侧共用的小工具）。
+func containsInt(ids []int, id int) bool {
+	for _, v := range ids {
+		if v == id {
+			return true
+		}
+	}
+	return false
+}
+
+// resetSiteGuard 清空进程内守门状态（测试用：冻结时钟下最小间隔会挡住
+// 同站点的下一轮）。
+func resetSiteGuard() {
+	siteGuard.mu.Lock()
+	siteGuard.sites = map[int]*siteGuardState{}
+	siteGuard.mu.Unlock()
+	logGuard.mu.Lock()
+	logGuard.sites = map[int]*siteGuardState{}
+	logGuard.mu.Unlock()
+}

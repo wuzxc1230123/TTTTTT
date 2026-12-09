@@ -25,13 +25,9 @@ import (
 // refuse: how it authenticates is the framework's business, what matters here
 // is that it runs first on every route that is meant to sit behind a login.
 
-// anonymousRoutes take no token on purpose: the health probe, and the dialect
-// list the site form needs. Anything else that answers without a token is a
-// route mounted without its chain.
-var anonymousRoutes = []string{
-	"GET /api/v1/nasub/ping",
-	"GET /api/v1/nasub/pool-dialects",
-}
+// anonymousRoutes take no token on purpose. nasub 目前只有播报，没有匿名
+// 路由——凡是能不带 token 应答的路由都是没挂链的。
+var anonymousRoutes = []string{}
 
 func refusingAuth() *jwt.GinJWTMiddleware {
 	return &jwt.GinJWTMiddleware{
@@ -72,83 +68,77 @@ func TestMountedRoutesAreTheKnownOnes(t *testing.T) {
 	got := mountedRoutes(mountRouters(t))
 	want := []string{
 		"DELETE /api/v1/nasub/broadcasts/:id",
-		"DELETE /api/v1/nasub/channel-groups/:id",
-		"DELETE /api/v1/nasub/proxy-pool/:id",
-		"DELETE /api/v1/nasub/upstream-grants/:id",
-		"DELETE /api/v1/nasub/users/:id/rates/:groupId",
-		"DELETE /api/v1/nasub/users/:id/supplier",
-		"GET /api/v1/nasub/auditlogs",
+		"GET /api/v1/nasub/admin/channels",
+		"GET /api/v1/nasub/admin/keys",
+		"GET /api/v1/nasub/admin/keys/:submitId/channels",
+		"GET /api/v1/nasub/admin/keys/:submitId/logs",
+		"GET /api/v1/nasub/admin/logs",
 		"GET /api/v1/nasub/board",
 		"GET /api/v1/nasub/broadcasts",
 		"GET /api/v1/nasub/broadcasts/active",
-		"GET /api/v1/nasub/channel-anomalies",
-		"GET /api/v1/nasub/channel-groups",
 		"GET /api/v1/nasub/channel-types",
-		"GET /api/v1/nasub/channels",
-		"GET /api/v1/nasub/channels/lost-sync",
-		"GET /api/v1/nasub/channels/resync",
-		"GET /api/v1/nasub/disable-impact/:kind/:id",
-		"GET /api/v1/nasub/ping",
-		"GET /api/v1/nasub/pool-dialects",
-		"GET /api/v1/nasub/pool-names",
-		"GET /api/v1/nasub/pools",
-		"GET /api/v1/nasub/pools/:id",
-		"GET /api/v1/nasub/pools/:id/groups",
-		"GET /api/v1/nasub/portal/rate-applies",
-		"GET /api/v1/nasub/portal/rate-applies/groups",
-		"GET /api/v1/nasub/portal/request-logs",
-		"GET /api/v1/nasub/portal/subs",
-		"GET /api/v1/nasub/proxy-pool",
-		"GET /api/v1/nasub/rate-applies",
-		"GET /api/v1/nasub/request-logs",
-		"GET /api/v1/nasub/settlements/all",
-		"GET /api/v1/nasub/supplies",
-		"GET /api/v1/nasub/templates",
-		"GET /api/v1/nasub/templates/:id",
-		"GET /api/v1/nasub/type-models",
-		"GET /api/v1/nasub/upstream-grants",
-		"GET /api/v1/nasub/users",
-		"GET /api/v1/nasub/users/:id/rates",
-		"GET /api/v1/nasub/users/:id/settle-items",
-		"GET /api/v1/nasub/users/:id/settle-items/:billId/channels",
-		"GET /api/v1/nasub/users/:id/settlements",
-		"GET /api/v1/nasub/users/:id/statement",
+		"GET /api/v1/nasub/discount-groups",
+		"GET /api/v1/nasub/discount-groups/:id/details",
+		"GET /api/v1/nasub/keys",
+		"GET /api/v1/nasub/keys/:submitId/channels",
+		"GET /api/v1/nasub/keys/:submitId/logs",
+		"GET /api/v1/nasub/model-configs",
+		"GET /api/v1/nasub/portal/family",
+		"GET /api/v1/nasub/portal/logs",
+		"GET /api/v1/nasub/portal/settlements",
+		"GET /api/v1/nasub/portal/settlements/:id/items",
+		"GET /api/v1/nasub/portal/sub-suppliers",
+		"GET /api/v1/nasub/settlements",
+		"GET /api/v1/nasub/settlements/:id/items",
+		"GET /api/v1/nasub/sites",
+		"GET /api/v1/nasub/sites/:id/groups",
+		"GET /api/v1/nasub/sites/:id/models",
+		"GET /api/v1/nasub/sites/:id/push-rules",
+		"GET /api/v1/nasub/sub-suppliers",
+		"GET /api/v1/nasub/suppliers",
+		"GET /api/v1/nasub/suppliers/:id/settlements",
+		"GET /api/v1/nasub/upload-options",
+		"POST /api/v1/nasub/admin/channels/status",
+		"POST /api/v1/nasub/admin/keys/channel-test",
+		"POST /api/v1/nasub/admin/keys/offline",
+		"POST /api/v1/nasub/admin/keys/repush",
+		"POST /api/v1/nasub/admin/keys/status",
 		"POST /api/v1/nasub/broadcasts",
 		"POST /api/v1/nasub/broadcasts/:id/status",
-		"POST /api/v1/nasub/channel-groups",
-		"POST /api/v1/nasub/channels",
-		"POST /api/v1/nasub/channels/:id/adopt-remote",
-		"POST /api/v1/nasub/channels/:id/placements/:pool_id/retry",
-		"POST /api/v1/nasub/channels/:id/reassert",
-		"POST /api/v1/nasub/channels/:id/status",
-		"POST /api/v1/nasub/channels/:id/test",
-		"POST /api/v1/nasub/channels/resync",
-		"POST /api/v1/nasub/disable-cascade/:kind/:id",
-		"POST /api/v1/nasub/pools",
-		"POST /api/v1/nasub/pools/test",
-		"POST /api/v1/nasub/portal/rate-applies",
-		"POST /api/v1/nasub/portal/subs",
-		"POST /api/v1/nasub/portal/subs/:id/status",
-		"POST /api/v1/nasub/proxy-pool",
-		"POST /api/v1/nasub/rate-applies/:id/review",
-		"POST /api/v1/nasub/supplies/:id/status",
-		"POST /api/v1/nasub/templates",
-		"POST /api/v1/nasub/upstream-grants",
-		"POST /api/v1/nasub/users",
-		"POST /api/v1/nasub/users/:id/settlements",
-		"POST /api/v1/nasub/users/:id/status",
-		"POST /api/v1/nasub/users/:id/supplier",
+		"POST /api/v1/nasub/channel-types",
+		"POST /api/v1/nasub/channel-types/:id/status",
+		"POST /api/v1/nasub/discount-groups",
+		"POST /api/v1/nasub/discount-groups/:id/status",
+		"POST /api/v1/nasub/keys",
+		"POST /api/v1/nasub/keys/channel-test",
+		"POST /api/v1/nasub/keys/offline",
+		"POST /api/v1/nasub/keys/repush",
+		"POST /api/v1/nasub/keys/status",
+		"POST /api/v1/nasub/model-configs",
+		"POST /api/v1/nasub/model-configs/status",
+		"POST /api/v1/nasub/portal/sub-suppliers",
+		"POST /api/v1/nasub/portal/sub-suppliers/:id/status",
+		"POST /api/v1/nasub/settlements/mark",
+		"POST /api/v1/nasub/settlements/recompute",
+		"POST /api/v1/nasub/sites",
+		"POST /api/v1/nasub/sites/:id/push-rules",
+		"POST /api/v1/nasub/sites/:id/push-rules/status",
+		"POST /api/v1/nasub/sites/:id/status",
+		"POST /api/v1/nasub/sites/:id/test",
+		"POST /api/v1/nasub/sub-suppliers/:id/status",
+		"POST /api/v1/nasub/suppliers",
+		"POST /api/v1/nasub/suppliers/:id/status",
+
 		"PUT /api/v1/nasub/broadcasts/:id",
-		"PUT /api/v1/nasub/channel-groups/:id",
-		"PUT /api/v1/nasub/channel-groups/:id/status",
-		"PUT /api/v1/nasub/channels/:id/key",
-		"PUT /api/v1/nasub/pools/:id",
-		"PUT /api/v1/nasub/portal/subs/:id",
-		"PUT /api/v1/nasub/templates/:id",
-		"PUT /api/v1/nasub/templates/:id/status",
-		"PUT /api/v1/nasub/type-models/:channel_type",
-		"PUT /api/v1/nasub/users/:id",
-		"PUT /api/v1/nasub/users/:id/rates",
+		"PUT /api/v1/nasub/channel-types/:id",
+		"PUT /api/v1/nasub/discount-groups/:id",
+		"PUT /api/v1/nasub/discount-groups/:id/details",
+		"PUT /api/v1/nasub/keys/content",
+		"PUT /api/v1/nasub/portal/sub-suppliers/:id",
+		"PUT /api/v1/nasub/sites/:id",
+		"PUT /api/v1/nasub/sites/:id/push-rules/:rid",
+		"PUT /api/v1/nasub/sub-suppliers/:id",
+		"PUT /api/v1/nasub/suppliers/:id",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("mounted routes changed:\n got %s\nwant %s", strings.Join(got, "\n     "), strings.Join(want, "\n     "))
@@ -187,9 +177,7 @@ func TestEveryPrivateRouteRefusesATokenlessRequest(t *testing.T) {
 // notSeenInSeedText are mounted private routes the text check below cannot
 // vouch for, each with its reason. An entry here is a statement somebody makes
 // on purpose — that is the point of the list.
-var notSeenInSeedText = map[string]string{
-	"DELETE /api/v1/nasub/users/:id/rates/:groupId": `seeded as nasubUserRatesPath + "/:groupId" (1804900000000)`,
-}
+var notSeenInSeedText = map[string]string{}
 
 // TestEveryPrivateRouteIsRegisteredAsAnApi: a route without a sys_api row
 // cannot be granted to any role (the role page lists sys_api), so it works for
@@ -268,11 +256,9 @@ func TestNewGroupRunsTheSharedLinksFirst(t *testing.T) {
 // of the anonymous routes. A new router file that spells out its own chain —
 // or forgets it — has to come off this list.
 var mayOpenAGroup = map[string]bool{
-	"newGroup":               true,
-	"noCheckRoleRouter":      true,
-	"checkRoleRouter":        true,
-	"registerPingRouter":     true,
-	"registerDialectsRouter": true,
+	"newGroup":          true,
+	"noCheckRoleRouter": true,
+	"checkRoleRouter":   true,
 }
 
 // TestOnlyTheHelperOpensAGroup reads the package's own source: every .Group
