@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"sync"
+	"time"
 
 	log "github.com/go-admin-team/go-admin-core/v2/logger"
 
@@ -60,38 +61,62 @@ func (masterKeyError) Error() string {
 var errMasterKeyMissing error = masterKeyError{}
 
 var (
-	queueOnce   sync.Once
-	queue       *syncinfra.Queue
-	queueErr    error
-	queueNotice sync.Once
+	queueMu            sync.Mutex
+	queue              *syncinfra.Queue
+	queueErr           error
+	queueRetryAt       time.Time
+	queueWarned        bool
+	queueNotice        sync.Once
+	queueRetryInterval = 30 * time.Second
 )
 
-// Queue answers the key-push kick queue, opening it once from
-// extend.nasub.redis（连同错误一起缓存：配置不随进程变）。nil = 未配置
-// Redis（addr 空）或连不上——推送退回 sweep 对账节拍，最终一致不受影响；
-// 首次取用时把结论说一声，之后不再刷屏。
+// Queue answers the key-push kick queue from extend.nasub.redis. A failed
+// connection is retried after a short cooldown; nil means Redis is not
+// configured or is currently unavailable, so database sweep remains the
+// delivery guarantee while kicks recover.
 func Queue() *syncinfra.Queue {
-	queueOnce.Do(func() {
-		cfg := ext.ExtConfig.Nasub
-		if cfg.Redis.Addr == "" {
-			queueNotice.Do(func() {
-				log.Info("nasub: 未配置 extend.nasub.redis，推送走数据库对账 sweep")
-			})
-			return
-		}
-		q, err := syncinfra.OpenQueue(context.Background(), syncinfra.RedisConfig{
-			Addr: cfg.Redis.Addr, Password: cfg.Redis.Password, DB: cfg.Redis.DB,
-		})
-		if err != nil {
-			queueErr = err
-			return
-		}
-		queue = q
-	})
-	if queueErr != nil {
+	cfg := ext.ExtConfig.Nasub.Redis
+	if cfg.Addr == "" {
 		queueNotice.Do(func() {
-			log.Warnf("nasub: Redis 推送队列不可用，推送走数据库对账 sweep：%v", queueErr)
+			log.Info("nasub: 未配置 extend.nasub.redis，推送走数据库对账 sweep")
 		})
+		return nil
+	}
+	queueMu.Lock()
+	defer queueMu.Unlock()
+	if queue != nil {
+		return queue
+	}
+	now := time.Now()
+	if now.Before(queueRetryAt) {
+		return nil
+	}
+	q, err := syncinfra.OpenQueue(context.Background(), syncinfra.RedisConfig{
+		Addr: cfg.Addr, Password: cfg.Password, DB: cfg.DB,
+	})
+	if err != nil {
+		queueErr = err
+		queueRetryAt = now.Add(queueRetryInterval)
+		if !queueWarned {
+			log.Warnf("nasub: Redis 推送队列不可用，推送走数据库对账 sweep，30 秒后重试：%v", err)
+			queueWarned = true
+		}
+		return nil
+	}
+	recovered := queueWarned || queueErr != nil
+	queue, queueErr, queueRetryAt = q, nil, time.Time{}
+	if recovered {
+		log.Info("nasub: Redis 推送队列已恢复")
 	}
 	return queue
+}
+
+// CloseQueue releases the optional Redis queue after request and worker
+// producers have stopped during graceful shutdown.
+func CloseQueue() error {
+	queueMu.Lock()
+	q := queue
+	queue = nil
+	queueMu.Unlock()
+	return q.Close()
 }

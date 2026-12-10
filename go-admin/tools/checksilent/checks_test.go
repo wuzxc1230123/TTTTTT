@@ -295,6 +295,7 @@ func seed() []models.SysMenu {
 	again := models.SysMenu{MenuId: 9000, MenuName: "CRM"}
 	return []models.SysMenu{dir, again}
 }
+
 `,
 	})
 	if got := only(t, check(t, root, options{}), checkMenuIDConflict); len(got) != 0 {
@@ -303,6 +304,40 @@ func seed() []models.SysMenu {
 }
 
 // ---------------------------------------------------------------------------
+
+func TestMenuIDCollisionRequiresDistinctFinalMigrationOwners(t *testing.T) {
+	for _, tc := range []struct {
+		name, repair  string
+		wantCollision bool
+	}{
+		{"repaired", `return []models.SysMenu{{MenuId:9001,MenuName:"CRM"},{MenuId:9000,MenuName:"OMS"}}`, false},
+		{"only-reseeds-winner", `return []models.SysMenu{{MenuId:9000,MenuName:"OMS"}}`, true},
+		{"moves-collision", `return []models.SysMenu{{MenuId:9001,MenuName:"CRM"},{MenuId:9001,MenuName:"OMS"}}`, true},
+		{"ambiguous-latest-owner", `return []models.SysMenu{{MenuId:9001,MenuName:"CRM"},{MenuId:9002,MenuName:"CRM"},{MenuId:9000,MenuName:"OMS"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := fixture(t, map[string]string{
+				"cmd/migrate/migration/models/models.go": frozenModelsPkg,
+				"cmd/migrate/migration/version/1786700001000_crm.go": `package version
+import "go-admin/cmd/migrate/migration/models"
+func crm() models.SysMenu { return models.SysMenu{MenuId:9000,MenuName:"CRM"} }
+`,
+				"cmd/migrate/migration/version/1786700002000_oms.go": `package version
+import "go-admin/cmd/migrate/migration/models"
+func oms() models.SysMenu { return models.SysMenu{MenuId:9000,MenuName:"OMS"} }
+`,
+				"cmd/migrate/migration/version/1786700003000_repair.go": `package version
+import "go-admin/cmd/migrate/migration/models"
+func repair() []models.SysMenu { ` + tc.repair + ` }
+`,
+			})
+			got := only(t, check(t, root, options{}), checkMenuIDConflict)
+			if (len(got) > 0) != tc.wantCollision {
+				t.Fatalf("collision findings=%v wantCollision=%v", got, tc.wantCollision)
+			}
+		})
+	}
+}
 
 func TestContractImportBoundaryIsDetected(t *testing.T) {
 	root := fixture(t, map[string]string{

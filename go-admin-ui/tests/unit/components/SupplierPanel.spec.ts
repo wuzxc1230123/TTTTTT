@@ -19,11 +19,13 @@ const mocks = vi.hoisted(() => ({
   setSupplierStatus: vi.fn(),
   listDiscountGroups: vi.fn(),
   listSupplierSettlements: vi.fn(),
+  listSettlements: vi.fn(),
   listSettlementItems: vi.fn(),
+  listPortalSettlementItems: vi.fn(),
+  listBillUsages: vi.fn(),
   createSettlement: vi.fn(),
   getSettlementOrder: vi.fn(),
-  updateSettlementOrder: vi.fn(),
-  listSettlementOrders: vi.fn()
+  updateSettlementOrder: vi.fn()
 }))
 
 vi.mock('@/api/nasub', () => ({
@@ -33,11 +35,13 @@ vi.mock('@/api/nasub', () => ({
   setSupplierStatus: mocks.setSupplierStatus,
   listDiscountGroups: mocks.listDiscountGroups,
   listSupplierSettlements: mocks.listSupplierSettlements,
+  listSettlements: mocks.listSettlements,
   listSettlementItems: mocks.listSettlementItems,
+  listPortalSettlementItems: mocks.listPortalSettlementItems,
+  listBillUsages: mocks.listBillUsages,
   createSettlement: mocks.createSettlement,
   getSettlementOrder: mocks.getSettlementOrder,
-  updateSettlementOrder: mocks.updateSettlementOrder,
-  listSettlementOrders: mocks.listSettlementOrders
+  updateSettlementOrder: mocks.updateSettlementOrder
 }))
 
 const row = (over: Partial<{
@@ -123,9 +127,6 @@ beforeEach(() => {
     count: 1, usageTotal: 3.5, amountTotal: 2.8, lastOrder: null
   }})
   mocks.listSettlementItems.mockResolvedValue({ code: 200, data: [] })
-  mocks.listSettlementOrders.mockResolvedValue({ code: 200, data: {
-    list: [], count: 0, usageTotal: 0, amountTotal: 0
-  }})
 })
 
 describe('SupplierPanel', () => {
@@ -201,10 +202,21 @@ describe('SupplierPanel', () => {
     await buttonByText(wrapper, '结算').trigger('click')
     await flushPromises()
     expect(mocks.listSupplierSettlements).toHaveBeenCalledWith(1, {
-      start: undefined, end: undefined, pageIndex: 1, pageSize: 10
+      start: undefined, end: undefined, settled: false, pageIndex: 1, pageSize: 10
     })
     // 账单行渲染到位（账单日列出了 2026-12-08）
     expect(wrapper.text()).toContain('2026-12-08')
+  })
+
+  it('行上「结算记录」：独立弹窗按家族口径拉该供应商的账单（状态不筛 = 全部）', async() => {
+    const wrapper = await mountPanel()
+
+    await buttonByText(wrapper, '结算记录').trigger('click')
+    await flushPromises()
+    expect(mocks.listSupplierSettlements).toHaveBeenCalledWith(1, {
+      start: undefined, end: undefined, settled: undefined, pageIndex: 1, pageSize: 10
+    })
+    expect(wrapper.text()).toContain('结算记录 · supp1')
   })
 
   it('启停即时保存；失败回滚开关', async() => {

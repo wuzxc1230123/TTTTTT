@@ -258,7 +258,7 @@ func checkConfigValueLength(s *snapshot) []Finding {
 // check 5: hard-coded menu ids colliding
 // ---------------------------------------------------------------------------
 
-// checkMenuIDCollisions reports the same menu id seeded from more than one file.
+// checkMenuIDCollisions reports conflicting menu seeds that lack a later repair.
 //
 // menu_id is the primary key and every seed is an upsert, so two modules that
 // pick the same id do not collide loudly - the second overwrites the first, and
@@ -270,12 +270,19 @@ func checkConfigValueLength(s *snapshot) []Finding {
 // today and not a mistake.
 func checkMenuIDCollisions(s *snapshot) []Finding {
 	type site struct {
-		sf   *sourceFile
-		expr posLike
-		file string
-		line int
+		sf      *sourceFile
+		expr    posLike
+		file    string
+		line    int
+		name    string
+		version int64
 	}
 	sites := map[int64][]site{}
+	type finalMenu struct {
+		version int64
+		ids     map[int64]bool
+	}
+	latest := map[string]finalMenu{}
 
 	for _, sf := range s.Files {
 		if sf.isTest() {
@@ -294,7 +301,20 @@ func checkMenuIDCollisions(s *snapshot) []Finding {
 				return
 			}
 			file, line, _ := s.Pos(sf, expr.Pos())
-			sites[v] = append(sites[v], site{sf: sf, expr: expr, file: file, line: line})
+			nameExpr, _ := field(lit.Lit, "MenuName")
+			name, _ := stringValue(sf, nameExpr)
+			version, _ := migrationVersion(sf.Path)
+			sites[v] = append(sites[v], site{sf: sf, expr: expr, file: file, line: line, name: name, version: version})
+			if name != "" && version > 0 {
+				final := latest[name]
+				if version > final.version {
+					final = finalMenu{version: version, ids: map[int64]bool{}}
+				}
+				if version == final.version {
+					final.ids[v] = true
+				}
+				latest[name] = final
+			}
 		})
 	}
 
@@ -312,6 +332,33 @@ func checkMenuIDCollisions(s *snapshot) []Finding {
 			files[st.file] = true
 		}
 		if len(files) < 2 {
+			continue
+		}
+		// Published migrations cannot be edited. A later migration may repair
+		// a collision by giving each logical menu a distinct final ID. Prove
+		// that final ownership from actual seeds, without an ID allowlist.
+		resolved := true
+		var lastConflict int64
+		for _, st := range group {
+			if st.version > lastConflict {
+				lastConflict = st.version
+			}
+		}
+		owners := map[int64]string{}
+		for _, st := range group {
+			final := latest[st.name]
+			if st.name == "" || st.version == 0 || final.version < lastConflict || len(final.ids) != 1 {
+				resolved = false
+				break
+			}
+			for finalID := range final.ids {
+				if owner, exists := owners[finalID]; exists && owner != st.name {
+					resolved = false
+				}
+				owners[finalID] = st.name
+			}
+		}
+		if resolved {
 			continue
 		}
 		sort.Slice(group, func(i, j int) bool {

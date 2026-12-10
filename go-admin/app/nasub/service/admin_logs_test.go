@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/go-admin-team/go-admin-core/v2/logger"
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
@@ -53,6 +54,11 @@ func TestAdminLogs(t *testing.T) {
 	if err := db.Create(&models.SupplyKey{Id: 11, SubmitId: "sub-1", Label: "批次A", OwnerUserId: 7}).Error; err != nil {
 		t.Fatalf("seed supply key: %v", err)
 	}
+	// 渠道行：日志按（渠道行 id, 密钥行, 站点）三键挂到渠道——只有 site 1
+	// 的日志挂得上（site 2 同渠道行 id 但站点不符），渠道名留空
+	if err := db.Create(&models.SupplyKeyChannel{Id: 110, SupplyKeyId: 11, SiteId: 1, ChannelName: "auto-1209-n1"}).Error; err != nil {
+		t.Fatalf("seed channel row: %v", err)
+	}
 	if err := db.Create(&adminmodels.SysUser{UserId: 7, Username: "gys", NickName: "n"}).Error; err != nil {
 		t.Fatalf("seed user: %v", err)
 	}
@@ -99,6 +105,10 @@ func TestAdminLogs(t *testing.T) {
 	if page.List[0].OwnerName != "gys" || page.List[0].SupplyLabel != "批次A" || page.List[0].SiteName != "s1" {
 		t.Fatalf("row 0 = %+v", page.List[0])
 	}
+	// 渠道名随行：site 1 的行挂到渠道行（#110），site 2 的行挂不到留空
+	if page.List[0].ChannelName != "auto-1209-n1" || page.List[1].ChannelName != "" {
+		t.Fatalf("channelName = [%q, %q], want [auto-1209-n1, 空]", page.List[0].ChannelName, page.List[1].ChannelName)
+	}
 
 	// ---- 续页：游标带回，拿到余下一行，next 收口 ----
 	if err := svc.AdminLogs(ctx, dto.AdminLogGetReq{Start: 1, End: 9999, Limit: 2,
@@ -109,7 +119,7 @@ func TestAdminLogs(t *testing.T) {
 		t.Fatalf("page 2 = %d rows, next %+v", len(page.List), page.Next)
 	}
 
-	// ---- 过滤：label 模糊、model 精确 ----
+	// ---- 过滤：label 模糊、model 精确、渠道名/站点名模糊 ----
 	if err := svc.AdminLogs(ctx, dto.AdminLogGetReq{Start: 1, End: 9999, Label: "批次"}, &page); err != nil {
 		t.Fatalf("label filter: %v", err)
 	}
@@ -121,6 +131,26 @@ func TestAdminLogs(t *testing.T) {
 	}
 	if len(page.List) != 2 {
 		t.Fatalf("model filter rows = %d, want 2", len(page.List))
+	}
+	// 渠道名：只有 site 1 的行挂到渠道行（#110，auto-1209-n1），site 2 的行挂不到
+	if err := svc.AdminLogs(ctx, dto.AdminLogGetReq{Start: 1, End: 9999, ChannelName: "1209"}, &page); err != nil {
+		t.Fatalf("channelName filter: %v", err)
+	}
+	if len(page.List) != 2 {
+		t.Fatalf("channelName filter rows = %d, want 2（site 1 的两行）", len(page.List))
+	}
+	// 站点名：s1 两行、s2 一行
+	if err := svc.AdminLogs(ctx, dto.AdminLogGetReq{Start: 1, End: 9999, SiteName: "s1"}, &page); err != nil {
+		t.Fatalf("siteName filter: %v", err)
+	}
+	if len(page.List) != 2 {
+		t.Fatalf("siteName s1 rows = %d, want 2", len(page.List))
+	}
+	if err := svc.AdminLogs(ctx, dto.AdminLogGetReq{Start: 1, End: 9999, SiteName: "s2"}, &page); err != nil {
+		t.Fatalf("siteName s2 filter: %v", err)
+	}
+	if len(page.List) != 1 || page.List[0].SiteName != "s2" {
+		t.Fatalf("siteName s2 rows = %d, want 1", len(page.List))
 	}
 }
 
@@ -163,6 +193,25 @@ func TestPortalLogsScope(t *testing.T) {
 
 	// 供应商（7）：自己 + 子供应商（8）两行，别家（9）不可见
 	var page dto.AdminLogPage
+	// 本人页面忽略客户端归属参数，不能读取子供应商或其他账号。
+	for _, caller := range []int{7, 8, 9} {
+		for _, filter := range []dto.AdminLogGetReq{
+			{Start: 1, End: 9999},
+			{Start: 1, End: 9999, Owner: 8, FamilyOwner: 7, Supplier: "sub"},
+		} {
+			var own dto.AdminLogPage
+			if err := svc.OwnPortalLogs(ctx, caller, filter, &own); err != nil {
+				t.Fatal(err)
+			}
+			if len(own.List) != 1 || own.List[0].OwnerUserId != caller {
+				t.Fatalf("own logs caller %d: %+v", caller, own.List)
+			}
+		}
+	}
+	var invalid dto.AdminLogPage
+	if err := svc.OwnPortalLogs(ctx, 0, dto.AdminLogGetReq{Start: 1, End: 9999}, &invalid); err == nil {
+		t.Fatal("missing login identity must be rejected")
+	}
 	if err := svc.PortalLogs(ctx, 7, dto.AdminLogGetReq{Start: 1, End: 9999}, &page); err != nil {
 		t.Fatalf("supplier logs: %v", err)
 	}
@@ -287,9 +336,10 @@ func TestPortalLogsScope(t *testing.T) {
 	}
 }
 
-// TestPortalKeysListOwnerFilter 工作台「密钥管理」的家族口径与提交人过滤：
-// 供应商全家族两行、按子供应商收窄一行；子供应商仅自己一行；行随行
-// 提交人 id 与用户名。
+// TestPortalKeysListOwnerFilter 工作台「密钥管理」的可见域与提交人过滤：
+// 默认 self-only（供应商也只回自己一行）；family=true 才放开到家族（两行）、
+// owner 可在家族内按子供应商收窄一行；子供应商仅自己一行；行随行提交人
+// id 与用户名。
 func TestPortalKeysListOwnerFilter(t *testing.T) {
 	db := adminLogsDB(t)
 	if err := db.AutoMigrate(&models.PortalProfile{}); err != nil {
@@ -326,10 +376,19 @@ func TestPortalKeysListOwnerFilter(t *testing.T) {
 	svc := &Keys{Service: service.Service{Orm: db, Log: logger.NewHelper(logger.DefaultLogger)}}
 	ctx := context.Background()
 
-	// 供应商：家族两行（自己 + 子供应商），行带提交人 id/用户名
+	// 默认 self-only：供应商也只回自己一行（家族要显式 family=true）
 	list := make([]dto.SupplyKeyItem, 0)
 	var count int64
 	if err := svc.List(ctx, 7, dto.SupplyKeyGetPageReq{}, &list, &count); err != nil {
+		t.Fatalf("self list: %v", err)
+	}
+	if count != 1 || len(list) != 1 || list[0].SubmitId != "sub-1" || list[0].OwnerUserId != 7 {
+		t.Fatalf("self list = %+v", list)
+	}
+
+	// 家族口径：供应商两行（自己 + 子供应商），行带提交人 id/用户名
+	list = make([]dto.SupplyKeyItem, 0)
+	if err := svc.List(ctx, 7, dto.SupplyKeyGetPageReq{Family: true}, &list, &count); err != nil {
 		t.Fatalf("supplier list: %v", err)
 	}
 	if count != 2 || len(list) != 2 {
@@ -342,14 +401,107 @@ func TestPortalKeysListOwnerFilter(t *testing.T) {
 	if byOwner[7].OwnerName != "supplier" || byOwner[8].OwnerName != "sub" {
 		t.Fatalf("owner names = %v / %v", byOwner[7].OwnerName, byOwner[8].OwnerName)
 	}
+	// 用户名模糊过滤只能收窄家族范围，外部用户和伪造 owner 均不可越界。
+	for _, tc := range []struct {
+		name  string
+		owner int
+		want  int64
+	}{
+		{"su", 0, 2}, {"sub", 0, 1}, {"other", 0, 0}, {"%", 0, 0}, {"", 9, 0},
+	} {
+		if err := svc.List(ctx, 7, dto.SupplyKeyGetPageReq{Family: true, OwnerName: tc.name, Owner: tc.owner}, &list, &count); err != nil {
+			t.Fatal(err)
+		}
+		if count != tc.want || int64(len(list)) != tc.want {
+			t.Fatalf("family username %q owner %d: count=%d rows=%+v", tc.name, tc.owner, count, list)
+		}
+	}
 
-	// 供应商按子供应商收窄：只剩 sub-2
+	// 状态过滤在分页前执行；更新时间倒序不依赖主键顺序。
+	if err := db.Model(&models.SupplyKey{}).Where("id = ?", 30).Updates(map[string]interface{}{"status": models.SupplyKeyStatusOn, "updated_at": "2026-12-10 12:00:00"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&models.SupplyKey{}).Where("id = ?", 31).Updates(map[string]interface{}{"status": models.SupplyKeyStatusOff, "updated_at": "2026-12-09 12:00:00"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		status int
+		want   int64
+		first  string
+	}{
+		{0, 2, "sub-1"}, {1, 1, "sub-1"}, {2, 1, "sub-2"},
+	} {
+		if err := svc.List(ctx, 7, dto.SupplyKeyGetPageReq{Family: true, Status: tc.status, TimeDesc: true}, &list, &count); err != nil {
+			t.Fatal(err)
+		}
+		if count != tc.want || int64(len(list)) != tc.want || list[0].SubmitId != tc.first {
+			t.Fatalf("status %d: count=%d rows=%+v", tc.status, count, list)
+		}
+	}
+	// 家族内按子供应商收窄：只剩 sub-2
 	list = make([]dto.SupplyKeyItem, 0)
-	if err := svc.List(ctx, 7, dto.SupplyKeyGetPageReq{Owner: 8}, &list, &count); err != nil {
+	if err := svc.List(ctx, 7, dto.SupplyKeyGetPageReq{Family: true, Owner: 8}, &list, &count); err != nil {
 		t.Fatalf("owner filter: %v", err)
 	}
 	if count != 1 || len(list) != 1 || list[0].SubmitId != "sub-2" || list[0].OwnerUserId != 8 {
 		t.Fatalf("owner filter = %+v", list)
+	}
+
+	// 后台全量清单（AdminList）同款过滤：状态批内任一停用即整批停用
+	// （sub-1 启用 / sub-2 停用 / sub-3 建行默认启用）；时间窗口落在批次
+	// 最后更新（主表行与渠道子表行取大）上，左闭右开。
+	adminList := make([]dto.AdminSupplyKeyItem, 0)
+	for _, tc := range []struct {
+		status int
+		want   int64
+	}{
+		{0, 3}, {1, 2}, {2, 1},
+	} {
+		if err := svc.AdminList(ctx, dto.AdminSupplyKeyGetPageReq{Status: tc.status}, &adminList, &count); err != nil {
+			t.Fatal(err)
+		}
+		if count != tc.want || int64(len(adminList)) != tc.want {
+			t.Fatalf("admin status %d: count=%d rows=%+v", tc.status, count, adminList)
+		}
+	}
+	// 时间窗口：sub-1 批次更新 12-10、sub-2 12-09、sub-3 12-08——各自只落自己的窗
+	if err := db.Model(&models.SupplyKey{}).Where("id = ?", 32).Updates(map[string]interface{}{
+		"updated_at": time.Date(2026, 12, 8, 12, 0, 0, 0, time.Local)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	dec9 := time.Date(2026, 12, 9, 0, 0, 0, 0, time.Local)
+	dec10 := time.Date(2026, 12, 10, 0, 0, 0, 0, time.Local)
+	dec11 := time.Date(2026, 12, 11, 0, 0, 0, 0, time.Local)
+	dec12 := time.Date(2026, 12, 12, 0, 0, 0, 0, time.Local)
+	for _, tc := range []struct {
+		name       string
+		start, end time.Time
+		want       int64
+	}{
+		{"window 12-09", dec9, dec10, 1},
+		{"window 12-10", dec10, dec11, 1},
+		{"window 12-09..11", dec9, dec11, 2},
+	} {
+		if err := svc.AdminList(ctx, dto.AdminSupplyKeyGetPageReq{Start: tc.start.Unix(), End: tc.end.Unix()}, &adminList, &count); err != nil {
+			t.Fatal(err)
+		}
+		if count != tc.want || int64(len(adminList)) != tc.want {
+			t.Fatalf("admin time %s: count=%d rows=%+v", tc.name, count, adminList)
+		}
+	}
+	// 取大口径：sub-3 的渠道子表行动过（12-11），窗口跟着子表行走
+	if err := db.Create(&models.SupplyKeyChannel{SupplyKeyId: 32, SiteId: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&models.SupplyKeyChannel{}).Where("supply_key_id = ?", 32).
+		Update("updated_at", time.Date(2026, 12, 11, 9, 0, 0, 0, time.Local)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.AdminList(ctx, dto.AdminSupplyKeyGetPageReq{Start: dec11.Unix(), End: dec12.Unix()}, &adminList, &count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || len(adminList) != 1 || adminList[0].SubmitId != "sub-3" {
+		t.Fatalf("admin time fold: count=%d rows=%+v", count, adminList)
 	}
 
 	// 子供应商：仅自己一行

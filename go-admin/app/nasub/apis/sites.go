@@ -141,6 +141,40 @@ func (e Sites) Status(c *gin.Context) {
 	e.OK(nil, "ok")
 }
 
+// LogBackfill
+//
+//	@Summary      站点日志回补
+//	@Description  把同步欠账水位手工压回 from：同步窗口之外的迟到行（站点时钟回拨/备份恢复/补录）借追账机制捞回；仅在无欠账且 from 早于当前游标时受理
+//	@Tags         nasub-sites
+//	@Accept       json
+//	@Param        id    path  int  true  "站点 id"
+//	@Param        body  body  dto.SiteLogBackfillReq  true  "{ \"from\": unix秒 }"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/sites/{id}/log-backfill [post]
+func (e Sites) LogBackfill(c *gin.Context) {
+	s := service.Sites{}
+	req := dto.SiteLogBackfillReq{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindUri(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	backlog, err := s.BackfillLogs(c.Request.Context(), req.Id, req.From)
+	if err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(map[string]interface{}{"backlogFrom": backlog}, "ok")
+}
+
 // Test
 //
 //	@Summary      测试站点连接

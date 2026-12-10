@@ -141,6 +141,7 @@ func (c *Client) streamOnce(ctx context.Context, start, end int64, fn func(LogRo
 
 	// NDJSON 逐行。最后一行是信封 {"success":true,"data":{"count":N}}。
 	br := bufio.NewReaderSize(resp.Body, 64*1024)
+	finished := false
 	for {
 		line, rerr := readExportLine(br)
 		if errors.Is(rerr, io.EOF) {
@@ -157,12 +158,15 @@ func (c *Client) streamOnce(ctx context.Context, start, end int64, fn func(LogRo
 			Success *bool  `json:"success"`
 			Message string `json:"message"`
 			Data    *struct {
-				Count int `json:"count"`
+				Count *int `json:"count"`
 			} `json:"data"`
 			LogRow
 		}
-		if json.Unmarshal(line, &item) != nil {
-			continue
+		if err := json.Unmarshal(line, &item); err != nil {
+			return stat, fmt.Errorf("new-api export: invalid JSON row")
+		}
+		if finished {
+			return stat, fmt.Errorf("new-api export: data after completion")
 		}
 		if item.Success != nil {
 			if !*item.Success {
@@ -172,15 +176,23 @@ func (c *Client) streamOnce(ctx context.Context, start, end int64, fn func(LogRo
 				}
 				return stat, &Rejected{Method: http.MethodGet, Path: path, Message: MaskKeys(item.Message)}
 			}
-			if item.Data != nil {
-				stat.Reported = item.Data.Count
+			if item.Data == nil || item.Data.Count == nil || *item.Data.Count < 0 {
+				return stat, fmt.Errorf("new-api export: missing completion count")
 			}
+			stat.Reported = *item.Data.Count
+			finished = true
 			continue
+		}
+		if item.CreatedAt <= 0 {
+			return stat, fmt.Errorf("new-api export: missing log timestamp")
 		}
 		stat.Lines++
 		if err := fn(item.LogRow); err != nil {
 			return stat, err
 		}
+	}
+	if !finished {
+		return stat, fmt.Errorf("new-api export: missing completion envelope")
 	}
 	return stat, nil
 }

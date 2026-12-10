@@ -112,11 +112,11 @@ test.describe('the upload keys page', () => {
     await expect(panel).toContainText('已识别 2 把密钥')
     await panel.locator('button', { hasText: '批量提交' }).click()
 
-    // 回执：受理口径 + 命中站点 + 被排除原因 + 异步说明
+    // 回执：受理口径 + 标签 + 被排除原因 + 异步说明（回执弹窗已冻结为只留
+    // 标签 + 密钥数，站点名不再上屏）
     const dialog = page.locator('.el-dialog', { hasText: '已受理' })
     await expect(dialog).toBeVisible()
     await expect(dialog).toContainText('auto-20261209-120000-ab12')
-    await expect(dialog).toContainText('主站')
     await expect(dialog).toContainText('推送规则未启用')
     await expect(dialog).toContainText('推送异步进行')
     // el-button 会在两个汉字间插空格：「确 定」

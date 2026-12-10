@@ -12,6 +12,7 @@ import (
 
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service/newapi"
+	"go-admin/app/nasub/service/syncinfra"
 )
 
 // The event-driven board round: a site whose stat fingerprint did not move,
@@ -197,5 +198,57 @@ func TestSaveTouchAndHeartbeat(t *testing.T) {
 	// Settled：版本对得上才 unchanged。
 	if !Settled("1765000000", loaded) || Settled("1765000001", loaded) || Settled("", loaded) {
 		t.Fatalf("settled misjudged")
+	}
+}
+
+func TestLoadStrictDistinguishesBrokenCacheFromEmpty(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s-%d?mode=memory&cache=shared", t.Name(), boardRun.Add(1))), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if err := db.AutoMigrate(&models.BoardCache{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if pkg, _, ok, err := LoadStrict(context.Background(), db); err != nil || ok || pkg != nil {
+		t.Fatalf("empty cache = pkg:%v ok:%v err:%v", pkg, ok, err)
+	}
+	if err := Save(context.Background(), db, &Package{Sites: []SiteBoard{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&models.BoardCache{}).Where("id = ?", 1).Update("payload", []byte("{")).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := LoadStrict(context.Background(), db); err == nil || ok {
+		t.Fatalf("corrupt cache was treated as empty: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestSaveLeasedRejectsStaleBoardWriter(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s-%d?mode=memory&cache=shared", t.Name(), boardRun.Add(1))), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if err := db.AutoMigrate(&models.BoardCache{}, &syncinfra.WorkerLease{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	lease := syncinfra.NewLease(db, "board-a", syncinfra.LeaseSlotBoard)
+	if !lease.Acquire(time.Now().Unix()) {
+		t.Fatal("board lease was not acquired")
+	}
+	ctx := context.Background()
+	first := &Package{GeneratedAt: 1, Sites: []SiteBoard{}}
+	if err := SaveLeased(ctx, db, first, lease); err != nil {
+		t.Fatalf("save under lease: %v", err)
+	}
+	if err := db.Model(&syncinfra.WorkerLease{}).Where("id = ?", syncinfra.LeaseSlotBoard).
+		Update("holder", "board-b").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveLeased(ctx, db, &Package{GeneratedAt: 2, Sites: []SiteBoard{}}, lease); err == nil {
+		t.Fatal("stale board holder overwrote the package")
+	}
+	loaded, _, ok := Load(ctx, db)
+	if !ok || loaded.GeneratedAt != first.GeneratedAt {
+		t.Fatalf("stale holder changed saved package: %+v ok=%v", loaded, ok)
 	}
 }

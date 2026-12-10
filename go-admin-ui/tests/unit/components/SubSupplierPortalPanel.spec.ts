@@ -13,14 +13,16 @@ const mocks = vi.hoisted(() => ({
   listPortalSubSuppliers: vi.fn(),
   createPortalSubSupplier: vi.fn(),
   updatePortalSubSupplier: vi.fn(),
-  setPortalSubSupplierStatus: vi.fn()
+  setPortalSubSupplierStatus: vi.fn(),
+  listPortalLogs: vi.fn()
 }))
 
 vi.mock('@/api/nasub', () => ({
   listPortalSubSuppliers: mocks.listPortalSubSuppliers,
   createPortalSubSupplier: mocks.createPortalSubSupplier,
   updatePortalSubSupplier: mocks.updatePortalSubSupplier,
-  setPortalSubSupplierStatus: mocks.setPortalSubSupplierStatus
+  setPortalSubSupplierStatus: mocks.setPortalSubSupplierStatus,
+  listPortalLogs: mocks.listPortalLogs
 }))
 
 const row = (over: Partial<{ id: number; username: string; nickName: string; enabled: boolean }> = {}) => ({
@@ -37,7 +39,7 @@ async function mountPanel() {
       plugins: [ElementPlus],
       stubs: {
         teleport: true,
-        RequestLogsPanel: { props: ['portal', 'supplierId'], template: '<div class="request-logs-stub" :data-owner="supplierId" />' },
+        SubSupplierPortalLogsPanel: { props: ['supplierId'], template: '<div class="request-logs-stub" :data-owner="supplierId" />' },
         // el-select 在 jsdom 下递归自更新（布局观察循环），状态过滤又不
         // 在本 spec 的射程内，stub 掉换稳定挂载
         'el-select': true,
@@ -96,7 +98,7 @@ describe('SubSupplierPortalPanel', () => {
   it('首拉带默认口径：状态过滤 2（启用），走工作台端点', async() => {
     const wrapper = await mountPanel()
     expect(mocks.listPortalSubSuppliers).toHaveBeenCalledWith({
-      keyword: undefined, status: '2', pageIndex: 1, pageSize: 10
+      keyword: undefined, status: '2', createdFrom: undefined, createdTo: undefined, pageIndex: 1, pageSize: 10
     })
     // 工作台有创建入口（与管理端面板的「已下线」口径不同）
     expect(buttonByText(wrapper, '创建子供应商')).toBeDefined()
@@ -171,13 +173,13 @@ describe('SubSupplierPortalPanel', () => {
     const roots = wrapper.findAll('.el-table .el-switch')
     expect(roots[1].classes()).not.toContain('is-checked')
   })
-})
 
-it('opens request logs for the selected sub supplier', async() => {
-  mocks.listPortalSubSuppliers.mockResolvedValue(pageOf([row({ id: 18 })]))
-  const wrapper = await mountPanel()
-  await buttonByText(wrapper, '请求日志').trigger('click')
-  await flushPromises()
-  expect(wrapper.find('.request-logs-stub').attributes('data-owner')).toBe('18')
-  wrapper.unmount()
+  it('opens request logs for the selected sub supplier', async() => {
+    mocks.listPortalSubSuppliers.mockResolvedValue(pageOf([row({ id: 18 })]))
+    const wrapper = await mountPanel()
+    await buttonByText(wrapper, '请求日志').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.request-logs-stub').attributes('data-owner')).toBe('18')
+    wrapper.unmount()
+  })
 })

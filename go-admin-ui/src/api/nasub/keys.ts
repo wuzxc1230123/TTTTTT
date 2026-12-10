@@ -2,8 +2,8 @@
  * nasub 上传密钥 endpoints（供应商工作台「渠道 · 上传密钥」页）。一次
  * 提交 = 标签（可空自动生成）+ 密钥文本；服务端按「启用站点 × 启用规则
  * × 可推模型」展开渠道任务异步推送，回执只说计划，不等于已建成。分类
- * 候选走 /upload-options（工作台自己的门——channel-types 是管理面，
- * SupplierGuard 挡供应商）。
+ * 候选走 /upload-options、筛选全量分类目录走 /channel-type-options（都是
+ * 工作台自己的门——channel-types 是管理面，SupplierGuard 挡供应商）。
  */
 import request from '@/utils/request'
 import type { ApiResponse, PageResult } from '@/types/api'
@@ -23,6 +23,26 @@ export interface SupplyKeyUploadOption {
 export function listSupplyKeyOptions() {
   return request<ApiResponse<SupplyKeyUploadOption[]>>({
     url: '/api/v1/nasub/upload-options', method: 'get'
+  })
+}
+
+/** 全量分类目录的一行（管理目录 ChannelTypeView 的工作台投影）。 */
+export interface ChannelTypeCatalogItem {
+  id: number
+  value: string
+  name: string
+  sort: number
+  enabled: boolean
+  typeCode: number
+}
+
+/** 全量分类目录（工作台「密钥管理」页分类筛选候选）：启用 + 停用全出，
+ * 按 sort,id 排序——不是 /upload-options 那张上号白名单，筛选看的是历史
+ * 提交，分类退场也要能筛。工作台自己的门（/channel-types 是管理面，
+ * SupplierGuard 挡供应商），后端与管理面 List 同一处理器。 */
+export function listChannelTypeCatalog() {
+  return request<ApiResponse<ChannelTypeCatalogItem[]>>({
+    url: '/api/v1/nasub/channel-type-options', method: 'get'
   })
 }
 
@@ -81,7 +101,6 @@ export function uploadKeys(data: SupplyKeyCreatePayload) {
 /** 一行提交（按 submitId 聚合）：tasks 是渠道任务总数，pending/created/
  * failed 是推进计数（现查现算）；logCount/used* 是同步抄回的用量聚合。 */
 export interface SupplyKeyItem {
-  ownerIsSubSupplier?: boolean
   keysMasked?: string[]
   pushModels?: string[]
   submitId: string
@@ -117,16 +136,22 @@ export interface SupplyKeyItem {
   ownerName: string
 }
 
-/** 我的密钥清单（服务端分页）：label 模糊、channelType 精确、owner 提交
- *  人 user id 精确（供应商在家族内收窄；服务端可见集写死：供应商=自己+
- *  名下子供应商，子供应商=仅自己）。 */
+/** 我的密钥清单（服务端分页）：label 模糊、channelType 精确；默认只查
+ *  自己的提交，family=true 放开到家族（自己+名下子供应商——子供应商管理
+ *  弹窗用），owner/ownerName 在家族内收窄；start/end 时间范围（unix 秒，
+ *  左闭右开，批次最后更新时间=密钥行与渠道子表行取大）。 */
 export function listSupplyKeys(params: {
   pageIndex?: number
   pageSize?: number
   channelType?: string
   label?: string
   owner?: number
-  supplier?: string
+  ownerName?: string
+  family?: boolean
+  status?: number
+  timeDesc?: boolean
+  start?: number
+  end?: number
 }) {
   return request<ApiResponse<PageResult<SupplyKeyItem>>>({
     url: '/api/v1/nasub/keys', method: 'get', params
@@ -164,6 +189,8 @@ export interface SupplyKeyChannelItem {
   groupName: string
   /** 冻结名单的模型个数 */
   models: number
+  /** 冻结名单的模型名（模型测试弹窗的清单源） */
+  modelNames?: string[]
   split: number
   newapiChannelId: number | null
   channelName: string
@@ -259,9 +286,10 @@ export function changeKeyContent(id: number, key: string) {
   })
 }
 
-/** 渠道测试：对一个渠道子行跑 new-api 的渠道测试（失败是结果不是错误）。 */
-export function testKeyChannel(channelRowId: number) {
+/** 渠道测试：对一个渠道子行跑 new-api 的渠道测试（失败是结果不是错误）；
+ * model 空 = 站点自选测试模型，指定则测指定模型（模型测试弹窗逐模型调用）。 */
+export function testKeyChannel(channelRowId: number, model?: string) {
   return request<ApiResponse<{ ok: boolean; msg: string; seconds: number }>>({
-    url: '/api/v1/nasub/keys/channel-test', method: 'post', data: { channelRowId }
+    url: '/api/v1/nasub/keys/channel-test', method: 'post', data: { channelRowId, model: model || undefined }
   })
 }

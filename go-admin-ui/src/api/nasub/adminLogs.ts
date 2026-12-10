@@ -21,6 +21,8 @@ export interface AdminLogItem {
   pushModels: string[]
   channelType: string
   channelTypeName: string
+  /** 站点侧推送名（渠道行不在了给空） */
+  channelName: string
   ownerIsSubSupplier: boolean
   siteId: number
   siteName: string
@@ -60,6 +62,8 @@ export function listAdminLogs(params: {
   start: number
   end: number
   channelType?: string
+  channelName?: string
+  siteName?: string
   supplier?: string
   label?: string
   modelName?: string
@@ -82,6 +86,8 @@ export function listPortalLogs(params: {
   start: number
   end: number
   channelType?: string
+  channelName?: string
+  siteName?: string
   supplier?: string
   label?: string
   modelName?: string
@@ -93,5 +99,21 @@ export function listPortalLogs(params: {
 }) {
   return request<ApiResponse<AdminLogPage>>({
     url: '/api/v1/nasub/portal/logs', method: 'get', params
+  })
+}
+
+/** 本人日志：服务端按登录身份限定归属，不接受供应商或归属筛选。 */
+export function listOwnPortalLogs(params: {
+  start: number
+  end: number
+  label?: string
+  channelType?: string
+  cursorAt?: number
+  cursorLogId?: number
+  cursorSiteId?: number
+  limit?: number
+}) {
+  return request<ApiResponse<AdminLogPage>>({
+    url: '/api/v1/nasub/portal/logs/mine', method: 'get', params
   })
 }

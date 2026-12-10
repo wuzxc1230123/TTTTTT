@@ -24,6 +24,7 @@ func registerSitesRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddlewa
 		admin.PUT("/:id", api.Update)
 		admin.POST("/:id/status", api.Status)
 		admin.POST("/:id/test", api.Test)
+		admin.POST("/:id/log-backfill", api.LogBackfill)
 		admin.GET("/:id/push-rules", api.ListRules)
 		admin.POST("/:id/push-rules", api.AddRule)
 		admin.PUT("/:id/push-rules/:rid", api.UpdateRule)

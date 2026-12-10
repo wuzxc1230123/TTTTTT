@@ -31,6 +31,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -74,10 +75,14 @@ func run(w io.Writer, root string, opt options, asJSON bool) (int, error) {
 			return 0, err
 		}
 	} else {
+		var report bytes.Buffer
 		for _, f := range findings {
-			fmt.Fprintln(w, f)
+			fmt.Fprintln(&report, f)
 		}
-		printSummary(w, findings, opt, s)
+		printSummary(&report, findings, opt, s)
+		if _, err := report.WriteTo(w); err != nil {
+			return 0, err
+		}
 	}
 
 	if hasError(findings) {
@@ -86,7 +91,7 @@ func run(w io.Writer, root string, opt options, asJSON bool) (int, error) {
 	return 0, nil
 }
 
-func printSummary(w io.Writer, findings []Finding, opt options, s *snapshot) {
+func printSummary(w *bytes.Buffer, findings []Finding, opt options, s *snapshot) {
 	var errors, warnings int
 	for _, f := range findings {
 		if f.severity == Error {

@@ -73,10 +73,15 @@ func (e SupplyKeys) Create(c *gin.Context) {
 // List
 //
 //	@Summary      我的密钥清单
-//	@Description  按提交聚合（一行一次提交）：标签/分类/密钥数与渠道任务的推进计数；只查自己的提交，label 模糊、分类精确过滤
+//	@Description  按提交聚合（一行一次提交）：标签/分类/密钥数与渠道任务的推进计数；默认只查自己的提交，family=true 放开到家族（自己+名下子供应商——子供应商管理弹窗用），家族内可按提交人 id 精确/用户名模糊收窄
 //	@Tags         nasub-supply-keys
 //	@Param        channelType  query  string  false  "渠道分类精确匹配"
 //	@Param        label        query  string  false  "标签模糊匹配"
+//	@Param        family       query  bool    false  "true = 家族可见集（自己+名下子供应商）；缺省只查自己"
+//	@Param        owner        query  int     false  "提交人 user id 精确（家族内收窄）"
+//	@Param        ownerName    query  string  false  "提交人用户名模糊（家族内收窄）"
+//	@Param        start        query  int     false  "起始时间（unix 秒，含，批次最后更新时间=密钥行与渠道子表行取大）"
+//	@Param        end          query  int     false  "截止时间（unix 秒，不含，同上）"
 //	@Param        pageIndex    query  int     false  "页码，从 1 起"
 //	@Param        pageSize     query  int     false  "每页条数"
 //	@Security     Bearer
@@ -101,10 +106,16 @@ func (e SupplyKeys) List(c *gin.Context) {
 // Channels
 //
 //	@Summary      一次提交的渠道任务明细
-//	@Description  渠道子表行（站点×状态×站点渠道id×推进现状）；提交须属于调用者；state 过滤，空 = 全部
+//	@Description  渠道子表行（站点×状态×站点渠道id×推进现状）；提交须属于调用者；state 过滤、channelName/siteName/owner 模糊过滤、status 站点侧现状口径，空 = 全部
 //	@Tags         nasub-supply-keys
 //	@Param        submitId    path  string  false  "提交幂等键"
 //	@Param        state       query  string  false  "pending / pushing / created / failed；空 = 全部"
+//	@Param        channelName query  string  false  "渠道名称模糊匹配"
+//	@Param        siteName    query  string  false  "站点名称模糊匹配"
+//	@Param        owner       query  string  false  "供应商用户名模糊匹配"
+//	@Param        status      query  string  false  "1 启用 / 2 禁用（站点侧现状口径）；空 = 全部"
+//	@Param        start       query  int     false  "起始时间（unix 秒，含，渠道行 updated_at）"
+//	@Param        end         query  int     false  "截止时间（unix 秒，不含，渠道行 updated_at）"
 //	@Param        pageIndex   query  int     false  "页码，从 1 起"
 //	@Param        pageSize    query  int     false  "每页条数"
 //	@Security     Bearer
@@ -178,6 +189,8 @@ func (e SupplyKeys) Logs(c *gin.Context) {
 //	@Param        start         query  int     true   "起始时间（unix 秒）"
 //	@Param        end           query  int     true   "截止时间（unix 秒，不含）"
 //	@Param        label         query  string  false  "标签模糊匹配"
+//	@Param        channelName   query  string  false  "渠道名称模糊匹配"
+//	@Param        siteName      query  string  false  "站点名称模糊匹配"
 //	@Param        modelName     query  string  false  "模型名，精确匹配"
 //	@Param        cursorAt      query  int     false  "续页游标：上一页最后一行的 created_at"
 //	@Param        cursorLogId   query  int     false  "续页游标：上一页最后一行的 log_id"
@@ -201,10 +214,35 @@ func (e SupplyKeys) PortalLogs(c *gin.Context) {
 	e.OK(out, "ok")
 }
 
+// OwnPortalLogs
+//
+// @Summary 当前登录用户本人的请求日志
+// @Description 仅返回登录用户本人的日志，忽略客户端归属参数，不包含子供应商
+// @Tags nasub-supply-keys
+// @Param start query int true "起始时间（unix 秒）"
+// @Param end query int true "截止时间（unix 秒，不含）"
+// @Security Bearer
+// @Success 200 {object} response.Response{data=dto.AdminLogPage}
+// @Router /api/v1/nasub/portal/logs/mine [get]
+func (e SupplyKeys) OwnPortalLogs(c *gin.Context) {
+	s := service.Keys{}
+	req := dto.AdminLogGetReq{}
+	out := dto.AdminLogPage{}
+	if err := e.MakeContext(c).MakeOrm().Bind(&req, binding.Query).MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := s.OwnPortalLogs(c.Request.Context(), user.GetUserId(c), req, &out); err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(out, "ok")
+}
+
 // Family
 //
 //	@Summary      我的家族成员（提交人筛选项）
-//	@Description  调用者的家族：自己排首位，其后名下子供应商（子供应商的家族只有自己）——「请求日志」「密钥管理」两页的提交人筛选项由它供给
+//	@Description  调用者的家族：自己排首位，其后名下子供应商（子供应商的家族只有自己）——「请求日志」页的提交人筛选项由它供给
 //	@Tags         nasub-supply-keys
 //	@Security     Bearer
 //	@Success      200  {object} response.Response{data=[]dto.FamilyMember}
@@ -283,10 +321,10 @@ func (e SupplyKeys) KeyContent(c *gin.Context) {
 // TestRow
 //
 //	@Summary      渠道测试
-//	@Description  对一个渠道子行跑 new-api 的渠道测试（真实模型调用；失败是结果不是错误）
+//	@Description  对一个渠道子行跑 new-api 的渠道测试（真实模型调用；失败是结果不是错误；model 空=站点自选，指定则测指定模型）
 //	@Tags         nasub-supply-keys
 //	@Accept       json
-//	@Param        body  body  dto.SupplyKeyRowTestReq  true  "channelRowId"
+//	@Param        body  body  dto.SupplyKeyRowTestReq  true  "channelRowId + model(可选)"
 //	@Security     Bearer
 //	@Success      200  {object} response.Response
 //	@Router       /api/v1/nasub/keys/channel-test [post]
@@ -301,7 +339,7 @@ func (e SupplyKeys) TestRow(c *gin.Context) {
 		e.Error(400, err, "参数不合法")
 		return
 	}
-	ok, msg, secs, err := s.TestRow(c.Request.Context(), user.GetUserId(c), req.ChannelRowId)
+	ok, msg, secs, err := s.TestRow(c.Request.Context(), user.GetUserId(c), req.ChannelRowId, req.Model)
 	if err != nil {
 		nasubBizErr(&e.Api, err)
 		return

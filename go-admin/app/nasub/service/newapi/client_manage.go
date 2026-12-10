@@ -103,6 +103,23 @@ type ListedChannelRow struct {
 	UsedQuota int64  `json:"used_quota"`
 }
 
+// Channel reads the actual state when an idempotent status write says that
+// nothing changed. A successful transport alone is not a status acknowledgement.
+func (c *Client) Channel(ctx context.Context, id int) (ListedChannelRow, error) {
+	env, err := c.do(ctx, http.MethodGet, fmt.Sprintf("/api/channel/%d", id), nil)
+	if err != nil {
+		return ListedChannelRow{}, err
+	}
+	var row ListedChannelRow
+	if err := json.Unmarshal(env.Data, &row); err != nil {
+		return row, fmt.Errorf("new-api channel state: %w", err)
+	}
+	if row.ID != id {
+		return row, fmt.Errorf("new-api channel state: unexpected channel id")
+	}
+	return row, nil
+}
+
 // ChannelPage reads one page of the admin channel list (id sort), newest id
 // first, with the window's total. The reconciliation walks it until it has
 // seen every channel this system created.
@@ -132,18 +149,23 @@ func (c *Client) ChannelPage(ctx context.Context, page, pageSize int) ([]ListedC
 // (http/https CONNECT or socks5(h)). The client is built per round, so a
 // per-client transport costs nothing shared. Empty clears it.
 func (c *Client) SetProxy(raw string) error {
-	if raw == "" {
-		return nil
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return fmt.Errorf("代理地址须为 http(s):// 或 socks5(h)://host[:port]")
-	}
 	tr := c.http.Transport
-	if base, ok := tr.(*http.Transport); ok {
-		clone := base.Clone()
-		clone.Proxy = http.ProxyURL(u)
-		c.http.Transport = clone
+	if tr == nil {
+		tr = http.DefaultTransport
 	}
+	base, ok := tr.(*http.Transport)
+	if !ok {
+		return fmt.Errorf("management transport does not support proxy configuration")
+	}
+	clone := base.Clone()
+	clone.Proxy = nil // Empty means direct, independently of environment proxies.
+	if raw != "" {
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h") {
+			return fmt.Errorf("代理地址须为 http(s):// 或 socks5(h)://host[:port]")
+		}
+		clone.Proxy = http.ProxyURL(u)
+	}
+	c.http.Transport = clone
 	return nil
 }

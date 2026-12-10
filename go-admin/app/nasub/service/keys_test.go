@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-admin-team/go-admin-core/v2/logger"
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
@@ -89,11 +90,12 @@ type fakeChannelSite struct {
 	setKeys        int               // SetKey 调用计数
 	nextID         int
 	listHits       int
-	exportStream   bool // /api/log/export 回 NDJSON 流（false = 404，客户端回退分页清单）
-	exportTruncate bool // 导出流只交半数行、信封 count 照报全数
-	exportFailAt   int  // 导出流第 N 次请求回 500（0 = 不失败）
-	bareList       bool // /api/log/ 回裸数组（无 items/total 信封）
-	exportHits     int  // 导出流被请求的次数
+	exportStream   bool   // /api/log/export 回 NDJSON 流（false = 404，客户端回退分页清单）
+	exportTruncate bool   // 导出流只交半数行、信封 count 照报全数
+	exportFailAt   int    // 导出流第 N 次请求回 500（0 = 不失败）
+	bareList       bool   // /api/log/ 回裸数组（无 items/total 信封）
+	exportHits     int    // 导出流被请求的次数
+	testModel      string // 最近一次渠道测试的 model 查询参数（透传断言用）
 }
 
 // fakePutBody 是 PUT /api/channel/ 请求体的测试解码（SetKey/UpdateChannel）。
@@ -289,6 +291,9 @@ func (f *fakeChannelSite) handleChannel(w http.ResponseWriter, r *http.Request) 
 	}
 	// 渠道测试（GET /api/channel/test/<id>）
 	if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/test/") {
+		f.mu.Lock()
+		f.testModel = r.URL.Query().Get("model")
+		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "message": "测试通过", "time": 1.2})
 		return
 	}
@@ -430,9 +435,9 @@ func TestSupplyKeysCreateLifecycle(t *testing.T) {
 	if res.Replayed {
 		t.Fatal("first submit must not be a replay")
 	}
-	// 自动标签：PushName 口径「-YYYYMMDD-HHMMSS-rand4」
-	if res.Label == "" || len(res.Label) < len("20060102-150405")+5 {
-		t.Fatalf("auto label = %q, want timestamp+rand shape", res.Label)
+	// 自动标签：PushName 口径「rand4-YYYYMMDD-HHMMSS-rand6」，恒 27 字符
+	if n := len(res.Label); n != 27 {
+		t.Fatalf("auto label = %q (%d bytes), want rand4+timestamp+rand6 shape (27)", res.Label, n)
 	}
 	if len(res.Matches) != 1 || res.Matches[0].SiteName == "" || res.Matches[0].Group != "vip" ||
 		res.Matches[0].Split != 2 || res.Matches[0].Models != 1 || res.Matches[0].Keys != 2 {
@@ -880,11 +885,12 @@ func TestPushName(t *testing.T) {
 	if len(parts) != 4 || parts[0] != "七月" || len(parts[3]) != 6 {
 		t.Fatalf("push name shape = %q", a)
 	}
-	// 空标签 = 纯「日期-时间-随机码」三段，不挂前导连接符
+	// 空标签 = 随机四位前缀顶上：「rand4-日期-时间-随机码」四段，永不留空
 	empty := PushName("")
 	eParts := strings.Split(empty, "-")
-	if len(eParts) != 3 || eParts[0] == "" || len(eParts[2]) != 6 {
-		t.Fatalf("empty-seed name = %q, want date-time-rand6 without leading dash", empty)
+	if len(eParts) != 4 || len(eParts[0]) != 4 || len(eParts[1]) != 8 ||
+		len(eParts[2]) != 6 || len(eParts[3]) != 6 {
+		t.Fatalf("empty-seed name = %q, want rand4-date-time-rand6", empty)
 	}
 	// 满长标签（40 字符）生成名 ≤63：落 new-api 128 与 label 列 64 之内
 	long := PushName(strings.Repeat("标", models.SupplyKeyLabelMax))
@@ -982,6 +988,38 @@ func TestSupplyKeysListAndChannels(t *testing.T) {
 		t.Fatalf("label filter = %d rows, want only req-1", count)
 	}
 
+	// 时间窗口：左闭右开，口径=行上「最后更新时间」（密钥行与渠道子表行
+	// 取大）——把 req-1 一条子表行拨到未来，仅罩子表时间的窗口也能捞出整
+	// 个提交；窗口外的时间不回（密钥行时间在此之上仍算数）
+	future := time.Now().Add(2 * time.Hour)
+	if err := db.Model(&models.SupplyKeyChannel{}).Where("id = ?", subs1[2].Id).
+		Update("updated_at", future).Error; err != nil {
+		t.Fatalf("bump channel time: %v", err)
+	}
+	list = make([]dto.SupplyKeyItem, 0)
+	if err := s.List(ctx, 7, dto.SupplyKeyGetPageReq{
+		Start: future.Add(-time.Minute).Unix(), End: future.Add(time.Minute).Unix(),
+	}, &list, &count); err != nil {
+		t.Fatalf("list by future window: %v", err)
+	}
+	if count != 1 || len(list) != 1 || list[0].SubmitId != "req-1" {
+		t.Fatalf("future window = count %d rows %v, want only req-1", count, list)
+	}
+	list = make([]dto.SupplyKeyItem, 0)
+	if err := s.List(ctx, 7, dto.SupplyKeyGetPageReq{
+		Start: future.Add(time.Minute).Unix(), End: future.Add(2 * time.Minute).Unix(),
+	}, &list, &count); err != nil {
+		t.Fatalf("list beyond window: %v", err)
+	}
+	if count != 0 || len(list) != 0 {
+		t.Fatalf("beyond window = count %d rows %d, want 0", count, len(list))
+	}
+	// 拨回去：下面的渠道明细时间窗断言按原始 updated_at 口径计数
+	if err := db.Model(&models.SupplyKeyChannel{}).Where("id = ?", subs1[2].Id).
+		Update("updated_at", time.Now()).Error; err != nil {
+		t.Fatalf("restore channel time: %v", err)
+	}
+
 	// 分页：pageSize=1 只回最新一条，总数仍 2
 	list = make([]dto.SupplyKeyItem, 0)
 	page := dto.SupplyKeyGetPageReq{}
@@ -1003,12 +1041,105 @@ func TestSupplyKeysListAndChannels(t *testing.T) {
 		channels[0].Models != 1 || channels[0].GroupName != "vip" {
 		t.Fatalf("channels = count %d first %+v", count, channels[0])
 	}
+	// 冻结名单的模型名随行回（模型测试弹窗的清单源）
+	if len(channels[0].ModelNames) != 1 || channels[0].ModelNames[0] != "claude-opus-4-5" {
+		t.Fatalf("modelNames = %v, want [claude-opus-4-5]", channels[0].ModelNames)
+	}
 	pageReq.State = models.SupplyKeyChannelFailed
 	if err := s.KeyChannels(ctx, 7, pageReq, &channels, &count); err != nil {
 		t.Fatalf("channels by state: %v", err)
 	}
 	if count != 1 || channels[0].State != models.SupplyKeyChannelFailed {
 		t.Fatalf("failed filter = %d rows state %s", count, channels[0].State)
+	}
+
+	// 渠道名称模糊过滤：按推送名找回（渠道名是站点侧定位渠道的唯一锚）
+	if err := db.Model(&models.SupplyKeyChannel{}).Where("id = ?", subs1[0].Id).
+		Update("channel_name", "auto-20261210-090000-zz99").Error; err != nil {
+		t.Fatalf("rename channel: %v", err)
+	}
+	pageReq = dto.SupplyKeyChannelGetReq{SubmitId: "req-1", ChannelName: "zz99"}
+	if err := s.KeyChannels(ctx, 7, pageReq, &channels, &count); err != nil {
+		t.Fatalf("channels by name: %v", err)
+	}
+	if count != 1 || len(channels) != 1 || channels[0].ChannelName != "auto-20261210-090000-zz99" {
+		t.Fatalf("name filter = count %d rows %d, want the renamed row", count, len(channels))
+	}
+
+	// 站点/供应商模糊过滤：站点名命中整批、供应商（归属人用户名）命中同
+	// 一批，不命中的条件查空
+	if err := db.Create(&adminmodels.SysUser{UserId: 7, Username: "gys", NickName: "n"}).Error; err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	pageReq = dto.SupplyKeyChannelGetReq{SubmitId: "req-1", SiteName: "密钥站"}
+	if err := s.KeyChannels(ctx, 7, pageReq, &channels, &count); err != nil {
+		t.Fatalf("channels by site: %v", err)
+	}
+	if count != 3 {
+		t.Fatalf("site filter = %d, want all 3 rows", count)
+	}
+	pageReq = dto.SupplyKeyChannelGetReq{SubmitId: "req-1", Owner: "gys"}
+	if err := s.KeyChannels(ctx, 7, pageReq, &channels, &count); err != nil {
+		t.Fatalf("channels by owner: %v", err)
+	}
+	if count != 3 {
+		t.Fatalf("owner filter = %d, want all 3 rows", count)
+	}
+	pageReq = dto.SupplyKeyChannelGetReq{SubmitId: "req-1", SiteName: "无此站", Owner: "gys"}
+	if err := s.KeyChannels(ctx, 7, pageReq, &channels, &count); err != nil {
+		t.Fatalf("channels by missing site: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("missing site filter = %d, want 0", count)
+	}
+
+	// 状态过滤（站点侧现状口径，与渠道管理同款）：快照未刷时启用/禁用都
+	// 不点名（created 行 cached_status 缺省 0）；快照启用进「启用」，摘出
+	// 后进「禁用」
+	pageReq = dto.SupplyKeyChannelGetReq{SubmitId: "req-1", Status: "1"}
+	if err := s.KeyChannels(ctx, 7, pageReq, &channels, &count); err != nil {
+		t.Fatalf("channels by status 1: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("status 1 before snapshot = %d, want 0", count)
+	}
+	if err := db.Model(&models.SupplyKeyChannel{}).Where("id = ?", subs1[0].Id).
+		Update("cached_status", 1).Error; err != nil {
+		t.Fatalf("set cached status: %v", err)
+	}
+	if err := s.KeyChannels(ctx, 7, pageReq, &channels, &count); err != nil {
+		t.Fatalf("channels by status 1 after snapshot: %v", err)
+	}
+	if count != 1 || channels[0].Id != subs1[0].Id {
+		t.Fatalf("status 1 = count %d, want the snapshot-enabled row", count)
+	}
+	if err := db.Model(&models.SupplyKeyChannel{}).Where("id = ?", subs1[0].Id).
+		Update("excluded", true).Error; err != nil {
+		t.Fatalf("set excluded: %v", err)
+	}
+	pageReq.Status = "2"
+	if err := s.KeyChannels(ctx, 7, pageReq, &channels, &count); err != nil {
+		t.Fatalf("channels by status 2: %v", err)
+	}
+	if count != 1 || channels[0].Id != subs1[0].Id {
+		t.Fatalf("status 2 = count %d, want the excluded row", count)
+	}
+
+	// 时间范围（渠道行 updated_at）：窗口外查空，覆盖窗口回全量
+	now := time.Now()
+	pageReq = dto.SupplyKeyChannelGetReq{SubmitId: "req-1", End: now.Add(-time.Hour).Unix()}
+	if err := s.KeyChannels(ctx, 7, pageReq, &channels, &count); err != nil {
+		t.Fatalf("channels stale window: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("stale window = %d, want 0", count)
+	}
+	pageReq = dto.SupplyKeyChannelGetReq{SubmitId: "req-1", Start: now.Add(-time.Hour).Unix(), End: now.Add(time.Hour).Unix()}
+	if err := s.KeyChannels(ctx, 7, pageReq, &channels, &count); err != nil {
+		t.Fatalf("channels wide window: %v", err)
+	}
+	if count != 3 {
+		t.Fatalf("wide window = %d, want 3", count)
 	}
 
 	// 归属：别人的提交查不到（同一口径「提交不存在」）

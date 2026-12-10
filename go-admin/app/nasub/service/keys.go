@@ -31,12 +31,14 @@ import (
 // 规则 × 有可推模型」一行渠道任务（nasub_supply_key_channel），落库即排队，
 // 推送由 keys_push 的 worker 异步完成——本服务只管受理与回执。
 //
-// 启用的三方过滤都在这里收口：站点 enabled、规则 enabled、模型 = 分类目录
-// 启用名单剔除规则明细里停用的行（不在明细 = 面值推送，EffectiveRate 同一
-// 口径）。分组与分流不来自上传人——分组是规则的上游分组，分流是规则的聚
-// 批阈值，上传人只给标签（可空，自动生成）与密钥。
+// 启用的三方过滤都在这里收口：站点 enabled、规则 enabled、模型 = 规则明细
+// 启用行 ∩ 分类目录启用名单（明细为空 = 面值推送整张目录；明细只管折扣与
+// 停推，EffectiveRate 的面值兜底同源）。分组与分流不来自上传人——分组是
+// 规则的上游分组，分流是规则的聚批阈值，上传人只给标签（可空，自动生成）
+// 与密钥。
 
-// nameAlphabet 是推送名随机段的字母表：去掉 i/l/o/0/1 的易混字符，32 个。
+// nameAlphabet 是推送名随机段（rand6）与空标签随机前缀（rand4）的字母表：
+// 去掉 i/l/o/0/1 的易混字符，32 个。
 const nameAlphabet = "abcdefghjkmnpqrstuvwxyz23456789"
 
 // Keys 上传密钥（工作台路由组，WorkbenchGuard 在路由层挡无档案账号）。
@@ -361,11 +363,16 @@ func (e *Keys) Create(ctx context.Context, callerId int, req dto.SupplyKeyCreate
 
 // List 我提交的密钥清单（服务端分页，按 submit_id 聚合）：一行一次提交
 // ——标签、分类、密钥数与渠道任务的推进计数（待推/已建成/失败现查现算，
-// 不落冗余列）。label 模糊、分类精确过滤；最新提交排最前。
+// 不落冗余列）。label 模糊、分类精确过滤；默认只查自己的提交，family=true
+// 才放开到家族（自己 + 名下子供应商，子供应商管理弹窗用），owner/ownerName
+// 在家族内按 id 精确/用户名模糊收窄。最新提交排最前。
 func (e *Keys) List(ctx context.Context, callerId int, req dto.SupplyKeyGetPageReq,
 	list *[]dto.SupplyKeyItem, count *int64) error {
-	scope := e.ownerScope(ctx, callerId)
-	if name := strings.TrimSpace(req.Supplier); name != "" {
+	scope := []int{callerId}
+	if req.Family {
+		scope = e.ownerScope(ctx, callerId)
+	}
+	if name := strings.TrimSpace(req.OwnerName); name != "" {
 		var matched []int
 		if err := e.Orm.WithContext(ctx).Table("sys_user").Where("user_id IN ? AND username LIKE ? AND deleted_at = 0", scope, "%"+dbx.EscapeLike(name)+"%").Pluck("user_id", &matched).Error; err != nil {
 			return err
@@ -377,30 +384,17 @@ func (e *Keys) List(ctx context.Context, callerId int, req dto.SupplyKeyGetPageR
 		}
 		scope = matched
 	}
-	if err := e.listSubmits(ctx, scope, req.Pagination, req.Label, req.ChannelType, req.Owner, list, count); err != nil {
+	if err := e.listSubmits(ctx, scope, req.Pagination, req.Label, req.ChannelType, req.Owner, list, count, req); err != nil {
 		return err
-	}
-	if len(*list) == 0 {
-		return nil
-	}
-	var profiles []models.PortalProfile
-	if err := e.Orm.WithContext(ctx).Where("user_id IN ?", scope).Find(&profiles).Error; err != nil {
-		return err
-	}
-	subOwners := make(map[int]bool)
-	for _, profile := range profiles {
-		subOwners[profile.UserId] = profile.Level == models.LevelSub
-	}
-	for i := range *list {
-		(*list)[i].OwnerIsSubSupplier = subOwners[(*list)[i].OwnerUserId]
 	}
 	return nil
 }
 
 // AdminList 后台「密钥管理」清单：全部供应商的提交（归属人随行——用户
 // 名在 listSubmits 里统一回填），label 模糊、分类精确、提交人用户名模糊
-// 过滤。可见域在路由层（SupplierGuard 挡供应商，admin 专用），服务层不
-// 再做可见域过滤。
+// 过滤；状态（批内任一停用即整批停用）与时间范围（批次最后更新）经
+// option 走 listSubmits 的工作台同款口径。可见域在路由层（SupplierGuard
+// 挡供应商，admin 专用），服务层不再做可见域过滤。
 func (e *Keys) AdminList(ctx context.Context, req dto.AdminSupplyKeyGetPageReq,
 	list *[]dto.AdminSupplyKeyItem, count *int64) error {
 	var ownerIds []int
@@ -418,7 +412,8 @@ func (e *Keys) AdminList(ctx context.Context, req dto.AdminSupplyKeyGetPageReq,
 		}
 	}
 	base := make([]dto.SupplyKeyItem, 0)
-	if err := e.listSubmits(ctx, ownerIds, req.Pagination, req.Label, req.ChannelType, req.OwnerId, &base, count); err != nil {
+	option := dto.SupplyKeyGetPageReq{Status: req.Status, Start: req.Start, End: req.End}
+	if err := e.listSubmits(ctx, ownerIds, req.Pagination, req.Label, req.ChannelType, req.OwnerId, &base, count, option); err != nil {
 		return err
 	}
 	out := make([]dto.AdminSupplyKeyItem, 0, len(base))
@@ -435,8 +430,21 @@ func (e *Keys) AdminList(ctx context.Context, req dto.AdminSupplyKeyGetPageReq,
 // 提交人筛选项）。归属人 id/用户名随行（MIN(owner_user_id)：一次提交单
 // 一归属）。
 func (e *Keys) listSubmits(ctx context.Context, ownerIds []int, page dto.Pagination,
-	label, channelType string, owner int, list *[]dto.SupplyKeyItem, count *int64) error {
+	label, channelType string, owner int, list *[]dto.SupplyKeyItem, count *int64, options ...dto.SupplyKeyGetPageReq) error {
+	var option dto.SupplyKeyGetPageReq
+	if len(options) > 0 {
+		option = options[0]
+	}
 	cond := func(q *gorm.DB) *gorm.DB {
+		// 批次中任一密钥停用则整批显示停用，与返回行的聚合状态一致。
+		if option.Status == models.SupplyKeyStatusOn || option.Status == models.SupplyKeyStatusOff {
+			off := e.Orm.WithContext(ctx).Model(&models.SupplyKey{}).Select("submit_id").Where("status = ?", models.SupplyKeyStatusOff)
+			if option.Status == models.SupplyKeyStatusOn {
+				q = q.Where("submit_id NOT IN (?)", off)
+			} else {
+				q = q.Where("submit_id IN (?)", off)
+			}
+		}
 		if ownerIds != nil {
 			q = q.Where("owner_user_id IN ?", ownerIds)
 		}
@@ -451,11 +459,53 @@ func (e *Keys) listSubmits(ctx context.Context, ownerIds []int, page dto.Paginat
 		}
 		return q
 	}
-	// 提交总数：DISTINCT submit_id——同一提交的 N 把密钥在表里就是 N 行
-	if err := cond(e.Orm.WithContext(ctx).Model(&models.SupplyKey{})).
-		Distinct("submit_id").Count(count).Error; err != nil {
-		e.Log.Errorf("nasub supply key list count: %s", err)
-		return err
+	// grouped 按 submit_id 聚合的分组查询：count 与取页共用同一副骨架。
+	// 给了时间窗口时补渠道侧每提交的 updated_at 取大（推进/对账/停启都落
+	// 子表——批次任何一动都算），折成 last_at 再 HAVING 裁窗，与行上显示
+	// 的「最后更新时间」同源；CASE 写法是 MySQL/SQLite 公用口径（SQLite
+	// 没有 GREATEST），HAVING 引 Select 别名两边方言都放行。cm.chan_max 每
+	// 提交恒定（子查询已按提交聚合），但仍须包进 MAX()——MySQL 的
+	// only_full_group_by 只认聚合列，SQLite 则无所谓。
+	ranged := option.Start > 0 || option.End > 0
+	folded := "CASE WHEN MAX(cm.chan_max) IS NOT NULL AND MAX(cm.chan_max) > MAX(nasub_supply_key.updated_at) " +
+		"THEN MAX(cm.chan_max) ELSE MAX(nasub_supply_key.updated_at) END"
+	grouped := func() *gorm.DB {
+		q := cond(e.Orm.WithContext(ctx).Model(&models.SupplyKey{})).
+			Select("submit_id, label, channel_type, MIN(owner_user_id) AS owner_user_id, COUNT(*) AS key_count").
+			Group("submit_id, label, channel_type")
+		if !ranged {
+			return q
+		}
+		chanMax := e.Orm.WithContext(ctx).
+			Table("nasub_supply_key_channel AS c").
+			Joins("JOIN nasub_supply_key AS k ON k.id = c.supply_key_id").
+			Select("k.submit_id AS jid, MAX(c.updated_at) AS chan_max").
+			Group("k.submit_id")
+		q = q.Joins("LEFT JOIN (?) AS cm ON cm.jid = nasub_supply_key.submit_id", chanMax).
+			Select("submit_id, label, channel_type, MIN(owner_user_id) AS owner_user_id, COUNT(*) AS key_count, " + folded + " AS last_at")
+		var bounds []string
+		var args []interface{}
+		if option.Start > 0 {
+			bounds = append(bounds, "last_at >= ?")
+			args = append(args, time.Unix(option.Start, 0))
+		}
+		if option.End > 0 {
+			bounds = append(bounds, "last_at < ?")
+			args = append(args, time.Unix(option.End, 0))
+		}
+		return q.Having("("+strings.Join(bounds, " AND ")+")", args...)
+	}
+	// 提交总数：DISTINCT submit_id——同一提交的 N 把密钥在表里就是 N 行；
+	// 裁窗时聚合条件在 HAVING 里，包一层子查询再数
+	var cerr error
+	if ranged {
+		cerr = e.Orm.WithContext(ctx).Table("(?) AS g", grouped()).Count(count).Error
+	} else {
+		cerr = grouped().Distinct("submit_id").Count(count).Error
+	}
+	if cerr != nil {
+		e.Log.Errorf("nasub supply key list count: %s", cerr)
+		return cerr
 	}
 
 	var rows []struct {
@@ -465,10 +515,11 @@ func (e *Keys) listSubmits(ctx context.Context, ownerIds []int, page dto.Paginat
 		OwnerUserId int
 		KeyCount    int
 	}
-	q := cond(e.Orm.WithContext(ctx).Model(&models.SupplyKey{})).
-		Select("submit_id, label, channel_type, MIN(owner_user_id) AS owner_user_id, COUNT(*) AS key_count").
-		Group("submit_id, label, channel_type").
-		Order("MIN(id) DESC")
+	order := "MIN(id) DESC"
+	if option.TimeDesc {
+		order = "MAX(updated_at) DESC, MIN(id) DESC"
+	}
+	q := grouped().Order(order)
 	if err := dbx.PageScope(q, page.GetPageIndex(), page.GetPageSize()).Scan(&rows).Error; err != nil {
 		e.Log.Errorf("nasub supply key list: %s", err)
 		return err
@@ -775,6 +826,30 @@ func (e *Keys) keyChannelsCore(ctx context.Context, req dto.SupplyKeyChannelGetR
 		models.SupplyKeyChannelCreated, models.SupplyKeyChannelFailed, models.SupplyKeyChannelRemoved:
 		q = q.Where("c.state = ?", strings.TrimSpace(req.State))
 	}
+	if name := dbx.EscapeLike(strings.TrimSpace(req.ChannelName)); name != "" {
+		q = q.Where("c.channel_name LIKE ?", "%"+name+"%")
+	}
+	if name := dbx.EscapeLike(strings.TrimSpace(req.SiteName)); name != "" {
+		q = q.Where("s.name LIKE ?", "%"+name+"%")
+	}
+	if owner := dbx.EscapeLike(strings.TrimSpace(req.Owner)); owner != "" {
+		q = q.Where("k.owner_user_id IN (SELECT user_id FROM sys_user WHERE username LIKE ?)", "%"+owner+"%")
+	}
+	// 状态筛选（站点侧现状口径，与渠道管理同款）：启用 = 已建成且在场、
+	// 干净、快照启用；禁用 = 已建成且在场，摘出或快照手动禁用（自动禁用
+	// 归「禁用」侧不加区分；未建成/已删的行两个口径都不点名）
+	switch strings.TrimSpace(req.Status) {
+	case "1":
+		q = q.Where("c.state = ? AND c.remote_deleted = ? AND c.excluded = ? AND c.cached_status = ?", models.SupplyKeyChannelCreated, false, false, 1)
+	case "2":
+		q = q.Where("c.state = ? AND c.remote_deleted = ? AND (c.excluded = ? OR c.cached_status = ?)", models.SupplyKeyChannelCreated, false, true, 2)
+	}
+	if req.Start > 0 {
+		q = q.Where("c.updated_at >= ?", time.Unix(req.Start, 0))
+	}
+	if req.End > 0 {
+		q = q.Where("c.updated_at < ?", time.Unix(req.End, 0))
+	}
 	if err := q.Count(count).Error; err != nil {
 		e.Log.Errorf("nasub key channels count: %s", err)
 		return err
@@ -844,7 +919,8 @@ func (e *Keys) keyChannelsCore(ctx context.Context, req dto.SupplyKeyChannelGetR
 			Id: rows[i].Id, SupplyKeyId: rows[i].SupplyKeyId,
 			SiteId: rows[i].SiteId, SiteName: rows[i].SiteName, State: rows[i].State,
 			GroupName: rows[i].GroupName, Models: frozenModelsCount(rows[i].Models),
-			Split: rows[i].Split, NewapiChannelId: rows[i].NewapiChannelId,
+			ModelNames: frozenModelNames(rows[i].Models),
+			Split:      rows[i].Split, NewapiChannelId: rows[i].NewapiChannelId,
 			ChannelName: rows[i].ChannelName, Attempts: rows[i].Attempts,
 			LastError: rows[i].LastError, UpdatedAt: rows[i].UpdatedAt.Unix(),
 			KeyMasked:  maskSecret(box, rows[i].KeySealed),
@@ -999,6 +1075,18 @@ func (e *Keys) AdminChannels(ctx context.Context, req dto.AdminSupplyKeyChannelG
 	if l := dbx.EscapeLike(strings.TrimSpace(req.Label)); l != "" {
 		q = q.Where("k.label LIKE ?", "%"+l+"%")
 	}
+	if name := dbx.EscapeLike(strings.TrimSpace(req.ChannelName)); name != "" {
+		q = q.Where("c.channel_name LIKE ?", "%"+name+"%")
+	}
+	if owner := dbx.EscapeLike(strings.TrimSpace(req.Owner)); owner != "" {
+		q = q.Where("k.owner_user_id IN (SELECT user_id FROM sys_user WHERE username LIKE ?)", "%"+owner+"%")
+	}
+	if req.Start > 0 {
+		q = q.Where("c.updated_at >= ?", time.Unix(req.Start, 0))
+	}
+	if req.End > 0 {
+		q = q.Where("c.updated_at < ?", time.Unix(req.End, 0))
+	}
 	if err := q.Count(count).Error; err != nil {
 		e.Log.Errorf("nasub admin channels count: %s", err)
 		return err
@@ -1092,7 +1180,8 @@ func (e *Keys) AdminChannels(ctx context.Context, req dto.AdminSupplyKeyChannelG
 				Id: rows[i].Id, SupplyKeyId: rows[i].SupplyKeyId,
 				SiteId: rows[i].SiteId, SiteName: rows[i].SiteName, State: rows[i].State,
 				GroupName: rows[i].GroupName, Models: frozenModelsCount(rows[i].Models),
-				Split: rows[i].Split, NewapiChannelId: rows[i].NewapiChannelId,
+				ModelNames: frozenModelNames(rows[i].Models),
+				Split:      rows[i].Split, NewapiChannelId: rows[i].NewapiChannelId,
 				ChannelName: rows[i].ChannelName, Attempts: rows[i].Attempts,
 				LastError: rows[i].LastError, UpdatedAt: rows[i].UpdatedAt.Unix(),
 				WantStatus: rows[i].WantStatus, StatusDirty: rows[i].StatusDirty,
@@ -1151,6 +1240,16 @@ func frozenModelsCount(raw string) int {
 		_ = json.Unmarshal([]byte(raw), &names)
 	}
 	return len(names)
+}
+
+// frozenModelNames 冻结名单 JSON → 模型名数组（模型测试弹窗的清单源）；
+// 损坏当空，与 frozenModelsCount 同口径。
+func frozenModelNames(raw string) []string {
+	var names []string
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &names)
+	}
+	return names
 }
 
 // siteUnits 站点换算单位查表（site_id → 每美元配额数）：quota_per_unit
@@ -1292,9 +1391,9 @@ type matchRuleMatch struct {
 }
 
 // matchRules 载入该分类的全部规则行（含停用——回执要说明为什么没接单），
-// 逐条判「启用站点 × 启用规则 × 可推模型」：可推模型 = 分类目录启用名单
-// 剔除规则明细里停用的行（不在明细 = 面值推送）。停用站点不计入任何一边
-// （它从来不在推送目标里，回执不提）。
+// 逐条判「启用站点 × 启用规则 × 可推模型」：可推模型 = 规则明细启用行 ∩
+// 分类目录启用名单，明细为空的规则按面值推送整张目录。停用站点不计入任何
+// 一边（它从来不在推送目标里，回执不提）。
 func (e *Keys) matchRules(ctx context.Context, channelType string, keyCount int) (
 	[]matchRuleMatch, []dto.SupplyKeySkip, error) {
 	var rules []models.SitePushRule
@@ -1343,21 +1442,33 @@ func (e *Keys) matchRules(ctx context.Context, channelType string, keyCount int)
 			skipped = append(skipped, dto.SupplyKeySkip{SiteId: rule.SiteId, SiteName: name, Reason: "推送规则未启用"})
 			continue
 		}
-		// 可推模型：目录名单里，规则明细没有它（面值推送）或明细行启用的。
-		blocked := make(map[string]bool)
-		for _, line := range parseRuleModels(rule.Models) {
-			if !line.Enabled {
-				blocked[line.Model] = true
+		// 可推模型 = 明细启用行 ∩ 目录名单（目录仍是主面，顺序跟目录走）；
+		// 明细为空 = 面值推送整张启用目录（明细只管折扣与停推，加了行才是
+		// 白名单）。明细全停 → 该规则不接单。
+		lines := parseRuleModels(rule.Models)
+		enabledLine := make(map[string]bool, len(lines))
+		for _, line := range lines {
+			if line.Enabled {
+				enabledLine[line.Model] = true
 			}
 		}
-		push := make([]string, 0, len(dirModels))
-		for _, m := range dirModels {
-			if !blocked[m] {
-				push = append(push, m)
+		var push []string
+		if len(lines) == 0 {
+			push = dirModels
+		} else {
+			push = make([]string, 0, len(dirModels))
+			for _, m := range dirModels {
+				if enabledLine[m] {
+					push = append(push, m)
+				}
 			}
 		}
 		if len(push) == 0 {
-			skipped = append(skipped, dto.SupplyKeySkip{SiteId: rule.SiteId, SiteName: name, Reason: "该分类无可推模型（模型明细为空）"})
+			reason := "该分类无可推模型（模型明细无启用行）"
+			if len(lines) == 0 {
+				reason = "该分类无可推模型（目录无启用模型）"
+			}
+			skipped = append(skipped, dto.SupplyKeySkip{SiteId: rule.SiteId, SiteName: name, Reason: reason})
 			continue
 		}
 		raw, err := json.Marshal(push)
@@ -1555,23 +1666,27 @@ func parseSubmitKeys(mode, channelValue, raw string) ([]submitKey, error) {
 	return keys, nil
 }
 
-// PushName 生成推送名「标签-YYYYMMDD-HHMMSS-rand6」；标签留空即纯「日期-
-// 时间-rand6」，不挂前导连接符。随机段是站点侧按名找回的唯一锚
-// （CreateChannel 的 id-less 兜底），每次调用独立取随机——同一提交的每把
-// 密钥每个站点各有自己的推送名；6 位随机把同秒撞名压到十亿分之一量级
-// （找回按包含匹配，撞名会张冠李戴）。
+// PushName 生成推送名「标签-YYYYMMDD-HHMMSS-rand6」；标签留空即随机四位
+// 前缀顶上——推送名永远带标签段，不出现裸「日期-时间」形态。随机段是站
+// 点侧按名找回的唯一锚（CreateChannel 的 id-less 兜底），每次调用独立取
+// 随机——同一提交的每把密钥每个站点各有自己的推送名；6 位随机把同秒撞
+// 名压到十亿分之一量级（找回按包含匹配，撞名会张冠李戴）。
 func PushName(label string) string {
 	now := time.Now()
-	suffix := make([]byte, 6)
-	for i := range suffix {
-		n, _ := rand.Int(rand.Reader, big.NewInt(int64(len(nameAlphabet))))
-		suffix[i] = nameAlphabet[n.Int64()]
+	if label == "" {
+		label = randName(4)
 	}
-	name := now.Format("20060102-150405") + "-" + string(suffix)
-	if label != "" {
-		name = label + "-" + name
+	return label + "-" + now.Format("20060102-150405") + "-" + randName(6)
+}
+
+// randName 取 n 位 nameAlphabet 随机串（推送名随机段与空标签随机前缀共用）。
+func randName(n int) string {
+	out := make([]byte, n)
+	for i := range out {
+		c, _ := rand.Int(rand.Reader, big.NewInt(int64(len(nameAlphabet))))
+		out[i] = nameAlphabet[c.Int64()]
 	}
-	return name
+	return string(out)
 }
 
 // randHex 取 n 字节的十六进制随机串（幂等键补充、站点侧备注 nonce）。

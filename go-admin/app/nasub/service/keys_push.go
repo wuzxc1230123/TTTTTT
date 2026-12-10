@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,20 +63,30 @@ type KeyPush struct {
 // 只在租约持有轮执行——多实例部署一台在跑，其余静默待命（租约独占一
 // 行，不与日志同步互相挤占）。
 func (e *KeyPush) Start() {
+	e.StartContext(context.Background())
+}
+
+// StartContext drives worker rounds until the host is shutting down.
+func (e *KeyPush) StartContext(ctx context.Context) {
 	host, _ := os.Hostname()
-	e.lease = syncinfra.NewLease(e.Orm, fmt.Sprintf("%s:%d", host, os.Getpid()), syncinfra.LeaseSlotPush)
+	e.lease = syncinfra.NewLease(e.Orm, fmt.Sprintf("%s:%d:%d:push", host, os.Getpid(), time.Now().UnixNano()), syncinfra.LeaseSlotPush)
 	ticker := time.NewTicker(SweepEvery)
 	defer ticker.Stop()
 	tick := 0
-	e.round(tick)
-	for range ticker.C {
-		tick++
-		e.round(tick)
+	e.round(ctx, tick)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			tick++
+			e.round(ctx, tick)
+		}
 	}
 }
 
-// round 是一轮：租约在手的实例才动手（TTL 30s，崩溃后 30s 内易主）。
-func (e *KeyPush) round(tick int) {
+// round runs only while holding the two-minute fleet lease.
+func (e *KeyPush) round(ctx context.Context, tick int) {
 	// 轮级兜底：后台 goroutine 里的 panic 没人接就是整个进程退出——记下
 	// 来，下一轮照常跑。
 	defer func() {
@@ -86,9 +98,19 @@ func (e *KeyPush) round(tick int) {
 	if e.lease != nil && !e.lease.Acquire(now) {
 		return
 	}
-	ctx := context.Background()
+	if e.lease != nil {
+		var stop context.CancelFunc
+		ctx, stop = e.lease.KeepAlive(ctx)
+		defer stop()
+	}
 	e.Sweep(ctx)
+	if e.lease != nil && !e.lease.Renew(e.now()) {
+		return
+	}
 	e.ReconcileUpdates(ctx)
+	if e.lease != nil && !e.lease.Renew(e.now()) {
+		return
+	}
 	if tick%StateEveryTicks == 0 {
 		e.ReconcileStates(ctx)
 	}
@@ -98,7 +120,7 @@ func (e *KeyPush) round(tick int) {
 // 兜回包级 logger，别让「记日志」自己成为新的崩溃点。
 func (e *KeyPush) errorf(template string, args ...interface{}) {
 	if e.Log != nil {
-		e.errorf(template, args...)
+		e.Log.Errorf(template, args...)
 		return
 	}
 	plog.Errorf(template, args...)
@@ -118,7 +140,7 @@ func (e *KeyPush) Sweep(ctx context.Context) int {
 		Select("site_id, rule_id").
 		Where("state = ? AND abandoned = false AND next_attempt_at <= ?", models.SupplyKeyChannelPending, now).
 		Or("state = ? AND abandoned = false AND next_attempt_at < ?", models.SupplyKeyChannelPushing, now).
-		Group("site_id, rule_id").Order("site_id, rule_id").
+		Group("site_id, rule_id").Order("MIN(next_attempt_at) ASC, site_id ASC, rule_id ASC").
 		Limit(sweepGroupsMax).Scan(&groups).Error; err != nil {
 		e.errorf("nasub key push sweep: %s", err)
 		return 0
@@ -153,41 +175,16 @@ func (e *KeyPush) ProcessGroup(ctx context.Context, siteId, ruleId int) {
 	if err := e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
 		Where("site_id = ? AND rule_id = ? AND state = ? AND next_attempt_at < ?",
 			siteId, ruleId, models.SupplyKeyChannelPushing, now).
-		Updates(map[string]interface{}{"state": models.SupplyKeyChannelPending, "next_attempt_at": now}).Error; err != nil {
+		Updates(map[string]interface{}{"state": models.SupplyKeyChannelPending, "next_attempt_at": now, "push_lease_token": ""}).Error; err != nil {
 		e.errorf("nasub key push reclaim site=%d rule=%d: %s", siteId, ruleId, err)
 		return
 	}
 	// 认领：候选行查出来，CAS 置 pushing 并盖上租约——WHERE 复查 state，
 	// sweep 与 kick 同组赛跑时第二次到达者落空，不会双推。真正归我们的
 	// 行以复查（state=pushing 且租约是我们这一拍）为准。
-	var candidates []models.SupplyKeyChannel
-	if err := e.Orm.WithContext(ctx).
-		Where("site_id = ? AND rule_id = ? AND state = ? AND abandoned = false AND next_attempt_at <= ?",
-			siteId, ruleId, models.SupplyKeyChannelPending, now).
-		Order("id ASC").Limit(claimLimit).Find(&candidates).Error; err != nil {
+	owned, claimToken, err := e.claimPushRows(ctx, siteId, ruleId, now)
+	if err != nil {
 		e.errorf("nasub key push claim site=%d rule=%d: %s", siteId, ruleId, err)
-		return
-	}
-	if len(candidates) == 0 {
-		return
-	}
-	ids := make([]int, 0, len(candidates))
-	for i := range candidates {
-		ids = append(ids, candidates[i].Id)
-	}
-	if err := e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
-		Where("id IN ? AND state = ? AND abandoned = false", ids, models.SupplyKeyChannelPending).
-		Updates(map[string]interface{}{
-			"state": models.SupplyKeyChannelPushing, "next_attempt_at": now + models.SupplyKeyChannelLeaseSec,
-		}).Error; err != nil {
-		e.errorf("nasub key push claim site=%d rule=%d: %s", siteId, ruleId, err)
-		return
-	}
-	var owned []models.SupplyKeyChannel
-	if err := e.Orm.WithContext(ctx).
-		Where("id IN ? AND state = ? AND next_attempt_at = ?", ids, models.SupplyKeyChannelPushing, now+models.SupplyKeyChannelLeaseSec).
-		Order("id ASC").Find(&owned).Error; err != nil {
-		e.errorf("nasub key push recheck site=%d rule=%d: %s", siteId, ruleId, err)
 		return
 	}
 	if len(owned) == 0 {
@@ -197,8 +194,8 @@ func (e *KeyPush) ProcessGroup(ctx context.Context, siteId, ruleId int) {
 	// ——就地收口（行保留供日志归属）；建成行的撤下走对账轮的 DeleteChannel
 	var live []models.SupplyKeyChannel
 	for i := range owned {
-		if owned[i].WantDelete {
-			e.withdrawn(owned[i:i+1], "密钥已撤下")
+		if owned[i].WantDelete && owned[i].PushBatchName == "" {
+			e.withdrawn(owned[i:i+1], "密钥已撤下", claimToken)
 			continue
 		}
 		live = append(live, owned[i])
@@ -213,39 +210,43 @@ func (e *KeyPush) ProcessGroup(ctx context.Context, siteId, ruleId int) {
 	var site models.Site
 	if err := e.Orm.WithContext(ctx).First(&site, "id = ?", siteId).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			e.pause(owned, "站点不存在或已删除")
+			e.pause(owned, "站点不存在或已删除", claimToken)
 			return
 		}
 		e.errorf("nasub key push site=%d: %s", siteId, err)
 		return
 	}
 	if !site.Enabled {
-		e.pause(owned, "站点已停用")
+		e.pause(owned, "站点已停用", claimToken)
 		return
 	}
 	box, err := requireMasterBox()
 	if err != nil {
-		e.pause(owned, "主密钥未配置")
+		e.pause(owned, "主密钥未配置", claimToken)
 		return
 	}
 	// 守门：限流最小间隔内不敲站点（本轮让路下轮再来），熔断跳闸同样让路
 	if !AllowSite(siteId, time.Unix(now, 0)) {
-		e.pause(owned, "站点限流窗口内，稍后重试")
+		e.pause(owned, "站点限流窗口内，稍后重试", claimToken)
 		return
 	}
 	client, err := SiteClient(e.Orm, box, site)
 	if err != nil {
 		ReportSite(siteId, false, time.Unix(now, 0))
-		e.failAll(owned, MaskClientErr(err))
+		e.pause(owned, MaskClientErr(err), claimToken)
 		return
 	}
-	_ = client.SetProxy(site.Proxy)
+	if err := client.SetProxy(site.Proxy); err != nil {
+		ReportSite(siteId, false, time.Unix(now, 0))
+		e.pause(owned, MaskClientErr(err), claimToken)
+		return
+	}
 
-	// 分类类型码：目录行被清了码（不该发生——上传时校验过）按确认失败办。
+	// Configuration failures cannot prove that a previous remote create failed.
 	var ct models.ChannelType
 	if err := e.Orm.WithContext(ctx).Where("value = ?", owned[0].ChannelType).
 		First(&ct).Error; err != nil || ct.TypeCode <= 0 {
-		e.failAll(owned, "渠道分类未配置类型码")
+		e.pause(owned, "渠道分类未配置类型码", claimToken)
 		return
 	}
 
@@ -271,17 +272,31 @@ func (e *KeyPush) ProcessGroup(ctx context.Context, siteId, ruleId int) {
 	// 设计不是错误），下一次有钥匙到达（Redis 计数到阈值 kick，或 sweep
 	// 轮到）凑满即冲。重建/补推的行由生命周期路径落 split=1——恢复不是
 	// 攒批，启用一把钥不能等一个可能永不到来的伙伴凑数。
+	// Recover existing batches separately; they must never absorb fresh rows.
+	byBatch := map[string][]models.SupplyKeyChannel{}
+	var fresh []models.SupplyKeyChannel
+	for _, row := range owned {
+		if row.PushBatchName == "" {
+			fresh = append(fresh, row)
+		} else {
+			byBatch[row.PushBatchName] = append(byBatch[row.PushBatchName], row)
+		}
+	}
+	for _, chunk := range byBatch {
+		e.pushChunk(ctx, client, site.Id, ct.TypeCode, chunk, keyById, box, claimToken)
+	}
+	owned = fresh
 	start := 0
 	for start < len(owned) {
 		size := max(1, owned[start].Split)
 		if start+size > len(owned) {
 			break // 尾块不足阈值：攒着等
 		}
-		e.pushChunk(ctx, client, site.Id, ct.TypeCode, owned[start:start+size], keyById, box)
+		e.pushChunk(ctx, client, site.Id, ct.TypeCode, owned[start:start+size], keyById, box, claimToken)
 		start += size
 	}
 	if start < len(owned) {
-		e.holdBack(owned[start:])
+		e.holdBack(owned[start:], claimToken)
 	}
 }
 
@@ -289,20 +304,41 @@ func (e *KeyPush) ProcessGroup(ctx context.Context, siteId, ruleId int) {
 // 结果推进块内全部行。解密失败的行单独记终态、退出本块——建渠道与后续
 // 收口都只带解密成功的行（valid），坏行不许被整块的 created 掩盖。
 func (e *KeyPush) pushChunk(ctx context.Context, client *newapi.Client, siteId int, typeCode int,
-	chunk []models.SupplyKeyChannel, keyById map[int]models.SupplyKey, box *secret.Key) {
+	chunk []models.SupplyKeyChannel, keyById map[int]models.SupplyKey, box *secret.Key, claimToken string) {
+	if err := e.renewPushClaim(ctx, chunk, claimToken); err != nil {
+		e.errorf("nasub key push renew claim: %s", err)
+		return
+	}
+	if err := e.freezePushBatch(ctx, chunk, claimToken); err != nil {
+		e.errorf("nasub key push freeze batch: %s", err)
+		return
+	}
+	// Recover before withdrawal/decryption: the channel may already contain
+	// these keys even if our last acknowledgement never reached the database.
+	if id, found, err := client.FindChannelByName(ctx, chunk[0].PushBatchName); err != nil {
+		e.retryChunk(chunk, MaskClientErr(err), claimToken)
+		return
+	} else if found {
+		e.created(chunk, id, claimToken)
+		return
+	}
 	keys := make([]string, 0, len(chunk))
 	valid := make([]models.SupplyKeyChannel, 0, len(chunk))
 	label := ""
 	status := models.SiteChannelStatusEnabled
 	for i := range chunk {
+		if chunk[i].WantDelete {
+			e.withdrawn(chunk[i:i+1], "密钥已撤下，远端未找到渠道", claimToken)
+			continue
+		}
 		kr, ok := keyById[chunk[i].SupplyKeyId]
 		if !ok {
-			e.failChunk(chunk[i:i+1], "密钥主表行缺失")
+			e.failChunk(chunk[i:i+1], "密钥主表行缺失", claimToken)
 			continue
 		}
 		plain, err := box.Open("supply_key", kr.KeySealed)
 		if err != nil {
-			e.failChunk(chunk[i:i+1], "密钥解密失败，主密钥可能已更换")
+			e.failChunk(chunk[i:i+1], "密钥解密失败，主密钥可能已更换", claimToken)
 			continue
 		}
 		keys = append(keys, string(plain))
@@ -322,7 +358,7 @@ func (e *KeyPush) pushChunk(ctx context.Context, client *newapi.Client, siteId i
 	}
 	var modelNames []string
 	if err := json.Unmarshal([]byte(chunk[0].Models), &modelNames); err != nil || len(modelNames) == 0 {
-		e.failChunk(valid, "冻结的模型名单损坏")
+		e.failChunk(valid, "冻结的模型名单损坏", claimToken)
 		return
 	}
 	creq := newapi.CreateRequest{
@@ -348,26 +384,29 @@ func (e *KeyPush) pushChunk(ctx context.Context, client *newapi.Client, siteId i
 		creq.MultiKeyMode = "random"
 		creq.Channel.Key = strings.Join(keys, "\n")
 	}
+	// A timeout or local acknowledgement failure can leave a channel created
+	// remotely while its DB rows remain pushing. Check the deterministic name
+	// before every create; if lookup is ambiguous, retry rather than duplicate.
 	ids, err := client.CreateChannel(ctx, creq)
 	ReportSite(siteId, err == nil, time.Unix(e.now(), 0))
 	switch {
 	case err != nil:
 		if newapi.IsConfirmedRejection(err) {
-			e.failChunk(valid, MaskClientErr(err))
+			e.failChunk(valid, MaskClientErr(err), claimToken)
 			return
 		}
 		// 歧义：按名找回——找到即成功，否则退回重试。
 		if id, found, lerr := client.FindChannelByName(ctx, chunk[0].ChannelName); lerr == nil && found {
-			e.created(valid, id)
+			e.created(valid, id, claimToken)
 			return
 		}
-		e.retryChunk(valid, MaskClientErr(err))
+		e.retryChunk(valid, MaskClientErr(err), claimToken)
 	case len(ids) > 0:
-		e.created(valid, ids[0])
+		e.created(valid, ids[0], claimToken)
 	default:
 		// 受理了但没回 id、按名找回也没找到：当作歧义退回重试（真没建成
 		// 的，重试会再建一次——按名兜底在多数部署上已把这条压住）。
-		e.retryChunk(valid, "站点未回渠道 id")
+		e.retryChunk(valid, "站点未回渠道 id", claimToken)
 	}
 }
 
@@ -375,16 +414,16 @@ func (e *KeyPush) pushChunk(ctx context.Context, client *newapi.Client, siteId i
 // ——站点上真实存在的名字只有一个（聚批的 N 行共享一个渠道），建渠道前
 // 的预分配名只是占位，不归一的话名字列会谎报站点事实。updates 不含
 // want_delete：撤下先于推送落库的行建成即带着待撤标记，由对账轮删除。
-func (e *KeyPush) created(chunk []models.SupplyKeyChannel, id int) {
+func (e *KeyPush) created(chunk []models.SupplyKeyChannel, id int, claimToken string) {
 	e.applyChunk(chunk, map[string]interface{}{
 		"state": models.SupplyKeyChannelCreated, "newapi_channel_id": id,
-		"channel_name": chunk[0].ChannelName, "last_error": "",
-	}, "created")
+		"channel_name": chunk[0].ChannelName, "last_error": "", "push_lease_token": "",
+	}, "created", claimToken)
 }
 
 // failChunk 块终态失败：确认被拒或不可恢复——不重试。块内已挂待撤标记的
 // 行（撤下与推送赛跑）就地转 removed，不留挂着 want_delete 的死行。
-func (e *KeyPush) failChunk(chunk []models.SupplyKeyChannel, reason string) {
+func (e *KeyPush) failChunk(chunk []models.SupplyKeyChannel, reason, claimToken string) {
 	var rest, gone []models.SupplyKeyChannel
 	for i := range chunk {
 		if chunk[i].WantDelete {
@@ -395,58 +434,54 @@ func (e *KeyPush) failChunk(chunk []models.SupplyKeyChannel, reason string) {
 	}
 	if len(rest) > 0 {
 		e.applyChunk(rest, map[string]interface{}{
-			"state": models.SupplyKeyChannelFailed, "last_error": clipErr(reason),
-		}, "failed")
+			"state": models.SupplyKeyChannelFailed, "last_error": clipErr(reason), "push_lease_token": "", "push_batch_name": "",
+		}, "failed", claimToken)
 	}
 	if len(gone) > 0 {
-		e.withdrawn(gone, reason)
+		e.withdrawn(gone, reason, claimToken)
 	}
 }
 
 // withdrawn 撤下先行收口：want_delete 已落库而渠道终归没建成（认领与撤下
 // 赛跑输了、或在途推送失败/被拒）——就地转 removed 不再建渠道；站点无须
 // 动作（没有建成物），行与日志保留。
-func (e *KeyPush) withdrawn(rows []models.SupplyKeyChannel, reason string) {
+func (e *KeyPush) withdrawn(rows []models.SupplyKeyChannel, reason, claimToken string) {
 	e.applyChunk(rows, map[string]interface{}{
 		"state": models.SupplyKeyChannelRemoved, "abandoned": true,
-		"want_delete": false, "last_error": clipErr(reason),
-	}, "withdrawn")
+		"want_delete": false, "last_error": clipErr(reason), "push_lease_token": "",
+	}, "withdrawn", claimToken)
 }
 
-// failAll 整组终态失败（配置类原因：类型码缺失、凭据解不开）。
-func (e *KeyPush) failAll(rows []models.SupplyKeyChannel, reason string) {
-	e.failChunk(rows, reason)
-}
-
-// retryChunk 退回重试：指数退避（1 分钟起步封顶 1 小时），次数到顶转终态。
-func (e *KeyPush) retryChunk(rows []models.SupplyKeyChannel, reason string) {
+// retryChunk uses capped backoff; persisted unknown creates remain recoverable.
+func (e *KeyPush) retryChunk(rows []models.SupplyKeyChannel, reason, claimToken string) {
 	for i := range rows {
 		row := rows[i]
 		attempts := row.Attempts + 1
-		if attempts >= models.SupplyKeyChannelAttemptMax {
-			e.failChunk(rows[i:i+1], reason+"（重试已耗尽）")
+		if attempts >= models.SupplyKeyChannelAttemptMax && row.PushBatchName == "" {
+			e.failChunk(rows[i:i+1], reason+"（重试已耗尽）", claimToken)
 			continue
 		}
+		attempts = min(attempts, models.SupplyKeyChannelAttemptMax)
 		backoff := models.SupplyKeyChannelBackoffMin << (attempts - 1)
 		if backoff > models.SupplyKeyChannelBackoffMax {
 			backoff = models.SupplyKeyChannelBackoffMax
 		}
 		e.applyChunk(rows[i:i+1], map[string]interface{}{
 			"state": models.SupplyKeyChannelPending, "attempts": attempts,
-			"next_attempt_at": e.now() + int64(backoff), "last_error": clipErr(reason),
-		}, "retry")
+			"next_attempt_at": e.now() + int64(backoff), "last_error": clipErr(reason), "push_lease_token": "",
+		}, "retry", claimToken)
 	}
 }
 
 // pause 配置类顺延：站点停用/主密钥缺失不是行的错——租约时长后原样回
 // pending，不计失败次数。
-func (e *KeyPush) pause(rows []models.SupplyKeyChannel, reason string) {
+func (e *KeyPush) pause(rows []models.SupplyKeyChannel, reason, claimToken string) {
 	for i := range rows {
 		e.applyChunk(rows[i:i+1], map[string]interface{}{
 			"state":           models.SupplyKeyChannelPending,
 			"next_attempt_at": e.now() + models.SupplyKeyChannelLeaseSec,
-			"last_error":      clipErr(reason),
-		}, "paused")
+			"last_error":      clipErr(reason), "push_lease_token": "",
+		}, "paused", claimToken)
 	}
 }
 
@@ -454,24 +489,40 @@ func (e *KeyPush) pause(rows []models.SupplyKeyChannel, reason string) {
 // 不是错误，不动 last_error（那列只装失败原因）。next_attempt_at 归 now，
 // 下一次 kick/sweep 立刻重判；等待行每轮被重认领再让路的代价是两次小
 // UPDATE，换冲刷零延迟。
-func (e *KeyPush) holdBack(rows []models.SupplyKeyChannel) {
+func (e *KeyPush) holdBack(rows []models.SupplyKeyChannel, claimToken string) {
 	e.applyChunk(rows, map[string]interface{}{
 		"state":           models.SupplyKeyChannelPending,
-		"next_attempt_at": e.now(),
-	}, "holdback")
+		"next_attempt_at": e.now(), "push_lease_token": "",
+	}, "holdback", claimToken)
 }
 
 // applyChunk 把一份 updates 落到块内各行，失败记日志（best effort：行已经
 // 在 pushing 租约里，落空的那部分等租约回收重排，不会丢）。
-func (e *KeyPush) applyChunk(rows []models.SupplyKeyChannel, updates map[string]interface{}, what string) {
+func (e *KeyPush) applyChunk(rows []models.SupplyKeyChannel, updates map[string]interface{}, what string, claimToken string) {
 	ids := make([]int, 0, len(rows))
 	for i := range rows {
 		ids = append(ids, rows[i].Id)
 	}
-	if err := e.Orm.Model(&models.SupplyKeyChannel{}).
-		Where("id IN ?", ids).Updates(updates).Error; err != nil {
-		e.errorf("nasub key push %s rows=%d: %s", what, len(ids), err)
+	query := e.Orm.Model(&models.SupplyKeyChannel{}).Where("id IN ?", ids)
+	if claimToken != "" {
+		query = query.Where("state = ? AND push_lease_token = ?", models.SupplyKeyChannelPushing, claimToken)
 	}
+	res := query.Updates(updates)
+	if res.Error != nil {
+		e.errorf("nasub key push %s rows=%d: %s", what, len(ids), res.Error)
+		return
+	}
+	if claimToken != "" && res.RowsAffected == 0 {
+		e.errorf("nasub key push %s rows=%d: claim lost before local acknowledgement", what, len(ids))
+	}
+}
+
+func newClaimToken() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
 }
 
 func (e *KeyPush) now() int64 {
@@ -512,7 +563,7 @@ func (e *KeyPush) ReconcileUpdates(ctx context.Context) {
 	// 租约过期的对账行先收回（崩溃/挂死恢复）
 	if err := e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
 		Where("state = ? AND update_next_at < ?", models.SupplyKeyChannelCreated, now).
-		Updates(map[string]interface{}{"update_next_at": now}).Error; err != nil {
+		Updates(map[string]interface{}{"update_next_at": now, "update_lease_token": ""}).Error; err != nil {
 		e.errorf("nasub key update reclaim: %s", err)
 		return
 	}
@@ -528,6 +579,53 @@ func (e *KeyPush) ReconcileUpdates(ctx context.Context) {
 	if len(rows) == 0 {
 		return
 	}
+	// Lifecycle writes affect a whole remote channel (for example, deleting
+	// its last active key transitions every local sibling row). Claim every
+	// sibling together, but wait if any sibling already has a live lease.
+	type updateChannelKey struct{ siteId, channelId int }
+	groups := make(map[updateChannelKey]struct{})
+	for i := range rows {
+		if rows[i].NewapiChannelId != nil {
+			groups[updateChannelKey{rows[i].SiteId, *rows[i].NewapiChannelId}] = struct{}{}
+		}
+	}
+	var claimRows []models.SupplyKeyChannel
+	seenClaim := make(map[int]bool)
+	for group := range groups {
+		var siblings []models.SupplyKeyChannel
+		if err := e.Orm.WithContext(ctx).
+			Where("site_id = ? AND newapi_channel_id = ? AND state = ? AND abandoned = false AND remote_deleted = false",
+				group.siteId, group.channelId, models.SupplyKeyChannelCreated).
+			Order("id ASC").Find(&siblings).Error; err != nil {
+			e.errorf("nasub key update sibling claim site=%d channel=%d: %s", group.siteId, group.channelId, err)
+			return
+		}
+		blocked := false
+		for i := range siblings {
+			if siblings[i].UpdateNextAt > now {
+				blocked = true
+				break
+			}
+		}
+		if blocked {
+			continue
+		}
+		for i := range siblings {
+			if !seenClaim[siblings[i].Id] {
+				seenClaim[siblings[i].Id] = true
+				claimRows = append(claimRows, siblings[i])
+			}
+		}
+	}
+	rows = claimRows
+	if len(rows) == 0 {
+		return
+	}
+	claimToken, err := newClaimToken()
+	if err != nil {
+		e.errorf("nasub key update claim token: %s", err)
+		return
+	}
 	ids := make([]int, 0, len(rows))
 	bySite := make(map[int][]models.SupplyKeyChannel)
 	for i := range rows {
@@ -535,20 +633,25 @@ func (e *KeyPush) ReconcileUpdates(ctx context.Context) {
 		bySite[rows[i].SiteId] = append(bySite[rows[i].SiteId], rows[i])
 	}
 	lease := now + updateLeaseSec
-	if err := e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
-		Where("id IN ? AND update_next_at <= ?", ids, now).
-		Update("update_next_at", lease).Error; err != nil {
-		e.errorf("nasub key update lease: %s", err)
+	claim := e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
+		Where("id IN ? AND state = ? AND newapi_channel_id IS NOT NULL AND abandoned = false AND remote_deleted = false AND "+
+			"update_next_at <= ?", ids, models.SupplyKeyChannelCreated, now).
+		Updates(map[string]interface{}{"update_next_at": lease, "update_lease_token": claimToken})
+	if claim.Error != nil {
+		e.errorf("nasub key update lease: %s", claim.Error)
 		return
 	}
 	var owned []models.SupplyKeyChannel
 	if err := e.Orm.WithContext(ctx).
-		Where("id IN ? AND update_next_at = ?", ids, lease).
+		Where("id IN ? AND update_next_at = ? AND update_lease_token = ?", ids, lease, claimToken).
 		Find(&owned).Error; err != nil {
 		e.errorf("nasub key update recheck: %s", err)
 		return
 	}
-	if len(owned) == 0 {
+	if len(owned) != len(ids) {
+		e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
+			Where("id IN ? AND update_lease_token = ?", ids, claimToken).
+			Updates(map[string]interface{}{"update_next_at": now, "update_lease_token": ""})
 		return
 	}
 	bySite = map[int][]models.SupplyKeyChannel{}
@@ -582,7 +685,7 @@ func (e *KeyPush) ReconcileUpdates(ctx context.Context) {
 		go func(siteId int, siteRows []models.SupplyKeyChannel) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			e.reconcileSite(ctx, siteId, siteRows, keyById, now)
+			e.reconcileSite(ctx, siteId, siteRows, keyById, now, claimToken)
 		}(siteId, siteRows)
 	}
 	wg.Wait()
@@ -590,7 +693,7 @@ func (e *KeyPush) ReconcileUpdates(ctx context.Context) {
 
 // reconcileSite 把一个站点的对账行逐行下发。
 func (e *KeyPush) reconcileSite(ctx context.Context, siteId int, rows []models.SupplyKeyChannel,
-	keyById map[int]models.SupplyKey, now int64) {
+	keyById map[int]models.SupplyKey, now int64, claimToken string) {
 	box, err := requireMasterBox()
 	if err != nil {
 		return
@@ -599,10 +702,11 @@ func (e *KeyPush) reconcileSite(ctx context.Context, siteId int, rows []models.S
 	if err := e.Orm.WithContext(ctx).First(&site, "id = ?", siteId).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// 站点没了：行放弃（历史保留），脏标记清掉
-			e.clearDirty(rows, map[string]interface{}{
+			e.clearDirty(ctx, rows, map[string]interface{}{
 				"abandoned": true, "status_dirty": false, "keys_dirty": false,
 				"config_dirty": false, "want_delete": false,
-			})
+				"update_next_at": 0, "update_lease_token": "",
+			}, claimToken)
 			return
 		}
 		e.errorf("nasub key update site=%d: %s", siteId, err)
@@ -619,18 +723,30 @@ func (e *KeyPush) reconcileSite(ctx context.Context, siteId int, rows []models.S
 		ReportSite(siteId, false, time.Unix(now, 0))
 		return
 	}
-	_ = client.SetProxy(site.Proxy)
+	if err := client.SetProxy(site.Proxy); err != nil {
+		ReportSite(siteId, false, time.Unix(now, 0))
+		for _, row := range rows {
+			e.deferUpdate(ctx, row, MaskClientErr(err), now, claimToken)
+		}
+		return
+	}
 	// 聚批去重：共享同一站点渠道 id 的多行只下发一次（同行余下的脏标记
 	// 由处理成功的组级清理带走）
 	handled := map[int]bool{}
 	for i := range rows {
+		if !rows[i].StatusDirty && !rows[i].KeysDirty && !rows[i].ConfigDirty && !rows[i].WantDelete {
+			e.releaseUpdateClaim(ctx, rows[i].Id, claimToken)
+			continue
+		}
 		if rows[i].NewapiChannelId != nil && handled[*rows[i].NewapiChannelId] {
+			e.releaseUpdateClaim(ctx, rows[i].Id, claimToken)
 			continue
 		}
 		if rows[i].NewapiChannelId != nil {
 			handled[*rows[i].NewapiChannelId] = true
 		}
-		e.reconcileRow(ctx, client, siteId, rows[i], keyById, box, now)
+		e.reconcileRow(ctx, client, siteId, rows[i], keyById, box, now, claimToken)
+		e.releaseUpdateClaim(ctx, rows[i].Id, claimToken)
 	}
 }
 
@@ -639,21 +755,42 @@ func (e *KeyPush) reconcileSite(ctx context.Context, siteId int, rows []models.S
 // remote_deleted；其余（业务拒绝、瞬态错误、5xx、超时）一律保脏标记退避
 // ——本地意图永不丢，权限/校验类问题修复后自动续推。渠道是否真被删由
 // 状态回读轮（ReconcileStates）翻完整清单说了算，不靠失败应答猜。
+func setStatusConfirmed(ctx context.Context, client *newapi.Client, id, status int) error {
+	changed, err := client.SetStatus(ctx, id, status)
+	if err != nil || changed {
+		return err
+	}
+	actual, err := client.Channel(ctx, id)
+	if err != nil {
+		return err
+	}
+	if actual.Status != status {
+		return fmt.Errorf("站点尚未确认目标状态，稍后重试")
+	}
+	return nil
+}
+
 func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteId int,
-	row models.SupplyKeyChannel, keyById map[int]models.SupplyKey, box *secret.Key, now int64) {
+	row models.SupplyKeyChannel, keyById map[int]models.SupplyKey, box *secret.Key, now int64, claimToken string) {
 	// ---- 撤下 ----
 	if row.WantDelete {
 		// 聚批语义：渠道里还有别的密钥 = 部分撤下——整串重写（不含本钥），
-		// 本行转 removed，站点渠道与同伴密钥保留；没有同伴 = 整渠道删除
+		// 本行转 removed，站点渠道与同伴密钥保留；没有同伴 = 整渠道删除。
+		// 同伴计数失败按退避重试——数错了会把「部分撤下」走成整渠道删除，
+		// 同伴密钥会跟着下线。
 		var sibCount int64
-		e.Orm.Model(&models.SupplyKeyChannel{}).
+		if err := e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
 			Where("site_id = ? AND newapi_channel_id = ? AND state = ? AND abandoned = false AND excluded = ? AND supply_key_id <> ?",
 				siteId, *row.NewapiChannelId, models.SupplyKeyChannelCreated, false, row.SupplyKeyId).
-			Count(&sibCount)
+			Count(&sibCount).Error; err != nil {
+			e.errorf("nasub key update sib count: %s", err)
+			e.deferUpdate(ctx, row, "同伴计数失败: "+MaskClientErr(err), now, claimToken)
+			return
+		}
 		if sibCount > 0 {
 			key, _, err := e.rebuildChannelKeys(ctx, row, keyById, box, row.SupplyKeyId, 0)
 			if err != nil {
-				e.deferUpdate(row, err.Error(), now)
+				e.deferUpdate(ctx, row, err.Error(), now, claimToken)
 				return
 			}
 			kr := keyById[row.SupplyKeyId]
@@ -661,11 +798,11 @@ func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteI
 			ReportSite(siteId, serr == nil, time.Unix(now, 0))
 			if serr != nil {
 				// 渠道若已被站点删掉，状态回读轮会确认并就地收口本行
-				e.deferUpdate(row, MaskClientErr(serr), now)
+				e.deferUpdate(ctx, row, MaskClientErr(serr), now, claimToken)
 				return
 			}
 			// 站点渠道钥串已不含本钥：本行收口
-			e.Orm.Model(&models.SupplyKeyChannel{}).Where("id = ?", row.Id).
+			e.updateClaim(ctx, claimToken).Where("id = ?", row.Id).
 				Updates(map[string]interface{}{
 					"state": models.SupplyKeyChannelRemoved, "abandoned": true, "want_delete": false,
 					"status_dirty": false, "keys_dirty": false, "config_dirty": false,
@@ -676,7 +813,7 @@ func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteI
 		ReportSite(siteId, err == nil, time.Unix(now, 0))
 		if err == nil {
 			// 删成功（站点对缺失渠道幂等应答成功）：整渠道收口
-			e.Orm.Model(&models.SupplyKeyChannel{}).
+			e.updateClaim(ctx, claimToken).
 				Where("site_id = ? AND newapi_channel_id = ? AND state = ?",
 					siteId, *row.NewapiChannelId, models.SupplyKeyChannelCreated).
 				Updates(map[string]interface{}{
@@ -685,15 +822,15 @@ func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteI
 				})
 			return
 		}
-		e.deferUpdate(row, MaskClientErr(err), now)
+		e.deferUpdate(ctx, row, MaskClientErr(err), now, claimToken)
 		return
 	}
 	// ---- 状态：逐钥摘/接（Excluded）或渠道级启停（本钥还在串里）----
 	if row.StatusDirty {
 		if row.Excluded {
-			e.reconcileExcluded(ctx, client, siteId, row, keyById, box, now)
+			e.reconcileExcluded(ctx, client, siteId, row, keyById, box, now, claimToken)
 		} else {
-			_, err := client.SetStatus(ctx, *row.NewapiChannelId, row.WantStatus)
+			err := setStatusConfirmed(ctx, client, *row.NewapiChannelId, row.WantStatus)
 			ReportSite(siteId, err == nil, time.Unix(now, 0))
 			switch {
 			case err == nil:
@@ -701,15 +838,15 @@ func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteI
 				// 清脏带 want_status CAS：下发在途时意图被改过（管理端开关/
 				// 行级开关抢先落新值）就不清——新意图保脏下一轮续推，本地
 				// 意图永不丢
-				e.Orm.Model(&models.SupplyKeyChannel{}).
+				e.updateClaim(ctx, claimToken).
 					Where("id = ? AND want_status = ?", row.Id, row.WantStatus).
 					Updates(map[string]interface{}{"status_dirty": false,
 						"cached_status": row.WantStatus, "cached_updated_at": now})
 			case newapi.StatusOf(err) == http.StatusNotFound:
-				e.Orm.Model(&models.SupplyKeyChannel{}).Where("id = ?", row.Id).
+				e.updateClaim(ctx, claimToken).Where("id = ?", row.Id).
 					Updates(map[string]interface{}{"status_dirty": false, "remote_deleted": true, "cached_status": 0})
 			default:
-				e.deferUpdate(row, MaskClientErr(err), now)
+				e.deferUpdate(ctx, row, MaskClientErr(err), now, claimToken)
 			}
 		}
 	}
@@ -717,7 +854,7 @@ func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteI
 	if row.KeysDirty {
 		key, observed, err := e.rebuildChannelKeys(ctx, row, keyById, box, 0, 0)
 		if err != nil {
-			e.deferUpdate(row, err.Error(), now)
+			e.deferUpdate(ctx, row, err.Error(), now, claimToken)
 			return
 		}
 		kr := keyById[row.SupplyKeyId]
@@ -728,12 +865,12 @@ func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteI
 			// 清脏带主表版本 CAS：rebuild 读钥之后 SetKey 往返期间，换钥可
 			// 能已落库——只清「读到的还是当前版本」的行，被换过的留脏下一
 			// 轮按新钥重推，换钥意图不丢
-			e.clearKeysDirty(ctx, row.NewapiChannelId, observed)
+			e.clearKeysDirty(ctx, row.NewapiChannelId, observed, claimToken)
 		case newapi.StatusOf(serr) == http.StatusNotFound:
-			e.Orm.Model(&models.SupplyKeyChannel{}).Where("id = ?", row.Id).
+			e.updateClaim(ctx, claimToken).Where("id = ?", row.Id).
 				Updates(map[string]interface{}{"keys_dirty": false, "remote_deleted": true})
 		default:
-			e.deferUpdate(row, MaskClientErr(serr), now)
+			e.deferUpdate(ctx, row, MaskClientErr(serr), now, claimToken)
 		}
 	}
 	// ---- 配置 ----
@@ -742,15 +879,15 @@ func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteI
 		ReportSite(siteId, err == nil, time.Unix(now, 0))
 		switch {
 		case err == nil:
-			e.Orm.Model(&models.SupplyKeyChannel{}).
+			e.updateClaim(ctx, claimToken).
 				Where("site_id = ? AND newapi_channel_id = ? AND state = ?",
 					siteId, *row.NewapiChannelId, models.SupplyKeyChannelCreated).
 				Update("config_dirty", false)
 		case newapi.StatusOf(err) == http.StatusNotFound:
-			e.Orm.Model(&models.SupplyKeyChannel{}).Where("id = ?", row.Id).
+			e.updateClaim(ctx, claimToken).Where("id = ?", row.Id).
 				Updates(map[string]interface{}{"config_dirty": false, "remote_deleted": true})
 		default:
-			e.deferUpdate(row, MaskClientErr(err), now)
+			e.deferUpdate(ctx, row, MaskClientErr(err), now, claimToken)
 		}
 	}
 }
@@ -759,29 +896,34 @@ func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteI
 // 写不含本钥），启用 = 接回（重写带上本钥）。渠道状态不动——同伴密钥不
 // 受牵连；摘出后串里再无可写钥（整批都摘了）= 退化为渠道级停用。
 func (e *KeyPush) reconcileExcluded(ctx context.Context, client *newapi.Client, siteId int,
-	row models.SupplyKeyChannel, keyById map[int]models.SupplyKey, box *secret.Key, now int64) {
+	row models.SupplyKeyChannel, keyById map[int]models.SupplyKey, box *secret.Key, now int64, claimToken string) {
 	rejoin := row.WantStatus == models.SupplyKeyStatusOn
 	if !rejoin {
 		// 摘出后串里是否还有同伴钥：没有 = 整批都摘了，退化为渠道级停用
-		// （与站点语义一致，渠道留着，同伴接回时再启用）
+		// （与站点语义一致，渠道留着，同伴接回时再启用）。计数失败按退
+		// 避重试——数错会把「摘钥」走成渠道级停用，同伴被连带。
 		var active int64
-		e.Orm.Model(&models.SupplyKeyChannel{}).
+		if err := e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
 			Where("site_id = ? AND newapi_channel_id = ? AND state = ? AND abandoned = false AND excluded = ? AND supply_key_id <> ?",
 				row.SiteId, *row.NewapiChannelId, models.SupplyKeyChannelCreated, false, row.SupplyKeyId).
-			Count(&active)
+			Count(&active).Error; err != nil {
+			e.errorf("nasub key update excluded count: %s", err)
+			e.deferUpdate(ctx, row, "同伴计数失败: "+MaskClientErr(err), now, claimToken)
+			return
+		}
 		if active == 0 {
-			_, err := client.SetStatus(ctx, *row.NewapiChannelId, models.SiteChannelStatusDisabled)
+			err := setStatusConfirmed(ctx, client, *row.NewapiChannelId, models.SiteChannelStatusDisabled)
 			ReportSite(siteId, err == nil, time.Unix(now, 0))
 			switch {
 			case err == nil:
-				e.Orm.Model(&models.SupplyKeyChannel{}).Where("id = ?", row.Id).
+				e.updateClaim(ctx, claimToken).Where("id = ?", row.Id).
 					Updates(map[string]interface{}{"status_dirty": false,
 						"cached_status": models.SiteChannelStatusDisabled, "cached_updated_at": now})
 			case newapi.StatusOf(err) == http.StatusNotFound:
-				e.Orm.Model(&models.SupplyKeyChannel{}).Where("id = ?", row.Id).
+				e.updateClaim(ctx, claimToken).Where("id = ?", row.Id).
 					Updates(map[string]interface{}{"status_dirty": false, "remote_deleted": true, "cached_status": 0})
 			default:
-				e.deferUpdate(row, MaskClientErr(err), now)
+				e.deferUpdate(ctx, row, MaskClientErr(err), now, claimToken)
 			}
 			return
 		}
@@ -795,7 +937,7 @@ func (e *KeyPush) reconcileExcluded(ctx context.Context, client *newapi.Client, 
 	}
 	key, _, err := e.rebuildChannelKeys(ctx, row, keyById, box, 0, includeRow)
 	if err != nil {
-		e.deferUpdate(row, err.Error(), now)
+		e.deferUpdate(ctx, row, err.Error(), now, claimToken)
 		return
 	}
 	kr := keyById[row.SupplyKeyId]
@@ -805,22 +947,26 @@ func (e *KeyPush) reconcileExcluded(ctx context.Context, client *newapi.Client, 
 	case serr == nil:
 		// 摘除标与状态脏标一起收口（重建用的就是这次落的目标态）。清脏带
 		// want_status CAS：在途意图被改过就不收口，新意图下一轮续推
-		e.Orm.Model(&models.SupplyKeyChannel{}).
+		e.updateClaim(ctx, claimToken).
 			Where("id = ? AND want_status = ?", row.Id, row.WantStatus).
 			Updates(map[string]interface{}{"status_dirty": false, "excluded": !rejoin, "last_error": ""})
 		if rejoin {
 			// 渠道可能因整批摘除退化为停用：接回后拨回启用
-			if _, serr2 := client.SetStatus(ctx, *row.NewapiChannelId, models.SiteChannelStatusEnabled); serr2 == nil {
-				e.Orm.Model(&models.SupplyKeyChannel{}).
+			if serr2 := setStatusConfirmed(ctx, client, *row.NewapiChannelId, models.SiteChannelStatusEnabled); serr2 == nil {
+				e.updateClaim(ctx, claimToken).
 					Where("id = ? AND want_status = ?", row.Id, row.WantStatus).
 					Updates(map[string]interface{}{"cached_status": models.SiteChannelStatusEnabled, "cached_updated_at": now})
+			} else {
+				e.updateClaim(ctx, claimToken).Where("id = ? AND want_status = ?", row.Id, row.WantStatus).
+					Update("status_dirty", true)
+				e.deferUpdate(ctx, row, MaskClientErr(serr2), now, claimToken)
 			}
 		}
 	case newapi.StatusOf(serr) == http.StatusNotFound:
-		e.Orm.Model(&models.SupplyKeyChannel{}).Where("id = ?", row.Id).
+		e.updateClaim(ctx, claimToken).Where("id = ?", row.Id).
 			Updates(map[string]interface{}{"status_dirty": false, "remote_deleted": true})
 	default:
-		e.deferUpdate(row, MaskClientErr(serr), now)
+		e.deferUpdate(ctx, row, MaskClientErr(serr), now, claimToken)
 	}
 }
 
@@ -873,12 +1019,12 @@ func (e *KeyPush) rebuildChannelKeys(ctx context.Context, row models.SupplyKeyCh
 // clearKeysDirty 清换钥脏标记，带主表版本 CAS：observed 是 rebuild 重建钥
 // 串时逐把读到的 key_updated_at——SetKey 往返期间又被换过的钥（版本对不
 // 上）其行保留脏标记，下一轮按新钥重推，换钥意图不丢。
-func (e *KeyPush) clearKeysDirty(ctx context.Context, channelId *int, observed map[int]int64) {
+func (e *KeyPush) clearKeysDirty(ctx context.Context, channelId *int, observed map[int]int64, claimToken string) {
 	if channelId == nil {
 		return
 	}
 	for keyId, seenAt := range observed {
-		e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
+		e.updateClaim(ctx, claimToken).
 			Where("supply_key_id = ? AND newapi_channel_id = ? AND state = ? AND keys_dirty = ?",
 				keyId, *channelId, models.SupplyKeyChannelCreated, true).
 			Where("? = (SELECT key_updated_at FROM nasub_supply_key WHERE id = ?)", seenAt, keyId).
@@ -889,24 +1035,39 @@ func (e *KeyPush) clearKeysDirty(ctx context.Context, channelId *int, observed m
 // deferUpdate 对账下发失败：退避重试（脏标记保留——本地意图永不丢）。固定
 // 60s 一拍：脏标记操作是定点单行下发，坏与好都是配置态；节奏由站点守门
 // （限流+熔断）在外层统一兜着，不在此处再做指数。
-func (e *KeyPush) deferUpdate(row models.SupplyKeyChannel, reason string, now int64) {
+func (e *KeyPush) deferUpdate(ctx context.Context, row models.SupplyKeyChannel, reason string, now int64, claimToken string) {
 	backoff := models.SupplyKeyChannelBackoffMin
 	if backoff > models.SupplyKeyChannelBackoffMax {
 		backoff = models.SupplyKeyChannelBackoffMax
 	}
-	e.Orm.Model(&models.SupplyKeyChannel{}).Where("id = ?", row.Id).
+	e.updateClaim(ctx, claimToken).Where("id = ?", row.Id).
 		Updates(map[string]interface{}{
-			"update_next_at": now + int64(backoff), "last_error": clipErr(reason),
+			"update_next_at": now + int64(backoff), "last_error": clipErr(reason), "update_lease_token": "",
 		})
 }
 
+// releaseUpdateClaim clears ownership after a row is clean. Dirty rows retain
+// their retry deadline and will receive a fresh fencing token when due.
+func (e *KeyPush) releaseUpdateClaim(ctx context.Context, rowId int, claimToken string) {
+	e.updateClaim(ctx, claimToken).Where("id = ? AND status_dirty = false AND keys_dirty = false AND config_dirty = false AND want_delete = false", rowId).
+		Updates(map[string]interface{}{"update_next_at": 0, "update_lease_token": ""})
+}
+
 // clearDirty 批量清脏标记（站点消失时的收口）。
-func (e *KeyPush) clearDirty(rows []models.SupplyKeyChannel, updates map[string]interface{}) {
+func (e *KeyPush) clearDirty(ctx context.Context, rows []models.SupplyKeyChannel, updates map[string]interface{}, claimToken string) {
 	ids := make([]int, 0, len(rows))
 	for i := range rows {
 		ids = append(ids, rows[i].Id)
 	}
-	e.Orm.Model(&models.SupplyKeyChannel{}).Where("id IN ?", ids).Updates(updates)
+	e.updateClaim(ctx, claimToken).Where("id IN ?", ids).Updates(updates)
+}
+
+// updateClaim fences every lifecycle checkpoint with the exact token that
+// claimed the row. A slow worker may still finish a remote call after its
+// lease expired, but it cannot clear the newer worker's dirty intent.
+func (e *KeyPush) updateClaim(ctx context.Context, claimToken string) *gorm.DB {
+	return e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
+		Where("update_lease_token = ?", claimToken)
 }
 
 // frozenModelsCSV 冻结名单 JSON → 逗号串（站点渠道的 models 列形态）。
@@ -990,20 +1151,42 @@ func (e *KeyPush) reconcileSiteStates(ctx context.Context, box *secret.Key, site
 		ReportSite(site.Id, false, time.Unix(now, 0))
 		return
 	}
-	_ = client.SetProxy(site.Proxy)
+	if err := client.SetProxy(site.Proxy); err != nil {
+		ReportSite(site.Id, false, time.Unix(now, 0))
+		return
+	}
 	remote := make(map[int]newapi.ListedChannelRow)
 	complete := false
 	var total int64
-	for page := 1; page <= statePagesMax; page++ {
+	token, scanStarted := site.StateScanToken, site.StateScanStartedAt
+	if token == "" {
+		var err error
+		token, err = newClaimToken()
+		if err != nil {
+			e.errorf("nasub key state scan token: %s", err)
+			return
+		}
+		scanStarted = e.now()
+		q := e.fenceWorker(e.Orm.WithContext(ctx).Model(&models.Site{}).Where("id = ? AND state_scan_token = ''", site.Id))
+		res := q.Updates(map[string]interface{}{"state_scan_token": token, "state_scan_page": 1, "state_scan_started_at": scanStarted})
+		if res.Error != nil || res.RowsAffected == 0 {
+			return
+		}
+	}
+	// Replay a boundary page to tolerate small list shifts during the scan.
+	firstPage := max(1, site.StateScanPage-1)
+	nextPage := firstPage
+	for page := firstPage; page < firstPage+statePagesMax; page++ {
+		if ctx.Err() != nil || (e.lease != nil && !e.lease.Renew(e.now())) {
+			return
+		}
 		items, t, err := client.ChannelPage(ctx, page, 100)
 		ReportSite(site.Id, err == nil, time.Unix(now, 0))
 		if err != nil {
-			if page == 1 {
-				return // 站点连不上：本轮放弃，下轮再来
-			}
-			break
+			return // Keep the checkpoint; replay this chunk on the next round.
 		}
 		total = t
+		nextPage = page + 1
 		for i := range items {
 			remote[items[i].ID] = items[i]
 		}
@@ -1024,7 +1207,8 @@ func (e *KeyPush) reconcileSiteStates(ctx context.Context, box *secret.Key, site
 			updates["cached_status"] = seen.Status
 			updates["cached_used_quota"] = seen.UsedQuota
 			updates["remote_deleted"] = false
-		case complete:
+			updates["state_scan_token"] = token
+		case complete && r.StateScanToken != token && r.CreatedAt.Unix() <= scanStarted:
 			// 清单完整翻完仍不见 = 站点侧已删除；挂着待撤意图的行就地了结
 			// （渠道已不存在，撤下无对象可下发——行转 removed 保留日志归属）
 			updates["remote_deleted"] = true
@@ -1037,6 +1221,24 @@ func (e *KeyPush) reconcileSiteStates(ctx context.Context, box *secret.Key, site
 		default:
 			continue // 清单没翻全：不知道，不动快照
 		}
-		e.Orm.Model(&models.SupplyKeyChannel{}).Where("id = ?", r.Id).Updates(updates)
+		q := e.fenceWorker(e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).Where("id = ? AND state = ?", r.Id, models.SupplyKeyChannelCreated))
+		if err := q.Updates(updates).Error; err != nil {
+			e.errorf("nasub key state write row=%d: %s", r.Id, err)
+			return
+		}
 	}
+	progress := map[string]interface{}{"state_scan_page": nextPage}
+	if complete {
+		progress = map[string]interface{}{"state_scan_page": 0, "state_scan_token": "", "state_scan_started_at": 0}
+	}
+	if err := e.fenceWorker(e.Orm.WithContext(ctx).Model(&models.Site{}).Where("id = ? AND state_scan_token = ?", site.Id, token)).Updates(progress).Error; err != nil {
+		e.errorf("nasub key state checkpoint site=%d: %s", site.Id, err)
+	}
+}
+
+func (e *KeyPush) fenceWorker(query *gorm.DB) *gorm.DB {
+	if e.lease != nil {
+		return query.Where("EXISTS (SELECT 1 FROM nasub_worker_lease WHERE id = ? AND holder = ? AND held_until > ?)", e.lease.Slot(), e.lease.Holder(), e.now())
+	}
+	return query
 }

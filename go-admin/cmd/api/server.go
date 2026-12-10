@@ -135,6 +135,9 @@ func attachConsumersOnce(gen uint64, q corestorage.AdapterQueue) {
 	q.Register(global.LoginLog, models.SaveLoginLog)
 	q.Register(global.OperateLog, models.SaveOperaLog)
 	q.Register(global.ApiCheck, models.SaveSysApi)
+	if gen == 0 {
+		storage.RegisterFallbackQueue(q)
+	}
 
 	// Started only now, and by whoever registered. setupQueue deliberately
 	// leaves it stopped: a queue that is already running refuses further

@@ -40,7 +40,7 @@ export interface SupplierUpdate {
 
 /** 供应商列表（服务端分页，仅当前管理员创建且挂供应商角色的）；keyword
  * 对用户名/昵称模糊匹配，status 取 2（启用）/ 1（停用）。 */
-export function listSuppliers(params?: { keyword?: string; status?: string; pageIndex?: number; pageSize?: number }) {
+export function listSuppliers(params?: { keyword?: string; status?: string; createdFrom?: string; createdTo?: string; pageIndex?: number; pageSize?: number }) {
   return request<ApiResponse<{ list: SupplierItem[]; count: number }>>({
     url: '/api/v1/nasub/suppliers', method: 'get', params
   })

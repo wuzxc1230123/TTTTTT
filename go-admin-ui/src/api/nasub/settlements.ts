@@ -9,7 +9,7 @@
 import request from '@/utils/request'
 import type { ApiResponse } from '@/types/api'
 
-/** 一行账单：供应商 × 自然日。单供应商清单里 username/nickName 为空。 */
+/** 一行账单：供应商 × 自然日。家族口径清单（后台结算面）行上带归属。 */
 export interface SettlementRow {
   id: number
   supplierUserId: number
@@ -110,13 +110,18 @@ export interface SettlementItem {
   modelName: string
   usageUsd: number
   rate: number
+  /** 消耗发生者（工作台分组口径）：子供应商的消耗已并入供应商账单，明细
+      按此署名拆回各自账号；后台面留空 = 单一归属平铺 */
+  ownerUserId?: number
+  ownerName?: string
 }
 
-/** 全库账单清单（服务端分页）；keyword 对供应商用户名/昵称模糊匹配，start/end 收窄账单日（含端点，两端须同空或同填）。 */
+/** 全库账单清单（服务端分页）；keyword 对供应商用户名/昵称模糊匹配，start/end 收窄账单日（含端点，两端须同空或同填），settled 收窄结算状态（缺省 = 不限）。 */
 export function listSettlements(params?: {
   keyword?: string
   start?: string
   end?: string
+  settled?: boolean
   pageIndex?: number
   pageSize?: number
 }) {
@@ -125,11 +130,14 @@ export function listSettlements(params?: {
   })
 }
 
-/** 一个供应商的账单清单（供应商管理页行上「结算」弹窗，家族口径=该供应
- * 商 + 名下子供应商一起出，行上带归属）：同一套日期过滤与合计，供应商固定。 */
+/** 一个供应商的账单清单（供应商管理页行上「结算」/「结算记录」弹窗，家族
+ * 口径=该供应商 + 名下子供应商一起出，行上带归属）：同一套日期过滤与合计，
+ * 供应商固定；settled 收窄结算状态——「结算」弹窗传 false 只办未结，
+ * 「结算记录」弹窗按状态筛（缺省 = 不限）。 */
 export function listSupplierSettlements(id: number, params?: {
   start?: string
   end?: string
+  settled?: boolean
   pageIndex?: number
   pageSize?: number
 }) {

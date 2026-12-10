@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"time"
 
 	log "github.com/go-admin-team/go-admin-core/v2/logger"
 	"github.com/go-admin-team/go-admin-core/v2/sdk"
@@ -21,13 +22,19 @@ import (
 	"go-admin/app/nasub/service/syncinfra"
 )
 
+const asynqRetryInterval = 30 * time.Second
+
 var (
 	boardOnce   sync.Once
 	keyPushOnce sync.Once
 	settleOnce  sync.Once
 	// asynqSrv 是在跑的 Asynq server：优雅停机时 Shutdown（退出前回调）。
 	asynqSrv    *asynq.Server
+	asynqMu     sync.Mutex
 	registerOut sync.Once
+	workerCtx   context.Context
+	workerStop  context.CancelFunc
+	workerWG    sync.WaitGroup
 )
 
 func init() {
@@ -37,16 +44,60 @@ func init() {
 // startWorkers launches the background writers once, off the startup path: a
 // slow first round must not delay listen.
 func startWorkers() {
+	workerCtx, workerStop = context.WithCancel(context.Background())
+	registerOut.Do(func() {
+		sdk.Runtime.SetShutdown(func(ctx context.Context) {
+			workerStop()
+			done := make(chan struct{})
+			go func() {
+				var wg sync.WaitGroup
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					workerWG.Wait()
+				}()
+				asynqMu.Lock()
+				srv := asynqSrv
+				asynqMu.Unlock()
+				if srv != nil {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						srv.Shutdown()
+					}()
+				}
+				wg.Wait()
+				if err := runtime.CloseQueue(); err != nil {
+					log.Warnf("nasub: Redis queue close failed: %s", err)
+				}
+				close(done)
+			}()
+			select {
+			case <-done:
+				log.Info("nasub: background workers stopped")
+			case <-ctx.Done():
+				log.Warn("nasub: background workers did not stop before the shutdown deadline")
+			}
+		})
+	})
 	boardOnce.Do(func() {
-		go board.NewRunner(runtime.Orm()).Start()
+		workerWG.Add(1)
+		go func() {
+			defer workerWG.Done()
+			board.NewRunner(runtime.Orm()).StartContext(workerCtx)
+		}()
 	})
 	keyPushOnce.Do(func() {
-		startKeyPush()
+		startKeyPush(workerCtx)
 		// 请求日志同步：每分钟一轮，从启用站点增量抄有归属的消费日志——
 		// 密钥页「请求日志」明细与结算出账共同的数据源（结算等它的游标
 		// 收全了才出账，见 Settlements.logsReady）。
 		logs := &service.KeyLogSync{Service: workerService()}
-		go logs.Start()
+		workerWG.Add(1)
+		go func() {
+			defer workerWG.Done()
+			logs.StartContext(workerCtx)
+		}()
 	})
 	settleOnce.Do(func() {
 		// 结算出账：每 10 分钟一轮，把请求日志按「供应商 × UTC 自然日 × 模
@@ -55,7 +106,11 @@ func startWorkers() {
 		// 就绪，没收全的整日让路。最近两天全量重算对账、更早缺单补——
 		// 「结算记录」页与供应商行弹窗的数据源。
 		settle := &service.Settlements{Service: workerService()}
-		go settle.Start()
+		workerWG.Add(1)
+		go func() {
+			defer workerWG.Done()
+			settle.StartContext(workerCtx)
+		}()
 	})
 }
 
@@ -71,41 +126,58 @@ func workerService() svcsdk.Service {
 
 // startKeyPush mounts the supply-key push worker: the sweep ticker is the
 // delivery guarantee (every due group is processed whatever happened to the
-// queue), the Asynq server is the「尽快」trigger — mounted only when Redis
-// was configured (runtime.Queue() nil = sweep-only mode).
-func startKeyPush() {
+// queue), while Asynq is the「尽快」trigger that reconnects when configured
+// Redis becomes available.
+func startKeyPush(ctx context.Context) {
 	push := &service.KeyPush{Service: workerService()}
-	go push.Start()
-	if q := runtime.Queue(); q != nil {
-		mux := asynq.NewServeMux()
-		mux.HandleFunc(syncinfra.TaskKeyPush, func(ctx context.Context, t *asynq.Task) error {
-			var p syncinfra.KeyPushPayload
-			if err := json.Unmarshal(t.Payload(), &p); err != nil {
-				return nil // 坏载荷直接丢弃——sweep 会兜底，不值得进归档
+	workerWG.Add(1)
+	go func() {
+		defer workerWG.Done()
+		push.StartContext(ctx)
+	}()
+	workerWG.Add(1)
+	go func() {
+		defer workerWG.Done()
+		ticker := time.NewTicker(asynqRetryInterval)
+		defer ticker.Stop()
+		for {
+			if ctx.Err() != nil {
+				return
 			}
-			push.ProcessGroup(ctx, p.SiteId, p.RuleId)
-			return nil
-		})
-		srv := asynq.NewServer(q.RedisOpt(), asynq.Config{
-			Concurrency: 4,
-			Queues:      map[string]int{syncinfra.QueueDefault: 1},
-		})
-		asynqSrv = srv
-		registerOut.Do(func() {
-			sdk.Runtime.SetShutdown(func(ctx context.Context) {
-				if asynqSrv != nil {
-					// 优雅停机：在飞任务跑完（在途推送不丢——未落库的行仍在
-					// pending/租约里，重启后 sweep 接着来）
-					asynqSrv.Shutdown()
+			if q := runtime.Queue(); q != nil {
+				mux := asynq.NewServeMux()
+				mux.HandleFunc(syncinfra.TaskKeyPush, func(taskCtx context.Context, t *asynq.Task) error {
+					var p syncinfra.KeyPushPayload
+					if err := json.Unmarshal(t.Payload(), &p); err != nil {
+						return nil // 坏载荷直接丢弃——sweep 会兜底，不值得进归档
+					}
+					push.ProcessGroup(taskCtx, p.SiteId, p.RuleId)
+					return nil
+				})
+				srv := asynq.NewServer(q.RedisOpt(), asynq.Config{
+					Concurrency: 4,
+					Queues:      map[string]int{syncinfra.QueueDefault: 1},
+				})
+				asynqMu.Lock()
+				asynqSrv = srv
+				asynqMu.Unlock()
+				if err := srv.Run(mux); err != nil && ctx.Err() == nil {
+					log.Errorf("nasub key push asynq server: %s", err)
 				}
-			})
-		})
-		go func() {
-			if err := srv.Run(mux); err != nil {
-				// 跑不起来（Redis 半路失联）不致命：sweep 还在按节拍对账。
-				// push.Log 是注入字段、worker 裸构造时是 nil，这里用包级 logger。
-				log.Errorf("nasub key push asynq server: %s", err)
+				asynqMu.Lock()
+				if asynqSrv == srv {
+					asynqSrv = nil
+				}
+				asynqMu.Unlock()
+				if ctx.Err() != nil {
+					return
+				}
 			}
-		}()
-	}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
 }

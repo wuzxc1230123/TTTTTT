@@ -449,11 +449,12 @@ describe('UploadKeysPanel', () => {
 
     // 密钥就地清空，表单保留
     expect((keyTextarea(wrapper).element as HTMLTextAreaElement).value).toBe('')
-    // 回执弹窗：标签/任务数 + 命中站点 + 异步说明
+    // 回执弹窗：只说「受理了什么」（标签 + 密钥数）与异步说明——站点/渠道
+    // 明细不在回执里展开（结果以密钥管理为准）
     const dialog = wrapper.find('.el-dialog')
     expect(dialog.text()).toContain('已受理')
     expect(dialog.text()).toContain('auto-20261209-120000-ab12')
-    expect(dialog.text()).toContain('站点一')
+    expect(dialog.text()).toContain('2 把密钥')
     expect(dialog.text()).toContain('推送异步进行')
   })
 

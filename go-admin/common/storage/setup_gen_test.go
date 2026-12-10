@@ -24,12 +24,12 @@ func TestSetupBumpsTheQueueGenerationOnEveryReload(t *testing.T) {
 	// which is the same isolation cmd/api's freshRuntime provides.
 	prevQ, prevC := config.QueueConfig, config.CacheConfig
 	prevRuntime := sdk.Runtime
-	prevInstalled, prevGen := installed, installedGen
+	prevInstalled, prevFallback, prevGen := installed, fallback, installedGen
 	t.Cleanup(func() {
 		config.QueueConfig, config.CacheConfig = prevQ, prevC
 		sdk.Runtime = prevRuntime
 		queueMu.Lock()
-		installed, installedGen = prevInstalled, prevGen
+		installed, fallback, installedGen = prevInstalled, prevFallback, prevGen
 		queueMu.Unlock()
 	})
 	sdk.Runtime = runtime.NewConfig()

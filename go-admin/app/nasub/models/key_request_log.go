@@ -74,9 +74,14 @@ type KeyLogCursor struct {
 	// 窗口，欠账段记在这里，下一轮先追它（窗口 [BacklogFrom−重叠,
 	// BacklogFrom]），追完清零——新数据不断档，旧欠账按轮消化。
 	BacklogFrom int64
-	LastRunAt   int64  // 上一轮时间（心跳）
-	LastRows    int64  // 上一轮入库行数
-	LastError   string `gorm:"size:512"`
+	// A bounded, fixed query window and next page disambiguate rows sharing
+	// the same second. Zero NextPage preserves legacy time-only checkpoints.
+	PageStart int64  `gorm:"not null;default:0"`
+	PageEnd   int64  `gorm:"not null;default:0"`
+	NextPage  int    `gorm:"not null;default:0"`
+	LastRunAt int64  // 上一轮时间（心跳）
+	LastRows  int64  // 上一轮入库行数
+	LastError string `gorm:"size:512"`
 }
 
 func (*KeyLogCursor) TableName() string { return "nasub_key_log_cursor" }

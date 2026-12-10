@@ -89,6 +89,9 @@ func (e *Sites) Create(ctx context.Context, c dto.SiteControl, by int, byName st
 	if err != nil {
 		return nil, err
 	}
+	if err := client.SetProxy(row.Proxy); err != nil {
+		return nil, err
+	}
 	if err := client.Ping(ctx); err != nil {
 		return nil, probeFail(err)
 	}
@@ -225,6 +228,54 @@ func (e *Sites) SetStatus(ctx context.Context, id int, enabled bool, by int, byN
 		return verrf("站点不存在或已删除")
 	}
 	return nil
+}
+
+// BackfillLogs 站点日志回补：把同步欠账水位手工压回 from。游标是「新数据
+// 抄到哪」的上界，窗口（[游标−重叠, now]）之外的迟到行——站点时钟回拨、
+// 备份恢复、补录的历史用量——同步舰队永远看不见；设欠账水位借现成的追账
+// 机制把旧段捞回来：[from−回看窗, from] 逐轮向下追、幂等主键去重、追完水
+// 位自清。只在无欠账时受理（追账进行中再压水位会打架），from 必须严格早
+// 于当前游标——晚于游标的行本来就在窗口内。返回压好的水位。
+func (e *Sites) BackfillLogs(ctx context.Context, id int, from int64) (int64, error) {
+	var row models.Site
+	if err := e.Orm.WithContext(ctx).First(&row, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, verrf("站点不存在或已删除")
+		}
+		e.Log.Errorf("nasub site backfill get: %s", err)
+		return 0, verrf("读站点失败: %s", err.Error())
+	}
+	var cursor models.KeyLogCursor
+	if err := e.Orm.WithContext(ctx).First(&cursor, "site_id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, verrf("站点还没有同步游标（尚未同步过），无需回补")
+		}
+		e.Log.Errorf("nasub site backfill cursor get: %s", err)
+		return 0, verrf("读日志游标失败: %s", err.Error())
+	}
+	if cursor.BacklogFrom > 0 || cursor.NextPage > 0 {
+		return 0, verrf("已有欠账段在追（水位 %d），追完再回补", cursor.BacklogFrom)
+	}
+	if from <= 0 {
+		return 0, verrf("回补起点不合法（应为 unix 秒）")
+	}
+	if from >= cursor.CursorAt {
+		return 0, verrf("回补起点不早于当前游标（%d）——晚于游标的行本来就在同步窗口内", cursor.CursorAt)
+	}
+	res := e.Orm.WithContext(ctx).Model(&models.KeyLogCursor{}).
+		Where("site_id = ? AND backlog_from = 0 AND next_page = 0", id).
+		Updates(map[string]interface{}{
+			"backlog_from": from,
+			"last_error":   fmt.Sprintf("手工回补：欠账水位压至 %d", from),
+		})
+	if res.Error != nil {
+		e.Log.Errorf("nasub site backfill cursor write: %s", res.Error)
+		return 0, verrf("写日志游标失败: %s", res.Error.Error())
+	}
+	if res.RowsAffected == 0 {
+		return 0, verrf("已有欠账段在追，追完再回补")
+	}
+	return from, nil
 }
 
 // Test 现场测一个已保存的站点：开凭据 → 认证链（复用缓存/刷新/登录）→

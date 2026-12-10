@@ -10,6 +10,8 @@ type SupplierGetPageReq struct {
 	Pagination `search:"-"`
 	Keyword    string `form:"keyword"`
 	Status     string `form:"status"` // 2 / 1；空 = 全部
+	CreatedFrom int64 `form:"createdFrom"`
+	CreatedTo   int64 `form:"createdTo"`
 }
 
 // SupplierCreateReq 创建供应商的表单：角色固定为默认「供应商」，表单里没有

@@ -9,6 +9,7 @@ import (
 
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service/dto"
+	"go-admin/app/nasub/service/newapi"
 )
 
 // markCreated 把全部子表行拨到已建成（站点渠道 id 从 101 起）——日志同步
@@ -27,6 +28,33 @@ func markCreated(t *testing.T, db *gorm.DB) {
 			Updates(map[string]interface{}{"state": models.SupplyKeyChannelCreated, "newapi_channel_id": 101 + i}).Error; err != nil {
 			t.Fatalf("mark created: %v", err)
 		}
+	}
+}
+
+func TestContentHashIncludesStableLogIdentityFields(t *testing.T) {
+	base := newapi.LogRow{
+		CreatedAt: 100, Type: models.KeyLogConsume, ChannelID: 7,
+		ModelName: "model", TokenName: "token", Content: "ok",
+		Quota: 20, PromptTokens: 2, CompletionTokens: 3, UseTime: 4,
+	}
+	baseHash := contentHash(&base)
+	if baseHash >= 0 {
+		t.Fatalf("content hash %d must remain outside positive remote IDs", baseHash)
+	}
+	variants := []newapi.LogRow{
+		func() newapi.LogRow { v := base; v.ChannelID++; return v }(),
+		func() newapi.LogRow { v := base; v.Type++; return v }(),
+		func() newapi.LogRow { v := base; v.PromptTokens++; return v }(),
+		func() newapi.LogRow { v := base; v.TokenName += "x"; return v }(),
+		func() newapi.LogRow { v := base; v.IsStream = true; return v }(),
+	}
+	for i := range variants {
+		if got := contentHash(&variants[i]); got == baseHash {
+			t.Fatalf("stable field variant %d collided with base hash %d", i, got)
+		}
+	}
+	if got := contentHash(&base); got != baseHash {
+		t.Fatalf("same row hash changed: %d != %d", got, baseHash)
 	}
 }
 
@@ -487,6 +515,64 @@ func TestKeyLogSyncStreamTruncatedFallsBack(t *testing.T) {
 	db.First(&cur, "site_id = ?", 1)
 	if cur.CursorAt != NOW || cur.BacklogFrom != 0 || cur.LastError != "" {
 		t.Fatalf("cursor = %+v", cur)
+	}
+}
+
+// 行级入库失败时不能越过失败行推进游标；修复存储后重跑必须能从同一窗口
+// 自动补齐，避免只记录 last_error 却把缺口永久留给人工发现。
+func TestKeyLogSyncInsertFailureMarkedOnCursor(t *testing.T) {
+	f := newFakeChannelSite(t)
+	f.exportStream = true
+	sync, db := streamSeed(t, f, "sk-a", "req-failmark")
+
+	const NOW = NOWConst
+	// 预置游标把窗口压到一个小时内（两段），测试不用陪着回看窗睡间隔
+	if err := db.Create(&models.KeyLogCursor{SiteId: 1, CursorAt: NOW - 3600,
+		BacklogFrom: 0, LastRunAt: NOW - 60}).Error; err != nil {
+		t.Fatalf("seed cursor: %v", err)
+	}
+	f.mu.Lock()
+	f.logs = []keyLogShape{
+		{ID: 1, CreatedAt: NOW - 60, Type: models.KeyLogConsume, ChannelID: 101,
+			ModelName: "claude-opus-4-5", PromptTokens: 10, CompletionTokens: 5, Quota: 15, UseTime: 1},
+		{ID: 2, CreatedAt: NOW - 50, Type: models.KeyLogConsume, ChannelID: 101,
+			ModelName: "claude-opus-4-5", PromptTokens: 20, CompletionTokens: 10, Quota: 30, UseTime: 2},
+	}
+	f.mu.Unlock()
+
+	// 弄坏明细表：行级 insert 全数失败（窗口级读取一切正常）
+	if err := db.Migrator().DropTable(&models.KeyRequestLog{}); err != nil {
+		t.Fatalf("drop table: %v", err)
+	}
+	resetSiteGuard()
+	sync.Round(context.Background())
+
+	var cur models.KeyLogCursor
+	if err := db.First(&cur, "site_id = ?", 1).Error; err != nil {
+		t.Fatalf("cursor: %v", err)
+	}
+	// The preceding export chunk finished successfully, so its boundary may be
+	// checkpointed; the failed chunk's rows remain strictly ahead of the cursor
+	// and inside the next round's overlap window.
+	if cur.CursorAt != NOW-models.KeyLogOverlapSec || cur.CursorAt >= NOW-60 || cur.BacklogFrom != 0 {
+		t.Fatalf("cursor = %+v, want previous chunk boundary before failed rows near %d", cur, NOW-60)
+	}
+	if !strings.Contains(cur.LastError, "行级入库失败 1 行") {
+		t.Fatalf("last_error = %q, want first failed row to stop this segment", cur.LastError)
+	}
+	if err := db.AutoMigrate(&models.KeyRequestLog{}); err != nil {
+		t.Fatalf("restore log table: %v", err)
+	}
+	resetSiteGuard()
+	sync.Round(context.Background())
+	if count := countLogs(t, db); count != 2 {
+		t.Fatalf("replayed logs = %d, want 2", count)
+	}
+	if err := db.First(&cur, "site_id = ?", 1).Error; err != nil {
+		t.Fatalf("cursor after replay: %v", err)
+	}
+	if cur.CursorAt != NOW || cur.LastError != "" {
+		t.Fatalf("cursor after replay = %+v, want at=%d with cleared error", cur, NOW)
 	}
 }
 

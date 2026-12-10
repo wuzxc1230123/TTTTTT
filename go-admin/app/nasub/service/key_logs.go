@@ -1,10 +1,12 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"os"
 	"time"
 
@@ -44,8 +46,10 @@ type KeyLogSync struct {
 }
 
 // keyLogStreamBudget 是单站点单轮花在流式导出上的时间预算：预算用完余段
-// 下轮接着抄（进度已在游标里），密集站点的一段拖不死整轮 tick。
-const keyLogStreamBudget = 15 * time.Second
+// 下轮接着抄（进度已在游标里），密集站点的一段拖不死整轮 tick。段段过闸
+// 后每段至少隔 1s（守门最小间隔），预算要盖得住一轮回看窗的段数
+// （24h 回看 = 25 段 ≈ 25s）再留点余量——30s 仍小于 60s 的轮拍。
+const keyLogStreamBudget = 30 * time.Second
 
 // keyLogOwner 是站点渠道 id 到渠道子表行的归属：入库时抄给日志行的快照。
 type keyLogOwner struct {
@@ -56,13 +60,23 @@ type keyLogOwner struct {
 // Start runs sync rounds on the ticker; the first round answers immediately
 // so a restart picks up where the cursor left off. In its own goroutine.
 func (e *KeyLogSync) Start() {
+	e.StartContext(context.Background())
+}
+
+// StartContext drives sync rounds until the host is shutting down.
+func (e *KeyLogSync) StartContext(ctx context.Context) {
 	host, _ := os.Hostname()
-	e.lease = syncinfra.NewLease(e.Orm, fmt.Sprintf("%s:%d:keylogs", host, os.Getpid()), syncinfra.LeaseSlotKeyLog)
+	e.lease = syncinfra.NewLease(e.Orm, fmt.Sprintf("%s:%d:keylogs:%d", host, os.Getpid(), time.Now().UnixNano()), syncinfra.LeaseSlotKeyLog)
 	ticker := time.NewTicker(models.KeyLogRoundEverySec * time.Second)
 	defer ticker.Stop()
-	e.Round(context.Background())
-	for range ticker.C {
-		e.Round(context.Background())
+	e.Round(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			e.Round(ctx)
+		}
 	}
 }
 
@@ -81,11 +95,16 @@ func (e *KeyLogSync) Round(ctx context.Context) (n int) {
 	if e.lease != nil && !e.lease.Acquire(now) {
 		return 0
 	}
+	if e.lease != nil {
+		var stop context.CancelFunc
+		ctx, stop = e.lease.KeepAlive(ctx)
+		defer stop()
+	}
 	sites := e.sitesWithChannels(ctx)
 	for i := range sites {
 		// 单写者按站点续租：一轮再长也在 TTL 内续着；租约易主即止——
 		// 余下站点归新持有者的下一轮
-		if e.lease != nil && !e.lease.Acquire(e.now()) {
+		if e.lease != nil && !e.lease.Renew(e.now()) {
 			return n
 		}
 		e.SyncSite(ctx, &sites[i], now)
@@ -120,14 +139,28 @@ func (e *KeyLogSync) sitesWithChannels(ctx context.Context) []models.Site {
 // 分页清单（KeyLogPagesMax 页到顶就压欠账水位，下一轮接着追）——欠账的
 // 低水位语义与流式分段的新数据游标是两个方向的边界，不混用。
 func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64) {
-	if !AllowLogSite(site.Id, time.Unix(now, 0)) {
-		return // 限流窗口/熔断跳闸：本轮让路
-	}
 	box, err := requireMasterBox()
 	if err != nil {
 		return // 全局配置问题：每轮同样的日志不值得逐站点刷屏
 	}
-	cursor := e.loadCursor(ctx, site.Id)
+	// Seed only the key. A read failure must never be mistaken for a new site,
+	// because that would replace an established cursor with a 24-hour window.
+	if err := e.Orm.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).
+		Create(&models.KeyLogCursor{SiteId: int64(site.Id)}).Error; err != nil {
+		e.errorf("nasub key log cursor bootstrap site=%d: %s", site.Id, err)
+		return
+	}
+	cursor, err := e.loadCursor(ctx, site.Id)
+	if err != nil {
+		e.errorf("nasub key log cursor read site=%d: %s", site.Id, err)
+		return
+	}
+	// 限流/熔断让路也要落心跳：LastRunAt 停摆会被当成同步死亡（没有归属
+	// 渠道的分支同款约定）——让路是「活着但歇着」，错误落痕让 UI 分得清。
+	if !AllowLogSite(site.Id, time.Unix(now, 0)) {
+		e.recordCursor(ctx, site.Id, cursor.CursorAt, cursor.BacklogFrom, 0, "限流/熔断让路，本轮跳过", now)
+		return
+	}
 
 	// 归属映射：站点渠道 id → (子表行, 密钥行)。聚批共享同一站点渠道 id
 	// 的多行取 id 最小（批次首行）。
@@ -195,18 +228,24 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 		start = end - models.KeyLogBackfillSec
 	}
 	start -= models.KeyLogOverlapSec
+	if cursor.NextPage > 0 {
+		start, end = cursor.PageStart, cursor.PageEnd
+	}
 	inserted := int64(0)
+
+	// 行级入库失败的落痕载体：丢行跟着游标走（见 rowFailures）。
+	fails := &rowFailures{}
 
 	// ingestRow 把一行抄进明细（类型分Route + 归属/时间复核 + 无 id 哈希
 	// 顶替），返回实际入库行数。消费（type=2）落用量明细，错误（type=5）
 	// 落错误表——成功率的分母；其余类型（充值/管理/系统/退款）既不是用量
 	// 也不是请求失败，丢弃。流式分段与分页两条路共用。
-	ingestRow := func(r newapi.LogRow) int64 {
+	ingestRow := func(r newapi.LogRow) (int64, error) {
 		// 类型分Route：窗口查询带了 type=0（全类型），不复核的话，充值/
 		// 管理行会冒充用量入库
 		o, ok := owned[r.ChannelID]
 		if !ok || r.CreatedAt <= 0 {
-			return 0 // 无归因或时间损坏的行：不入库
+			return 0, nil // 无归因或时间损坏的行：不入库
 		}
 		if r.ID <= 0 {
 			// 无 id 的部署：content 哈希顶替幂等键（负数，与站点的正 id
@@ -215,16 +254,29 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 		}
 		switch r.Type {
 		case models.KeyLogConsume:
-			return e.insertRow(ctx, site.Id, &r, o, keyOwner)
+			n, err := e.insertRow(ctx, site.Id, &r, o, keyOwner)
+			fails.add(err)
+			return n, err
 		case models.KeyLogError:
-			return e.insertErrorRow(ctx, site.Id, &r, o, keyOwner)
+			n, err := e.insertErrorRow(ctx, site.Id, &r, o, keyOwner)
+			fails.add(err)
+			return n, err
 		}
-		return 0
+		return 0, nil
 	}
 
 	// ---- 欠账轮：直接分页清单（低水位追账见 syncByPages 收口）。 ----
-	if backlog > 0 {
-		e.syncByPages(ctx, client, site, now, cursor, start, end, ingestRow, &inserted)
+	if backlog > 0 || cursor.NextPage > 0 {
+		// 追账轮顺带抄新：旧段在追，新段整轮不碰会让密钥页明细滞后整个追
+		// 账期——给新窗口也吃至多两页（只 ingest 不动游标：新窗口的正常收
+		// 口仍归无欠账轮，重叠重读靠幂等主键去重）。
+		if cursor.CursorAt > 0 {
+			if err := e.pullNewWhileBacklog(ctx, client, cursor.CursorAt-models.KeyLogOverlapSec, now, ingestRow); err != nil {
+				e.recordCursor(ctx, site.Id, cursor.CursorAt, cursor.BacklogFrom, inserted, composeCursorErr(fails, MaskClientErr(err)), now)
+				return
+			}
+		}
+		e.syncByPages(ctx, client, site, now, cursor, start, end, ingestRow, &inserted, fails)
 		return
 	}
 
@@ -238,18 +290,45 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 	chunkFrom := start // 下一段的起点（段边界两端都闭，重叠 1 秒去重）
 	budget := time.Now().Add(keyLogStreamBudget)
 	fallToPage := false // 部署不提供导出流 / 流答数与信封对不上：回退分页清单
+	chunks := 0         // 本轮已发的段数：第一段吃轮首那次守门放行，其余段段过闸
+	var lastChunkAt time.Time
 	for chunkFrom < end {
 		if time.Now().After(budget) {
 			break // 本站点本轮预算用完：余段下轮接着抄（进度已在游标里）
+		}
+		// 段段过闸（首段免——轮首 allow 已放行）：整窗几十段的轮次曾在一秒
+		// 内全数打出去，把「至少间隔 1s」的守门语义整个绕过。跳闸判堵用舰
+		// 队时钟（可注入、测试冻结时钟不误伤），间隔用真实节奏睡够——睡不
+		// 出空隙（熔断）或预算不够等到下一段，都收口，余段下轮接着来。
+		if chunks > 0 {
+			if LogSiteTripped(site.Id, time.Unix(now, 0)) {
+				break
+			}
+			if gap := siteMinCallInterval - time.Since(lastChunkAt); gap > 0 {
+				if time.Until(budget) < gap {
+					break
+				}
+				time.Sleep(gap)
+			}
 		}
 		chunkTo := chunkFrom + models.KeyLogStreamChunkSec
 		if chunkTo > end {
 			chunkTo = end
 		}
-		stat, serr := client.StreamLogs(ctx, chunkFrom, chunkTo, func(r newapi.LogRow) error {
-			inserted += ingestRow(r)
-			return nil
+		// 段级预算：单段连接本有 60s 封顶，会把轮预算击穿成 60s——段的
+		// deadline 收到预算边界，挂死的段死在预算上，余段下轮接着来。
+		if !e.renewLease() {
+			return
+		}
+		callCtx, callCancel := context.WithTimeout(ctx, time.Until(budget))
+		stat, serr := client.StreamLogs(callCtx, chunkFrom, chunkTo, func(r newapi.LogRow) error {
+			n, err := ingestRow(r)
+			inserted += n
+			return err
 		})
+		callCancel()
+		chunks++
+		lastChunkAt = time.Now()
 		if serr == nil && stat.Reported >= 0 && stat.Reported != stat.Lines {
 			// 站点自称 N 行、实收 M 行：流被截/行被丢——本段不算数，回退
 			// 分页清单把窗口重抄一遍（幂等键兜住已入库的行）
@@ -257,6 +336,7 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 			break
 		}
 		if serr == nil {
+			ReportLogSite(site.Id, true, time.Unix(now, 0)) // 段段 report：熔断看到真实节奏
 			doneTo = chunkTo
 			chunkFrom = chunkTo // 下一段从同一秒起：边界行两段各见一次，幂等去重
 			continue
@@ -266,33 +346,68 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 			break
 		}
 		// 其他失败（超时/5xx/断流）：已抄段不白抄——游标推到已完成段边
-		// 界，余段下一轮从游标−重叠接着来
-		ReportLogSite(site.Id, false, time.Unix(now, 0))
-		e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, inserted, MaskClientErr(serr), now)
+		// 界，余段下一轮从游标−重叠接着来。限流（429，带 RetryAfter）不算
+		// 故障：不烧熔断信誉（report true 复位计数），本轮收口，下一轮
+		// 60s 拍再试——限流是「太快了」，不是「站点坏了」。
+		ReportLogSite(site.Id, rateLimitedErr(serr), time.Unix(now, 0))
+		e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, inserted, composeCursorErr(fails, MaskClientErr(serr)), now)
 		return
 	}
 	if !fallToPage {
 		ReportLogSite(site.Id, true, time.Unix(now, 0))
 		if chunkFrom >= end {
 			// 全窗口抄完：游标推到窗口顶、欠账清零
-			e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, end), 0, inserted, "", now)
+			e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, end), 0, inserted, composeCursorErr(fails, ""), now)
 			return
 		}
 		// 预算内没抄完：游标推到已完成段边界，余段下一轮接着抄
-		e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, inserted, "", now)
+		e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, inserted, composeCursorErr(fails, ""), now)
 		return
 	}
 
 	// ---- 回退分页清单：窗口从流式中断处起（doneTo 以上已抄完，不重复
 	// 造出一段左右各有边界的欠账）。 ----
-	e.syncByPages(ctx, client, site, now, cursor, chunkFrom, end, ingestRow, &inserted)
+	e.syncByPages(ctx, client, site, now, cursor, chunkFrom, end, ingestRow, &inserted, fails)
+}
+
+// backlogNewPages 是欠账轮顺带抄新的页数上限（每页 KeyLogPageSize 行）：
+// 追账是欠账轮的主任务，新窗口每轮只吃一两页。
+const backlogNewPages = 2
+
+// pullNewWhileBacklog 欠账轮的新窗口顺带抄：[from, to] 只 ingest 不动游标
+// ——「新数据抄到哪」的游标语义归无欠账轮收口，这里抄过的行下一轮重叠窗
+// 重读由幂等主键去重；翻页出错即止（新窗口本轮抄不动就算了，别跟追账抢
+// 预算）。
+func (e *KeyLogSync) pullNewWhileBacklog(ctx context.Context, client *newapi.Client,
+	from, to int64, ingestRow func(newapi.LogRow) (int64, error)) error {
+	for page := 1; page <= backlogNewPages; page++ {
+		if !e.renewLease() {
+			return syncinfra.ErrLeaseLost
+		}
+		rows, total, err := client.LogPage(ctx, newapi.LogQuery{
+			Type: newapi.LogTypeUnknown, Start: from, End: to,
+			Page: page, PageSize: models.KeyLogPageSize,
+		})
+		if err != nil {
+			return err
+		}
+		for i := range rows {
+			if _, err := ingestRow(rows[i]); err != nil {
+				return err
+			}
+		}
+		if len(rows) < models.KeyLogPageSize || (total >= 0 && int64(page)*models.KeyLogPageSize >= total) {
+			return nil
+		}
+	}
+	return nil
 }
 
 // syncByPages 分页清单抄窗口 [start, end]（新在前，KeyLogPagesMax 页到顶
 // 就收口）：欠账追账与新数据的流式回退共用。start 由调用方给：追账轮 =
 // 窗口底（24h 回看），流式回退轮 = 流式中断处。
 func (e *KeyLogSync) syncByPages(ctx context.Context, client *newapi.Client, site *models.Site, now int64,
-	cursor models.KeyLogCursor, start, end int64, ingestRow func(newapi.LogRow) int64, inserted *int64) {
+	cursor models.KeyLogCursor, start, end int64, ingestRow func(newapi.LogRow) (int64, error), inserted *int64, fails *rowFailures) {
 	backlog := cursor.BacklogFrom
 	// 流式已完成的段边界：追账轮没有流式进度记 0；回退轮的调用方把窗口
 	// 起点设在流式中断处（已抄段 [窗口底, start) 全部入库），折进游标取
@@ -303,14 +418,21 @@ func (e *KeyLogSync) syncByPages(ctx context.Context, client *newapi.Client, sit
 	}
 	pageOldest := int64(0) // 本轮分页读到的最早时刻（欠账低水位的候选）
 	more := false
-	for page := 1; page <= models.KeyLogPagesMax; page++ {
+	firstPage := max(1, cursor.NextPage)
+	nextPage := firstPage
+	for page := firstPage; page < firstPage+models.KeyLogPagesMax; page++ {
+		if !e.renewLease() {
+			e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, *inserted,
+				composeCursorErr(fails, syncinfra.ErrLeaseLost.Error()), now)
+			return
+		}
 		rows, total, err := client.LogPage(ctx, newapi.LogQuery{
 			Type: newapi.LogTypeUnknown, Start: start, End: end,
 			Page: page, PageSize: models.KeyLogPageSize,
 		})
-		ReportLogSite(site.Id, err == nil, time.Unix(now, 0))
+		ReportLogSite(site.Id, err == nil || rateLimitedErr(err), time.Unix(now, 0))
 		if err != nil {
-			e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, *inserted, MaskClientErr(err), now)
+			e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, *inserted, composeCursorErr(fails, MaskClientErr(err)), now)
 			return
 		}
 		if len(rows) == 0 {
@@ -321,7 +443,13 @@ func (e *KeyLogSync) syncByPages(ctx context.Context, client *newapi.Client, sit
 			if rows[i].CreatedAt > 0 && (pageOldest == 0 || rows[i].CreatedAt < pageOldest) {
 				pageOldest = rows[i].CreatedAt
 			}
-			*inserted += ingestRow(rows[i])
+			n, ingestErr := ingestRow(rows[i])
+			*inserted += n
+			if ingestErr != nil {
+				e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, *inserted,
+					composeCursorErr(fails, MaskClientErr(ingestErr)), now)
+				return
+			}
 		}
 		// 窗口读完了（total 在页界内或本页不满页）：欠账清零；还有页没读：
 		// 欠账低水位压到本轮最早读到的时刻——下一轮从它−重叠接着追。
@@ -332,6 +460,7 @@ func (e *KeyLogSync) syncByPages(ctx context.Context, client *newapi.Client, sit
 			break
 		}
 		more = true
+		nextPage = page + 1
 	}
 	// 状态收口：无欠账 = CursorAt 推进到本轮时钟；有欠账 = BacklogFrom 压
 	// 到最早读到的时刻（无欠账的轮先立欠账——旧段留给后续轮追）。
@@ -348,13 +477,18 @@ func (e *KeyLogSync) syncByPages(ctx context.Context, client *newapi.Client, sit
 			newBacklog = pageOldest
 		}
 	}
-	e.recordCursor(ctx, site.Id, max64(newCursor, doneTo), newBacklog, *inserted, "", now)
+	progress := models.KeyLogCursor{}
+	if more {
+		progress.PageStart, progress.PageEnd, progress.NextPage = start, end, nextPage
+	}
+	e.recordCursor(ctx, site.Id, max64(newCursor, doneTo), newBacklog, *inserted, composeCursorErr(fails, ""), now, progress)
 }
 
 // insertRow 入一行；幂等主键撞上即静默跳过（overlap 重读的必然）。返回
-// 实际入库行数（0/1）。
+// 实际入库行数（0/1）与错误——错误与「重复跳过（0 行、nil）」是两回事：
+// 前者由调用方累计进游标落痕，后者是去重的常态。
 func (e *KeyLogSync) insertRow(ctx context.Context, siteId int, r *newapi.LogRow,
-	o keyLogOwner, keyOwner map[int]int) int64 {
+	o keyLogOwner, keyOwner map[int]int) (int64, error) {
 	row := models.KeyRequestLog{
 		SiteId:           int64(siteId),
 		LogId:            r.ID,
@@ -383,16 +517,16 @@ func (e *KeyLogSync) insertRow(ctx context.Context, siteId int, r *newapi.LogRow
 	res := e.Orm.WithContext(ctx).Clauses(onConflict).Create(&row)
 	if res.Error != nil {
 		e.errorf("nasub key log insert site=%d log=%d: %s", siteId, r.ID, res.Error)
-		return 0
+		return 0, res.Error
 	}
-	return res.RowsAffected
+	return res.RowsAffected, nil
 }
 
 // insertErrorRow 入一行请求错误（与消费日志同一份幂等键与去重口径）：
 // Content 先打码再收列宽——站点文案可能引用密钥，落库前过 MaskKeys。
-// 返回实际入库行数（0/1）。
+// 返回实际入库行数（0/1）与错误。
 func (e *KeyLogSync) insertErrorRow(ctx context.Context, siteId int, r *newapi.LogRow,
-	o keyLogOwner, keyOwner map[int]int) int64 {
+	o keyLogOwner, keyOwner map[int]int) (int64, error) {
 	row := models.KeyErrorLog{
 		SiteId:          int64(siteId),
 		LogId:           r.ID,
@@ -415,35 +549,103 @@ func (e *KeyLogSync) insertErrorRow(ctx context.Context, siteId int, r *newapi.L
 	res := e.Orm.WithContext(ctx).Clauses(onConflict).Create(&row)
 	if res.Error != nil {
 		e.errorf("nasub key error log insert site=%d log=%d: %s", siteId, r.ID, res.Error)
-		return 0
+		return 0, res.Error
 	}
-	return res.RowsAffected
+	return res.RowsAffected, nil
+}
+
+// rowFailures 累计一轮里的行级入库失败。insert 的错误（DB 抖动/死锁/约
+// 束）曾只进进程日志——游标无痕越过丢失行，账面永久短一块（对账窗外连
+// diff 都不会有）。计数与首错跟着游标落 last_error，丢行从无痕变成看得
+// 见；捞回用站点日志回补（从失败行的时刻压水位重读，幂等键兜住已入库
+// 的行）。游标照常推进：失败行大多是瞬时的 DB 故障，靠重读与回补收口，
+// 而不是让一行坏数据把整支舰队卡死。
+type rowFailures struct {
+	count int64
+	first error
+}
+
+func (f *rowFailures) add(err error) {
+	if f == nil || err == nil {
+		return
+	}
+	f.count++
+	if f.first == nil {
+		f.first = err
+	}
+}
+
+// note 组装游标落痕文案；没有失败返回空串（不占 last_error）。
+func (f *rowFailures) note() string {
+	if f == nil || f.count == 0 {
+		return ""
+	}
+	return fmt.Sprintf("行级入库失败 %d 行（首错: %v），可用站点日志回补重捞", f.count, f.first)
+}
+
+// composeCursorErr 把失败落痕拼进游标的 last_error（base 是本轮既有的窗
+// 口级错误，两者都有时分号相连；recordCursor 收口前还有 clipErr 兜列宽）。
+func composeCursorErr(f *rowFailures, base string) string {
+	note := f.note()
+	if note == "" {
+		return base
+	}
+	if base == "" {
+		return note
+	}
+	return base + "; " + note
 }
 
 // loadCursor 读站点游标；没有行 = 从未同步（CursorAt 0，调用方按回看窗算）。
-func (e *KeyLogSync) loadCursor(ctx context.Context, siteId int) models.KeyLogCursor {
+func (e *KeyLogSync) loadCursor(ctx context.Context, siteId int) (models.KeyLogCursor, error) {
 	var row models.KeyLogCursor
 	if err := e.Orm.WithContext(ctx).First(&row, "site_id = ?", siteId).Error; err != nil {
-		return models.KeyLogCursor{SiteId: int64(siteId)}
+		return models.KeyLogCursor{}, err
 	}
-	return row
+	return row, nil
 }
 
 // recordCursor 游标回写（upsert）：状态与数据同行落库，崩溃重读不跳段。
-func (e *KeyLogSync) recordCursor(ctx context.Context, siteId int, cursorAt, backlogFrom, rows int64, lastErr string, now int64) {
-	row := models.KeyLogCursor{
-		SiteId: int64(siteId), CursorAt: cursorAt, BacklogFrom: backlogFrom,
-		LastRunAt: now, LastRows: rows, LastError: clipErr(lastErr),
+func (e *KeyLogSync) recordCursor(ctx context.Context, siteId int, cursorAt, backlogFrom, rows int64, lastErr string, now int64, progress ...models.KeyLogCursor) {
+	query := e.Orm.WithContext(ctx).Model(&models.KeyLogCursor{}).Where("site_id = ?", siteId)
+	if e.lease != nil {
+		query = query.Where("EXISTS (SELECT 1 FROM nasub_worker_lease WHERE id = ? AND holder = ? AND held_until >= ?)",
+			e.lease.Slot(), e.lease.Holder(), e.now())
 	}
-	if err := e.Orm.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "site_id"}},
-		DoUpdates: clause.Assignments(map[string]interface{}{
-			"cursor_at": cursorAt, "backlog_from": backlogFrom,
-			"last_run_at": now, "last_rows": rows, "last_error": clipErr(lastErr),
-		}),
-	}).Create(&row).Error; err != nil {
-		e.errorf("nasub key log cursor site=%d: %s", siteId, err)
+	updates := map[string]interface{}{
+		"cursor_at": cursorAt, "backlog_from": backlogFrom,
+		"last_run_at": now, "last_rows": rows, "last_error": clipErr(lastErr),
 	}
+	if len(progress) > 0 {
+		updates["page_start"], updates["page_end"], updates["next_page"] = progress[0].PageStart, progress[0].PageEnd, progress[0].NextPage
+	}
+	res := query.Updates(updates)
+	if res.Error != nil {
+		e.errorf("nasub key log cursor site=%d: %s", siteId, res.Error)
+		return
+	}
+	if res.RowsAffected == 0 {
+		// MySQL may report no changed rows for an idempotent update. Read back
+		// both the checkpoint and the live lease before treating it as a loss.
+		var current models.KeyLogCursor
+		verify := e.Orm.WithContext(ctx).Where("site_id = ? AND cursor_at = ? AND backlog_from = ? AND last_run_at = ? AND last_rows = ? AND last_error = ?",
+			siteId, cursorAt, backlogFrom, now, rows, clipErr(lastErr))
+		if len(progress) > 0 {
+			verify = verify.Where("page_start = ? AND page_end = ? AND next_page = ?", progress[0].PageStart, progress[0].PageEnd, progress[0].NextPage)
+		}
+		if e.lease != nil {
+			verify = verify.Where("EXISTS (SELECT 1 FROM nasub_worker_lease WHERE id = ? AND holder = ? AND held_until >= ?)",
+				e.lease.Slot(), e.lease.Holder(), e.now())
+		}
+		if err := verify.First(&current).Error; err == nil {
+			return
+		}
+		e.errorf("nasub key log cursor site=%d: update was fenced or cursor row disappeared", siteId)
+	}
+}
+
+func (e *KeyLogSync) renewLease() bool {
+	return e.lease == nil || e.lease.Renew(e.now())
 }
 
 // prune 删过期段（保留期外整段丢弃——日志只插不改，没有软删）。消费明细
@@ -506,22 +708,47 @@ func max64(a, b int64) int64 {
 	return b
 }
 
-// contentHash 无 id 行的幂等键顶替：FNV-32 覆盖时间+用量+模型+内容，取负
-// （严格 < 0，与站点的正 id 永不相撞；+1 防 Sum32==0 的 0 值）。碰撞只在
-// 「同一秒、同模型、同用量、同内容」里可能，丢的是一份重复请求的统计——
-// 可接受的近似。
+// rateLimited 限流无害化判定：站点 429（带 RetryAfter）是「太快了」不是
+// 「坏了」——report 按成功计（不烧熔断信誉），重试节奏交给 60s 轮拍与守
+// 门最小间隔兜底。
+func rateLimitedErr(err error) bool {
+	var rle *newapi.RateLimitedError
+	return errors.As(err, &rle)
+}
+
+// contentHash 无 id 行的幂等键顶替：对站点日志的完整稳定字段做 SHA-256，
+// 取低 63 位并映射到负数（与站点正 id 不相撞）。完整字段避免同一秒、同
+// 模型、同内容但不同渠道/类型/Token 明细误合并；有限宽度仍保留极低碰撞
+// 概率，站点如果能提供原始日志 ID 应优先使用原始 ID。
 func contentHash(r *newapi.LogRow) int64 {
-	h := fnv.New32a()
-	buf := []byte{
-		byte(r.CreatedAt >> 24), byte(r.CreatedAt >> 16), byte(r.CreatedAt >> 8), byte(r.CreatedAt),
-		byte(r.PromptTokens >> 24), byte(r.PromptTokens >> 16), byte(r.PromptTokens >> 8), byte(r.PromptTokens),
-		byte(r.CompletionTokens >> 24), byte(r.CompletionTokens >> 16), byte(r.CompletionTokens >> 8), byte(r.CompletionTokens),
-		byte(r.Quota >> 24), byte(r.Quota >> 16), byte(r.Quota >> 8), byte(r.Quota),
+	var raw bytes.Buffer
+	putInt := func(v int64) {
+		var buf [8]byte
+		binary.BigEndian.PutUint64(buf[:], uint64(v))
+		_, _ = raw.Write(buf[:])
 	}
-	h.Write(buf)
-	h.Write([]byte(r.ModelName))
-	h.Write([]byte(r.Content))
-	return -(int64(h.Sum32()) + 1)
+	putString := func(v string) {
+		putInt(int64(len(v)))
+		_, _ = raw.WriteString(v)
+	}
+	putInt(r.CreatedAt)
+	putInt(int64(r.Type))
+	putInt(int64(r.ChannelID))
+	putInt(r.Quota)
+	putInt(r.PromptTokens)
+	putInt(r.CompletionTokens)
+	putInt(r.UseTime)
+	if r.IsStream {
+		putInt(1)
+	} else {
+		putInt(0)
+	}
+	putString(r.ModelName)
+	putString(r.TokenName)
+	putString(r.Content)
+	sum := sha256.Sum256(raw.Bytes())
+	value := binary.BigEndian.Uint64(sum[:8]) & (uint64(1<<63) - 1)
+	return -int64(value) - 1
 }
 
 // clipModelName 模型名收列宽（128 字符列）。

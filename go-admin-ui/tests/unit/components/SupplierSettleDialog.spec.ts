@@ -1,48 +1,45 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
-import SupplierSettlementsDialog from '@/components/nasub/SupplierSettlementsDialog.vue'
+import SupplierSettleDialog from '@/components/nasub/SupplierSettleDialog.vue'
 
 /**
- * 供应商「结算」弹窗（两段式）：守五条主线——打开即拉该供应商账单（未结
- * 行可勾、已结行禁勾且带该次结算金额，顶部「上次结算」摘要）；勾选后
- * 「结算选中」打开确认段并拉所选账单的逐模型明细聚合成子表预览；汇率
- * 预填上次结算值、逐模型结算金额随汇率联动、结算金额预填计算合计；金额
- * 可手改（改后提交以手改值为准）；确认提交 billIds/汇率/金额/备注 落结
- * 算单并刷新（已结行随之禁勾）。未勾选时「结算选中」不可点。
+ * 供应商「结算」弹窗（两段式）：守五条主线——清单只出未结算数据（后端
+ * 写死过滤，弹窗里没有「结算单」入口），打开即拉该供应商未结账单（未结
+ * 行可勾，顶部「上次结算」只摆摘要）；勾选后「结算选中」打开确认段并拉
+ * 所选账单的逐模型明细聚合成子表预览；汇率预填上次结算值、逐模型结算金
+ * 额随汇率联动、结算金额预填计算合计；金额可手改（改后提交以手改值为
+ * 准）；确认提交 billIds/汇率/金额/备注 落结算单并刷新。未勾选时「结算
+ * 选中」不可点。生成时间精确到秒。
  */
 
 const mocks = vi.hoisted(() => ({
   listSupplierSettlements: vi.fn(),
   listSettlementItems: vi.fn(),
   listPortalSettlementItems: vi.fn(),
-  createSettlement: vi.fn(),
-  getSettlementOrder: vi.fn(),
-  updateSettlementOrder: vi.fn(),
-  listSettlementOrders: vi.fn()
+  listBillUsages: vi.fn(),
+  createSettlement: vi.fn()
 }))
 
 vi.mock('@/api/nasub', () => ({
   listSupplierSettlements: mocks.listSupplierSettlements,
   listSettlementItems: mocks.listSettlementItems,
   listPortalSettlementItems: mocks.listPortalSettlementItems,
-  createSettlement: mocks.createSettlement,
-  getSettlementOrder: mocks.getSettlementOrder,
-  updateSettlementOrder: mocks.updateSettlementOrder,
-  listSettlementOrders: mocks.listSettlementOrders
+  listBillUsages: mocks.listBillUsages,
+  createSettlement: mocks.createSettlement
 }))
 
 const supplier = { id: 1, username: 'supp1', nickName: '供一号', roleId: 3, roleName: '供应商',
   discountGroupId: 1, discountGroupName: '默认组', enabled: true, createdAt: 1765300000 }
 
-// 账单行：11/12 未结可勾，13 已结（带该次结算金额，禁勾）
+// 账单行：全部未结（后端写死只出未结数据），生成时间带秒
 const bill = (over: Partial<{
   id: number; billDate: string; usageUsd: number; amountUsd: number
   settled: boolean; settlementId: number; settlementAmount: number; exchangeRate: number
-  settledAt: number
+  settledAt: number; updatedAt: number
 }> = {}) => ({
   id: 11, supplierUserId: 1, username: '', nickName: '', billDate: '2026-12-08',
-  usageUsd: 3.5, amountUsd: 2.8, updatedAt: 1765300000,
+  usageUsd: 3.5, amountUsd: 2.8, updatedAt: 1765300123,
   settled: false, settlementId: 0, settlementAmount: 0, exchangeRate: 0, remark: '', settledAt: 0,
   ...over
 })
@@ -61,12 +58,8 @@ const itemsOf = (billId: number) => {
   return billId === 11 ? of11 : [{ modelName: 'gpt-4o', usageUsd: 1.0, rate: 0.5 }]
 }
 
-const orderView = () => ({ id: 9, supplierUserId: 1, username: 'supp1', settledThrough: '2026-12-08',
-  billCount: 2, settledUsage: 4.5, exchangeRate: 7.2, amount: 21.5, remark: '首轮',
-  createdAt: 1765390000, createdByName: 'admin', bills: [], items: [] })
-
 async function mountDialog() {
-  const wrapper = mount(SupplierSettlementsDialog, {
+  const wrapper = mount(SupplierSettleDialog, {
     props: { supplier, visible: false },
     global: {
       plugins: [ElementPlus],
@@ -119,39 +112,37 @@ beforeEach(() => {
   mocks.listSupplierSettlements.mockResolvedValue({ code: 200, data: {
     list: [
       bill(),
-      bill({ id: 12, billDate: '2026-12-07', usageUsd: 1.0, amountUsd: 0.5 }),
-      bill({ id: 13, billDate: '2026-12-06', usageUsd: 1.0, amountUsd: 1.0,
-        settled: true, settlementId: 5, settlementAmount: 7.2, exchangeRate: 7.2, settledAt: 1765300000 })
+      bill({ id: 12, billDate: '2026-12-07', usageUsd: 1.0, amountUsd: 0.5 })
     ],
-    count: 3, usageTotal: 5.5, amountTotal: 4.3, lastOrder
+    count: 2, usageTotal: 4.5, amountTotal: 3.3, lastOrder
   }})
   mocks.listSettlementItems.mockImplementation(async(billId: number) =>
     ({ code: 200, data: itemsOf(billId) }))
-  mocks.createSettlement.mockResolvedValue({ code: 200, data: orderView() })
-  mocks.getSettlementOrder.mockResolvedValue({ code: 200, data: orderView() })
-  mocks.listSettlementOrders.mockResolvedValue({ code: 200, data: {
-    list: [orderView()], count: 1, usageTotal: 4.5, amountTotal: 21.5
-  }})
+  mocks.createSettlement.mockResolvedValue({ code: 200, data: lastOrder })
 })
 
-describe('SupplierSettlementsDialog', () => {
-  it('打开即拉：未结行可勾、已结行禁勾带该次金额；顶部「上次结算」摘要行', async() => {
+describe('SupplierSettleDialog', () => {
+  it('打开即拉：只出未结账单且全部可勾；「上次结算」只摆摘要没有「结算单」入口；生成时间到秒', async() => {
     const wrapper = await mountDialog()
     expect(mocks.listSupplierSettlements).toHaveBeenCalledWith(1, {
-      start: undefined, end: undefined, pageIndex: 1, pageSize: 10
+      start: undefined, end: undefined, settled: false, pageIndex: 1, pageSize: 10
     })
 
     expect(wrapper.text()).toContain('上次结算')
     expect(wrapper.text()).toContain('2026-12-06')
     expect(wrapper.text()).toContain('¥7.20')
-    expect(wrapper.text()).toContain('已结算')
-    expect(wrapper.text()).toContain('未结算')
 
-    // 三行勾选框：已结行（13）禁勾
+    // 两行全部可勾（清单只出未结数据，没有禁勾行）；没有已结算字样
     const checks = rowChecks(wrapper)
-    expect(checks).toHaveLength(3)
-    expect(checks[2].attributes('disabled')).toBeDefined()
-    expect(checks[0].attributes('disabled')).toBeUndefined()
+    expect(checks).toHaveLength(2)
+    for (const c of checks) expect(c.attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).not.toContain('已结算')
+
+    // 弹窗里没有「结算单」按钮（看单去「结算记录」弹窗）
+    expect(buttonByText(wrapper, '结算单')).toBeUndefined()
+
+    // 生成时间精确到秒（hh:mm:ss 形态上屏）
+    expect(wrapper.text()).toMatch(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/)
   })
 
   it('未勾选时「结算选中」禁用；勾两行后可点并显示勾选摘要', async() => {
@@ -246,33 +237,5 @@ describe('SupplierSettlementsDialog', () => {
     await flushPromises()
 
     expect(mocks.createSettlement).not.toHaveBeenCalled()
-  })
-
-  it('已结行点「结算单」开结算单详情（母表 + 关联 + 子表）', async() => {
-    const wrapper = await mountDialog()
-    await buttonByText(wrapper, '结算单').trigger('click')
-    await flushPromises()
-
-    expect(mocks.getSettlementOrder).toHaveBeenCalledWith(5)
-    expect(wrapper.text()).toContain('首轮') // 载荷里的备注上屏（orderView）
-  })
-
-  it('「结算日志」页签：切过去才拉该供应商的结算单清单（懒加载）', async() => {
-    const wrapper = await mountDialog()
-    // 打开停在「账单」页签：结算单清单不发请求
-    expect(mocks.listSettlementOrders).not.toHaveBeenCalled()
-
-    // 页签头是 .el-tabs__item（非 button），按文字点名
-    const tab = wrapper.findAll('.el-tabs__item').find(t => t.text().includes('结算日志'))!
-    await tab.trigger('click')
-    await flushPromises()
-    expect(mocks.listSettlementOrders).toHaveBeenCalledWith({
-      supplierUserId: 1, includeSubs: true, keyword: undefined,
-      start: undefined, end: undefined, pageIndex: 1, pageSize: 10
-    })
-    // 清单行是母表口径（结算到哪天 / 金额 / 备注）
-    expect(wrapper.text()).toContain('2026-12-08')
-    expect(wrapper.text()).toContain('¥21.50')
-    expect(wrapper.text()).toContain('首轮')
   })
 })

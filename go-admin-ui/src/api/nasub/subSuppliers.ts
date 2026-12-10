@@ -41,7 +41,7 @@ export interface SubSupplierCreate {
 
 /** 子供应商列表（服务端分页，**所有人的**子供应商——不看创建者，只认子供应商角色；
  *  keyword 对用户名/昵称模糊匹配，status 取 2（启用）/ 1（停用）。 */
-export function listSubSuppliers(params?: { keyword?: string; status?: string; pageIndex?: number; pageSize?: number }) {
+export function listSubSuppliers(params?: { keyword?: string; status?: string; createdFrom?: string; createdTo?: string; pageIndex?: number; pageSize?: number }) {
   return request<ApiResponse<{ list: SubSupplierItem[]; count: number }>>({
     url: '/api/v1/nasub/sub-suppliers', method: 'get', params
   })
@@ -65,8 +65,9 @@ export function setSubSupplierStatus(id: number, enabled: boolean) {
 // 与管理端分属两套 handler：这组范围硬限 create_by = 当前调用者，挂工作台
 // 守卫，casbin 只授「供应商」角色。
 
-/** 我的子供应商列表：范围 = 当前供应商创建且挂子供应商角色的账号。 */
-export function listPortalSubSuppliers(params?: { keyword?: string; status?: string; pageIndex?: number; pageSize?: number }) {
+/** 我的子供应商列表：范围 = 当前供应商创建且挂子供应商角色的账号；createdFrom/createdTo
+ *  是创建时间窗（unix 秒字符串，datetimerange 闭区间——后端 to 端 +1s 补足毫秒）。 */
+export function listPortalSubSuppliers(params?: { keyword?: string; status?: string; createdFrom?: string; createdTo?: string; pageIndex?: number; pageSize?: number }) {
   return request<ApiResponse<{ list: SubSupplierItem[]; count: number }>>({
     url: '/api/v1/nasub/portal/sub-suppliers', method: 'get', params
   })

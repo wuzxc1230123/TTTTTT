@@ -64,20 +64,20 @@ func isolate(t *testing.T) {
 	prevQ, prevC := config.QueueConfig, config.CacheConfig
 	prevRuntime := sdk.Runtime
 	queueMu.Lock()
-	prevInstalled, prevGen, prevRegistered := installed, installedGen, drainRegistered
+	prevInstalled, prevFallback, prevGen, prevRegistered := installed, fallback, installedGen, drainRegistered
 	queueMu.Unlock()
 
 	t.Cleanup(func() {
 		config.QueueConfig, config.CacheConfig = prevQ, prevC
 		sdk.Runtime = prevRuntime
 		queueMu.Lock()
-		installed, installedGen, drainRegistered = prevInstalled, prevGen, prevRegistered
+		installed, fallback, installedGen, drainRegistered = prevInstalled, prevFallback, prevGen, prevRegistered
 		queueMu.Unlock()
 	})
 
 	sdk.Runtime = runtime.NewConfig()
 	queueMu.Lock()
-	installed, drainRegistered = nil, false
+	installed, fallback, drainRegistered = nil, nil, false
 	queueMu.Unlock()
 }
 
@@ -198,6 +198,37 @@ func TestTheDrainDoesNothingWhenThisPackageInstalledNothing(t *testing.T) {
 	if err := sdk.Runtime.RunShutdown(context.Background()); err != nil {
 		t.Fatalf("RunShutdown: %v", err)
 	}
+}
+
+func TestTheDrainClosesTheSharedRuntimeFallback(t *testing.T) {
+	isolate(t)
+	q := newCountingQueue()
+	RegisterFallbackQueue(q)
+
+	shutdownQueue(context.Background())
+
+	if q.calls.Load() != 1 {
+		t.Fatalf("fallback queue Shutdown called %d times, want 1", q.calls.Load())
+	}
+	if currentInstalled() != nil {
+		t.Fatal("fallback drain changed the configured adapter")
+	}
+}
+
+func TestInstallingConfiguredQueueDrainsTheFallback(t *testing.T) {
+	isolate(t)
+	config.QueueConfig = &config.Queue{Memory: &config.QueueMemory{PoolSize: 10}}
+	fallbackQueue := newCountingQueue()
+	RegisterFallbackQueue(fallbackQueue)
+
+	setupQueue()
+	if fallbackQueue.calls.Load() != 1 {
+		t.Fatalf("replaced fallback Shutdown called %d times, want 1", fallbackQueue.calls.Load())
+	}
+	if currentInstalled() == nil {
+		t.Fatal("configured queue was not installed")
+	}
+	currentInstalled().Shutdown()
 }
 
 // The budget bounds the wait, not the work. A consumer that never finishes must

@@ -2,34 +2,70 @@
   <div class="channels-admin-panel">
     <ProTable :table="table" row-key="id">
       <template #search>
-        <el-form-item :label="$t('nasub.uploadKeys.colState')">
-          <el-select v-model="table.query.status" clearable :placeholder="$t('nasub.uploadKeys.stateAll')" class="state-select">
-            <el-option :value="'1'" :label="$t('nasub.uploadKeys.siteEnabled')" />
-            <el-option :value="'2'" :label="$t('nasub.uploadKeys.siteDisabled')" />
-            <el-option :value="'3'" :label="$t('nasub.uploadKeys.siteAuto')" />
-            <el-option v-for="s in STATES" :key="s" :label="$t(`nasub.uploadKeys.state.${s}`)" :value="s" />
-          </el-select>
+        <el-form-item :label="$t('nasub.uploadKeys.label')">
+          <el-input v-model="table.query.label" clearable :placeholder="$t('nasub.uploadKeys.searchLabelPh')" />
+        </el-form-item>
+        <el-form-item :label="$t('nasub.uploadKeys.colChannelName')">
+          <el-input v-model="table.query.channelName" clearable :placeholder="$t('nasub.uploadKeys.searchChannelPh')" />
+        </el-form-item>
+        <el-form-item :label="$t('nasub.uploadKeys.colSite')">
+          <el-input v-model="table.query.siteName" clearable :placeholder="$t('nasub.uploadKeys.searchSitePh')" />
         </el-form-item>
         <el-form-item :label="$t('nasub.uploadKeys.category')">
           <el-select v-model="table.query.channelType" clearable :placeholder="$t('nasub.uploadKeys.stateAll')">
             <el-option v-for="t in types" :key="t.value" :label="t.name" :value="t.value" />
           </el-select>
         </el-form-item>
+        <el-form-item :label="$t('nasub.channels.supplier')">
+          <el-input v-model="table.query.owner" clearable :placeholder="$t('nasub.keysAdmin.ownerPh')" />
+        </el-form-item>
+        <el-form-item :label="$t('nasub.uploadKeys.colState')">
+          <!-- 渠道状态与行上开关同口径：启用=建成且在场，停用=摘出或站点
+               侧停用；五个密钥/渠道面统一「全部/启用/停用」、默认启用 -->
+          <el-select v-model="table.query.status">
+            <el-option :label="$t('nasub.keysPortal.statusAll')" :value="0" />
+            <el-option :label="$t('nasub.keysPortal.statusEnabled')" :value="1" />
+            <el-option :label="$t('nasub.keysPortal.statusDisabled')" :value="2" />
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="$t('nasub.requestLogs.time')">
+          <el-date-picker
+            v-model="table.query.timeRange"
+            type="datetimerange"
+            value-format="X"
+            clearable
+            @change="table.search()"
+          />
+        </el-form-item>
       </template>
 
-      <el-table-column :label="$t('nasub.channels.supplier')" prop="ownerName" min-width="120" show-overflow-tooltip />
-      <el-table-column :label="$t('nasub.uploadKeys.label')" prop="label" min-width="140" show-overflow-tooltip />
-      <el-table-column :label="$t('nasub.uploadKeys.colChannelName')" prop="channelName" min-width="220" show-overflow-tooltip>
-        <template #default="{ row }"><div>{{ row.channelName || '—' }}</div><div class="muted">{{ row.siteName }}</div></template>
+      <el-table-column :label="$t('nasub.channels.supplier')" prop="ownerName" min-width="110" show-overflow-tooltip />
+      <el-table-column :label="$t('nasub.uploadKeys.label')" prop="label" min-width="130" show-overflow-tooltip />
+      <!-- 渠道名与站点分列成列：同批落在多个站点，靠站点分清彼此 -->
+      <el-table-column :label="$t('nasub.uploadKeys.colChannelName')" prop="channelName" min-width="180" show-overflow-tooltip>
+        <template #default="{ row }">{{ row.channelName || '—' }}</template>
+      </el-table-column>
+      <el-table-column :label="$t('nasub.uploadKeys.colSite')" prop="siteName" min-width="100" show-overflow-tooltip />
+      <!-- 模型：冻结名单随行 -->
+      <el-table-column :label="$t('nasub.uploadKeys.colModel')" min-width="160" show-overflow-tooltip>
+        <template #default="{ row }">{{ row.modelNames?.join(', ') || '—' }}</template>
+      </el-table-column>
+      <!-- 已用额度（日志口径折美元，与结算账单同源；聚批行上是整渠道
+           的消耗，与同伴行同值） -->
+      <el-table-column :label="$t('nasub.uploadKeys.colUsedQuota')" min-width="100">
+        <template #default="{ row }">
+          <span v-if="row.newapiChannelId" class="money-cell">${{ money(row.usedUsd) }}</span>
+          <span v-else class="muted">—</span>
+        </template>
+      </el-table-column>
+      <el-table-column :label="$t('nasub.uploadKeys.colTime')" prop="updatedAt" min-width="160">
+        <template #default="{ row }">
+          <DateCell :value="row.updatedAt ? row.updatedAt * 1000 : null" pattern="{y}-{m}-{d} {h}:{i}:{s}" />
+        </template>
       </el-table-column>
       <el-table-column :label="$t('nasub.uploadKeys.colError')" prop="lastError" min-width="170" show-overflow-tooltip>
         <template #default="{ row }">
           <span :class="{ 'hint-danger': row.state === 'failed' }">{{ row.lastError || '—' }}</span>
-        </template>
-      </el-table-column>
-      <el-table-column :label="$t('nasub.uploadKeys.colTime')" prop="updatedAt" min-width="140">
-        <template #default="{ row }">
-          <DateCell :value="row.updatedAt ? row.updatedAt * 1000 : null" />
         </template>
       </el-table-column>
 
@@ -92,6 +128,7 @@ import { ElMessage } from 'element-plus'
 
 import ProTable from '@/components/ProTable/index.vue'
 import DateCell from '@/components/DateCell/index.vue'
+import { money } from '@/utils/format'
 import { useTable } from '@/composables'
 import {
   listChannelTypes, listAdminChannels, testAdminKeyChannel, setAdminChannelStatus,
@@ -102,23 +139,24 @@ import type { AdminSupplyKeyChannelItem } from '@/api/nasub/adminChannels'
 
 /**
  * 后台「渠道管理」面板（配置与运维目录）：跨提交跨站点的全局渠道清单
- * ——每行带所属提交（标签/幂等键/提交人）指回密钥管理页。行级启停（站
- * 点侧现状列的开关——聚批渠道有同伴走摘钥/接回，独占渠道走渠道级启停，
- * 本地意图先落库、对账轮下发站点）+ 渠道测试（复用后台测试端点，真实模
- * 型调用，失败是结果不是错误）；下线/重推是密钥级操作，留在密钥管理页
- * 按提交下发。可见性由菜单与按钮位（nasub:adminchannels:test/status）
- * 控制。
+ * ——每行带所属提交（标签/幂等键/提交人）指回密钥管理页。搜索七条件：
+ * 标签/渠道名称/站点/供应商模糊、渠道分类精确、状态（启用/禁用/全部，
+ * 站点侧现状口径）、时间范围（渠道行 updated_at）；九列清单（供应商/
+ * 标签/渠道名称/站点/模型/已用额度/时间/最近错误/状态）。行级启停（状
+ * 态列的开关——聚批渠道有同伴走摘钥/接回，独占渠道走渠道级启停，本地
+ * 意图先落库、对账轮下发站点）+ 渠道测试（复用后台测试端点，真实模型调
+ * 用，失败是结果不是错误）；下线/重推是密钥级操作，留在密钥管理页按提
+ * 交下发。可见性由菜单与按钮位（nasub:adminchannels:test/status）控制。
  */
 defineOptions({ name: 'NaSubChannelsAdminPanel' })
 
 const { t } = useI18n()
 
-const STATES: SupplyKeyChannelState[] = ['pending', 'pushing', 'created', 'failed', 'removed']
 const stateTagType = (s: SupplyKeyChannelState) =>
   ({ pending: 'warning', pushing: 'primary', created: 'success', failed: 'danger', removed: 'info' })[s] ?? 'info'
 const stateText = (s: SupplyKeyChannelState) => t(`nasub.uploadKeys.state.${s}`)
 
-// 分类与站点过滤选项：启用目录（与密钥管理面板同源）
+// 分类过滤选项：启用目录（与密钥管理面板同源）
 const types = ref<ChannelTypeItem[]>([])
 
 onMounted(async() => {
@@ -130,15 +168,24 @@ onMounted(async() => {
 
 // ---- 全部渠道清单 ----
 const table = useTable<AdminSupplyKeyChannelItem, {
-  status?: string; siteName?: string; channelType?: string; identifier?: string
+  status?: number; siteName?: string; channelType?: string
+  label?: string; channelName?: string; owner?: string
+  /** [起, 止] unix 秒字符串（value-format X）；空 = 不限 */
+  timeRange?: [string, string] | null
 }>({
   api: q => listAdminChannels({
-    status: q.status || undefined, siteName: q.siteName || undefined,
-    channelType: q.channelType || undefined, identifier: q.identifier || undefined,
+    status: q.status || undefined, siteName: q.siteName?.trim() || undefined,
+    channelType: q.channelType || undefined, label: q.label?.trim() || undefined,
+    channelName: q.channelName?.trim() || undefined, owner: q.owner?.trim() || undefined,
+    start: q.timeRange?.[0] ? Number(q.timeRange[0]) : undefined,
+    end: q.timeRange?.[1] ? Number(q.timeRange[1]) : undefined,
     pageIndex: q.pageIndex, pageSize: q.pageSize
   }),
   idKey: 'id',
-  defaultQuery: () => ({ status: undefined, siteName: undefined, channelType: undefined, identifier: undefined })
+  defaultQuery: () => ({
+    status: 1, siteName: undefined, channelType: undefined,
+    label: undefined, channelName: undefined, owner: undefined, timeRange: undefined
+  })
 })
 
 // ---- 行级启停 / 渠道测试（行级 busy 共用） ----

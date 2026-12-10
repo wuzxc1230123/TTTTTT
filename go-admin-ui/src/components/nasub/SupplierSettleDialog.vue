@@ -1,10 +1,10 @@
 <template>
-  <!-- 供应商行上的「结算」弹窗（两段式，家族口径）：先勾未结账单（该供
-       应商与名下子供应商的账单一起出，行上带归属；一次结算只收一家归属，
-       子供应商的账落它自己的结算单），再弹「确认结算」——汇率 + 逐模型子
-       表预览（结算金额 = 汇率 × 用量 × 折扣，随汇率联动）+ 可手改的结算
-       金额 + 备注，确认落结算单（母表 + 子表）。已结行禁勾、可点开结算单
-       详情。「结算日志」页签按家族列双方的单，行上可改汇率/金额/备注。 -->
+  <!-- 供应商行上的「结算」弹窗（两段式，家族口径）：只出未结算数据（已
+       结的在「结算记录」弹窗看），勾未结账单（该供应商与名下子供应商的账
+       单一起出，行上带归属；一次结算只收一家归属，子供应商的账落它自己的
+       结算单），再弹「确认结算」——汇率 + 逐模型子表预览（结算金额 = 汇率
+       × 用量 × 折扣，随汇率联动）+ 可手改的结算金额 + 备注，确认落结算单
+       （母表 + 子表）。顶部「上次结算」只摆摘要。 -->
   <el-dialog
     v-model="visible"
     :title="dialogTitle"
@@ -13,105 +13,88 @@
     append-to-body
     class="ga-dlg"
   >
-    <!-- 上次结算（最近一张结算单摘要）：结算到哪天、结了多少、谁结的；点开
-         看母表 + 关联账单 + 子表 -->
+    <!-- 上次结算（最近一张结算单摘要）：结算到哪天、结了多少、谁结的。
+         只摆摘要不带「结算单」入口——看单去行上「结算记录」弹窗 -->
     <div v-if="lastOrder" class="mark-line">
       <span class="label">{{ $t('nasub.settlements.lastSettled') }}:</span>
       <span class="date">{{ lastOrder.settledThrough }}</span>
       <span class="amount">¥{{ formatCny(lastOrder.amount) }}</span>
       <span class="hint">{{ lastOrder.createdByName }} · <DateCell :value="lastOrder.createdAt * 1000" /></span>
-      <el-button link type="primary" @click="openOrder(lastOrder.id)">
-        {{ $t('nasub.settlements.viewOrder') }}
-      </el-button>
     </div>
 
-    <el-tabs v-model="activeTab" class="settle-tabs">
-      <!-- 账单页签：勾未结账单做结算（card 关掉：勾选列只在表格形态里有，
-           移动卡片形态没有 selection 列的概念，结算入口也就不在手机上开） -->
-      <el-tab-pane :label="$t('nasub.settlements.tabBills')" name="bills">
-        <el-row :gutter="16">
-          <el-col :span="24" :xs="24">
-            <ProTable :table="table" row-key="id" :card="false">
-              <template #search>
-                <el-form-item :label="$t('nasub.settlements.billDate')" class="is-wide">
-                  <el-date-picker
-                    v-model="range"
-                    type="daterange"
-                    value-format="YYYY-MM-DD"
-                    clearable
-                    @change="table.search()"
-                  />
-                </el-form-item>
-              </template>
+    <!-- 勾未结账单做结算（只出未结算数据——后端写死过滤，已结的在「结算
+         记录」弹窗看；card 关掉：勾选列只在表格形态里有，移动卡片形态没有
+         selection 列的概念，结算入口也就不在手机上开） -->
+    <el-row :gutter="16">
+      <el-col :span="24" :xs="24">
+        <ProTable :table="table" row-key="id" :card="false">
+          <template #search>
+            <el-form-item :label="$t('nasub.settlements.billDate')" class="is-wide">
+              <el-date-picker
+                v-model="range"
+                type="daterange"
+                value-format="YYYY-MM-DD"
+                clearable
+                @change="table.search()"
+              />
+            </el-form-item>
+          </template>
 
-              <!-- 勾选列：只有未结行可勾（已结行禁用——别把结过的账再结一遍）；
-                   归属列家族口径随行（该供应商与名下子供应商的账单一起出） -->
-              <el-table-column type="selection" :selectable="canSelect" width="45" />
-              <el-table-column :label="$t('nasub.settlements.colSupplier')" min-width="110" show-overflow-tooltip>
-                <template #default="{ row }">
-                  <span>{{ row.username || '—' }}</span>
-                </template>
-              </el-table-column>
-              <el-table-column :label="$t('nasub.settlements.colBillDate')" prop="billDate" min-width="110" />
-              <el-table-column :label="$t('nasub.settlements.colUsage')" min-width="120" align="right">
-                <template #default="{ row }">${{ money(row.usageUsd) }}</template>
-              </el-table-column>
-              <el-table-column :label="$t('nasub.settlements.colStatus')" min-width="150">
-                <template #default="{ row }">
-                  <template v-if="row.settled">
-                    <el-tag size="small" type="success">{{ $t('nasub.settlements.statusSettled') }}</el-tag>
-                    <span class="settled-amount">¥{{ formatCny(row.settlementAmount) }}</span>
-                  </template>
-                  <el-tag v-else size="small" type="info">{{ $t('nasub.settlements.statusUnsettled') }}</el-tag>
-                </template>
-              </el-table-column>
-              <el-table-column :label="$t('nasub.settlements.colUpdatedAt')" min-width="150">
-                <template #default="{ row }">
-                  <DateCell :value="row.updatedAt ? row.updatedAt * 1000 : null" />
-                </template>
-              </el-table-column>
-              <template #actions="{ row }">
-                <el-button v-if="row.settled" link type="primary" @click="openOrder(row.settlementId)">
-                  {{ $t('nasub.settlements.viewOrder') }}
-                </el-button>
-                <el-button link type="primary" @click="openDetail(row)">{{ $t('nasub.settlements.detail') }}</el-button>
+          <!-- 勾选列：只有未结行可勾（双保险——清单本身只出未结数据）；
+               归属列家族口径随行（该供应商与名下子供应商的账单一起出） -->
+          <el-table-column type="selection" :selectable="canSelect" width="45" />
+          <el-table-column :label="$t('nasub.settlements.colSupplier')" min-width="110" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span>{{ row.username || '—' }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.settlements.colBillDate')" prop="billDate" min-width="110" />
+          <el-table-column :label="$t('nasub.settlements.colUsage')" min-width="120" align="right">
+            <template #default="{ row }">${{ money(row.usageUsd) }}</template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.settlements.colStatus')" min-width="150">
+            <template #default="{ row }">
+              <template v-if="row.settled">
+                <el-tag size="small" type="success">{{ $t('nasub.settlements.statusSettled') }}</el-tag>
+                <span class="settled-amount">¥{{ formatCny(row.settlementAmount) }}</span>
               </template>
-              <template #empty>
-                <div class="muted">{{ $t('nasub.settlements.emptySupplier') }}</div>
-              </template>
-              <!-- 窗口合计 + 勾选合计与「结算选中」入口 -->
-              <template #footer>
-                <div v-if="table.total > 0" class="sums">
-                  <span>{{ $t('nasub.settlements.usageTotal') }}: ${{ money(usageTotal) }}</span>
-                  <span class="hint">{{ $t('nasub.settlements.sumsHint') }}</span>
-                  <span class="spacer" />
-                  <span v-if="selection.length" class="picked">
-                    {{ $t('nasub.settlements.pickedSummary', {
-                      n: selection.length,
-                      usage: money(selection.reduce((s, r) => s + r.usageUsd, 0))
-                    }) }}
-                  </span>
-                  <el-button
-                    type="primary"
-                    size="small"
-                    :disabled="!selection.length"
-                    @click="openSettleForm"
-                  >{{ $t('nasub.settlements.settleAction') }}</el-button>
-                </div>
-              </template>
-            </ProTable>
-          </el-col>
-        </el-row>
-      </el-tab-pane>
-
-      <!-- 结算日志页签：家族口径（该供应商 + 名下子供应商的单一起列，行上
-           带归属），行上「明细」弹窗看母表 + 关联账单 + 子表并可修改备注/
-           汇率/结算金额。lazy：首次切到才挂载拉数；key 随供应商重建（换行
-           重开不串数据） -->
-      <el-tab-pane :label="$t('nasub.settlements.tabOrders')" name="orders" lazy>
-        <SettlementOrdersPanel :key="supplierKey" :supplier-id="supplier?.id" include-subs />
-      </el-tab-pane>
-    </el-tabs>
+              <el-tag v-else size="small" type="info">{{ $t('nasub.settlements.statusUnsettled') }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.settlements.colUpdatedAt')" min-width="170">
+            <template #default="{ row }">
+              <DateCell :value="row.updatedAt ? row.updatedAt * 1000 : null" pattern="{y}-{m}-{d} {h}:{i}:{s}" />
+            </template>
+          </el-table-column>
+          <template #actions="{ row }">
+            <el-button link type="primary" @click="openDetail(row)">{{ $t('nasub.settlements.detail') }}</el-button>
+          </template>
+          <template #empty>
+            <div class="muted">{{ $t('nasub.settlements.emptySupplier') }}</div>
+          </template>
+          <!-- 窗口合计 + 勾选合计与「结算选中」入口 -->
+          <template #footer>
+            <div v-if="table.total > 0" class="sums">
+              <span>{{ $t('nasub.settlements.usageTotal') }}: ${{ money(usageTotal) }}</span>
+              <span class="hint">{{ $t('nasub.settlements.sumsHint') }}</span>
+              <span class="spacer" />
+              <span v-if="selection.length" class="picked">
+                {{ $t('nasub.settlements.pickedSummary', {
+                  n: selection.length,
+                  usage: money(selection.reduce((s, r) => s + r.usageUsd, 0))
+                }) }}
+              </span>
+              <el-button
+                type="primary"
+                size="small"
+                :disabled="!selection.length"
+                @click="openSettleForm"
+              >{{ $t('nasub.settlements.settleAction') }}</el-button>
+            </div>
+          </template>
+        </ProTable>
+      </el-col>
+    </el-row>
 
     <!-- 确认结算（第二段）：汇率 + 逐模型子表预览（结算金额 = 汇率 × 用量 ×
          折扣，随汇率联动）+ 可手改的结算金额 + 备注 -->
@@ -203,15 +186,6 @@
 
     <!-- 逐模型明细（共享组件）：点行上「明细」打开 -->
     <SettlementItemsDialog v-model:visible="detail.visible" :bill="detail.bill" />
-
-    <!-- 结算单详情（母表 + 关联账单 + 子表，后台可修改汇率/金额/备注）：
-         上次结算行与已结行都指过来 -->
-    <SettlementOrderDialog
-      v-model:visible="orderDlg.visible"
-      :order-id="orderDlg.id"
-      editable
-      @updated="refresh"
-    />
   </el-dialog>
 </template>
 
@@ -224,8 +198,6 @@ import { ElMessage } from 'element-plus'
 import ProTable from '@/components/ProTable/index.vue'
 import DateCell from '@/components/DateCell/index.vue'
 import SettlementItemsDialog from '@/components/nasub/SettlementItemsDialog.vue'
-import SettlementOrderDialog from '@/components/nasub/SettlementOrderDialog.vue'
-import SettlementOrdersPanel from '@/components/nasub/SettlementOrdersPanel.vue'
 import { useTable } from '@/composables'
 import { money, formatCny } from '@/utils/format'
 import {
@@ -234,32 +206,23 @@ import {
 } from '@/api/nasub'
 
 /**
- * 「结算」弹窗（供应商管理页行上）：该供应商的结算工作台，两个页签——
- * 「账单」（勾未结账单做结算）与「结算日志」（只显示已结算的数据：该供
- * 应商的结算单清单，行上「明细」弹窗查看全部明细并修改备注/汇率/结算金
- * 额）。账单由 worker 按天按模型自动出账（折扣当场取站点推送规则），只承
- * 载消耗；「结算」两段式——第一段勾选未结账单（已结行禁勾、可点开结算
- * 单），第二段「确认结算」：输入汇率，逐模型子表预览结算金额（= 汇率 ×
- * 用量 × 折扣，随汇率联动），结算金额预填计算合计、可手改（人工调整与计
- * 算值的差只体现为母表金额与子表 Σ 的差），带备注；确认落一张结算单（母
- * 表 + 子表），覆盖账单回填 settlement_id（重算不动）。顶部「上次结算」是
- * 最近一张结算单的摘要。弹窗自持结算单详情弹窗（后台可修改汇率/金额/
- * 备注）。
+ * 「结算」弹窗（供应商管理页行上）：该供应商的结算工作台——只出未结算数
+ * 据（settled=false 钉死，已结的在「结算记录」弹窗看），勾未结账单做结算。账单
+ * 由 worker 按天按模型自动出账（折扣当场取站点推送规则），只承载消耗；
+ * 「结算」两段式——第一段勾选未结账单，第二段「确认结算」：输入汇率，逐
+ * 模型子表预览结算金额（= 汇率 × 用量 × 折扣，随汇率联动），结算金额预填
+ * 计算合计、可手改（人工调整与计算值的差只体现为母表金额与子表 Σ 的差），
+ * 带备注；确认落一张结算单（母表 + 子表），覆盖账单回填 settlement_id（重
+ * 算不动）。顶部「上次结算」是最近一张结算单的摘要（只摆数字，看单去「结
+ * 算记录」弹窗）。弹窗自持账单明细弹窗（逐模型下钻）。
  */
 const props = defineProps<{
   supplier: SupplierItem | null
-  /** 打开时落的页签：供应商行上「结算单」入口直落订单页签（默认账单页） */
-  initialTab?: 'bills' | 'orders'
 }>()
 
 const visible = defineModel<boolean>('visible')
 
 const { t } = useI18n()
-
-// ---- 页签：打开回到指定页签（供应商行上「结算单」入口直落订单页签，
-//      默认账单页；结算日志懒加载、随供应商重建）----
-const activeTab = ref<'bills' | 'orders'>('bills')
-const supplierKey = computed(() => props.supplier?.id ?? 0)
 
 const dialogTitle = computed(() => {
   const who = props.supplier?.username ?? ''
@@ -278,6 +241,7 @@ const table = useTable<SettlementRow, Record<string, never>>({
     const res = await listSupplierSettlements(props.supplier?.id ?? 0, {
       start: range.value?.[0],
       end: range.value?.[1],
+      settled: false,
       pageIndex: q.pageIndex, pageSize: q.pageSize
     })
     usageTotal.value = Number(res.data?.usageTotal ?? 0)
@@ -295,11 +259,10 @@ const table = useTable<SettlementRow, Record<string, never>>({
 const selection = computed(() => table.selection)
 const canSelect = (row: SettlementRow) => !row.settled
 
-// 打开时（含换行重开）重拉：范围重置、回第一页、页签回到入口指定的页签
+// 打开时（含换行重开）重拉：范围重置、回第一页
 watch(visible, open => {
   if (open) {
     range.value = null
-    activeTab.value = props.initialTab ?? 'bills'
     void table.search()
   }
 })
@@ -313,13 +276,6 @@ const detail = reactive<{ visible: boolean; bill: SettlementRow | null }>({ visi
 function openDetail(row: SettlementRow) {
   detail.bill = row
   detail.visible = true
-}
-
-// ---- 结算单详情弹窗（上次结算行 / 已结行指过来；改完刷新账单面）----
-const orderDlg = reactive<{ visible: boolean; id: number | null }>({ visible: false, id: null })
-function openOrder(id: number) {
-  orderDlg.id = id
-  orderDlg.visible = true
 }
 
 // ---- 第二段：确认结算（汇率 + 子表预览 + 可改金额 + 备注）----
@@ -456,11 +412,6 @@ const rateFmt = (rate: number) => (rate > 0 ? rate.toFixed(4).replace(/0+$/, '')
 
 <style lang="scss" scoped>
 .muted { color: var(--el-text-color-secondary); }
-
-// 页签占掉一行高度，遮掉弹窗默认的上下留白让表格顶上来
-.settle-tabs {
-  :deep(.el-tabs__header) { margin-bottom: 8px; }
-}
 
 .mark-line {
   display: flex;

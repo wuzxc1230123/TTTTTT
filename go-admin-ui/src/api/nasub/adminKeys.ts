@@ -12,7 +12,10 @@ import type { SupplyKeyItem, SupplyKeyChannelItem, SupplyKeyLogItem, KeyStatusRe
  * SupplyKeyItem，两面清单同一份行形）。 */
 export type AdminSupplyKeyItem = SupplyKeyItem
 
-/** 全部密钥清单（服务端分页）：label 模糊、channelType 精确、owner 用户名模糊。 */
+/** 全部密钥清单（服务端分页）：label 模糊、channelType 精确、owner 用户
+ * 名模糊；status 状态口径（1 启用 / 2 停用，批内任一密钥停用即整批算停
+ * 用；空 = 全部）、start/end 时间范围（unix 秒，左闭右开，批次最后更新
+ * 时间——主表行与渠道子表行取大；0 = 不限）。 */
 export function listAdminSupplyKeys(params: {
   pageIndex?: number
   pageSize?: number
@@ -21,15 +24,26 @@ export function listAdminSupplyKeys(params: {
   includeChildren?: boolean
   ownerId?: number
   owner?: string
+  status?: number
+  start?: number
+  end?: number
 }) {
   return request<ApiResponse<PageResult<AdminSupplyKeyItem>>>({
     url: '/api/v1/nasub/admin/keys', method: 'get', params
   })
 }
 
-/** 一次提交的渠道任务明细（全部归属）。 */
+/** 一次提交的渠道任务明细（全部归属）：state 过滤、channelName/siteName/
+ * owner 模糊、status 站点侧现状口径（1 启用 / 2 停用；空 = 全部）、
+ * start/end 时间范围（unix 秒，渠道行 updated_at；0 = 不限）。 */
 export function listAdminKeyChannels(submitId: string, params: {
   state?: string
+  channelName?: string
+  siteName?: string
+  owner?: string
+  status?: number
+  start?: number
+  end?: number
   pageIndex?: number
   pageSize?: number
 }) {
@@ -58,9 +72,9 @@ export function setAdminKeyStatus(id: number, enabled: boolean) {
   })
 }
 
-/** 渠道测试（真实模型调用；失败是结果不是错误）。 */
-export function testAdminKeyChannel(channelRowId: number) {
+/** 渠道测试（真实模型调用；失败是结果不是错误；model 空 = 站点自选）。 */
+export function testAdminKeyChannel(channelRowId: number, model?: string) {
   return request<ApiResponse<{ ok: boolean; msg: string; seconds: number }>>({
-    url: '/api/v1/nasub/admin/keys/channel-test', method: 'post', data: { channelRowId }
+    url: '/api/v1/nasub/admin/keys/channel-test', method: 'post', data: { channelRowId, model: model || undefined }
   })
 }

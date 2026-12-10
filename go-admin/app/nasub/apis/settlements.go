@@ -25,11 +25,12 @@ type Settlements struct {
 // List
 //
 //	@Summary      结算账单清单（分页，全库）
-//	@Description  按天按模型自动出账的日账单；供应商关键字模糊匹配、账单日范围（含端点）过滤，合计覆盖全部筛选行
+//	@Description  按天按模型自动出账的日账单；供应商关键字模糊匹配、账单日范围（含端点）、结算状态过滤，合计覆盖全部筛选行
 //	@Tags         nasub-settlements
 //	@Param        keyword    query  string  false  "供应商用户名/昵称模糊匹配"
 //	@Param        start      query  string  false  "账单日起（2006-01-02，含）"
 //	@Param        end        query  string  false  "账单日止（2006-01-02，含）"
+//	@Param        settled    query  bool    false  "结算状态（true=已结算 false=未结算，缺省=不限）"
 //	@Param        pageIndex  query  int     false  "页码，从 1 起"
 //	@Param        pageSize   query  int     false  "每页条数"
 //	@Security     Bearer
@@ -52,12 +53,13 @@ func (e Settlements) List(c *gin.Context) {
 
 // SupplierSettlements
 //
-//	@Summary      一个供应商的结算账单（分页）
-//	@Description  供应商管理页行上「结算」弹窗的数据源；同全库清单的日期过滤与合计，供应商固定
+//	@Summary      一个供应商的结算账单（分页，家族口径）
+//	@Description  供应商管理页行上「结算」/「结算记录」弹窗的数据源：该供应商与名下子供应商的账单一起列（行上带归属）；同全库清单的日期过滤与合计；settled 收窄结算状态（「结算」弹窗传 false 只办未结，缺省 = 不限）
 //	@Tags         nasub-settlements
 //	@Param        id        path  int     true  "sys_user id（供应商）"
 //	@Param        start     query string  false  "账单日起（2006-01-02，含）"
 //	@Param        end       query string  false  "账单日止（2006-01-02，含）"
+//	@Param        settled   query bool    false  "结算状态（true=已结算 false=未结算，缺省=不限）"
 //	@Param        pageIndex query int     false  "页码，从 1 起"
 //	@Param        pageSize  query int     false  "每页条数"
 //	@Security     Bearer
@@ -76,9 +78,10 @@ func (e Settlements) SupplierSettlements(c *gin.Context) {
 		return
 	}
 	// 后台结算面按家族出：该供应商与名下子供应商的账单一起列（行上带归
-	// 属），结算时按归属各自落单。
+	// 属），结算时按归属各自落单。settled 透传给服务层（nil = 不限）：
+	// 「结算」弹窗传 false 只办未结，「结算记录」弹窗按状态筛。
 	if err := s.ListForSupplier(c.Request.Context(), req.Id, dto.SettlementGetPageReq{
-		Pagination: req.Pagination, Start: req.Start, End: req.End,
+		Pagination: req.Pagination, Start: req.Start, End: req.End, Settled: req.Settled,
 	}, &out, true); err != nil {
 		nasubBizErr(&e.Api, err)
 		return

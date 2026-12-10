@@ -19,17 +19,23 @@ export interface AdminSupplyKeyChannelItem extends SupplyKeyChannelItem {
   ownerName: string
 }
 
-/** 全部渠道清单（服务端分页）：state/siteId/channelType 精确、label 模糊。 */
+/** 全部渠道清单（服务端分页）：state/siteId/channelType 精确，label/
+ * channelName/siteName/owner 模糊，status 站点侧现状口径，start/end 时间
+ * 范围（unix 秒，落在渠道行 updated_at；0 = 不限）。 */
 export function listAdminChannels(params: {
   pageIndex?: number
   pageSize?: number
   siteName?: string
   identifier?: string
-  status?: string
+  status?: number
   state?: string
   siteId?: number
   channelType?: string
   label?: string
+  channelName?: string
+  owner?: string
+  start?: number
+  end?: number
 }) {
   return request<ApiResponse<PageResult<AdminSupplyKeyChannelItem>>>({
     url: '/api/v1/nasub/admin/channels', method: 'get', params

@@ -43,6 +43,7 @@ var (
 	// installed is the adapter setupQueue built, kept so the next reload can
 	// shut it down, and counted so a consumer can tell one from the next.
 	installed    interface{ Shutdown() }
+	fallback     interface{ Shutdown() }
 	installedGen uint64
 	// drainRegistered records that the BeforeExit callback is on the runtime,
 	// so that a reload does not add another one.
@@ -118,7 +119,23 @@ func finishedBeforeDeadline(ctx context.Context, done <-chan struct{}) bool {
 	}
 }
 
-// shutdownQueue drains the queue this package installed, on the way out.
+// RegisterFallbackQueue records the runtime's shared in-process queue after
+// its consumers are attached. Unlike a private queue created by an arbitrary
+// GetQueuePrefix call, this fallback belongs to the application's log path and
+// must be drained on graceful shutdown or when a configured queue replaces it.
+func RegisterFallbackQueue(q interface{ Shutdown() }) {
+	if q == nil {
+		return
+	}
+	queueMu.Lock()
+	defer queueMu.Unlock()
+	if installed == nil && fallback == nil {
+		fallback = q
+	}
+}
+
+// shutdownQueue drains the configured queue or shared runtime fallback that
+// owns this application's log consumers, on the way out.
 //
 // Nothing used to. core's Memory.Shutdown closes the queue and waits for every
 // consumer to finish what it is holding, and the legacy adapter cancels its
@@ -130,10 +147,9 @@ func finishedBeforeDeadline(ctx context.Context, done <-chan struct{}) bool {
 // reload replaces it. Registration happens once per process; this runs against
 // whatever is current when the signal arrives.
 //
-// Only an adapter this package installed. sdk.Runtime.GetQueueAdapter never
-// returns nil - with no queue section configured the runtime wraps its own
-// fallback queue - so going through that accessor would shut down a queue this
-// package neither built nor started.
+// The fallback is recorded only by the API after it attaches the log consumers
+// and starts that shared queue. We do not call GetQueueAdapter here: outside
+// that registration point it may wrap a queue this package never started.
 //
 // The adapter is taken, not read: after this the package owns nothing, so a
 // reload arriving mid-shutdown builds a new one instead of being handed a
@@ -142,7 +158,11 @@ func finishedBeforeDeadline(ctx context.Context, done <-chan struct{}) bool {
 func shutdownQueue(ctx context.Context) {
 	queueMu.Lock()
 	q := installed
+	if q == nil {
+		q = fallback
+	}
 	installed = nil
+	fallback = nil
 	queueMu.Unlock()
 
 	if q == nil {
@@ -195,8 +215,10 @@ func setupQueue() {
 	}
 
 	previous := installed
+	previousFallback := fallback
 	sdk.Runtime.SetQueueAdapter(queueAdapter)
 	installed = queueAdapter
+	fallback = nil
 	installedGen++
 
 	// The previous adapter goes down after the new one is installed, not
@@ -214,6 +236,9 @@ func setupQueue() {
 	// first start, before anything had used it.
 	if previous != nil {
 		previous.Shutdown()
+	}
+	if previousFallback != nil {
+		previousFallback.Shutdown()
 	}
 
 	// Deliberately not started here. Run has to come after the consumers have

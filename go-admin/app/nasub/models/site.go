@@ -51,7 +51,10 @@ type Site struct {
 	Proxy string `gorm:"size:255;comment:管理调用出口代理"`
 	// QuotaPerUnit 是站点的配额换算单位（多少 quota = 1 美元）：看板轮从
 	// /api/status 回写；0 = 未取过，读侧按 new-api 默认 500000 兜底。
-	QuotaPerUnit float64 `gorm:"default:0;comment:配额换算单位(看板轮回写)"`
+	QuotaPerUnit       float64 `gorm:"default:0;comment:配额换算单位(看板轮回写)"`
+	StateScanPage      int     `gorm:"not null;default:0;comment:渠道状态跨轮扫描下一页"`
+	StateScanToken     string  `gorm:"size:64;not null;default:'';comment:渠道状态扫描代际"`
+	StateScanStartedAt int64   `gorm:"not null;default:0;comment:渠道状态扫描开始时间"`
 	models.ControlBy
 	models.ModelTime
 }

@@ -11,6 +11,8 @@ type SubSupplierGetPageReq struct {
 	Pagination `search:"-"`
 	Keyword    string `form:"keyword"`
 	Status     string `form:"status"` // 2 / 1；空 = 全部
+	CreatedFrom int64 `form:"createdFrom"`
+	CreatedTo   int64 `form:"createdTo"`
 }
 
 // SubSupplierCreateReq 工作台创建子供应商：供应商给名下添一个登录账号，

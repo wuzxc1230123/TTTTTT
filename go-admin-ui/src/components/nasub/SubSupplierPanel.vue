@@ -16,6 +16,17 @@
                 <el-option :label="$t('nasub.subSupplier.statusDisabled')" value="1" />
               </el-select>
             </el-form-item>
+            <el-form-item :label="$t('nasub.requestLogs.time')" class="is-wide">
+              <!-- 精确到秒：默认起 00:00:00、止 23:59:59，后端 to 端按闭区间末秒（+1s）处理 -->
+              <el-date-picker
+                v-model="table.query.createdRange"
+                type="datetimerange"
+                value-format="X"
+                :default-time="[new Date(2000, 0, 1, 0, 0, 0), new Date(2000, 0, 1, 23, 59, 59)]"
+                clearable
+                @change="table.search()"
+              />
+            </el-form-item>
           </template>
 
           <el-table-column :label="$t('nasub.subSupplier.colUsername')" prop="username" min-width="140" show-overflow-tooltip>
@@ -52,7 +63,7 @@
           </el-table-column>
           <el-table-column :label="$t('nasub.subSupplier.colCreatedAt')" prop="createdAt" min-width="110">
             <template #default="{ row }">
-              <DateCell :value="row.createdAt ? row.createdAt * 1000 : null" />
+              <DateCell :value="row.createdAt ? row.createdAt * 1000 : null" pattern="{y}-{m}-{d} {h}:{i}:{s}" />
             </template>
           </el-table-column>
 
@@ -70,7 +81,7 @@
     </el-row>
 
     <el-dialog v-model="keys.visible" :title="`${$t('nasub.keysPortal.manage')} · ${keys.row?.username || ''}`" width="90%" append-to-body destroy-on-close>
-      <KeysAdminPanel v-if="keys.visible && keys.row" :key="keys.row.id" :owner-id="keys.row.id" />
+      <SubSupplierAdminKeysPanel v-if="keys.visible && keys.row" :key="keys.row.id" :owner-id="keys.row.id" />
     </el-dialog>
 
     <el-dialog v-model="logs.visible" :title="`${$t('nasub.requestLogs.title')} · ${logs.row?.username || ''}`" width="90%" append-to-body destroy-on-close>
@@ -119,7 +130,7 @@ import { useI18n } from 'vue-i18n'
 import type { FormInstance, FormRules } from 'element-plus'
 import { ElMessage } from 'element-plus'
 
-import KeysAdminPanel from '@/components/nasub/KeysAdminPanel.vue'
+import SubSupplierAdminKeysPanel from '@/components/nasub/SubSupplierAdminKeysPanel.vue'
 import ProTable from '@/components/ProTable/index.vue'
 import AdminRequestLogsPanel from '@/components/nasub/AdminRequestLogsPanel.vue'
 import DateCell from '@/components/DateCell/index.vue'
@@ -140,9 +151,9 @@ defineOptions({ name: 'NaSubSubSupplierPanel' })
 
 const { t } = useI18n()
 
-const table = useTable<SubSupplierItem, { keyword?: string; status?: string }>({
+const table = useTable<SubSupplierItem, { keyword?: string; status?: string; createdRange?: string[] }>({
   api: q => listSubSuppliers({
-    keyword: q.keyword, status: q.status, pageIndex: q.pageIndex, pageSize: q.pageSize
+    keyword: q.keyword, status: q.status, createdFrom: q.createdRange?.[0], createdTo: q.createdRange?.[1], pageIndex: q.pageIndex, pageSize: q.pageSize
   }),
   idKey: 'id',
   // 状态筛选默认「启用」：进页面先看在用的子供应商

@@ -9,7 +9,7 @@ import (
 // 落值）/ failed（终态：确认被拒或重试耗尽）→ removed（已从站点撤下——
 // 建成行走对账轮 DeleteChannel 后归入，撤下时还没建成的行就地归入；保留
 // 行供日志归属与历史查询）。重试走 NextAttemptAt 的指数退避（1 分钟
-// 起步封顶 1 小时），Attempts 到顶即 failed。ChannelName 是推送名「标签-
+// 起步封顶 1 小时），歧义结果保留冻结批次持续找回。ChannelName 是推送名「标签-
 // 日期-时间-随机码」——随机段是站点侧按名找回的唯一锚。
 //
 // 生命周期四条脏标记（建站后的变更都靠它们驱动对账轮下发站点）：
@@ -26,7 +26,7 @@ const (
 	SupplyKeyChannelFailed  = "failed"
 	SupplyKeyChannelRemoved = "removed"
 
-	SupplyKeyChannelAttemptMax = 8   // 重试次数上限（确认被拒不计直达 failed）
+	SupplyKeyChannelAttemptMax = 8   // 重试计数封顶，歧义创建仍保留恢复
 	SupplyKeyChannelLeaseSec   = 300 // 认领租约：超时未归即由 sweep 收回
 	SupplyKeyChannelBackoffMin = 60  // 退避基数（秒）
 	SupplyKeyChannelBackoffMax = 3600
@@ -75,6 +75,9 @@ type SupplyKeyChannel struct {
 	Remark          string `gorm:"size:64;comment:站点侧备注 portal:u<id>:<rand>"`
 	Attempts        int    `gorm:"default:0;comment:已试次数"`
 	NextAttemptAt   int64  `gorm:"index;comment:下次可试时间(兼作租约)"`
+	PushLeaseToken  string `gorm:"size:64;comment:推送认领令牌(防同秒双认领)"`
+	PushBatchName   string `gorm:"size:128;not null;default:'';index;comment:外呼前冻结的批次名，重试不可重组"`
+	StateScanToken  string `gorm:"size:64;not null;default:'';comment:最近已见的渠道扫描代际"`
 	LastError       string `gorm:"size:512;comment:最近一次失败原因"`
 
 	// ---- 生命周期对账（建站后的变更与站点现状）----
@@ -89,12 +92,13 @@ type SupplyKeyChannel struct {
 	WantDelete  bool `gorm:"index;comment:待撤下"`
 	// UpdateNextAt 是生命周期对账的认领租约/退避（与推送的 NextAttemptAt
 	// 分列——两条流水线互不挤占）
-	UpdateNextAt    int64 `gorm:"index;comment:生命周期对账租约/退避"`
-	CachedStatus    int   `gorm:"default:0;comment:站点侧状态快照0未知/1/2/3"`
-	CachedUsedQuota int64 `gorm:"comment:站点侧用量快照"`
-	CachedUpdatedAt int64 `gorm:"comment:站点侧快照时间"`
-	RemoteDeleted   bool  `gorm:"comment:站点侧已删除"`
-	Abandoned       bool  `gorm:"comment:已撤下(行保留供日志归属)"`
+	UpdateNextAt     int64  `gorm:"index;comment:生命周期对账租约/退避"`
+	UpdateLeaseToken string `gorm:"size:64;comment:生命周期对账认领令牌"`
+	CachedStatus     int    `gorm:"default:0;comment:站点侧状态快照0未知/1/2/3"`
+	CachedUsedQuota  int64  `gorm:"comment:站点侧用量快照"`
+	CachedUpdatedAt  int64  `gorm:"comment:站点侧快照时间"`
+	RemoteDeleted    bool   `gorm:"comment:站点侧已删除"`
+	Abandoned        bool   `gorm:"comment:已撤下(行保留供日志归属)"`
 	models.ModelTime
 }
 

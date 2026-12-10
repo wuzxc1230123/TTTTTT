@@ -4,10 +4,14 @@ import ElementPlus from 'element-plus'
 import KeysAdminPanel from '@/components/nasub/KeysAdminPanel.vue'
 
 /**
- * 后台「密钥管理」面板：七列清单（供应商/标签/分类/去向/推进情况/渠道消
- * 耗/最后更新时间），操作列不设——点标签开明细弹窗（后台端点：渠道行 +
- * 请求日志两轮），行级启停在弹窗里按行下发（聚批摘钥/接回或渠道级），
- * 整批停启按钮退役。
+ * 后台「密钥管理」页面板（全量视角，无 owner 限定——供应商/子供应商弹
+ * 窗的同款清单已拆到 SupplierKeysPanel / SubSupplierAdminKeysPanel）：七列
+ * 清单（供应商/标签/分类/去向/推进情况/渠道消耗/最后更新时间）+ 五条件
+ * 筛选（标签/渠道分类/供应商/状态/时间——状态默认启用，批内任一停用即
+ * 整批算停用；时间落在批次最后更新上）+ 操作列「渠道管理」（开渠道明细弹
+ * 窗——单面渠道清单，无请求日志 tab）与「测试连接」（按提交拉建成渠道
+ * 行，逐模型跑真实调用）；标签列只作展示。行级启停在弹窗里按行下发
+ * （聚批摘钥/接回或渠道级），整批停启按钮退役。
  */
 
 const mocks = vi.hoisted(() => ({
@@ -41,7 +45,7 @@ const keyItem = (over: Record<string, unknown> = {}) => ({
 
 const channelRow = (over: Record<string, unknown> = {}) => ({
   id: 1, supplyKeyId: 1, siteId: 1, siteName: '主站', state: 'created', groupName: 'vip',
-  models: 3, split: 1, newapiChannelId: 77, channelName: 'auto-20261209-n1',
+  models: 3, modelNames: ['claude-opus-4-5'], split: 1, newapiChannelId: 77, channelName: 'auto-20261209-n1',
   attempts: 0, lastError: '', updatedAt: 1765262400,
   keyMasked: 'sk-a****b9c2', reqSuccess: 17, reqFailed: 3, successRate: 85,
   excluded: false, wantStatus: 1, statusDirty: false, keysDirty: false, configDirty: false,
@@ -53,9 +57,8 @@ const logRow = (over: Record<string, unknown> = {}) => ({
   completionTokens: 50, quota: 500, quotaUsd: 0.001, useTime: 2, createdAt: 1765262400, ...over
 })
 
-async function mountPanel(ownerId?: number, includeChildren?: boolean) {
+async function mountPanel() {
   const wrapper = mount(KeysAdminPanel, {
-    props: { ownerId, includeChildren },
     global: {
       plugins: [ElementPlus],
       stubs: {
@@ -107,37 +110,10 @@ beforeEach(() => {
     code: 200, data: { list: [logRow()], count: 1 }
   })
   mocks.setAdminChannelStatus.mockResolvedValue({ code: 200, data: { synced: true, message: '' }})
+  mocks.testAdminKeyChannel.mockResolvedValue({ code: 200, data: { ok: true, msg: '', seconds: 1.2 }})
 })
 
 describe('KeysAdminPanel', () => {
-  it('searches within the selected supplier family and preserves scope on reset', async() => {
-    const wrapper = await mountPanel(7, true)
-    expect(mocks.listAdminSupplyKeys.mock.lastCall?.[0]).toMatchObject({ ownerId: 7, includeChildren: true })
-    const search = wrapper.find('form.pro-table__search')
-    expect(search.findAll('input')).toHaveLength(2)
-    await search.findAll('input')[1].setValue('child')
-    await search.trigger('submit')
-    await flushPromises()
-    expect(mocks.listAdminSupplyKeys.mock.lastCall?.[0]).toMatchObject({ ownerId: 7, includeChildren: true, owner: 'child' })
-    await search.findAll('button').find(b => b.text().includes('重置'))!.trigger('click')
-    await flushPromises()
-    expect(mocks.listAdminSupplyKeys.mock.lastCall?.[0]).toMatchObject({ ownerId: 7, includeChildren: true, owner: undefined })
-  })
-
-  it('keeps the selected sub-supplier fixed when searching and resetting', async() => {
-    const wrapper = await mountPanel(42)
-    expect(mocks.listAdminSupplyKeys.mock.lastCall?.[0].ownerId).toBe(42)
-    const search = wrapper.find('form.pro-table__search')
-    expect(search.findAll('input')).toHaveLength(1)
-    await search.find('input').setValue('needle')
-    await search.trigger('submit')
-    await flushPromises()
-    expect(mocks.listAdminSupplyKeys.mock.lastCall?.[0]).toMatchObject({ ownerId: 42, label: 'needle' })
-    await search.findAll('button').find(b => b.text().includes('重置'))!.trigger('click')
-    await flushPromises()
-    expect(mocks.listAdminSupplyKeys.mock.lastCall?.[0]).toMatchObject({ ownerId: 42, label: undefined })
-  })
-
   it('全量清单：两个归属人的提交都可见，七列口径齐备，过滤参数上送', async() => {
     const wrapper = await mountPanel()
     const text = wrapper.find('.el-table').text()
@@ -153,11 +129,33 @@ describe('KeysAdminPanel', () => {
     expect(text).toContain('待推 1')
     expect(text).toContain('已建成 2')
     expect(text).toContain('失败 1')
-    // 首取带上分页参数；查询体里的过滤键至少出现（未填为 undefined 不送）
+    // 首取带上分页参数；状态默认「启用」（运维视角先进来看活着的批次），
+    // 时间未填不上送
     const call = mocks.listAdminSupplyKeys.mock.calls[0][0]
     expect(call.pageIndex).toBe(1)
     expect(call.pageSize).toBeGreaterThan(0)
+    expect(call.status).toBe(1)
+    expect(call.start).toBeUndefined()
+    expect(call.end).toBeUndefined()
     expect(wrapper.findAll('.el-table__row').length).toBe(2)
+  })
+
+  it('清单五条件筛选：标签→渠道分类→供应商→状态→时间，文本条件上送（模糊口径）', async() => {
+    const wrapper = await mountPanel()
+    // 状态是 stub 的下拉、时间是范围选择器——按 form-item 逐位取，顺序即口味
+    const items = wrapper.findAll('.pro-table__search .el-form-item')
+    expect(items.length).toBe(5)
+    expect(items[0].text()).toContain('标签')
+    expect(items[1].text()).toContain('渠道分类')
+    expect(items[2].text()).toContain('供应商')
+    expect(items[3].text()).toContain('状态')
+    expect(items[4].text()).toContain('时间范围')
+    await items[0].find('input').setValue('auto')
+    await items[2].find('input').setValue('gys')
+    await wrapper.find('.pro-table__search').trigger('submit')
+    await flushPromises()
+    const last = mocks.listAdminSupplyKeys.mock.calls.at(-1)![0]
+    expect(last).toMatchObject({ owner: 'gys', label: 'auto', status: 1, pageIndex: 1 })
   })
 
   it('list status switch updates all keys in the submission', async() => {
@@ -165,7 +163,10 @@ describe('KeysAdminPanel', () => {
     const firstRow = wrapper.findAll('.el-table__row')[0]
     const buttons = firstRow.findAll('button')
     expect(buttons.length).toBeGreaterThan(0)
-    expect(buttons.every(b => b.text().includes('auto-20261209-120000-ab12'))).toBe(true)
+    // 操作列两个入口：渠道管理（开渠道明细弹窗）+ 测试连接；标签列不再可点
+    expect(buttons.some(b => b.text().includes('渠道管理'))).toBe(true)
+    expect(buttons.some(b => b.text().includes('测试连接'))).toBe(true)
+    expect(firstRow.find('.label-cell').element.tagName).toBe('SPAN')
     mocks.setAdminKeyStatus.mockResolvedValue({ data: { synced: true }})
     await firstRow.find('.el-switch').trigger('click')
     await flushPromises()
@@ -173,29 +174,81 @@ describe('KeysAdminPanel', () => {
     expect(mocks.setAdminKeyStatus).toHaveBeenCalledWith(12, false)
   })
 
-  it('点击标签：明细弹窗按提交拉后台端点（渠道 + 日志两轮）', async() => {
+  it('操作列渠道管理：渠道明细弹窗单面（无请求日志 tab），按提交拉后台端点', async() => {
     const wrapper = await mountPanel()
-    const label = wrapper.findAll('.el-table__row')[0].findAll('button')[0]
-    await label.trigger('click')
+    const manageBtn = wrapper.findAll('.el-table__row')[0].findAll('button')
+      .find(b => b.text().includes('渠道管理'))
+    expect(manageBtn).toBeTruthy()
+    await manageBtn!.trigger('click')
     await flushPromises()
     expect(mocks.listAdminKeyChannels).toHaveBeenCalledTimes(1)
     expect(mocks.listAdminKeyChannels.mock.calls[0][0]).toBe('sub-1')
-    expect(mocks.listAdminKeyLogs).toHaveBeenCalledTimes(1)
+    expect(mocks.listAdminKeyChannels.mock.calls[0][1]).toMatchObject({ pageIndex: 1, pageSize: 10 })
+    // 请求日志 tab 退役：日志端点一次都不调
+    expect(mocks.listAdminKeyLogs).not.toHaveBeenCalled()
     const dialog = wrapper.find('.el-dialog')
     expect(dialog.text()).toContain('渠道明细 · auto-20261209-120000-ab12')
-    // 明细六列：渠道名 + 站点副行、脱敏钥、成功率、已用额度、最近错误、状态
+    expect(dialog.find('.el-tabs').exists()).toBe(false)
+    // 明细七列分列：渠道名称、站点、模型、已用额度、时间、最近错误、状态（成功率列已退场）
     expect(dialog.text()).toContain('auto-20261209-n1')
     expect(dialog.text()).toContain('主站')
-    expect(dialog.text()).toContain('sk-a****b9c2')
-    expect(dialog.text()).toContain('85.0%')
+    expect(dialog.text()).toContain('claude-opus-4-5')
     expect(dialog.text()).toContain('$0.01')
-    expect(dialog.text()).toContain('成功率')
+    expect(dialog.text()).toContain('渠道名称')
+    expect(dialog.text()).toContain('模型')
     expect(dialog.text()).toContain('已用额度')
+    expect(dialog.text()).toContain('时间')
+    expect(dialog.text()).toContain('最近错误')
+    expect(dialog.text()).not.toContain('成功率')
+    // 与站点管理页同款布局：渠道名称模糊查询（占位挂在输入框上）+ 分页托管
+    const searchInput = dialog.find('.pro-table__search input')
+    expect(searchInput.attributes('placeholder')).toContain('渠道名称')
+    expect(dialog.find('.el-dialog .el-pagination').exists()).toBe(true)
+  })
+
+  it('明细弹窗四条件查询：渠道名/站点/供应商上送（模糊口径）', async() => {
+    const wrapper = await mountPanel()
+    await wrapper.findAll('.el-table__row')[0].findAll('button')
+      .find(b => b.text().includes('渠道管理'))!.trigger('click')
+    await flushPromises()
+    // 逐条件定位（渠道名/站点/供应商）：文本条件在前三项，状态是 stub 的
+    // 下拉、时间是范围选择器——按 form-item 取各自的 input，不数裸 input
+    const items = wrapper.findAll('.el-dialog .pro-table__search .el-form-item')
+    expect(items.length).toBe(5)
+    await items[0].find('input').setValue('zz99')
+    await items[1].find('input').setValue('主站')
+    await items[2].find('input').setValue('gys')
+    // .pro-table__search 本身就是搜索表单（el-form），submit 即查
+    await wrapper.find('.el-dialog .pro-table__search').trigger('submit')
+    await flushPromises()
+    const last = mocks.listAdminKeyChannels.mock.calls.at(-1)!
+    expect(last[0]).toBe('sub-1')
+    expect(last[1]).toMatchObject({ channelName: 'zz99', siteName: '主站', owner: 'gys', pageIndex: 1 })
+  })
+
+  it('操作列测试连接：按提交拉建成渠道（state=created），弹窗逐模型跑真实调用', async() => {
+    const wrapper = await mountPanel()
+    const firstRow = wrapper.findAll('.el-table__row')[0]
+    const testBtn = firstRow.findAll('button').find(b => b.text().includes('测试连接'))
+    expect(testBtn).toBeTruthy()
+    await testBtn!.trigger('click')
+    await flushPromises()
+    // 拉建成渠道行（后台端点），冻结名单并集进测试弹窗
+    expect(mocks.listAdminKeyChannels).toHaveBeenCalledWith('sub-1', { state: 'created', pageIndex: 1, pageSize: 200 })
+    const testDialog = wrapper.findAll('.el-dialog').find(d => d.text().includes('测试连接 ·'))
+    expect(testDialog).toBeTruthy()
+    expect(testDialog!.text()).toContain('claude-opus-4-5')
+    // 逐模型跑真实调用：渠道行 id + 模型名上送，成功回时延
+    const runAllBtn = testDialog!.findAll('button').find(b => b.text().includes('测试全部'))
+    expect(runAllBtn).toBeTruthy()
+    await runAllBtn!.trigger('click')
+    await flushPromises()
+    expect(mocks.testAdminKeyChannel).toHaveBeenCalledWith(1, 'claude-opus-4-5')
   })
 
   it('明细弹窗行级启停：建成行给开关，点击下发意图（id + enabled）', async() => {
     const wrapper = await mountPanel()
-    await wrapper.findAll('.el-table__row')[0].findAll('button')[0].trigger('click')
+    await wrapper.findAll('.el-table__row')[0].findAll('button').find(b => b.text().includes('渠道管理'))!.trigger('click')
     await flushPromises()
     const sw = wrapper.find('.el-dialog .el-table__row .el-switch')
     expect(sw.exists()).toBe(true)
@@ -210,7 +263,7 @@ describe('KeysAdminPanel', () => {
   it('明细弹窗行级启停未同步：如实报「稍后自动重试」并带站点原因', async() => {
     mocks.setAdminChannelStatus.mockResolvedValue({ code: 200, data: { synced: false, message: '站点已停用' }})
     const wrapper = await mountPanel()
-    await wrapper.findAll('.el-table__row')[0].findAll('button')[0].trigger('click')
+    await wrapper.findAll('.el-table__row')[0].findAll('button').find(b => b.text().includes('渠道管理'))!.trigger('click')
     await flushPromises()
     await wrapper.find('.el-dialog .el-table__row .el-switch').trigger('click')
     await flushPromises()
@@ -222,7 +275,7 @@ describe('KeysAdminPanel', () => {
   it('明细弹窗行级启停失败回滚：开关回到原位且不误报成功', async() => {
     mocks.setAdminChannelStatus.mockRejectedValue(new Error('boom'))
     const wrapper = await mountPanel()
-    await wrapper.findAll('.el-table__row')[0].findAll('button')[0].trigger('click')
+    await wrapper.findAll('.el-table__row')[0].findAll('button').find(b => b.text().includes('渠道管理'))!.trigger('click')
     await flushPromises()
     const sw = wrapper.find('.el-dialog .el-table__row .el-switch')
     await sw.trigger('click')

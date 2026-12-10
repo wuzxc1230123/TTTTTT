@@ -71,18 +71,30 @@ type SupplyKeyCreateResult struct {
 
 // ---- 查询（列表与渠道子表明细）：只查自己的提交，密钥明文永不回显 ----
 
-// SupplyKeyGetPageReq 密钥清单搜索（服务端分页）：label 模糊、分类精确、
-// owner 提交人 user id 精确（家族内收窄——供应商按子供应商过滤；0 = 全部）。
+// SupplyKeyGetPageReq 密钥清单搜索（服务端分页）：默认只查自己的提交；
+// family=true 放开到家族（自己 + 名下子供应商——子供应商管理弹窗用），
+// owner 提交人 user id 在家族内精确收窄（0 = 全部），ownerName 提交人用
+// 户名在家族内模糊收窄（后台供应商弹窗的委托查询用）。
 type SupplyKeyGetPageReq struct {
 	Pagination  `search:"-"`
 	ChannelType string `form:"channelType"`
 	Label       string `form:"label"`
 	Owner       int    `form:"owner"`
-	Supplier    string `form:"supplier"`
+	OwnerName   string `form:"ownerName"`
+	Family      bool   `form:"family"`
+	Status      int    `form:"status" binding:"omitempty,oneof=1 2"`
+	TimeDesc    bool   `form:"timeDesc"`
+	// start/end 时间范围（unix 秒，左闭右开，均可省）：批次「最后更新时
+	// 间」窗口——密钥行与渠道子表行取大，与列表时间列同源
+	Start int64 `form:"start"`
+	End   int64 `form:"end"`
 }
 
 // AdminSupplyKeyGetPageReq 后台「密钥管理」清单搜索：工作台口径之上加
-// 提交人用户名模糊过滤（owner）；可见域在路由层（SupplierGuard 挡供应商）。
+// 提交人用户名模糊过滤（owner）与状态过滤（1 启用 / 2 停用，批内任一密
+// 钥停用即整批算停用；空 = 全部）；start/end 时间范围同工作台口径（unix
+// 秒，左闭右开，落在批次最后更新时间上）；可见域在路由层（SupplierGuard
+// 挡供应商）。
 type AdminSupplyKeyGetPageReq struct {
 	IncludeChildren bool `form:"includeChildren"`
 	OwnerId         int  `form:"ownerId" binding:"omitempty,min=1"`
@@ -90,24 +102,26 @@ type AdminSupplyKeyGetPageReq struct {
 	ChannelType     string `form:"channelType"`
 	Label           string `form:"label"`
 	Owner           string `form:"owner"`
+	Status          int    `form:"status" binding:"omitempty,oneof=1 2"`
+	Start           int64  `form:"start"`
+	End             int64  `form:"end"`
 }
 
 // SupplyKeyItem 一行提交（按 submit_id 聚合）：标签、分类、密钥数、渠道
 // 任务的推进计数与用量聚合（同步抄回的消费日志汇总）。
 type SupplyKeyItem struct {
-	OwnerIsSubSupplier bool     `json:"ownerIsSubSupplier"`
-	KeysMasked         []string `json:"keysMasked"`
-	PushModels         []string `json:"pushModels"`
-	SubmitId           string   `json:"submitId"`
-	Label              string   `json:"label"`
-	ChannelType        string   `json:"channelType"`
-	KeyCount           int      `json:"keyCount"`
-	Tasks              int      `json:"tasks"`
-	Pending            int      `json:"pending"`
-	Pushed             int      `json:"created"`
-	Failed             int      `json:"failed"`
-	CreatedAt          int64    `json:"createdAt"`    // 首把密钥的落库时间（unix 秒）
-	KeyUpdatedAt       int64    `json:"keyUpdatedAt"` // 换钥时间（0 = 未换过）
+	KeysMasked   []string `json:"keysMasked"`
+	PushModels   []string `json:"pushModels"`
+	SubmitId     string   `json:"submitId"`
+	Label        string   `json:"label"`
+	ChannelType  string   `json:"channelType"`
+	KeyCount     int      `json:"keyCount"`
+	Tasks        int      `json:"tasks"`
+	Pending      int      `json:"pending"`
+	Pushed       int      `json:"created"`
+	Failed       int      `json:"failed"`
+	CreatedAt    int64    `json:"createdAt"`    // 首把密钥的落库时间（unix 秒）
+	KeyUpdatedAt int64    `json:"keyUpdatedAt"` // 换钥时间（0 = 未换过）
 	// UpdatedAt 是本批的最后更新时间（密钥主表行与渠道子表行取大，unix
 	// 秒）——批次任何一动（停启/换钥/推进/对账）都算，清单的时间列按它
 	// 说话
@@ -138,11 +152,20 @@ type AdminSupplyKeyItem struct {
 }
 
 // SupplyKeyChannelGetReq 定位一次提交的渠道子表明细：submitId 定位，
-// state 过滤（pending/pushing/created/failed；空 = 全部）。
+// state 过滤（pending/pushing/created/failed；空 = 全部），channelName/
+// siteName/owner 模糊过滤，status 站点侧现状口径（1 启用 / 2 禁用，
+// 与渠道管理同款；空 = 全部），start/end 时间范围（unix 秒，左闭右开，
+// 落在渠道行 updated_at 上；0 = 不限）。
 type SupplyKeyChannelGetReq struct {
-	SubmitId   string `uri:"submitId"`
-	State      string `form:"state"`
-	Pagination `search:"-"`
+	SubmitId    string `uri:"submitId"`
+	State       string `form:"state"`
+	ChannelName string `form:"channelName"`
+	SiteName    string `form:"siteName"`
+	Owner       string `form:"owner"`
+	Status      string `form:"status"`
+	Start       int64  `form:"start"`
+	End         int64  `form:"end"`
+	Pagination  `search:"-"`
 }
 
 // SupplyKeyChannelItem 一行渠道子表（一个密钥任务在一个站点上的现状）：
@@ -150,19 +173,21 @@ type SupplyKeyChannelGetReq struct {
 // cachedStatus 是站点侧现状快照（0 未知/1 启用/2 手动禁用/3 自动禁用），
 // remoteDeleted = 站点侧已删除——本地意图与站点现状不一致即页面点名。
 type SupplyKeyChannelItem struct {
-	Id              int    `json:"id"`
-	SupplyKeyId     int    `json:"supplyKeyId"`
-	SiteId          int    `json:"siteId"`
-	SiteName        string `json:"siteName"`
-	State           string `json:"state"`
-	GroupName       string `json:"groupName"`
-	Models          int    `json:"models"`
-	Split           int    `json:"split"`
-	NewapiChannelId *int   `json:"newapiChannelId"`
-	ChannelName     string `json:"channelName"`
-	Attempts        int    `json:"attempts"`
-	LastError       string `json:"lastError"`
-	UpdatedAt       int64  `json:"updatedAt"` // unix 秒
+	Id          int    `json:"id"`
+	SupplyKeyId int    `json:"supplyKeyId"`
+	SiteId      int    `json:"siteId"`
+	SiteName    string `json:"siteName"`
+	State       string `json:"state"`
+	GroupName   string `json:"groupName"`
+	Models      int    `json:"models"`
+	// ModelNames 是冻结名单的模型名（模型测试弹窗的清单源；Models 是个数）
+	ModelNames      []string `json:"modelNames,omitempty"`
+	Split           int      `json:"split"`
+	NewapiChannelId *int     `json:"newapiChannelId"`
+	ChannelName     string   `json:"channelName"`
+	Attempts        int      `json:"attempts"`
+	LastError       string   `json:"lastError"`
+	UpdatedAt       int64    `json:"updatedAt"` // unix 秒
 
 	// KeyMasked 是本行密钥的脱敏展示（首 4 + **** + 尾 4）：明细弹窗给人
 	// 对行用的，明文永不回显——解封失败留空（展示列不让坏数据炸掉清单）
@@ -194,7 +219,9 @@ type SupplyKeyChannelItem struct {
 
 // AdminSupplyKeyChannelGetReq 后台「渠道管理」的全局渠道搜索（服务端分
 // 页）：跨提交跨站点的所有渠道行。state 过滤（五态；空 = 全部）、站点、
-// 分类精确，提交标签模糊。
+// 分类精确，渠道名/提交标签/站点名/供应商用户名模糊，status 站点侧现状
+// 口径（1 启用 / 2 禁用 / 3 自动禁用），start/end 时间范围（unix 秒，左
+// 闭右开，落在渠道行 updated_at 上；0 = 不限）。
 type AdminSupplyKeyChannelGetReq struct {
 	Status      string `form:"status"`
 	SiteName    string `form:"siteName"`
@@ -203,6 +230,10 @@ type AdminSupplyKeyChannelGetReq struct {
 	SiteId      int    `form:"siteId"`
 	ChannelType string `form:"channelType"`
 	Label       string `form:"label"`
+	ChannelName string `form:"channelName"`
+	Owner       string `form:"owner"`
+	Start       int64  `form:"start"`
+	End         int64  `form:"end"`
 	Pagination  `search:"-"`
 }
 
@@ -245,12 +276,15 @@ type SupplyKeyLogItem struct {
 
 // AdminLogGetReq 全局请求日志搜索（两个入口共用：后台「请求日志」
 // 与工作台「请求日志」）：start/end 必填（unix 秒，左闭右开），单次最多
-// 30 天（同保留期）；label 模糊（批次标签）、modelName 精确、owner 提交
-// 人 user id 精确（0 = 全部——工作台面在家族可见集内收窄，后台面全库）；
-// limit 默认 20、上限 200。
+// 30 天（同保留期）；label/channelName/siteName 模糊（批次标签/站点推送
+// 名/站点名）、modelName 精确、channelType 分类（值或名称模糊）、owner
+// 提交人 user id 精确（0 = 全部——工作台面在家族可见集内收窄，后台面全
+// 库）；limit 默认 20、上限 200。
 type AdminLogGetReq struct {
 	FamilyOwner int    `form:"familyOwner"`
 	ChannelType string `form:"channelType"`
+	ChannelName string `form:"channelName"`
+	SiteName    string `form:"siteName"`
 	Supplier    string `form:"supplier"`
 	Start       int64  `form:"start"`
 	End         int64  `form:"end"`
@@ -275,11 +309,13 @@ type AdminLogCursor struct {
 }
 
 // AdminLogItem 一行有归属的消费日志（全局清单）：批次（标签/主表行）与
-// 提交人随行——比密钥管理页按提交收窄的明细多了「这行属于谁」的定位。
+// 提交人随行——比密钥管理页按提交收窄的明细多了「这行属于谁」的定位；
+// 渠道名/站点/分类随行——行上说得清这次请求打到了哪个站点的哪个渠道。
 type AdminLogItem struct {
 	PushModels         []string `json:"pushModels"`
 	ChannelType        string   `json:"channelType"`
 	ChannelTypeName    string   `json:"channelTypeName"`
+	ChannelName        string   `json:"channelName"` // 站点侧推送名（渠道行不在了给空）
 	OwnerIsSubSupplier bool     `json:"ownerIsSubSupplier"`
 	SiteId             int64    `json:"siteId"`
 	SiteName           string   `json:"siteName"`
@@ -337,8 +373,10 @@ type SupplyKeyContentReq struct {
 }
 
 // SupplyKeyRowTestReq 测一个渠道子行（new-api 渠道测试，真实模型调用）。
+// model 空 = 站点自选测试模型；指定则测指定模型（模型测试弹窗逐模型调用）。
 type SupplyKeyRowTestReq struct {
-	ChannelRowId int `json:"channelRowId"`
+	ChannelRowId int    `json:"channelRowId"`
+	Model        string `json:"model"`
 }
 
 // SupplyKeyItem 补充：状态与密钥行 id 清单（生命周期操作定位用——一行一

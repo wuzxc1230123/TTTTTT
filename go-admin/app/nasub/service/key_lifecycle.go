@@ -43,8 +43,8 @@ func (e *Keys) ownerScope(ctx context.Context, callerId int) []int {
 }
 
 // Family 调用者的家族成员（自己排首位，其后名下子供应商）：「请求日志」
-// 「密钥管理」两页的提交人筛选项由它供给——子供应商的家族只有自己一
-// 人，页面按此隐藏筛选项。与 ownerScope 同一条父子链，只是带名字。
+// 页的提交人筛选项由它供给——子供应商的家族只有自己一人，页面按此隐藏
+// 筛选项。与 ownerScope 同一条父子链，只是带名字。
 func (e *Keys) Family(ctx context.Context, callerId int) ([]dto.FamilyMember, error) {
 	scope := e.ownerScope(ctx, callerId)
 	levels := make(map[int]int, len(scope))
@@ -74,9 +74,7 @@ func (e *Keys) Family(ctx context.Context, callerId int) ([]dto.FamilyMember, er
 	out := make([]dto.FamilyMember, 0, len(scope))
 	out = append(out, dto.FamilyMember{UserId: callerId, Username: names[callerId], Level: levels[callerId]})
 	rest := make([]int, 0, len(scope)-1)
-	for _, id := range scope[1:] {
-		rest = append(rest, id)
-	}
+	rest = append(rest, scope[1:]...)
 	sort.Ints(rest)
 	for _, id := range rest {
 		out = append(out, dto.FamilyMember{UserId: id, Username: names[id], Level: levels[id]})
@@ -151,7 +149,7 @@ func (e *Keys) AdminSetChannelStatus(ctx context.Context, rowId int, enabled boo
 		status = models.SupplyKeyStatusOff
 	}
 	updates := map[string]interface{}{
-		"want_status": status, "status_dirty": true, "update_next_at": time.Now().Unix(),
+		"want_status": status, "status_dirty": true, "update_next_at": time.Now().Unix(), "update_lease_token": "",
 	}
 	if !enabled && !row.Excluded {
 		// 聚批渠道上还有同伴密钥 = 摘钥停用（渠道与同伴不受牵连）；没有
@@ -215,10 +213,14 @@ func (e *Keys) rollupKeyStatus(ctx context.Context, keyId int) {
 // 流/熔断、站点停用、客户端建不起来）或下发失败都退回异步：退避已由
 // deferUpdate 落好或就地落好，对账轮续推，note 带原因。
 func (e *Keys) deliverStatusNow(ctx context.Context, rowId int) (synced bool, note string) {
+	claimToken, tokenErr := newClaimToken()
+	if tokenErr != nil {
+		return false, "同步认领失败，稍后自动重试"
+	}
 	// 放弃同步时把租约退回退避拍（对账轮 60s 后可续推，别压满 120s 租约）
 	giveUp := func(reason string) (bool, string) {
-		e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).Where("id = ?", rowId).
-			Update("update_next_at", time.Now().Unix()+int64(models.SupplyKeyChannelBackoffMin))
+		e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).Where("id = ? AND update_lease_token = ?", rowId, claimToken).
+			Updates(map[string]interface{}{"update_next_at": time.Now().Unix() + int64(models.SupplyKeyChannelBackoffMin), "update_lease_token": ""})
 		return false, reason
 	}
 	now := time.Now().Unix()
@@ -226,7 +228,7 @@ func (e *Keys) deliverStatusNow(ctx context.Context, rowId int) (synced bool, no
 	// 「同步进行中」；已干净是幂等重放，按已同步回。
 	res := e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
 		Where("id = ? AND status_dirty = ? AND update_next_at <= ?", rowId, true, now).
-		Update("update_next_at", now+updateLeaseSec)
+		Updates(map[string]interface{}{"update_next_at": now + updateLeaseSec, "update_lease_token": claimToken})
 	if res.Error != nil || res.RowsAffected == 0 {
 		var fresh models.SupplyKeyChannel
 		if err := e.Orm.WithContext(ctx).First(&fresh, "id = ?", rowId).Error; err == nil && !fresh.StatusDirty {
@@ -235,7 +237,7 @@ func (e *Keys) deliverStatusNow(ctx context.Context, rowId int) (synced bool, no
 		return false, "对账轮正在下发"
 	}
 	var row models.SupplyKeyChannel
-	if err := e.Orm.WithContext(ctx).First(&row, "id = ?", rowId).Error; err != nil {
+	if err := e.Orm.WithContext(ctx).First(&row, "id = ? AND update_lease_token = ?", rowId, claimToken).Error; err != nil {
 		return giveUp("渠道行读取失败")
 	}
 	if !AllowSite(row.SiteId, time.Unix(now, 0)) {
@@ -256,7 +258,9 @@ func (e *Keys) deliverStatusNow(ctx context.Context, rowId int) (synced bool, no
 	if err != nil {
 		return giveUp(MaskClientErr(err))
 	}
-	_ = client.SetProxy(site.Proxy)
+	if err := client.SetProxy(site.Proxy); err != nil {
+		return giveUp(MaskClientErr(err))
+	}
 	// 密钥行一起取：摘钥/接回要重写整串钥串，共享站点渠道的全部行都带上
 	keyIds := []int{row.SupplyKeyId}
 	if row.NewapiChannelId != nil {
@@ -275,7 +279,8 @@ func (e *Keys) deliverStatusNow(ctx context.Context, rowId int) (synced bool, no
 	}
 	// 单行对账（与 worker 同一条代码路径：成功清脏标+刷快照，失败退避保意图）
 	push := &KeyPush{Service: e.Service}
-	push.reconcileRow(ctx, client, row.SiteId, row, keyById, box, now)
+	push.reconcileRow(ctx, client, row.SiteId, row, keyById, box, now, claimToken)
+	push.releaseUpdateClaim(ctx, rowId, claimToken)
 	var after models.SupplyKeyChannel
 	if err := e.Orm.WithContext(ctx).First(&after, "id = ?", rowId).Error; err == nil && !after.StatusDirty {
 		return true, ""
@@ -294,10 +299,14 @@ func (e *Keys) deliverStatusNow(ctx context.Context, rowId int) (synced bool, no
 // 已同步。共享同一渠道的多行各自走一遍（SetStatus 幂等），行行清账。
 func (e *Keys) deliverKeyStatusNow(ctx context.Context, keyId int) (synced bool, note string) {
 	now := time.Now().Unix()
+	claimToken, tokenErr := newClaimToken()
+	if tokenErr != nil {
+		return false, "同步认领失败，稍后自动重试"
+	}
 	lease := now + updateLeaseSec
 	res := e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
 		Where("supply_key_id = ? AND status_dirty = ? AND update_next_at <= ?", keyId, true, now).
-		Update("update_next_at", lease)
+		Updates(map[string]interface{}{"update_next_at": lease, "update_lease_token": claimToken})
 	if res.Error != nil || res.RowsAffected == 0 {
 		// 拿不到租约：要么 worker 毫秒级抢先（本轮就发，口径等价），要么
 		// 已全部干净（幂等重放按已同步回）
@@ -311,7 +320,7 @@ func (e *Keys) deliverKeyStatusNow(ctx context.Context, keyId int) (synced bool,
 	}
 	var rows []models.SupplyKeyChannel
 	if err := e.Orm.WithContext(ctx).
-		Where("supply_key_id = ? AND status_dirty = ? AND update_next_at = ?", keyId, true, lease).
+		Where("supply_key_id = ? AND status_dirty = ? AND update_next_at = ? AND update_lease_token = ?", keyId, true, lease, claimToken).
 		Order("site_id ASC, id ASC").Find(&rows).Error; err != nil || len(rows) == 0 {
 		return false, "渠道行读取失败"
 	}
@@ -322,8 +331,8 @@ func (e *Keys) deliverKeyStatusNow(ctx context.Context, keyId int) (synced bool,
 			ids = append(ids, siteRows[i].Id)
 		}
 		e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
-			Where("id IN ?", ids).
-			Update("update_next_at", time.Now().Unix()+int64(models.SupplyKeyChannelBackoffMin))
+			Where("id IN ? AND update_lease_token = ?", ids, claimToken).
+			Updates(map[string]interface{}{"update_next_at": time.Now().Unix() + int64(models.SupplyKeyChannelBackoffMin), "update_lease_token": ""})
 		return reason
 	}
 	box, err := requireMasterBox()
@@ -390,9 +399,13 @@ func (e *Keys) deliverKeyStatusNow(ctx context.Context, keyId int) (synced bool,
 			notes = append(notes, deferSite(siteRows, MaskClientErr(err)))
 			continue
 		}
-		_ = client.SetProxy(site.Proxy)
+		if err := client.SetProxy(site.Proxy); err != nil {
+			notes = append(notes, deferSite(siteRows, MaskClientErr(err)))
+			continue
+		}
 		for i := range siteRows {
-			push.reconcileRow(ctx, client, siteId, siteRows[i], keyById, box, now)
+			push.reconcileRow(ctx, client, siteId, siteRows[i], keyById, box, now, claimToken)
+			push.releaseUpdateClaim(ctx, siteRows[i].Id, claimToken)
 		}
 	}
 	// 收口：还有脏行 = 没全发出去（deferUpdate 的退避已落好，意图不丢）
@@ -466,7 +479,7 @@ func (e *Keys) setKeyStatusCore(ctx context.Context, keyId int, enabled bool) (b
 		}
 		for i := range rows {
 			updates := map[string]interface{}{
-				"want_status": status, "status_dirty": true, "update_next_at": now,
+				"want_status": status, "status_dirty": true, "update_next_at": now, "update_lease_token": "",
 			}
 			if !enabled {
 				var sib int64
@@ -537,7 +550,7 @@ func (e *Keys) ChangeKey(ctx context.Context, callerId, keyId int, newKey string
 		return tx.Model(&models.SupplyKeyChannel{}).
 			Where("newapi_channel_id IN ? AND state = ? AND abandoned = false AND excluded = ?", ids, models.SupplyKeyChannelCreated, false).
 			Updates(map[string]interface{}{
-				"keys_dirty": true, "update_next_at": time.Now().Unix(),
+				"keys_dirty": true, "update_next_at": time.Now().Unix(), "update_lease_token": "",
 			}).Error
 	})
 }
@@ -574,15 +587,15 @@ func (e *Keys) offlineKeyCore(ctx context.Context, keyId int) error {
 		// 建成与在途：同一枚 want_delete——成与不成都有人负责收尾（建成行
 		// 必有渠道 id，对账轮只认 state=created；在途行先走推送侧的收口）
 		if err := tx.Model(&models.SupplyKeyChannel{}).
-			Where("supply_key_id = ? AND state IN ? AND abandoned = false", keyId,
-				[]string{models.SupplyKeyChannelCreated, models.SupplyKeyChannelPushing}).
+			Where("supply_key_id = ? AND abandoned = false AND (state IN ? OR (state = ? AND push_batch_name <> ''))", keyId,
+				[]string{models.SupplyKeyChannelCreated, models.SupplyKeyChannelPushing}, models.SupplyKeyChannelPending).
 			Updates(map[string]interface{}{
-				"want_delete": true, "update_next_at": now,
+				"want_delete": true, "update_next_at": now, "update_lease_token": "",
 			}).Error; err != nil {
 			return err
 		}
 		if err := tx.Model(&models.SupplyKeyChannel{}).
-			Where("supply_key_id = ? AND state = ? AND abandoned = false", keyId,
+			Where("supply_key_id = ? AND state = ? AND abandoned = false AND push_batch_name = ''", keyId,
 				models.SupplyKeyChannelPending).
 			Updates(map[string]interface{}{
 				"state": models.SupplyKeyChannelRemoved, "abandoned": true,
@@ -620,7 +633,7 @@ func (e *Keys) repushConfigCore(ctx context.Context, keyId int) error {
 		if err := tx.Model(&models.SupplyKeyChannel{}).
 			Where("supply_key_id = ? AND state = ? AND newapi_channel_id IS NOT NULL AND abandoned = false", keyId, models.SupplyKeyChannelCreated).
 			Updates(map[string]interface{}{
-				"config_dirty": true, "update_next_at": now,
+				"config_dirty": true, "update_next_at": now, "update_lease_token": "",
 			}).Error; err != nil {
 			return err
 		}
@@ -658,8 +671,9 @@ func (e *Keys) locateKey(ctx context.Context, keyId int) (*models.SupplyKey, err
 }
 
 // TestRow 测一个渠道子行的连通性（new-api 的渠道测试，跑一次真实模型调
-// 用）：失败是结果不是错误。行须属于家族内且已建成。
-func (e *Keys) TestRow(ctx context.Context, callerId, rowId int) (bool, string, float64, error) {
+// 用；model 空 = 站点自选，指定则测指定模型）：失败是结果不是错误。行须
+// 属于家族内且已建成。
+func (e *Keys) TestRow(ctx context.Context, callerId, rowId int, model string) (bool, string, float64, error) {
 	var sub models.SupplyKeyChannel
 	if err := e.Orm.WithContext(ctx).First(&sub, "id = ?", rowId).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -676,11 +690,11 @@ func (e *Keys) TestRow(ctx context.Context, callerId, rowId int) (bool, string, 
 	if !containsInt(scope, keyRow.OwnerUserId) {
 		return false, "", 0, verrf("渠道不存在")
 	}
-	return e.testRowCore(ctx, &sub)
+	return e.testRowCore(ctx, &sub, model)
 }
 
 // AdminTestRow 后台「密钥管理」的渠道测试：同核心，无可见域过滤。
-func (e *Keys) AdminTestRow(ctx context.Context, rowId int) (bool, string, float64, error) {
+func (e *Keys) AdminTestRow(ctx context.Context, rowId int, model string) (bool, string, float64, error) {
 	var sub models.SupplyKeyChannel
 	if err := e.Orm.WithContext(ctx).First(&sub, "id = ?", rowId).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -689,11 +703,11 @@ func (e *Keys) AdminTestRow(ctx context.Context, rowId int) (bool, string, float
 		e.Log.Errorf("nasub admin key test row: %s", err)
 		return false, "", 0, err
 	}
-	return e.testRowCore(ctx, &sub)
+	return e.testRowCore(ctx, &sub, model)
 }
 
 // testRowCore 渠道测试核心（行由调用方定位与鉴权）。
-func (e *Keys) testRowCore(ctx context.Context, sub *models.SupplyKeyChannel) (bool, string, float64, error) {
+func (e *Keys) testRowCore(ctx context.Context, sub *models.SupplyKeyChannel, model string) (bool, string, float64, error) {
 	if sub.State != models.SupplyKeyChannelCreated || sub.NewapiChannelId == nil {
 		return false, "", 0, verrf("渠道尚未建成，无法测试")
 	}
@@ -709,7 +723,7 @@ func (e *Keys) testRowCore(ctx context.Context, sub *models.SupplyKeyChannel) (b
 	if err != nil {
 		return false, "", 0, verrf("%s", MaskClientErr(err))
 	}
-	ok, msg, secs, err := client.TestChannel(ctx, *sub.NewapiChannelId, newapi.TestOptions{})
+	ok, msg, secs, err := client.TestChannel(ctx, *sub.NewapiChannelId, newapi.TestOptions{Model: model})
 	if err != nil {
 		return false, "", 0, verrf("%s", MaskClientErr(err))
 	}

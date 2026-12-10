@@ -167,8 +167,7 @@ type statTriple struct {
 	Quota, Rpm, Tpm int64
 }
 
-// reuse notes this round's stat answer for siteID and answers whether the
-// usage series may be carried from the previous read: the fingerprint has
+// reuse answers whether the last successful usage series can be carried: its fingerprint has
 // not moved and the hour floor (every slice boundary) is the same one the
 // series was read under.
 func (f *FetchState) reuse(siteID int64, t statTriple, hour int64) bool {
@@ -178,18 +177,21 @@ func (f *FetchState) reuse(siteID int64, t statTriple, hour int64) bool {
 		f.stat, f.hour = map[int64]statTriple{}, map[int64]int64{}
 	}
 	same := f.stat[siteID] == t && f.hour[siteID] == hour
-	f.stat[siteID] = t
 	return same
 }
 
 // fetched records that siteID's usage series was read under hour.
-func (f *FetchState) fetched(siteID, hour int64) {
+func (f *FetchState) fetched(siteID, hour int64, stat statTriple) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.hour == nil {
 		f.hour = map[int64]int64{}
 	}
+	if f.stat == nil {
+		f.stat = map[int64]statTriple{}
+	}
 	f.hour[siteID] = hour
+	f.stat[siteID] = stat
 }
 
 // RoundWith carries the writer's FetchState across rounds: with it a site
@@ -240,9 +242,7 @@ func RoundWith(ctx context.Context, targets []Target, prev *Package, fs *FetchSt
 	}
 	wg.Wait()
 
-	for _, s := range results {
-		pkg.Sites = append(pkg.Sites, s)
-	}
+	pkg.Sites = append(pkg.Sites, results...)
 	// Summed in fetch order (before the sort), as the totals always were.
 	pkg.Totals = TotalsOf(results)
 	sort.Slice(pkg.Sites, func(i, j int) bool { return pkg.Sites[i].SiteID < pkg.Sites[j].SiteID })
@@ -298,20 +298,22 @@ func fetchSite(ctx context.Context, t Target, prev SiteBoard, cardStart, chartSt
 
 	rows, err := t.Client.QuotaData(fctx, dayStart.Unix(), end)
 	if err != nil {
-		if !statOK {
-			// Neither call answered: keep the previous numbers, marked stale,
-			// so the page ages the site instead of zeroing it.
-			if prev.SiteID == t.Id && hasBoardData(prev) {
-				kept := prev
-				kept.Up, kept.Stale = false, true
-				return kept
+		if prev.SiteID == t.Id {
+			kept := prev
+			kept.Name, kept.Up, kept.Stale = t.Name, statOK, true
+			if statOK {
+				kept.Rpm, kept.Tpm = triple.Rpm, triple.Tpm
 			}
-			s.Up, s.Stale = false, true
+			return kept
+		}
+		s.Stale = true
+		if !statOK {
+			s.Up = false
 		}
 		return s
 	}
-	if fs != nil {
-		fs.fetched(t.Id, hourFloor)
+	if fs != nil && statOK {
+		fs.fetched(t.Id, hourFloor, triple)
 	}
 
 	// The quota_data slice owns the cards when it answers: it has the true
@@ -451,13 +453,6 @@ func capSeries(rows []ModelHour) []ModelHour {
 		return out[i].Model < out[j].Model
 	})
 	return out
-}
-
-// hasBoardData reports the row carries anything worth aging on the page —
-// cards numbers or either series.
-func hasBoardData(s SiteBoard) bool {
-	return s.Requests != 0 || s.Tokens != 0 || s.QuotaUsd != 0 ||
-		len(s.Series) != 0 || len(s.Daily) != 0
 }
 
 // staleSite carries an unfetchable site's previous row forward, flagged: the

@@ -184,6 +184,10 @@ func (e *Sites) SetRuleStatus(ctx context.Context, siteId int, channelType strin
 // 在——展示面的虚拟行没被落过库）按面值 1；目录停用的分类行仍在库，折扣
 // 照常生效——停用只撤「推送」，不追溯存量渠道的账。折扣 0（免结算）是合
 // 法值，与「不在明细=1」严格区分。
+//
+// 注意：这是**推送/展示口径**。结算出账（Settlements.computeDay）自
+// 2026-12 起改走「用户折扣分组（组启用）> 推送规则（行启停不参与）> 面值」
+// 的链——结算折扣不再与本函数对齐，规则停用行的折扣也照算。
 func (e *Sites) EffectiveRate(ctx context.Context, siteId int, channelType, model string) (float64, error) {
 	var row models.SitePushRule
 	err := e.Orm.WithContext(ctx).Where("site_id = ? AND channel_type = ?", siteId, channelType).

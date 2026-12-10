@@ -34,15 +34,26 @@
           <el-table-column :label="$t('nasub.settlements.colUsage')" min-width="120" align="right">
             <template #default="{ row }">${{ money(row.usageUsd) }}</template>
           </el-table-column>
-          <!-- 状态：未结算（worker 天天出的消耗账）/ 已结算（带该次结算金
-               额；工作台只读，明细口径走后台结算单） -->
-          <el-table-column :label="$t('nasub.settlements.colStatus')" min-width="150">
+          <!-- 状态：未结算（worker 天天出的消耗账）/ 已结算（挂在某次结算
+               单上；金额与汇率见后两列，工作台只读） -->
+          <el-table-column :label="$t('nasub.settlements.colStatus')" min-width="90">
             <template #default="{ row }">
-              <template v-if="row.settled">
-                <el-tag size="small" type="success">{{ $t('nasub.settlements.statusSettled') }}</el-tag>
-                <span class="settled-amount">¥{{ formatCny(row.settlementAmount) }}</span>
-              </template>
+              <el-tag v-if="row.settled" size="small" type="success">{{ $t('nasub.settlements.statusSettled') }}</el-tag>
               <el-tag v-else size="small" type="info">{{ $t('nasub.settlements.statusUnsettled') }}</el-tag>
+            </template>
+          </el-table-column>
+          <!-- 结算金额与汇率：该账单被结进哪次结算单的母表口径（未结行无
+               此事实，占位 —） -->
+          <el-table-column :label="$t('nasub.settlements.colSettleAmount')" min-width="130" align="right">
+            <template #default="{ row }">
+              <span v-if="row.settled" class="settled-amount">¥{{ formatCny(row.settlementAmount) }}</span>
+              <span v-else class="muted">—</span>
+            </template>
+          </el-table-column>
+          <el-table-column :label="$t('nasub.settlements.colExchangeRate')" min-width="90" align="right">
+            <template #default="{ row }">
+              <span v-if="row.settled">{{ row.exchangeRate }}</span>
+              <span v-else class="muted">—</span>
             </template>
           </el-table-column>
           <el-table-column :label="$t('nasub.settlements.colUpdatedAt')" min-width="150">

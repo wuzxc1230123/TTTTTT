@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -18,8 +20,10 @@ func upload3(t *testing.T, db *gorm.DB, f *fakeChannelSite, split int) int {
 	t.Helper()
 	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5", "glm-4")
+	// 明细是白名单：两行都启用 = 两个模型都可推
 	siteId := enabledSiteWithRule(t, db, f.URL, "vip", split, []dto.SiteRuleModel{
 		{Model: "claude-opus-4-5", Rate: 0.8, Enabled: true},
+		{Model: "glm-4", Rate: 1, Enabled: true},
 	})
 	res, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
 		ChannelType: "anthropic", Models: []string{"claude-opus-4-5", "glm-4"}, Mode: models.SupplyKeyModeBatch,
@@ -79,9 +83,9 @@ func TestKeyPushSweepAggregatesBySplit(t *testing.T) {
 		first.Channel.Tag == "" || first.Channel.Name == "" || first.Channel.Remark == "" {
 		t.Fatalf("first chunk channel = %+v", first.Channel)
 	}
-	// 模型 = 目录启用名单剔除规则停用行：glm-4 不在明细 = 面值推送，保留
+	// 模型 = 明细启用行 ∩ 目录：opus 与 glm 都在明细启用行里
 	if first.Channel.Models != "claude-opus-4-5,glm-4" {
-		t.Fatalf("first chunk models = %q, want directory minus rule-blocked", first.Channel.Models)
+		t.Fatalf("first chunk models = %q, want rule-enabled lines", first.Channel.Models)
 	}
 	// 块内两行共享块首行的推送名与站点渠道 id；第 3 把留在 pending 攒着等
 	subs := loadSubs(t, db)
@@ -254,8 +258,8 @@ func TestKeyPushConfirmedRejectionFails(t *testing.T) {
 	}
 }
 
-// 歧义失败（5xx）且按名找不到：退回 pending 走退避；次数到顶转终态。
-func TestKeyPushAmbiguousRetriesThenFails(t *testing.T) {
+// Unknown creates retain their frozen batch and keep recovering at capped backoff.
+func TestKeyPushAmbiguousRetriesKeepRecovery(t *testing.T) {
 	f := newFakeChannelSite(t)
 	f.status = 500
 	db := keysDB(t)
@@ -277,7 +281,7 @@ func TestKeyPushAmbiguousRetriesThenFails(t *testing.T) {
 		}
 	}
 
-	// 第七次失败仍在重试（attempts 7 < 8），第八次转终态
+	// Reaching the old retry limit must not abandon a possibly created channel.
 	if err := db.Model(&models.SupplyKeyChannel{}).Where("1=1").
 		Updates(map[string]interface{}{"attempts": 7}).Error; err != nil {
 		t.Fatalf("set attempts: %v", err)
@@ -286,8 +290,8 @@ func TestKeyPushAmbiguousRetriesThenFails(t *testing.T) {
 	resetSiteGuard()
 	push.ProcessGroup(context.Background(), subs[0].SiteId, ruleId)
 	subs = loadSubs(t, db)
-	if subs[0].State != models.SupplyKeyChannelFailed || !strings.Contains(subs[0].LastError, "重试已耗尽") {
-		t.Fatalf("exhausted row = %s err %q", subs[0].State, subs[0].LastError)
+	if subs[0].State != models.SupplyKeyChannelPending || subs[0].Attempts != 8 || subs[0].PushBatchName == "" {
+		t.Fatalf("unknown batch was abandoned: state=%s attempts=%d batch=%q", subs[0].State, subs[0].Attempts, subs[0].PushBatchName)
 	}
 }
 
@@ -387,8 +391,9 @@ func TestKeyPushOfflineDuringFlight(t *testing.T) {
 	const NOW = int64(1_800_000_000)
 	if err := db.Model(&models.SupplyKeyChannel{}).Where("1=1").
 		Updates(map[string]interface{}{
-			"state":           models.SupplyKeyChannelPushing,
-			"next_attempt_at": NOW + models.SupplyKeyChannelLeaseSec,
+			"state":            models.SupplyKeyChannelPushing,
+			"next_attempt_at":  NOW + models.SupplyKeyChannelLeaseSec,
+			"push_lease_token": "direct-claim",
 		}).Error; err != nil {
 		t.Fatalf("claim: %v", err)
 	}
@@ -433,13 +438,11 @@ func TestKeyPushOfflineAfterCreate(t *testing.T) {
 	const NOW = int64(1_800_000_000)
 	if err := db.Model(&models.SupplyKeyChannel{}).Where("id = ?", subs[0].Id).
 		Updates(map[string]interface{}{
-			"state":           models.SupplyKeyChannelPushing,
-			"next_attempt_at": NOW + models.SupplyKeyChannelLeaseSec,
+			"state":            models.SupplyKeyChannelPushing,
+			"next_attempt_at":  NOW + models.SupplyKeyChannelLeaseSec,
+			"push_lease_token": "direct-claim",
 		}).Error; err != nil {
 		t.Fatalf("claim: %v", err)
-	}
-	if err := keysSvc(db).Offline(context.Background(), 7, subs[0].SupplyKeyId); err != nil {
-		t.Fatalf("offline: %v", err)
 	}
 	var row models.SupplyKeyChannel
 	if err := db.First(&row, "id = ?", subs[0].Id).Error; err != nil {
@@ -455,6 +458,19 @@ func TestKeyPushOfflineAfterCreate(t *testing.T) {
 	if err := db.First(&site, "id = ?", siteId).Error; err != nil {
 		t.Fatalf("site: %v", err)
 	}
+	// Withdraw while the POST is already in flight, after pushChunk's lookup.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/channel/" {
+			if err := keysSvc(db).Offline(context.Background(), 7, row.SupplyKeyId); err != nil {
+				t.Errorf("withdraw during create: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+		}
+		f.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer upstream.Close()
+	site.BaseUrl = upstream.URL
 	client, err := SiteClient(db, box, site)
 	if err != nil {
 		t.Fatalf("client: %v", err)
@@ -467,7 +483,7 @@ func TestKeyPushOfflineAfterCreate(t *testing.T) {
 	push.nowf = func() int64 { return NOW }
 	resetSiteGuard()
 	push.pushChunk(context.Background(), client, siteId, 14, []models.SupplyKeyChannel{row},
-		map[int]models.SupplyKey{keyRow.Id: keyRow}, box)
+		map[int]models.SupplyKey{keyRow.Id: keyRow}, box, "direct-claim")
 
 	if err := db.First(&row, "id = ?", subs[0].Id).Error; err != nil {
 		t.Fatalf("reload: %v", err)
@@ -584,13 +600,13 @@ func TestClearKeysDirtyCAS(t *testing.T) {
 		t.Fatalf("stamp: %v", err)
 	}
 	if err := db.Model(&models.SupplyKeyChannel{}).Where("id = ?", subs[0].Id).
-		Update("keys_dirty", true).Error; err != nil {
+		Updates(map[string]interface{}{"keys_dirty": true, "update_lease_token": "cas-test"}).Error; err != nil {
 		t.Fatalf("dirty: %v", err)
 	}
 
 	push := keyPushSvc(db)
 	push.clearKeysDirty(context.Background(), subs[0].NewapiChannelId,
-		map[int]int64{subs[0].SupplyKeyId: 99})
+		map[int]int64{subs[0].SupplyKeyId: 99}, "cas-test")
 	var row models.SupplyKeyChannel
 	if err := db.First(&row, "id = ?", subs[0].Id).Error; err != nil {
 		t.Fatalf("reload: %v", err)
@@ -599,7 +615,7 @@ func TestClearKeysDirtyCAS(t *testing.T) {
 		t.Fatal("stale version must keep keys_dirty")
 	}
 	push.clearKeysDirty(context.Background(), subs[0].NewapiChannelId,
-		map[int]int64{subs[0].SupplyKeyId: 100})
+		map[int]int64{subs[0].SupplyKeyId: 100}, "cas-test")
 	if err := db.First(&row, "id = ?", subs[0].Id).Error; err != nil {
 		t.Fatalf("reload: %v", err)
 	}

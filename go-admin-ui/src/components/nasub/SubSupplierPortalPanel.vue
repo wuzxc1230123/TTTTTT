@@ -16,6 +16,18 @@
                 <el-option :label="$t('nasub.subSupplierPortal.statusDisabled')" value="1" />
               </el-select>
             </el-form-item>
+            <!-- 创建时间窗：精确到秒。默认起 00:00:00、止 23:59:59；后端把 to 端
+                 当闭区间末秒处理（+1s 补足 datetime(3) 毫秒） -->
+            <el-form-item :label="$t('nasub.requestLogs.time')" class="is-wide">
+              <el-date-picker
+                v-model="table.query.createdRange"
+                type="datetimerange"
+                value-format="X"
+                :default-time="[new Date(2000, 0, 1, 0, 0, 0), new Date(2000, 0, 1, 23, 59, 59)]"
+                clearable
+                @change="table.search()"
+              />
+            </el-form-item>
           </template>
 
           <template #toolbar>
@@ -66,11 +78,11 @@
     </el-row>
 
     <el-dialog v-model="keysVisible" :title="`${$t('nasub.keysPortal.manage')} · ${keysSupplier?.username || ''}`" width="90%" append-to-body destroy-on-close>
-      <KeysPortalPanel v-if="keysVisible && keysSupplier" :key="keysSupplier.id" :supplier-id="keysSupplier.id" />
+      <SubSupplierKeysPanel v-if="keysVisible && keysSupplier" :key="keysSupplier.id" :supplier-id="keysSupplier.id" />
     </el-dialog>
 
     <el-dialog v-model="logsVisible" :title="`${$t('nasub.requestLogs.title')} · ${logsSupplier?.username || ''}`" width="90%" append-to-body destroy-on-close>
-      <RequestLogsPanel v-if="logsVisible && logsSupplier" :key="logsSupplier.id" portal :supplier-id="logsSupplier.id" />
+      <SubSupplierPortalLogsPanel v-if="logsVisible && logsSupplier" :key="logsSupplier.id" :supplier-id="logsSupplier.id" />
     </el-dialog>
 
     <!-- 创建弹窗：用户名/密码必填、昵称可选；角色固定「子供应商」、折扣
@@ -151,8 +163,8 @@ import type { FormInstance, FormRules } from 'element-plus'
 import { ElMessage } from 'element-plus'
 
 import ProTable from '@/components/ProTable/index.vue'
-import KeysPortalPanel from '@/components/nasub/KeysPortalPanel.vue'
-import RequestLogsPanel from '@/components/nasub/RequestLogsPanel.vue'
+import SubSupplierKeysPanel from '@/components/nasub/SubSupplierKeysPanel.vue'
+import SubSupplierPortalLogsPanel from '@/components/nasub/SubSupplierPortalLogsPanel.vue'
 import DateCell from '@/components/DateCell/index.vue'
 import { useTable } from '@/composables'
 import {
@@ -171,13 +183,15 @@ defineOptions({ name: 'NaSubSubSupplierPortalPanel' })
 
 const { t } = useI18n()
 
-const table = useTable<SubSupplierItem, { keyword?: string; status?: string }>({
+const table = useTable<SubSupplierItem, { keyword?: string; status?: string; createdRange?: string[] }>({
   api: q => listPortalSubSuppliers({
-    keyword: q.keyword, status: q.status, pageIndex: q.pageIndex, pageSize: q.pageSize
+    keyword: q.keyword, status: q.status,
+    createdFrom: q.createdRange?.[0], createdTo: q.createdRange?.[1],
+    pageIndex: q.pageIndex, pageSize: q.pageSize
   }),
   idKey: 'id',
   // 状态筛选默认「启用」：进页面先看在用的子供应商
-  defaultQuery: () => ({ keyword: undefined, status: '2' })
+  defaultQuery: () => ({ keyword: undefined, status: '2', createdRange: undefined })
 })
 
 const logsVisible = ref(false)

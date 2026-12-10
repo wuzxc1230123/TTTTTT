@@ -3,9 +3,22 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 )
+
+type brokenReportWriter struct{}
+
+func (brokenReportWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestTextOutputFailureIsReturned(t *testing.T) {
+	root := fixture(t, map[string]string{})
+	if _, err := run(brokenReportWriter{}, root, options{}, false); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("report write failure was lost: %v", err)
+	}
+}
 
 // Acceptance 14b, second half: the WARN check on its own leaves the exit code
 // at zero. If it did not, the first person it misjudged would silence it, and a

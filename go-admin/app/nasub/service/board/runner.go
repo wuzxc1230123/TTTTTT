@@ -2,7 +2,9 @@ package board
 
 import (
 	"context"
+	"fmt"
 	"log"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service"
+	"go-admin/app/nasub/service/syncinfra"
 )
 
 // RoundEvery is the writer's cadence: one fetch-store pass per interval,
@@ -35,6 +38,7 @@ type Runner struct {
 	// call still converts USD with its last known unit (the pool row's
 	// cached column in the old system).
 	unitCache map[int64]float64
+	lease     *syncinfra.Lease
 	running   atomic.Bool
 	stop      chan struct{}
 	stopOnce  sync.Once
@@ -42,11 +46,13 @@ type Runner struct {
 
 // NewRunner builds the writer; Start drives it (in its own goroutine).
 func NewRunner(orm *gorm.DB) *Runner {
+	host, _ := os.Hostname()
 	return &Runner{
 		orm:       orm,
 		Every:     RoundEvery,
 		fs:        &FetchState{},
 		unitCache: map[int64]float64{},
+		lease:     syncinfra.NewLease(orm, fmt.Sprintf("%s:%d:%d:board", host, os.Getpid(), time.Now().UnixNano()), syncinfra.LeaseSlotBoard),
 		stop:      make(chan struct{}),
 	}
 }
@@ -54,18 +60,26 @@ func NewRunner(orm *gorm.DB) *Runner {
 // Start runs rounds on the ticker; the first round answers immediately so a
 // restart repopulates the board without waiting a full interval.
 func (r *Runner) Start() {
+	r.StartContext(context.Background())
+}
+
+// StartContext runs until either the runner is stopped or the host is shutting
+// down.
+func (r *Runner) StartContext(parent context.Context) {
 	if r.orm == nil {
 		return
 	}
 	ticker := time.NewTicker(r.Every)
 	defer ticker.Stop()
-	r.round()
+	r.round(parent)
 	for {
 		select {
+		case <-parent.Done():
+			return
 		case <-r.stop:
 			return
 		case <-ticker.C:
-			r.round()
+			r.round(parent)
 		}
 	}
 }
@@ -82,7 +96,7 @@ func (r *Runner) Stop() { r.stopOnce.Do(func() { close(r.stop) }) }
 // forced. A round that finds no sites still writes the empty package — the
 // page's 空态 beats a package that outlives its sites. A round that would
 // overlap the previous one (sites slow, interval short) is skipped.
-func (r *Runner) round() {
+func (r *Runner) round(parent context.Context) {
 	if r.orm == nil {
 		return
 	}
@@ -90,20 +104,42 @@ func (r *Runner) round() {
 		return
 	}
 	defer r.running.Store(false)
-	ctx, cancel := context.WithTimeout(context.Background(), roundCap)
+	if r.lease != nil && !r.lease.Acquire(time.Now().Unix()) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, roundCap)
 	defer cancel()
+	if r.lease != nil {
+		var stop context.CancelFunc
+		ctx, stop = r.lease.KeepAlive(ctx)
+		defer stop()
+	}
 
-	targets := r.targets(ctx)
-	prev, _, _ := Load(ctx, r.orm)
+	targets, err := r.targets(ctx)
+	if err != nil {
+		log.Printf("board pass: targets: %v", err)
+		return // an unreadable site set must never replace the cache with an empty board
+	}
+	prev, _, _, err := LoadStrict(ctx, r.orm)
+	if err != nil {
+		log.Printf("board pass: load cache: %v", err)
+		return
+	}
 	pkg := RoundWith(ctx, targets, prev, r.fs)
 	if SameContent(prev, pkg) {
-		if err := Touch(ctx, r.orm); err != nil {
+		if r.lease != nil && !r.lease.Renew(time.Now().Unix()) {
+			return
+		}
+		if err := TouchLeased(ctx, r.orm, r.lease); err != nil {
 			log.Printf("board pass: touch: %v", err)
 		}
 		return
 	}
 	pkg.GeneratedAt = time.Now().Unix()
-	if err := Save(ctx, r.orm, pkg); err != nil {
+	if r.lease != nil && !r.lease.Renew(time.Now().Unix()) {
+		return // another replica took over while remote sites were being read
+	}
+	if err := SaveLeased(ctx, r.orm, pkg, r.lease); err != nil {
 		log.Printf("board pass: save: %v", err)
 	}
 }
@@ -113,18 +149,15 @@ func (r *Runner) round() {
 // and read its quota unit off /api/status. A site that fails any of this is
 // carried with a nil Client — RoundWith keeps its previous numbers stale
 // instead of dropping it.
-func (r *Runner) targets(ctx context.Context) []Target {
+func (r *Runner) targets(ctx context.Context) ([]Target, error) {
 	box, err := runtime.MasterBox()
 	if err != nil {
-		// 主密钥未配置：谁都打不开，空包让页面走空态（与「无站点」同口径）。
-		log.Printf("board pass: master key unavailable: %v", err)
-		return nil
+		return nil, fmt.Errorf("master key unavailable: %w", err)
 	}
 	var rows []models.Site
 	if err := r.orm.WithContext(ctx).Model(&models.Site{}).
 		Where("enabled = ?", true).Order("id ASC").Find(&rows).Error; err != nil {
-		log.Printf("board pass: list sites: %v", err)
-		return nil
+		return nil, err
 	}
 	targets := make([]Target, 0, len(rows))
 	for _, row := range rows {
@@ -159,5 +192,5 @@ func (r *Runner) targets(ctx context.Context) []Target {
 		}
 		targets = append(targets, t)
 	}
-	return targets
+	return targets, nil
 }

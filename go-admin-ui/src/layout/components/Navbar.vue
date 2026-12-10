@@ -265,6 +265,11 @@ export default {
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
+          // 行高必须显式给足：normalize.css 的 html line-height:1.15 传下来，
+          // 14px 行盒装不下 Helvetica 的 g/y 下降部，overflow:hidden（为横向
+          // 省略号而挂）会连带把字尾底部裁掉。1.5 让墨迹收回盒内，胶囊里的
+          // 垂直居中由 flex 承担，行高变大不影响布局。
+          line-height: 1.5;
         }
 
         .ri-arrow-down-s-fill {

@@ -11,21 +11,26 @@ package dto
 
 // SettlementGetPageReq 结算清单搜索：keyword 对供应商用户名/昵称模糊匹配
 // （全库面；单供应商面不适用）；start/end 收窄账单日（含端点，空 = 不限，
-// 两端须同空或同填，2006-01-02，UTC 日）。
+// 两端须同空或同填，2006-01-02，UTC 日）；settled 收窄结算状态（nil = 不
+// 限，全库面收前端参数、单供应商面由服务端写死，工作台面不透传）。
 type SettlementGetPageReq struct {
 	Pagination `search:"-"`
 	Keyword    string `form:"keyword"`
 	Start      string `form:"start"`
 	End        string `form:"end"`
+	Settled    *bool  `form:"settled"`
 }
 
 // SupplierSettlementGetPageReq 单供应商的账单清单（供应商管理页行上的
-// 「结算」弹窗）：id 是 sys_user.user_id。
+// 「结算」与「结算记录」弹窗）：id 是 sys_user.user_id；settled 收窄结算
+// 状态（nil = 不限）——「结算」弹窗传 false 只办未结，「结算记录」弹窗
+// 按状态筛（缺省 = 不限，与全库清单同参名同口径）。
 type SupplierSettlementGetPageReq struct {
 	Pagination `search:"-"`
 	Id         int    `uri:"id"`
 	Start      string `form:"start"`
 	End        string `form:"end"`
+	Settled    *bool  `form:"settled"`
 }
 
 // SettlementIdReq 定位一张账单（明细）。
@@ -194,8 +199,14 @@ type SettlementRecomputeView struct {
 // SettlementItemView 账单里的一条模型明细：模型 / 用量 / 加权有效折扣
 // （amount/usage，展示值）。折后金额不出账单面——那是结算时输入汇率才
 // 出现的结算金额（= 汇率 × 用量 × 折扣，只存结算单子表）。
+//
+// 工作台面（PortalItems）按消耗发生者拆行：子供应商的消耗在账单里已并入
+// 供应商，明细用 OwnerUserId/OwnerName 把每行署名回各自账号，前端按其分
+// 组展示（供应商/子供应商各自成组）。后台面两字段留空 = 单一归属平铺。
 type SettlementItemView struct {
 	ModelName string  `json:"modelName"`
 	UsageUsd  float64 `json:"usageUsd"`
 	Rate      float64 `json:"rate"`
+	OwnerUserId int    `json:"ownerUserId,omitempty"`
+	OwnerName   string `json:"ownerName,omitempty"`
 }

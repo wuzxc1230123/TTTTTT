@@ -20,7 +20,7 @@ type ChannelTypes struct {
 // List
 //
 //	@Summary      渠道分类清单
-//	@Description  全部分类（启用 + 停用），按 sort,id 排序；模型配置菜单、站点推送规则与管理页共用。上传页的分类候选不走这里（SupplierGuard 挡供应商）——工作台走 GET /nasub/upload-options
+//	@Description  全部分类（启用 + 停用），按 sort,id 排序；模型配置菜单、站点推送规则与管理页共用。上传页的分类候选不走这里（SupplierGuard 挡供应商）——工作台走 GET /nasub/upload-options；工作台「密钥管理」页的分类筛选（全量目录）走 GET /nasub/channel-type-options，挂的是同一个处理器
 //	@Tags         nasub-channel-types
 //	@Security     Bearer
 //	@Success      200  {object} response.Response

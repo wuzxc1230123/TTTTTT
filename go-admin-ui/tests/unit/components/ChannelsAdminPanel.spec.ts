@@ -29,10 +29,10 @@ vi.mock('@/api/nasub', () => ({
 const row = (over: Record<string, unknown> = {}) => ({
   id: 1, supplyKeyId: 11, submitId: 'req-a', label: '批次一-20261209-120000-abcdef',
   ownerName: 'alpha', siteId: 1, siteName: '主站', state: 'created', groupName: 'vip',
-  models: 3, split: 1, newapiChannelId: 101, channelName: 'c1', attempts: 0,
-  lastError: '', updatedAt: 1765300000, wantStatus: 1, statusDirty: false,
+  models: 3, modelNames: ['claude-opus-4-5'], split: 1, newapiChannelId: 101, channelName: 'c1',
+  attempts: 0, lastError: '', updatedAt: 1765300000, wantStatus: 1, statusDirty: false,
   excluded: false, keysDirty: false, configDirty: false,
-  cachedStatus: 1, cachedUsedQuota: 0, usedUsd: 0, remoteDeleted: false, ...over
+  cachedStatus: 1, cachedUsedQuota: 0, usedUsd: 0.01, remoteDeleted: false, ...over
 })
 
 /** count 可以超过 list 长度：让分页器相信还有下一页（翻页用例需要）。 */
@@ -102,10 +102,12 @@ beforeEach(() => {
 })
 
 describe('ChannelsAdminPanel', () => {
-  it('首拉带空过滤与分页，站点/分类选项按启用目录拉取', async() => {
+  it('首拉默认启用过滤，站点/分类选项按启用目录拉取', async() => {
     await mountPanel()
     expect(mocks.listAdminChannels).toHaveBeenCalledWith({
-      status: undefined, siteName: undefined, channelType: undefined, identifier: undefined,
+      status: 1, siteName: undefined, channelType: undefined,
+      label: undefined, channelName: undefined, owner: undefined,
+      start: undefined, end: undefined,
       pageIndex: 1, pageSize: 10
     })
     expect(mocks.listSites).not.toHaveBeenCalled()
@@ -122,6 +124,9 @@ describe('ChannelsAdminPanel', () => {
     expect(text).toContain('alpha')
 
     expect(text).toContain('beta')
+    // 模型列（冻结名单）与额度列（日志口径折美元）
+    expect(text).toContain('claude-opus-4-5')
+    expect(text).toContain('$0.01')
     // 状态标签与失败错误红色点名、已建成行带站点渠道号
 
     expect(text).toContain('站点拒绝')

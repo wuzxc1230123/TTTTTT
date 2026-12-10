@@ -6,16 +6,22 @@
 package syncinfra
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"sync"
 	"time"
 
 	plog "github.com/go-admin-team/go-admin-core/v2/logger"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
-// LeaseTTL is the lease's lifetime without a heartbeat; a holder refreshes
-// it every round, a crashed holder loses it within the TTL.
-const LeaseTTL = 30 * time.Second
+// LeaseTTL is the lease's lifetime without a heartbeat. Long remote calls
+// refresh it between bounded chunks; a crashed holder is recoverable after
+// this interval.
+const LeaseTTL = 2 * time.Minute
 
 // LeaseSlot 是租约行的槽位：每个后台舰队占一行，互不挤占。共抢一行时，
 // 节拍快的舰队每轮续租，节拍慢的几乎总在 TTL 内撞墙——整轮整轮地让路。
@@ -24,6 +30,7 @@ const (
 	LeaseSlotPush   int64 = 1 // 渠道推送（sweep 与生命周期对账）
 	LeaseSlotKeyLog int64 = 2 // 密钥请求日志同步
 	LeaseSlotSettle int64 = 3 // 结算出账（每日按天按模型重算对账）
+	LeaseSlotBoard  int64 = 4 // 首页看板单写者
 )
 
 // ErrLeaseLost is answered by Refresh when another instance took over —
@@ -40,13 +47,14 @@ type WorkerLease struct {
 
 func (*WorkerLease) TableName() string { return "nasub_worker_lease" }
 
-// Lease is the per-process handle: identity is fixed, held-ness is checked
-// against the DB every round.
+// Lease is a process handle with a fresh fencing identity for every round.
 type Lease struct {
-	orm  *gorm.DB
-	who  string
-	row  int64
-	held bool
+	mu    sync.Mutex
+	orm   *gorm.DB
+	who   string
+	row   int64
+	held  bool
+	owner string // Unique per round; checkpoint writes use this generation.
 }
 
 // NewLease builds the handle for one fleet slot; identity distinguishes
@@ -55,28 +63,56 @@ func NewLease(orm *gorm.DB, who string, slot int64) *Lease {
 	return &Lease{orm: orm, who: who, row: slot}
 }
 
-// Acquire tries to take (or extend) the lease for this round. true = this
-// process is the writer for the next TTL; false = someone else holds it.
-// The CAS update is the whole protocol: exactly one UPDATE moves HeldUntil.
-// 轮内随时可再调（持有者命中 holder = 自己即续期）——长轮用它续租，别让
-// 一轮跑过 TTL 被别的实例截胡。
+// Acquire starts a new round and tries to take the lease. Call Renew inside a
+// round; a holder that lost ownership must not reacquire midway through the
+// same round after another process has started work.
 func (l *Lease) Acquire(now int64) bool {
-	until := now + int64(LeaseTTL/time.Second)
-	// 空行自举：先补行（主键防并发双插），再 CAS
-	if err := l.orm.Where("id = ?", l.row).FirstOrCreate(&WorkerLease{ID: l.row, HeldUntil: 0}).Error; err != nil {
-		// 读不了库：沿用进程内的旧结论，别抖——但要喊出来：租约表缺失/库
-		// 不可用时整支舰队每轮静默让路（推送不推、日志不同步），没有这行
-		// 日志就只剩「worker 好像没跑」的谜面。
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.held = false
+	if err := l.orm.Clauses(clause.OnConflict{DoNothing: true}).Create(&WorkerLease{ID: l.row}).Error; err != nil {
 		plog.Errorf("nasub worker lease %d bootstrap: %s", l.row, err)
-		return l.held
+		return false
 	}
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		plog.Errorf("nasub worker lease token: %s", err)
+		return false
+	}
+	owner := l.who + ":" + hex.EncodeToString(random[:])
+	until := now + int64(LeaseTTL/time.Second)
 	res := l.orm.Model(&WorkerLease{}).
-		Where("id = ? AND (held_until <= ? OR holder = ?)", l.row, now, l.who).
-		Updates(map[string]interface{}{"held_until": until, "holder": l.who})
+		Where("id = ? AND (held_until <= ? OR holder = ?)", l.row, now, l.owner).
+		Updates(map[string]interface{}{"held_until": until, "holder": owner})
 	if res.Error != nil {
 		plog.Errorf("nasub worker lease %d acquire: %s", l.row, res.Error)
-		return l.held
+		return false
 	}
+	l.owner = owner
+	return l.verify(until)
+}
+
+// Renew extends a lease already acquired for the current round. Any database
+// error or ownership mismatch fails closed and permanently drops this round.
+func (l *Lease) Renew(now int64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.held {
+		return false
+	}
+	until := now + int64(LeaseTTL/time.Second)
+	res := l.orm.Model(&WorkerLease{}).
+		Where("id = ? AND holder = ? AND held_until > ?", l.row, l.owner, now).
+		Update("held_until", until)
+	if res.Error != nil {
+		plog.Errorf("nasub worker lease %d renew: %s", l.row, res.Error)
+		l.held = false
+		return false
+	}
+	return l.verify(until)
+}
+
+func (l *Lease) verify(until int64) bool {
 	// 判定不看 RowsAffected：MySQL 的 affected rows 是「变更行数」——同
 	// 一秒内的续租写的是同值（held_until/holder 都没变），恒报 0 行，拿它
 	// 当「租约易主」读，日志同步舰队的站点级续租（与轮首续租同秒、同值）
@@ -86,11 +122,40 @@ func (l *Lease) Acquire(now int64) bool {
 	var row WorkerLease
 	if err := l.orm.Where("id = ?", l.row).Take(&row).Error; err != nil {
 		plog.Errorf("nasub worker lease %d verify: %s", l.row, err)
-		return l.held
+		l.held = false
+		return false
 	}
-	l.held = row.Holder == l.who && row.HeldUntil >= until
+	l.held = row.Holder == l.owner && row.HeldUntil >= until
 	return l.held
 }
 
 // Held answers the last Acquire's verdict (a cheap guard between rounds).
-func (l *Lease) Held() bool { return l.held }
+func (l *Lease) Held() bool { l.mu.Lock(); defer l.mu.Unlock(); return l.held }
+
+// Slot and Holder let a checkpoint write fence itself in the same database
+// statement that commits it. A prior in-memory Held result is not a fence.
+func (l *Lease) Slot() int64    { return l.row }
+func (l *Lease) Holder() string { l.mu.Lock(); defer l.mu.Unlock(); return l.owner }
+
+// KeepAlive cancels the active round on lease loss. Stop it before Acquire.
+func (l *Lease) KeepAlive(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(LeaseTTL / 3)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if !l.Renew(time.Now().Unix()) {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return ctx, func() { cancel(); <-done }
+}

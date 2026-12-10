@@ -554,7 +554,8 @@ func TestStatusDirtyCASKeepsNewerIntent(t *testing.T) {
 	var row models.SupplyKeyChannel
 	db.First(&row, "id = ?", 1)
 	db.Model(&models.SupplyKeyChannel{}).Where("id = ?", 1).
-		Updates(map[string]interface{}{"want_status": 2, "status_dirty": true, "update_next_at": 1})
+		Updates(map[string]interface{}{"want_status": 2, "status_dirty": true, "update_next_at": 1, "update_lease_token": "stale-claim"})
+	row.UpdateLeaseToken = "stale-claim"
 	var keyRow models.SupplyKey
 	db.First(&keyRow, "id = ?", 1)
 	box, err := runtime.MasterBox()
@@ -570,7 +571,7 @@ func TestStatusDirtyCASKeepsNewerIntent(t *testing.T) {
 	}
 	// 行的内存副本 want=1（stale），下发的是 1——站点收到的也是 1
 	(&KeyPush{Service: logSvc(db)}).reconcileRow(ctx, client, site.Id, row,
-		map[int]models.SupplyKey{keyRow.Id: keyRow}, box, 1_800_000_000)
+		map[int]models.SupplyKey{keyRow.Id: keyRow}, box, 1_800_000_000, "stale-claim")
 
 	var after models.SupplyKeyChannel
 	db.First(&after, "id = ?", 1)
@@ -775,9 +776,20 @@ func TestKeyTestRow(t *testing.T) {
 
 	var sub models.SupplyKeyChannel
 	db.First(&sub, "id = ?", 1)
-	ok, msg, _, err := keySvcOf(db).TestRow(context.Background(), 7, sub.Id)
+	ok, msg, _, err := keySvcOf(db).TestRow(context.Background(), 7, sub.Id, "claude-opus-4-5")
 	if err != nil || !ok || msg != "测试通过" {
 		t.Fatalf("test row = ok %v msg %q err %v", ok, msg, err)
+	}
+	// 指定模型透传站点（模型测试弹窗逐模型调用）
+	if f.testModel != "claude-opus-4-5" {
+		t.Fatalf("test model = %q, want claude-opus-4-5", f.testModel)
+	}
+	// 空 model = 站点自选，不带 model 查询参数
+	if _, _, _, err := keySvcOf(db).TestRow(context.Background(), 7, sub.Id, ""); err != nil {
+		t.Fatalf("test row default model: %v", err)
+	}
+	if f.testModel != "" {
+		t.Fatalf("default test model = %q, want empty", f.testModel)
 	}
 	// 未建成的行不可测
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
@@ -787,7 +799,7 @@ func TestKeyTestRow(t *testing.T) {
 	}
 	var pending models.SupplyKeyChannel
 	db.Where("supply_key_id = ?", 2).First(&pending)
-	if _, _, _, err := keySvcOf(db).TestRow(context.Background(), 7, pending.Id); err == nil ||
+	if _, _, _, err := keySvcOf(db).TestRow(context.Background(), 7, pending.Id, ""); err == nil ||
 		!strings.Contains(err.Error(), "尚未建成") {
 		t.Fatalf("pending row test: err = %v", err)
 	}
@@ -812,18 +824,24 @@ func TestWorkerLease(t *testing.T) {
 		t.Fatal("within TTL the second must still lose")
 	}
 	// TTL 过后易主
-	if !b.Acquire(NOW + 31) {
+	if !b.Acquire(NOW + int64(syncinfra.LeaseTTL/time.Second) + 1) {
 		t.Fatal("after TTL the second must take over")
 	}
-	if a.Acquire(NOW + 32) {
+	if a.Acquire(NOW + int64(syncinfra.LeaseTTL/time.Second) + 2) {
 		t.Fatal("original holder must stay out after takeover")
 	}
 	// 同秒续租（MySQL 变更行数的回归线）：轮首拿到租约后，轮内的站点级
 	// 续租在同一秒再调——写的是同值（held_until/holder 都没变），MySQL 的
 	// RowsAffected 恒报 0，曾把「续租成功」误读成「租约易主」，让日志同步
 	// 舰队每轮在第一个站点前整轮让路。续租必须仍报 true。
-	if !b.Acquire(NOW + 31) {
+	if !b.Renew(NOW + int64(syncinfra.LeaseTTL/time.Second) + 1) {
 		t.Fatal("same-second renewal must keep the lease")
+	}
+	if err := db.Migrator().DropTable(&syncinfra.WorkerLease{}); err != nil {
+		t.Fatalf("drop lease table: %v", err)
+	}
+	if b.Renew(NOW + int64(syncinfra.LeaseTTL/time.Second) + 2) {
+		t.Fatal("database error must fail closed instead of trusting cached ownership")
 	}
 }
 
@@ -1436,6 +1454,50 @@ func TestAdminChannelsList(t *testing.T) {
 		t.Fatalf("label filter = %d rows, want only req-c22", count)
 	}
 
+	// 渠道名/供应商模糊过滤：渠道名按推送名找回，供应商按用户名圈定归属
+	if err := db.Model(&models.SupplyKeyChannel{}).Where("id = ?", last.Id).
+		Update("channel_name", "auto-findme-n9").Error; err != nil {
+		t.Fatalf("rename channel: %v", err)
+	}
+	req = dto.AdminSupplyKeyChannelGetReq{ChannelName: "findme"}
+	if err := s.AdminChannels(context.Background(), req, &list, &count); err != nil {
+		t.Fatalf("channelName filter: %v", err)
+	}
+	if count != 1 || list[0].SubmitId != "req-c22" {
+		t.Fatalf("channelName filter = %d rows, want only req-c22", count)
+	}
+	req = dto.AdminSupplyKeyChannelGetReq{Owner: "alpha"}
+	if err := s.AdminChannels(context.Background(), req, &list, &count); err != nil {
+		t.Fatalf("owner filter: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("owner filter = %d, want alpha's 2 rows", count)
+	}
+	req = dto.AdminSupplyKeyChannelGetReq{Owner: "nobody"}
+	if err := s.AdminChannels(context.Background(), req, &list, &count); err != nil {
+		t.Fatalf("strange owner filter: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("strange owner filter = %d, want 0", count)
+	}
+
+	// 时间范围（渠道行 updated_at）：窗口外查空，覆盖窗口回全量
+	now := time.Now()
+	req = dto.AdminSupplyKeyChannelGetReq{Start: now.Add(-time.Hour).Unix(), End: now.Add(-time.Minute).Unix()}
+	if err := s.AdminChannels(context.Background(), req, &list, &count); err != nil {
+		t.Fatalf("stale window: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("stale window = %d, want 0", count)
+	}
+	req = dto.AdminSupplyKeyChannelGetReq{Start: now.Add(-time.Hour).Unix()}
+	if err := s.AdminChannels(context.Background(), req, &list, &count); err != nil {
+		t.Fatalf("wide window: %v", err)
+	}
+	if count != 3 {
+		t.Fatalf("wide window = %d, want 3", count)
+	}
+
 	// 分页：每页 2 行第二页只剩 1 行，count 不变
 	req = dto.AdminSupplyKeyChannelGetReq{}
 	req.PageIndex = 2
@@ -1448,7 +1510,10 @@ func TestAdminChannelsList(t *testing.T) {
 	}
 }
 
-func TestKeySupplierTextFilter(t *testing.T) {
+// 清单可见域：默认只查自己的提交（家族必须显式 family=true 才放开——工
+// 作台「密钥管理」页 self-only，子供应商管理弹窗才走家族）；ownerName/
+// owner 只在可见域内收窄，够不着域外的人。
+func TestKeyListScope(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
 	typeCode(t, db, "anthropic", 14)
@@ -1463,28 +1528,35 @@ func TestKeySupplierTextFilter(t *testing.T) {
 	s := keySvcOf(db)
 	ctx := context.Background()
 	for _, id := range []int{7, 8, 9} {
-		if _, err := s.Create(ctx, id, dto.SupplyKeyCreateReq{ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-test", RequestID: fmt.Sprintf("text-%d", id)}); err != nil {
+		if _, err := s.Create(ctx, id, dto.SupplyKeyCreateReq{ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-test", RequestID: fmt.Sprintf("scope-%d", id)}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, tc := range []struct {
 		caller int
-		text   string
+		family bool
+		owner  int
+		name   string
 		count  int64
-		sub    bool
 	}{
-		{7, "", 2, false}, {7, "child", 1, true}, {7, "outsider", 0, false}, {7, "missing", 0, false}, {8, "main", 0, false}, {8, "child", 1, true},
+		{7, false, 0, "", 1},        // 默认 self-only：供应商也只回自己
+		{8, false, 0, "", 1},        // 子供应商本来就只有自己
+		{7, true, 0, "", 2},         // family：自己 + 名下子供应商（8）
+		{8, true, 0, "", 1},         // 子供应商的家族只有自己
+		{7, true, 0, "child", 1},    // ownerName 家族内模糊：只命中 8
+		{7, true, 0, "outsider", 0}, // 9 不在 7 的家族里，名字再像也不回
+		{7, true, 0, "missing", 0},  // 无命中
+		{7, false, 0, "child", 0},   // self-only 下用户名过滤够不着别人
+		{7, true, 8, "", 1},         // owner id 家族内精确：只回 8 的
+		{7, true, 9, "", 0},         // owner id 在家族外：0
 	} {
 		var list []dto.SupplyKeyItem
 		var count int64
-		if err := s.List(ctx, tc.caller, dto.SupplyKeyGetPageReq{Supplier: tc.text}, &list, &count); err != nil {
+		if err := s.List(ctx, tc.caller, dto.SupplyKeyGetPageReq{Family: tc.family, Owner: tc.owner, OwnerName: tc.name}, &list, &count); err != nil {
 			t.Fatal(err)
 		}
 		if count != tc.count {
-			t.Fatalf("caller=%d filter=%q count=%d want=%d", tc.caller, tc.text, count, tc.count)
-		}
-		if count == 1 && list[0].OwnerIsSubSupplier != tc.sub {
-			t.Fatalf("incorrect sub-supplier marker: %+v", list[0])
+			t.Fatalf("caller=%d family=%v owner=%d name=%q count=%d want=%d", tc.caller, tc.family, tc.owner, tc.name, count, tc.count)
 		}
 	}
 }

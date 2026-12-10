@@ -33,6 +33,14 @@ type SiteStatusReq struct {
 	Enabled bool `json:"enabled"`
 }
 
+// SiteLogBackfillReq 站点日志回补：把同步欠账水位手工压回 from（unix 秒）
+// ——同步窗口（[游标−重叠, now]）之外的迟到行（站点时钟回拨/备份恢复/
+// 补录的历史用量）借现成的追账机制捞回。from 必须严格早于当前游标。
+type SiteLogBackfillReq struct {
+	Id   int   `uri:"id"`
+	From int64 `json:"from"`
+}
+
 // SiteView 一行站点。凭据只报「已设置」，永不回显；updatedAt 是 unix 秒
 // （前端 DateCell 渲染），updatedName 是写路径冗余的最近修改人。
 type SiteView struct {

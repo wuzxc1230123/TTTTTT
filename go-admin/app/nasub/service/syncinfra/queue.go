@@ -10,6 +10,7 @@ package syncinfra
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -75,15 +76,18 @@ func (q *Queue) Close() error {
 	if q == nil {
 		return nil
 	}
+	var errs []error
 	if q.client != nil {
 		if err := q.client.Close(); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	if q.rdb != nil {
-		return q.rdb.Close()
+		if err := q.rdb.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // pushBatchKey 是一个 (站点,规则) 分流攒批计数器的 Redis 键。计数器只决

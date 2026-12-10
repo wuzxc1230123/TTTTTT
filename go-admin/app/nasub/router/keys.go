@@ -45,6 +45,7 @@ func registerSupplyKeysRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMid
 	plogs := newGroup(v1, authMiddleware, "/nasub/portal/logs", nasubmw.WorkbenchGuard(), nasubmw.ActiveGuard())
 	{
 		plogs.GET("", api.PortalLogs)
+		plogs.GET("/mine", api.OwnPortalLogs)
 	}
 
 	// 家族成员（「请求日志」「密钥管理」两页的提交人筛选项）：自己 + 名
@@ -52,5 +53,16 @@ func registerSupplyKeysRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMid
 	family := newGroup(v1, authMiddleware, "/nasub/portal/family", nasubmw.WorkbenchGuard(), nasubmw.ActiveGuard())
 	{
 		family.GET("", api.Family)
+	}
+
+	// 全量分类目录（「密钥管理」页分类筛选候选）：复用管理面的 List 处理
+	// 器（启用 + 停用全出），但门是工作台自己的——channel-types 是管理面
+	// 路由（SupplierGuard 挡供应商），筛选看的是历史提交，分类退场也要能
+	// 筛，不能像 upload-options 那样只回接得了单的白名单。只读，GET 不进
+	// 审计。独立路径而非 /nasub/keys/*：静态段与 :submitId 通配同层冲突会
+	// panic。
+	types := newGroup(v1, authMiddleware, "/nasub/channel-type-options", nasubmw.WorkbenchGuard(), nasubmw.ActiveGuard())
+	{
+		types.GET("", apis.ChannelTypes{}.List)
 	}
 }

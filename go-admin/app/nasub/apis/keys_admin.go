@@ -21,11 +21,14 @@ type AdminSupplyKeys struct {
 // List
 //
 //	@Summary      全部密钥清单
-//	@Description  后台视角按提交聚合（一行一次提交）：提交人、标签、分类、密钥数与渠道任务推进计数；label 模糊、分类精确、提交人用户名模糊过滤
+//	@Description  后台视角按提交聚合（一行一次提交）：提交人、标签、分类、密钥数与渠道任务推进计数；label 模糊、分类精确、提交人用户名模糊过滤；status 状态过滤（批内任一密钥停用即整批算停用），start/end 时间范围落在批次最后更新时间（主表行与渠道子表行取大）上
 //	@Tags         nasub-admin-keys
 //	@Param        channelType  query  string  false  "渠道分类精确匹配"
 //	@Param        label        query  string  false  "标签模糊匹配"
 //	@Param        owner        query  string  false  "提交人用户名模糊匹配"
+//	@Param        status       query  int     false  "1 启用 / 2 停用（批内任一停用即整批停用）；空 = 全部"
+//	@Param        start        query  int     false  "起始时间（unix 秒，含，批次最后更新）"
+//	@Param        end          query  int     false  "截止时间（unix 秒，不含，批次最后更新）"
 //	@Param        pageIndex    query  int     false  "页码，从 1 起"
 //	@Param        pageSize     query  int     false  "每页条数"
 //	@Security     Bearer
@@ -50,7 +53,7 @@ func (e AdminSupplyKeys) List(c *gin.Context) {
 	}
 	base := make([]dto.SupplyKeyItem, 0)
 	scopeOwner := req.OwnerId
-	if err := s.List(c.Request.Context(), scopeOwner, dto.SupplyKeyGetPageReq{Pagination: req.Pagination, Label: req.Label, ChannelType: req.ChannelType, Supplier: req.Owner}, &base, &count); err != nil {
+	if err := s.List(c.Request.Context(), scopeOwner, dto.SupplyKeyGetPageReq{Pagination: req.Pagination, Label: req.Label, ChannelType: req.ChannelType, Family: true, OwnerName: req.Owner}, &base, &count); err != nil {
 		nasubBizErr(&e.Api, err)
 		return
 	}
@@ -63,10 +66,16 @@ func (e AdminSupplyKeys) List(c *gin.Context) {
 // Channels
 //
 //	@Summary      一次提交的渠道任务明细（全部归属）
-//	@Description  渠道子表行（站点×状态×站点渠道id×推进现状）；state 过滤，空 = 全部
+//	@Description  渠道子表行（站点×状态×站点渠道id×推进现状）；state 过滤、channelName/siteName/owner 模糊过滤、status 站点侧现状口径（1 启用 / 2 禁用），空 = 全部
 //	@Tags         nasub-admin-keys
 //	@Param        submitId    path  string  true  "提交幂等键"
 //	@Param        state       query  string  false  "pending / pushing / created / failed / removed；空 = 全部"
+//	@Param        channelName query  string  false  "渠道名称模糊匹配"
+//	@Param        siteName    query  string  false  "站点名称模糊匹配"
+//	@Param        owner       query  string  false  "供应商用户名模糊匹配"
+//	@Param        status      query  string  false  "1 启用 / 2 禁用（站点侧现状口径）；空 = 全部"
+//	@Param        start       query  int     false  "起始时间（unix 秒，含，渠道行 updated_at）"
+//	@Param        end         query  int     false  "截止时间（unix 秒，不含，渠道行 updated_at）"
 //	@Param        pageIndex   query  int     false  "页码，从 1 起"
 //	@Param        pageSize    query  int     false  "每页条数"
 //	@Security     Bearer
@@ -99,12 +108,17 @@ func (e AdminSupplyKeys) Channels(c *gin.Context) {
 // AllChannels
 //
 //	@Summary      全部渠道清单（渠道管理）
-//	@Description  渠道管理页：跨提交跨站点的所有渠道行，每行带所属提交（submitId/label/ownerName）指回密钥管理页；state/siteId/channelType 精确、label 模糊
+//	@Description  渠道管理页：跨提交跨站点的所有渠道行，每行带所属提交（submitId/label/ownerName）指回密钥管理页；state/siteId/channelType 精确，label/channelName/siteName/owner 模糊，start/end 时间范围（unix 秒，落在渠道行 updated_at）
 //	@Tags         nasub-admin-channels
 //	@Param        state        query  string  false  "pending / pushing / created / failed / removed；空 = 全部"
 //	@Param        siteId       query  int     false  "站点过滤"
 //	@Param        channelType  query  string  false  "渠道分类精确匹配"
 //	@Param        label        query  string  false  "提交标签模糊匹配"
+//	@Param        channelName  query  string  false  "渠道名称模糊匹配"
+//	@Param        siteName     query  string  false  "站点名称模糊匹配"
+//	@Param        owner        query  string  false  "供应商用户名模糊匹配"
+//	@Param        start        query  int     false  "起始时间（unix 秒，含）"
+//	@Param        end          query  int     false  "截止时间（unix 秒，不含）"
 //	@Param        pageIndex    query  int     false  "页码，从 1 起"
 //	@Param        pageSize     query  int     false  "每页条数"
 //	@Security     Bearer
@@ -200,6 +214,8 @@ func (e AdminSupplyKeys) Logs(c *gin.Context) {
 //	@Param        start         query  int     true   "起始时间（unix 秒）"
 //	@Param        end           query  int     true   "截止时间（unix 秒，不含）"
 //	@Param        label         query  string  false  "批次标签模糊匹配"
+//	@Param        channelName   query  string  false  "渠道名称模糊匹配"
+//	@Param        siteName      query  string  false  "站点名称模糊匹配"
 //	@Param        modelName     query  string  false  "模型名，精确匹配"
 //	@Param        cursorAt      query  int     false  "续页游标：上一页最后一行的 created_at"
 //	@Param        cursorLogId   query  int     false  "续页游标：上一页最后一行的 log_id"
@@ -255,10 +271,10 @@ func (e AdminSupplyKeys) KeyStatus(c *gin.Context) {
 // TestRow
 //
 //	@Summary      渠道测试（后台运维）
-//	@Description  对一个渠道子行跑 new-api 的渠道测试（真实模型调用；失败是结果不是错误）
+//	@Description  对一个渠道子行跑 new-api 的渠道测试（真实模型调用；失败是结果不是错误；model 空=站点自选，指定则测指定模型）
 //	@Tags         nasub-admin-keys
 //	@Accept       json
-//	@Param        body  body  dto.SupplyKeyRowTestReq  true  "channelRowId"
+//	@Param        body  body  dto.SupplyKeyRowTestReq  true  "channelRowId + model(可选)"
 //	@Security     Bearer
 //	@Success      200  {object} response.Response
 //	@Router       /api/v1/nasub/admin/keys/channel-test [post]
@@ -273,7 +289,7 @@ func (e AdminSupplyKeys) TestRow(c *gin.Context) {
 		e.Error(400, err, "参数不合法")
 		return
 	}
-	ok, msg, secs, err := s.AdminTestRow(c.Request.Context(), req.ChannelRowId)
+	ok, msg, secs, err := s.AdminTestRow(c.Request.Context(), req.ChannelRowId, req.Model)
 	if err != nil {
 		nasubBizErr(&e.Api, err)
 		return

@@ -50,6 +50,17 @@ func (e *Keys) PortalLogs(ctx context.Context, callerId int, req dto.AdminLogGet
 	return e.markLogSubSuppliers(ctx, out)
 }
 
+// OwnPortalLogs 本人日志：归属只取登录身份，忽略客户端传入的归属参数。
+func (e *Keys) OwnPortalLogs(ctx context.Context, callerId int, req dto.AdminLogGetReq, out *dto.AdminLogPage) error {
+	if callerId <= 0 {
+		return verrf("无权访问")
+	}
+	req.Owner = callerId
+	req.FamilyOwner = 0
+	req.Supplier = ""
+	return e.logsPage(ctx, []int{callerId}, req, out)
+}
+
 func (e *Keys) markLogSubSuppliers(ctx context.Context, out *dto.AdminLogPage) error {
 	ids := []int{}
 	for _, row := range out.List {
@@ -105,6 +116,12 @@ func (e *Keys) logsPage(ctx context.Context, owners []int, req dto.AdminLogGetRe
 		pattern := "%" + dbx.EscapeLike(category) + "%"
 		q = q.Where("(k.channel_type LIKE ? OR ct.name LIKE ?)", pattern, pattern)
 	}
+	if name := dbx.EscapeLike(strings.TrimSpace(req.ChannelName)); name != "" {
+		q = q.Where("ch.channel_name LIKE ?", "%"+name+"%")
+	}
+	if name := dbx.EscapeLike(strings.TrimSpace(req.SiteName)); name != "" {
+		q = q.Where("s.name LIKE ?", "%"+name+"%")
+	}
 	if req.Owner > 0 {
 		// 提交人收窄：与可见域 AND（工作台面 = 家族内挑一个；后台面 =
 		// 全库挑一个）
@@ -127,6 +144,7 @@ func (e *Keys) logsPage(ctx context.Context, owners []int, req dto.AdminLogGetRe
 		PushModels       string
 		ChannelType      string
 		ChannelTypeName  string
+		ChannelName      string
 		SiteId           int64
 		CreatedAt        int64
 		LogId            int64
@@ -141,7 +159,7 @@ func (e *Keys) logsPage(ctx context.Context, owners []int, req dto.AdminLogGetRe
 		SiteName         string
 		QuotaPerUnit     float64
 	}
-	if err := q.Select("COALESCE(ch.models, '[]') AS push_models, COALESCE(k.channel_type, '') AS channel_type, COALESCE(ct.name, '') AS channel_type_name, l.site_id, l.created_at, l.log_id, l.supply_key_id, k.label AS supply_label, " +
+	if err := q.Select("COALESCE(ch.models, '[]') AS push_models, COALESCE(k.channel_type, '') AS channel_type, COALESCE(ct.name, '') AS channel_type_name, COALESCE(ch.channel_name, '') AS channel_name, l.site_id, l.created_at, l.log_id, l.supply_key_id, k.label AS supply_label, " +
 		"l.owner_user_id, l.model_name, l.prompt_tokens, l.completion_tokens, l.quota, l.use_time, " +
 		"s.name AS site_name, s.quota_per_unit").
 		Order("l.created_at DESC, l.log_id DESC, l.site_id DESC").
@@ -203,6 +221,7 @@ func (e *Keys) logsPage(ctx context.Context, owners []int, req dto.AdminLogGetRe
 		list = append(list, dto.AdminLogItem{
 			PushModels:  pushModels,
 			ChannelType: rows[i].ChannelType, ChannelTypeName: rows[i].ChannelTypeName,
+			ChannelName: rows[i].ChannelName,
 			SiteId: rows[i].SiteId, SiteName: rows[i].SiteName,
 			LogId:       rows[i].LogId,
 			SupplyKeyId: rows[i].SupplyKeyId, SupplyLabel: derefStr(rows[i].SupplyLabel),

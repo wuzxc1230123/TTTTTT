@@ -81,6 +81,10 @@ func (e *Suppliers) List(ctx context.Context, req dto.SupplierGetPageReq, caller
 	if req.Status != "" {
 		q = q.Where("sys_user.status = ?", req.Status)
 	}
+	// createdFrom/createdTo 是精确到秒的闭区间（前端 datetimerange，默认止于
+	// 23:59:59）；created_at 是 datetime(3)，to 端 +1s 补足该秒内的毫秒。
+	if req.CreatedFrom > 0 { q = q.Where("sys_user.created_at >= FROM_UNIXTIME(?)", req.CreatedFrom) }
+	if req.CreatedTo > 0 { q = q.Where("sys_user.created_at < FROM_UNIXTIME(?)", req.CreatedTo+1) }
 	if err := q.Count(count).Error; err != nil {
 		e.Log.Errorf("nasub supplier count: %s", err)
 		return err

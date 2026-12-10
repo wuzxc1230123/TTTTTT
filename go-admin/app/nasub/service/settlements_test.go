@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ func settlementsDB(t *testing.T) *gorm.DB {
 		&models.SettlementBill{}, &models.SettlementBillItem{},
 		&models.SettlementOrder{}, &models.SettlementOrderItem{},
 		&models.SettlementReconcile{},
+		&models.DiscountGroup{}, &models.DiscountGroupItem{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -59,13 +61,15 @@ func billDay(t *testing.T, date string) (int64, int64) {
 //     → 兜 500000）都有用量；site1 推送规则：gpt-4o 0.5 启用、gpt-4o-mini
 //     0.1 停用（→ 面值）、claude-3 0.8 启用；site2 没有 openai 规则（→ 面值）；
 //   - supplier2（102，anthropic 密钥）在 site2：claude-3 0.2 启用；
-//   - sub1（103，子代理角色、无档案）同样有用量——子代理自己也出账；admin
-//     （104，两个工作台角色都不挂）是平台号，不出账。
+//   - sub1（103，子代理角色、无档案）同样有用量——无创建者的遗留子账号
+//     保持自账（宁多算不丢账）；admin（104，两个工作台角色都不挂）是平
+//     台号，不出账。
 //
 // 期望（2026-12-08 当天）：
 //
-//	supplier1: usage = 3.5, amount = 2.8（claude-3 1.0×0.8 + gpt-4o 1.5×0.5
-//	                                          + gpt-4o-mini 1.0×1）
+//	supplier1: usage = 3.5, amount = 1.9（claude-3 1.0×0.8 + gpt-4o 1.5×0.5
+//	                                          + gpt-4o-mini 1.0×0.1——停用行
+//	                                          折扣照算，行启停不参与结算）
 //	  · gpt-4o 有效折扣 = 1.0/1.5 ≈ 0.666667（跨站点混折扣的加权口径）
 //	  · rows = 4
 //	supplier2: usage = 1.0, amount = 0.2, rows = 1
@@ -148,7 +152,7 @@ func seedSettlementWorld(t *testing.T, db *gorm.DB, date string) {
 		}
 	}
 	log(1, 1, 101, "gpt-4o", 500000, 100)      // 1.0 × 0.5
-	log(1, 1, 101, "gpt-4o-mini", 500000, 200) // 1.0 × 面值（停用行）
+	log(1, 1, 101, "gpt-4o-mini", 500000, 200) // 1.0 × 0.1（停用行折扣照算）
 	log(1, 1, 101, "claude-3", 500000, 300)    // 1.0 × 0.8
 	log(2, 1, 101, "gpt-4o", 250000, 400)      // 0.5 × 面值（site2 无 openai 规则；unit 兜 500000）
 	log(2, 2, 102, "claude-3", 500000, 500)    // 1.0 × 0.2
@@ -173,15 +177,15 @@ func TestSettlementRunDailyMath(t *testing.T) {
 	if err := db.Where("supplier_user_id = ? AND bill_date = ?", 101, "2026-12-08").First(&bill1).Error; err != nil {
 		t.Fatalf("bill of supplier1: %v", err)
 	}
-	if bill1.UsageUsd != 3.5 || bill1.AmountUsd != 2.8 || bill1.LogRows != 4 || bill1.GeneratedName != "测试" {
-		t.Fatalf("bill1 = %+v, want usage 3.5 / amount 2.8 / rows 4", bill1)
+	if bill1.UsageUsd != 3.5 || bill1.AmountUsd != 1.9 || bill1.LogRows != 4 || bill1.GeneratedName != "测试" {
+		t.Fatalf("bill1 = %+v, want usage 3.5 / amount 1.9 / rows 4", bill1)
 	}
 	var items []models.SettlementBillItem
 	db.Where("bill_id = ?", bill1.Id).Order("model_name ASC").Find(&items)
 	if len(items) != 3 {
 		t.Fatalf("items = %d, want 3", len(items))
 	}
-	// 逐项：gpt-4o 1.5/0.5→1.0、gpt-4o-mini 1.0/1.0、claude-3 1.0/0.8
+	// 逐项：gpt-4o 1.5/0.5→1.0、gpt-4o-mini 1.0/0.1（停用行折扣照算）、claude-3 1.0/0.8
 	byName := map[string]models.SettlementBillItem{}
 	for _, it := range items {
 		byName[it.ModelName] = it
@@ -189,8 +193,8 @@ func TestSettlementRunDailyMath(t *testing.T) {
 	if it := byName["gpt-4o"]; it.UsageUsd != 1.5 || it.AmountUsd != 1.0 || it.Rate != 0.666667 {
 		t.Fatalf("gpt-4o item = %+v, want usage 1.5 amount 1.0 rate 0.666667", it)
 	}
-	if it := byName["gpt-4o-mini"]; it.UsageUsd != 1.0 || it.AmountUsd != 1.0 || it.Rate != 1 {
-		t.Fatalf("gpt-4o-mini item = %+v, want face value", it)
+	if it := byName["gpt-4o-mini"]; it.UsageUsd != 1.0 || it.AmountUsd != 0.1 || it.Rate != 0.1 {
+		t.Fatalf("gpt-4o-mini item = %+v, want 0.1（停用行折扣照算）", it)
 	}
 	if it := byName["claude-3"]; it.UsageUsd != 1.0 || it.AmountUsd != 0.8 || it.Rate != 0.8 {
 		t.Fatalf("claude-3 item = %+v, want 0.8", it)
@@ -272,8 +276,96 @@ func TestSettlementIdempotentAndLateData(t *testing.T) {
 		t.Fatalf("re-run after late log: n=%d err=%v, want 1 write", n, err)
 	}
 	db.Where("supplier_user_id = ?", 101).First(&after)
-	if after.UsageUsd != 4.5 || after.AmountUsd != 3.3 || after.LogRows != 5 {
-		t.Fatalf("bill after late log = %+v, want usage 4.5 amount 3.3 rows 5", after)
+	if after.UsageUsd != 4.5 || after.AmountUsd != 2.4 || after.LogRows != 5 {
+		t.Fatalf("bill after late log = %+v, want usage 4.5 amount 2.4 rows 5", after)
+	}
+}
+
+func TestSettlementRecomputeDoesNotRewriteSettledBill(t *testing.T) {
+	db := settlementsDB(t)
+	seedSettlementWorld(t, db, "2026-12-08")
+	s := settlementsSvc(db)
+	ctx := context.Background()
+	if _, err := s.RunDaily(ctx, "2026-12-08", "定时", false); err != nil {
+		t.Fatalf("initial run: %v", err)
+	}
+	var bill models.SettlementBill
+	if err := db.Where("supplier_user_id = ? AND bill_date = ?", 101, "2026-12-08").First(&bill).Error; err != nil {
+		t.Fatal(err)
+	}
+	var order dto.SettlementOrderView
+	if err := s.Settle(ctx, 101, []int{bill.Id}, 7.2, 15.12, "settled", 104, &order); err != nil {
+		t.Fatalf("settle: %v", err)
+	}
+	var beforeItems []models.SettlementBillItem
+	if err := db.Where("bill_id = ?", bill.Id).Order("model_name").Find(&beforeItems).Error; err != nil {
+		t.Fatal(err)
+	}
+	dayStart, _ := billDay(t, "2026-12-08")
+	if err := db.Create(&models.KeyRequestLog{
+		SiteId: 1, LogId: 998, CreatedAt: dayStart + 900, SupplyKeyId: 1,
+		ChannelRowId: 1, NewapiChannelId: 1, OwnerUserId: 101,
+		ModelName: "gpt-4o", Quota: 900000,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RunDaily(ctx, "2026-12-08", "manual", false); !errors.Is(err, errSettlementBillFrozen) {
+		t.Fatalf("recompute error = %v, want frozen-bill error", err)
+	}
+	var after models.SettlementBill
+	if err := db.First(&after, bill.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	var afterItems []models.SettlementBillItem
+	if err := db.Where("bill_id = ?", bill.Id).Order("model_name").Find(&afterItems).Error; err != nil {
+		t.Fatal(err)
+	}
+	if after.UsageUsd != bill.UsageUsd || after.AmountUsd != bill.AmountUsd ||
+		after.SettlementId != order.Id || !reflect.DeepEqual(beforeItems, afterItems) {
+		t.Fatalf("settled bill changed: before=%+v after=%+v items before=%+v after=%+v", bill, after, beforeItems, afterItems)
+	}
+	var loaded dto.SettlementOrderView
+	if err := s.Order(ctx, order.Id, &loaded); err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Bills) != 1 || loaded.Bills[0].UsageUsd != bill.UsageUsd {
+		t.Fatalf("settlement order detached from frozen bill: %+v", loaded.Bills)
+	}
+}
+
+func TestSettlementSnapshotReadFailureBlocksRecompute(t *testing.T) {
+	db := settlementsDB(t)
+	seedSettlementWorld(t, db, "2026-12-08")
+	s := settlementsSvc(db)
+	ctx := context.Background()
+	if _, err := s.RunDaily(ctx, "2026-12-08", "定时", false); err != nil {
+		t.Fatalf("initial run: %v", err)
+	}
+	var bill models.SettlementBill
+	if err := db.Where("supplier_user_id = ? AND bill_date = ?", 101, "2026-12-08").First(&bill).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&models.SettlementBill{}).Where("id = ?", bill.Id).
+		Update("rate_snapshot", "{").Error; err != nil {
+		t.Fatal(err)
+	}
+	dayStart, _ := billDay(t, "2026-12-08")
+	if err := db.Create(&models.KeyRequestLog{
+		SiteId: 1, LogId: 997, CreatedAt: dayStart + 901, SupplyKeyId: 1,
+		ChannelRowId: 1, NewapiChannelId: 1, OwnerUserId: 101,
+		ModelName: "gpt-4o", Quota: 900000,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RunDaily(ctx, "2026-12-08", "manual", false); err == nil {
+		t.Fatal("recompute succeeded with unreadable rate snapshot")
+	}
+	var after models.SettlementBill
+	if err := db.First(&after, bill.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if after.UsageUsd != bill.UsageUsd || after.AmountUsd != bill.AmountUsd {
+		t.Fatalf("snapshot read failure rewrote bill: before=%+v after=%+v", bill, after)
 	}
 }
 
@@ -572,8 +664,8 @@ func TestSettlementQueries(t *testing.T) {
 	if page.Count != 3 || len(page.List) != 3 {
 		t.Fatalf("list = %d rows (count %d), want 3", len(page.List), page.Count)
 	}
-	if page.UsageTotal != 6.5 || page.AmountTotal != 4.0 {
-		t.Fatalf("totals = %v/%v, want 6.5/4.0", page.UsageTotal, page.AmountTotal)
+	if page.UsageTotal != 6.5 || page.AmountTotal != 3.1 {
+		t.Fatalf("totals = %v/%v, want 6.5/3.1", page.UsageTotal, page.AmountTotal)
 	}
 	// 行上带供应商列
 	if page.List[0].Username == "" || page.List[0].SupplierUserId == 0 || page.List[0].UpdatedAt == 0 {
@@ -607,23 +699,42 @@ func TestSettlementQueries(t *testing.T) {
 	if err := s.ListForSupplier(ctx, 101, dto.SettlementGetPageReq{}, &page, false); err != nil {
 		t.Fatalf("list for supplier: %v", err)
 	}
-	if page.Count != 1 || page.List[0].UsageUsd != 3.5 || page.AmountTotal != 2.8 {
+	if page.Count != 1 || page.List[0].UsageUsd != 3.5 || page.AmountTotal != 1.9 {
 		t.Fatalf("supplier page = %+v", page)
 	}
 	if err := s.ListForSupplier(ctx, 424242, dto.SettlementGetPageReq{}, &page, false); err == nil || !strings.Contains(err.Error(), "供应商不存在") {
 		t.Fatalf("unknown supplier: err = %v", err)
 	}
 
+	// 结算状态过滤（后台「结算」弹窗写死只出未结）：101 的账单结掉后，
+	// 未结面清零、已结面恰好那张
+	var bills101 []models.SettlementBill
+	db.Where("supplier_user_id = ?", 101).Find(&bills101)
+	if len(bills101) != 1 {
+		t.Fatalf("seed gave %d bills for 101, want 1", len(bills101))
+	}
+	var order dto.SettlementOrderView
+	if err := s.Settle(ctx, 101, []int{bills101[0].Id}, 7.2, 1, "", 104, &order); err != nil {
+		t.Fatalf("settle: %v", err)
+	}
+	unsettled, settled := false, true
+	if err := s.ListForSupplier(ctx, 101, dto.SettlementGetPageReq{Settled: &unsettled}, &page, false); err != nil || page.Count != 0 {
+		t.Fatalf("unsettled filter: count=%d err=%v, want 0", page.Count, err)
+	}
+	if err := s.ListForSupplier(ctx, 101, dto.SettlementGetPageReq{Settled: &settled}, &page, false); err != nil || page.Count != 1 || page.List[0].SettlementId != order.Id {
+		t.Fatalf("settled filter: count=%d err=%v row=%+v", page.Count, err, page.List)
+	}
+
 	// 明细：金额降序、同金额按模型名升序（gpt-4o 与 gpt-4o-mini 都 1.0，
-	// 名字序 gpt-4o 在前）
+	// 金额序 gpt-4o（1.0）> claude-3（0.8）> mini（0.1）
 	var bill models.SettlementBill
 	db.Where("supplier_user_id = ?", 101).First(&bill)
 	var items []dto.SettlementItemView
 	if err := s.Items(ctx, bill.Id, &items); err != nil {
 		t.Fatalf("items: %v", err)
 	}
-	if len(items) != 3 || items[0].ModelName != "gpt-4o" || items[2].ModelName != "claude-3" {
-		t.Fatalf("items = %+v, want amount desc (claude-3 last)", items)
+	if len(items) != 3 || items[0].ModelName != "gpt-4o" || items[1].ModelName != "claude-3" || items[2].ModelName != "gpt-4o-mini" {
+		t.Fatalf("items = %+v, want amount desc (mini last)", items)
 	}
 	var missing []dto.SettlementItemView
 	if err := s.Items(ctx, bill.Id+1000, &missing); err == nil || !strings.Contains(err.Error(), "账单不存在") {
@@ -717,31 +828,31 @@ func TestSettlementSettleFlow(t *testing.T) {
 	if page.LastOrder != nil {
 		t.Fatalf("lastOrder = %+v, want nil（从未结算）", page.LastOrder)
 	}
-	// 行序 bill_date DESC：首行 12-08（3.5/2.8），次行 12-07（1.0/0.5）
+	// 行序 bill_date DESC：首行 12-08（3.5/1.9），次行 12-07（1.0/0.5）
 	r8, r7 := page.List[0], page.List[1]
 	if r8.BillDate != "2026-12-08" || r7.BillDate != "2026-12-07" {
 		t.Fatalf("order = %s, %s, want 12-08 first", r8.BillDate, r7.BillDate)
 	}
-	if r8.UsageUsd != 3.5 || r8.AmountUsd != 2.8 || r8.Settled || r8.SettlementId != 0 {
-		t.Fatalf("12-08 row = %+v, want 3.5/2.8 unsettled", r8)
+	if r8.UsageUsd != 3.5 || r8.AmountUsd != 1.9 || r8.Settled || r8.SettlementId != 0 {
+		t.Fatalf("12-08 row = %+v, want 3.5/1.9 unsettled", r8)
 	}
 	if r7.UsageUsd != 1.0 || r7.AmountUsd != 0.5 || r7.Settled {
 		t.Fatalf("12-07 row = %+v, want 1.0/0.5 unsettled", r7)
 	}
 
-	// ---- 结算两天（汇率 7.2，金额按计算值 23.76）----
-	// 子表口径：claude-3 1.0×0.8、gpt-4o 2.5×0.6（加权）、gpt-4o-mini 1.0×1
-	// → Σ(用量×折扣) = 3.3，结算金额 = 7.2 × 3.3 = 23.76
+	// ---- 结算两天（汇率 7.2，金额按计算值 17.28）----
+	// 子表口径：claude-3 1.0×0.8、gpt-4o 2.5×0.6（加权）、gpt-4o-mini 1.0×0.1
+	// （停用行折扣照算）→ Σ(用量×折扣) = 2.4，结算金额 = 7.2 × 2.4 = 17.28
 	var order dto.SettlementOrderView
 	ids := []int{bills[0].Id, bills[1].Id, bills[1].Id} // 重复 id 去重后照结
-	if err := s.Settle(ctx, 101, ids, 7.2, 23.76, "首次结算", 104, &order); err != nil {
+	if err := s.Settle(ctx, 101, ids, 7.2, 17.28, "首次结算", 104, &order); err != nil {
 		t.Fatalf("settle: %v", err)
 	}
 	if order.SettledThrough != "2026-12-08" || order.BillCount != 2 || order.SettledUsage != 4.5 {
 		t.Fatalf("order master = %+v, want through 12-08 / 2 bills / 4.5", order)
 	}
-	if order.ExchangeRate != 7.2 || order.Amount != 23.76 || order.Remark != "首次结算" {
-		t.Fatalf("order money = %+v, want 7.2 / 23.76", order)
+	if order.ExchangeRate != 7.2 || order.Amount != 17.28 || order.Remark != "首次结算" {
+		t.Fatalf("order money = %+v, want 7.2 / 17.28", order)
 	}
 	if order.CreatedByName != "admin" {
 		t.Fatalf("order creator = %q, want admin", order.CreatedByName)
@@ -752,7 +863,7 @@ func TestSettlementSettleFlow(t *testing.T) {
 		order.Bills[1].UsageUsd != 3.5 {
 		t.Fatalf("order bills = %+v, want 12-07 (1.0) + 12-08 (3.5)", order.Bills)
 	}
-	// 子表：金额降序 gpt-4o (2.5×0.6×7.2=10.8) > gpt-4o-mini (7.2) > claude-3 (5.76)
+	// 子表：金额降序 gpt-4o (2.5×0.6×7.2=10.8) > claude-3 (5.76) > gpt-4o-mini (0.72)
 	if len(order.Items) != 3 {
 		t.Fatalf("order items = %d, want 3", len(order.Items))
 	}
@@ -763,8 +874,8 @@ func TestSettlementSettleFlow(t *testing.T) {
 		amount float64
 	}{
 		{"gpt-4o", 2.5, 0.6, 10.8},
-		{"gpt-4o-mini", 1.0, 1.0, 7.2},
 		{"claude-3", 1.0, 0.8, 5.76},
+		{"gpt-4o-mini", 1.0, 0.1, 0.72},
 	}
 	for i := range want {
 		got := order.Items[i]
@@ -779,7 +890,7 @@ func TestSettlementSettleFlow(t *testing.T) {
 		t.Fatalf("list after settle: %v", err)
 	}
 	r8, r7 = page.List[0], page.List[1]
-	if !r8.Settled || r8.SettlementId != order.Id || r8.SettlementAmount != 23.76 ||
+	if !r8.Settled || r8.SettlementId != order.Id || r8.SettlementAmount != 17.28 ||
 		r8.ExchangeRate != 7.2 || r8.Remark != "首次结算" || r8.SettledAt == 0 {
 		t.Fatalf("12-08 row after settle = %+v", r8)
 	}
@@ -787,7 +898,7 @@ func TestSettlementSettleFlow(t *testing.T) {
 		t.Fatalf("12-07 row after settle = %+v", r7)
 	}
 	if page.LastOrder == nil || page.LastOrder.Id != order.Id ||
-		page.LastOrder.Amount != 23.76 || page.LastOrder.CreatedByName != "admin" {
+		page.LastOrder.Amount != 17.28 || page.LastOrder.CreatedByName != "admin" {
 		t.Fatalf("lastOrder = %+v, want order %d by admin", page.LastOrder, order.Id)
 	}
 	// lastOrder 只填母表（明细走单查）
@@ -808,6 +919,32 @@ func TestSettlementSettleFlow(t *testing.T) {
 		t.Fatalf("admin page lastOrder should be nil, got %+v", page.LastOrder)
 	}
 
+	// ---- 全库面 settled 收窄：已结只回挂单行（101 两张）、未结只回裸账
+	// （102/103 的 12-08），合计同口径收窄 ----
+	tf, ff := true, false
+	if err := s.List(ctx, dto.SettlementGetPageReq{Settled: &tf}, &page); err != nil {
+		t.Fatalf("admin list settled: %v", err)
+	}
+	if page.Count != 2 || len(page.List) != 2 {
+		t.Fatalf("settled page = %d rows (count %d), want 2", len(page.List), page.Count)
+	}
+	for i := range page.List {
+		if !page.List[i].Settled || page.List[i].SupplierUserId != 101 {
+			t.Fatalf("settled row[%d] = %+v, want supplier1 settled", i, page.List[i])
+		}
+	}
+	if err := s.List(ctx, dto.SettlementGetPageReq{Settled: &ff}, &page); err != nil {
+		t.Fatalf("admin list unsettled: %v", err)
+	}
+	if page.Count != 2 || len(page.List) != 2 {
+		t.Fatalf("unsettled page = %d rows (count %d), want 2", len(page.List), page.Count)
+	}
+	for i := range page.List {
+		if page.List[i].Settled || page.List[i].SupplierUserId == 101 {
+			t.Fatalf("unsettled row[%d] = %+v, want bare bill of 102/103", i, page.List[i])
+		}
+	}
+
 	// ---- 工作台面（PortalList 同源）：供应商自己看得到 lastOrder ----
 	if err := s.PortalList(ctx, 101, dto.SettlementGetPageReq{}, &page); err != nil {
 		t.Fatalf("portal list: %v", err)
@@ -821,7 +958,7 @@ func TestSettlementSettleFlow(t *testing.T) {
 	if err := s.Order(ctx, order.Id, &view); err != nil {
 		t.Fatalf("order view: %v", err)
 	}
-	if view.Id != order.Id || view.Amount != 23.76 || len(view.Bills) != 2 || len(view.Items) != 3 {
+	if view.Id != order.Id || view.Amount != 17.28 || len(view.Bills) != 2 || len(view.Items) != 3 {
 		t.Fatalf("order view = %+v", view)
 	}
 	// 不存在的结算单人话拒绝
@@ -830,15 +967,15 @@ func TestSettlementSettleFlow(t *testing.T) {
 	}
 
 	// ---- 修改：汇率 8.0（子表金额重算、用量/折扣不动）+ 手改金额 + 备注 ----
-	if err := s.UpdateOrder(ctx, order.Id, 8.0, 26.0, "汇率更正，抹零", &view); err != nil {
+	if err := s.UpdateOrder(ctx, order.Id, 8.0, 19.2, "汇率更正，抹零", &view); err != nil {
 		t.Fatalf("update order: %v", err)
 	}
-	if view.ExchangeRate != 8.0 || view.Amount != 26.0 || view.Remark != "汇率更正，抹零" {
+	if view.ExchangeRate != 8.0 || view.Amount != 19.2 || view.Remark != "汇率更正，抹零" {
 		t.Fatalf("updated master = %+v", view)
 	}
-	// gpt-4o 2.5×0.6×8=12.0、gpt-4o-mini 8.0、claude-3 6.4；Σ=26.4 ≠ 26（手改）
-	if len(view.Items) != 3 || view.Items[0].Amount != 12.0 || view.Items[1].Amount != 8.0 || view.Items[2].Amount != 6.4 {
-		t.Fatalf("updated items = %+v, want 12.0/8.0/6.4", view.Items)
+	// gpt-4o 2.5×0.6×8=12.0、claude-3 6.4、gpt-4o-mini 0.8；Σ=19.2（与手改同值）
+	if len(view.Items) != 3 || view.Items[0].Amount != 12.0 || view.Items[1].Amount != 6.4 || view.Items[2].Amount != 0.8 {
+		t.Fatalf("updated items = %+v, want 12.0/6.4/0.8", view.Items)
 	}
 	if view.Items[0].UsageUsd != 2.5 || view.Items[0].Rate != 0.6 {
 		t.Fatalf("usage/rate drifted on update: %+v", view.Items[0])
@@ -848,7 +985,7 @@ func TestSettlementSettleFlow(t *testing.T) {
 		t.Fatalf("updated order changed facts: %+v", view)
 	}
 
-	// ---- 重算不动结算归属：12-08 迟到一条日志，账单改写、结算单冻结 ----
+	// ---- 迟到日志不能改写已结算账单：纠错必须走独立财务调整 ----
 	late := models.KeyRequestLog{
 		SiteId: 1, LogId: 322, CreatedAt: day7 + 86400 + 100,
 		SupplyKeyId: 1, ChannelRowId: 1, NewapiChannelId: 1,
@@ -857,13 +994,13 @@ func TestSettlementSettleFlow(t *testing.T) {
 	if err := db.Create(&late).Error; err != nil {
 		t.Fatalf("seed late log: %v", err)
 	}
-	if _, err := s.RunDaily(ctx, "2026-12-08", "定时", false); err != nil {
-		t.Fatalf("rerun 12-08: %v", err)
+	if _, err := s.RunDaily(ctx, "2026-12-08", "定时", false); !errors.Is(err, errSettlementBillFrozen) {
+		t.Fatalf("rerun settled 12-08: %v, want frozen-bill error", err)
 	}
 	var bill8 models.SettlementBill
 	db.Where("supplier_user_id = ? AND bill_date = ?", 101, "2026-12-08").First(&bill8)
-	if bill8.UsageUsd != 4.0 || bill8.SettlementId != order.Id {
-		t.Fatalf("bill after rerun = %+v, want usage 4.0 still in order %d", bill8, order.Id)
+	if bill8.UsageUsd != 3.5 || bill8.SettlementId != order.Id {
+		t.Fatalf("settled bill after late log = %+v, want frozen usage 3.5 in order %d", bill8, order.Id)
 	}
 	if err := s.Order(ctx, order.Id, &view); err != nil {
 		t.Fatalf("order after rerun: %v", err)
@@ -1075,14 +1212,14 @@ func TestSettlementRateSnapshot(t *testing.T) {
 	if err := db.Where("supplier_user_id = ?", 101).First(&bill).Error; err != nil {
 		t.Fatalf("bill: %v", err)
 	}
-	if bill.AmountUsd != 2.8 {
-		t.Fatalf("amount = %v, want 2.8", bill.AmountUsd)
+	if bill.AmountUsd != 1.9 {
+		t.Fatalf("amount = %v, want 1.9", bill.AmountUsd)
 	}
-	// 快照落在账上：supplier1 的四个键（含面值命中的 gpt-4o-mini 与 site2
+	// 快照落在账上：supplier1 的四个键（含停用行折扣的 gpt-4o-mini 与 site2
 	// 的无规则面值——后来才配的规则不追溯这两类）
 	rates := parseRates(bill.RateSnapshot)
 	if rates == nil || len(rates) != 4 ||
-		rates["1:openai:gpt-4o"] != 0.5 || rates["1:openai:gpt-4o-mini"] != 1 ||
+		rates["1:openai:gpt-4o"] != 0.5 || rates["1:openai:gpt-4o-mini"] != 0.1 ||
 		rates["1:openai:claude-3"] != 0.8 || rates["2:openai:gpt-4o"] != 1 {
 		t.Fatalf("snapshot = %v (len %d), want 4 keys with frozen prices", rates, len(rates))
 	}
@@ -1120,26 +1257,27 @@ func TestSettlementRateSnapshot(t *testing.T) {
 	if err := db.Where("supplier_user_id = ?", 101).First(&bill).Error; err != nil {
 		t.Fatalf("bill after late: %v", err)
 	}
-	// 金额 = 2.8 + 1.0×0.5（快照价）+ 1.0×0.3（新模型当前价）= 3.6
-	if bill.AmountUsd != 3.6 || bill.UsageUsd != 5.5 {
-		t.Fatalf("bill after late = %+v, want usage 5.5 amount 3.6", bill)
+	// 金额 = 1.9 + 1.0×0.5（快照价）+ 1.0×0.3（新模型当前价）= 2.7
+	if bill.AmountUsd != 2.7 || bill.UsageUsd != 5.5 {
+		t.Fatalf("bill after late = %+v, want usage 5.5 amount 2.7", bill)
 	}
 	rates = parseRates(bill.RateSnapshot)
 	if rates == nil || len(rates) != 5 || rates["1:openai:gpt-4o"] != 0.5 || rates["1:openai:new-model"] != 0.3 {
 		t.Fatalf("snapshot after late = %v (len %d), want 5 keys（旧键 0.5 不动、新键 0.3 并入）", rates, len(rates))
 	}
 
-	// 显式 reprice：按当前规则重算单价。site1 的 gpt-4o 2.0×0.1 + mini
-	// 1.0×1（停用行面值）+ claude-3 0.8 + new-model 0.3 + site2 的 gpt-4o
-	// 0.5×1（无规则面值）= 2.8；同日 103 的 gpt-4o 也改按 0.1（1.0 → 0.2）
+	// 显式 reprice：按当前折扣链重算单价。site1 的 gpt-4o 2.0×0.1 + mini
+	// 1.0×0.1（停用行折扣照算）+ claude-3 0.8 + new-model 0.3 + site2 的
+	// gpt-4o 0.5×1（无规则面值）= 1.9；同日 103 的 gpt-4o 也改按 0.1
+	// （1.0 → 0.2）
 	if n, err := s.RunDaily(ctx, "2026-12-08", "重算", true); err != nil || n != 2 {
 		t.Fatalf("reprice: n=%d err=%v, want 2（101 与 103 的单价都变了）", n, err)
 	}
 	if err := db.Where("supplier_user_id = ?", 101).First(&bill).Error; err != nil {
 		t.Fatalf("bill after reprice: %v", err)
 	}
-	if bill.AmountUsd != 2.8 {
-		t.Fatalf("reprice bill = %+v, want amount 2.8", bill)
+	if bill.AmountUsd != 1.9 {
+		t.Fatalf("reprice bill = %+v, want amount 1.9", bill)
 	}
 	rates = parseRates(bill.RateSnapshot)
 	if rates == nil || rates["1:openai:gpt-4o"] != 0.1 {
@@ -1263,8 +1401,8 @@ func TestSettlementReconcile(t *testing.T) {
 	}
 	var bill models.SettlementBill
 	db.Where("supplier_user_id = ? AND bill_date = ?", 101, "2026-12-08").First(&bill)
-	if bill.AmountUsd != 2.8 {
-		t.Fatalf("bill after diff = %+v, want amount 2.8（对账不改账）", bill)
+	if bill.AmountUsd != 1.9 {
+		t.Fatalf("bill after diff = %+v, want amount 1.9（对账不改账）", bill)
 	}
 
 	// ---- error：站点问不到——非差异不误报；首渠道失败即收口（error 行）----
@@ -1317,8 +1455,7 @@ func TestSettlementReconcile(t *testing.T) {
 	}
 }
 
-// 折扣快照损坏的兜底：坏 JSON 按无快照处理——重算按当前规则计价、不报
-// 错（存量/损坏数据不该挡住出账，保存即重写快照自愈）。
+// 折扣快照损坏时普通重算 fail-closed；显式 reprice 才能按当前规则恢复。
 func TestSettlementRateSnapshotCorrupt(t *testing.T) {
 	db := settlementsDB(t)
 	seedSettlementWorld(t, db, "2026-12-08")
@@ -1338,19 +1475,231 @@ func TestSettlementRateSnapshotCorrupt(t *testing.T) {
 			`{"model":"claude-3","rate":0.8,"enabled":true}]`).Error; err != nil {
 		t.Fatalf("edit rule: %v", err)
 	}
-	if _, err := s.RunDaily(ctx, "2026-12-08", "定时", false); err != nil {
-		t.Fatalf("re-run with corrupt snapshot: %v", err)
+	if _, err := s.RunDaily(ctx, "2026-12-08", "定时", false); err == nil {
+		t.Fatal("re-run with corrupt snapshot succeeded; it could silently reprice the bill")
 	}
 	var bill models.SettlementBill
 	db.Where("supplier_user_id = ?", 101).First(&bill)
-	// site1 gpt-4o 1.0×0.1 + mini 1.0×1（停用行面值）+ claude-3 0.8 + site2
-	// gpt-4o 0.5×1 = 2.4（按当前规则）；快照若被误用则是 2.8 不动
-	if bill.AmountUsd != 2.4 {
-		t.Fatalf("amount = %v, want 2.4（坏快照按无快照走当前规则）", bill.AmountUsd)
+	if bill.AmountUsd != 1.9 || bill.RateSnapshot != `{"1:openai:gpt-4o":0.5` {
+		t.Fatalf("failed recompute changed bill: %+v, want the original amount and corrupt snapshot", bill)
 	}
-	// 自愈：重算后快照被当前规则重写（可解析）
+	// 显式重价绕过历史快照，按当前规则重算并覆盖损坏值。
+	if n, err := s.RunDaily(ctx, "2026-12-08", "手动修复", true); err != nil || n != 2 {
+		t.Fatalf("explicit reprice: n=%d err=%v, want the two repriced bills", n, err)
+	}
+	db.Where("supplier_user_id = ?", 101).First(&bill)
+	if bill.AmountUsd != 1.5 {
+		t.Fatalf("repriced amount = %v, want 1.5", bill.AmountUsd)
+	}
 	if rates := parseRates(bill.RateSnapshot); rates == nil || rates["1:openai:gpt-4o"] != 0.1 {
-		t.Fatalf("snapshot after heal = %v, want gpt-4o 0.1", rates)
+		t.Fatalf("snapshot after explicit repair = %v, want gpt-4o 0.1", rates)
+	}
+}
+
+// 结算折扣链：用户折扣分组（档案绑定、组启用）> 推送规则（行启停不参
+// 与）> 面值。组跨站点生效（键是分类+模型，不带站点维）；组停用整组退
+// 场落回规则链；组内查不到的模型落下一级；Rate 0（免结算）是合法值。
+func TestSettlementDiscountGroupPriority(t *testing.T) {
+	db := settlementsDB(t)
+	seedSettlementWorld(t, db, "2026-12-08")
+	s := settlementsSvc(db)
+	ctx := context.Background()
+
+	// 组 1（启用）绑 supplier1：gpt-4o 0.3（压过规则 0.5 与 site2 面值）；
+	// gpt-4o-mini / claude-3 无组条目——分别落规则停用行 0.1 与启用行 0.8
+	if err := db.Create(&models.DiscountGroup{Model: commonmodels.Model{Id: 1}, Name: "优先组", Enabled: true}).Error; err != nil {
+		t.Fatalf("seed group: %v", err)
+	}
+	if err := db.Create(&models.DiscountGroupItem{Model: commonmodels.Model{Id: 1},
+		GroupId: 1, ChannelType: "openai", Name: "gpt-4o", Rate: 0.3}).Error; err != nil {
+		t.Fatalf("seed group item: %v", err)
+	}
+	if err := db.Model(&models.PortalProfile{}).Where("user_id = ?", 101).
+		Update("discount_group_id", 1).Error; err != nil {
+		t.Fatalf("bind group: %v", err)
+	}
+
+	if n, err := s.RunDaily(ctx, "2026-12-08", "定时", false); err != nil || n != 3 {
+		t.Fatalf("run daily: n=%d err=%v, want 3", n, err)
+	}
+	var bill models.SettlementBill
+	if err := db.Where("supplier_user_id = ?", 101).First(&bill).Error; err != nil {
+		t.Fatalf("bill: %v", err)
+	}
+	// gpt-4o (1.0+0.5)×0.3=0.45（组价跨站点）+ mini 1.0×0.1（组无条目→规则
+	// 停用行）+ claude-3 1.0×0.8（组无条目→规则）= 1.35；supplier2/103 无组
+	// 走规则链（0.2 / 1.0）
+	if bill.AmountUsd != 1.35 || bill.UsageUsd != 3.5 {
+		t.Fatalf("bill with group = %+v, want usage 3.5 amount 1.35", bill)
+	}
+	rates := parseRates(bill.RateSnapshot)
+	if rates == nil || rates["1:openai:gpt-4o"] != 0.3 || rates["1:openai:gpt-4o-mini"] != 0.1 {
+		t.Fatalf("snapshot = %v, want 组价 0.3 / 规则停用行 0.1", rates)
+	}
+	var bill2 models.SettlementBill
+	if err := db.Where("supplier_user_id = ?", 102).First(&bill2).Error; err != nil || bill2.AmountUsd != 0.2 {
+		t.Fatalf("bill2（无组走规则）= %+v err=%v, want amount 0.2", bill2, err)
+	}
+
+	// 组停用：整组退场，101 落回规则链（0.5/0.1/0.8 → 1.9）。账单已带着组
+	// 价快照——折扣不追溯，这里显式 reprice 才按新链重算
+	if err := db.Model(&models.DiscountGroup{}).Where("id = ?", 1).Update("enabled", false).Error; err != nil {
+		t.Fatalf("disable group: %v", err)
+	}
+	if n, err := s.RunDaily(ctx, "2026-12-08", "定时", true); err != nil || n != 1 {
+		t.Fatalf("reprice after disable: n=%d err=%v, want 1（101 改写）", n, err)
+	}
+	db.Where("supplier_user_id = ?", 101).First(&bill)
+	if bill.AmountUsd != 1.9 {
+		t.Fatalf("bill after disable = %+v, want amount 1.9（落回规则链）", bill)
+	}
+	rates = parseRates(bill.RateSnapshot)
+	if rates == nil || rates["1:openai:gpt-4o"] != 0.5 {
+		t.Fatalf("snapshot after disable = %v, want gpt-4o 回落规则价 0.5", rates)
+	}
+
+	// 组重启用 + gpt-4o 折扣 0（免结算，合法值）：再 reprice，gpt-4o 金额归零
+	if err := db.Model(&models.DiscountGroup{}).Where("id = ?", 1).Update("enabled", true).Error; err != nil {
+		t.Fatalf("enable group: %v", err)
+	}
+	if err := db.Model(&models.DiscountGroupItem{}).Where("group_id = ? AND model = ?", 1, "gpt-4o").
+		Update("rate", 0).Error; err != nil {
+		t.Fatalf("zero rate: %v", err)
+	}
+	if n, err := s.RunDaily(ctx, "2026-12-08", "定时", true); err != nil || n != 1 {
+		t.Fatalf("reprice after zero rate: n=%d err=%v, want 1", n, err)
+	}
+	db.Where("supplier_user_id = ?", 101).First(&bill)
+	if bill.AmountUsd != 0.9 {
+		t.Fatalf("bill after zero rate = %+v, want amount 0.9（gpt-4o 免结算）", bill)
+	}
+	var items []models.SettlementBillItem
+	db.Where("bill_id = ?", bill.Id).Order("model_name ASC").Find(&items)
+	for _, it := range items {
+		if it.ModelName == "gpt-4o" && (it.Rate != 0 || it.AmountUsd != 0) {
+			t.Fatalf("gpt-4o item = %+v, want rate 0 amount 0（免结算）", it)
+		}
+	}
+}
+
+// 子供应商并入：子账号（portal_sub / LevelSub，create_by=创建者）的消耗
+// 不单独出账——按 (站点, 分类, 模型) 合并进创建者的账单（行数也归并）；
+// 子账号自己无账单。折扣按消耗者自己的档案分组算价（无绑定 → 规则链 →
+// 面值）。创建者不可出账（平台号）的子账号保持自账——宁多算不丢账。
+func TestSettlementSubMergeIntoSupplier(t *testing.T) {
+	db := settlementsDB(t)
+	seedSettlementWorld(t, db, "2026-12-08")
+
+	// 子账号 105：portal_sub / LevelSub、create_by=101——消耗并入 supplier1
+	if err := db.Create(&adminmodels.SysUser{UserId: 105, Username: "sub105", RoleId: 6, Status: "2"}).Error; err != nil {
+		t.Fatalf("seed sub105: %v", err)
+	}
+	if err := db.Create(&models.PortalProfile{UserId: 105, Level: models.LevelSub}).Error; err != nil {
+		t.Fatalf("seed sub105 profile: %v", err)
+	}
+	if err := db.Model(&adminmodels.SysUser{}).Where("user_id = ?", 105).Update("create_by", 101).Error; err != nil {
+		t.Fatalf("bind creator: %v", err)
+	}
+	// 子账号 106：挂在平台号 104 名下（创建者不可出账）——保持自账
+	if err := db.Create(&adminmodels.SysUser{UserId: 106, Username: "sub106", RoleId: 6, Status: "2"}).Error; err != nil {
+		t.Fatalf("seed sub106: %v", err)
+	}
+	if err := db.Create(&models.PortalProfile{UserId: 106, Level: models.LevelSub}).Error; err != nil {
+		t.Fatalf("seed sub106 profile: %v", err)
+	}
+	if err := db.Model(&adminmodels.SysUser{}).Where("user_id = ?", 106).Update("create_by", 104).Error; err != nil {
+		t.Fatalf("bind creator 106: %v", err)
+	}
+	// 子账号的密钥与渠道行（rows 聚合按 supply_key 取渠道分类，缺行会掉面值）
+	keys := []models.SupplyKey{
+		{Model: commonmodels.Model{Id: 5}, OwnerUserId: 105, ChannelType: "openai", Label: "sub105-batch", SubmitId: "seed-105"},
+		{Model: commonmodels.Model{Id: 6}, OwnerUserId: 106, ChannelType: "openai", Label: "sub106-batch", SubmitId: "seed-106"},
+	}
+	for i := range keys {
+		if err := db.Create(&keys[i]).Error; err != nil {
+			t.Fatalf("seed key %d: %v", keys[i].Id, err)
+		}
+	}
+
+	dayStart, _ := billDay(t, "2026-12-08")
+	log := func(logId int64, keyId, owner int, quota int64) {
+		row := models.KeyRequestLog{
+			SiteId: 1, LogId: logId, CreatedAt: dayStart + 800,
+			SupplyKeyId: keyId, ChannelRowId: keyId, NewapiChannelId: keyId,
+			OwnerUserId: owner, ModelName: "gpt-4o", Quota: quota,
+		}
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatalf("seed log %d: %v", logId, err)
+		}
+	}
+	log(501, 5, 105, 1000000) // 105: 2.0 用量 × 0.5 = 1.0 → 并入 101
+	log(502, 6, 106, 500000)  // 106: 1.0 用量 × 0.5 = 0.5 → 自账
+
+	// 旧口径遗物：子账号的未结账单（12-08，清场目标）与已结账单（12-09，
+	// 结算时点的财务事实，保留；两天各一张避开 (供应商, 账单日) 唯一键）
+	staleBills := []models.SettlementBill{
+		{SupplierUserId: 105, BillDate: "2026-12-08", UsageUsd: 2.0, AmountUsd: 1.0, LogRows: 1},
+		{SupplierUserId: 105, BillDate: "2026-12-09", UsageUsd: 9, AmountUsd: 9, LogRows: 9,
+			SettlementId: 88},
+		{SupplierUserId: 106, BillDate: "2026-12-08", UsageUsd: 1.0, AmountUsd: 0.5, LogRows: 1},
+	}
+	for i := range staleBills {
+		if err := db.Create(&staleBills[i]).Error; err != nil {
+			t.Fatalf("seed stale bill %d: %v", i, err)
+		}
+	}
+
+	s := settlementsSvc(db)
+	n, err := s.RunDaily(context.Background(), "2026-12-08", "测试", false)
+	if err != nil || n != 4 {
+		t.Fatalf("run daily: n=%d err=%v, want 4 bills（101 合并 / 102 / 103 遗留自账 / 106 自账）", n, err)
+	}
+	// 12-09 也过一遍重算：清场只删未结，已结账单（挂在结算单 88 上）保留
+	if _, err := s.RunDaily(context.Background(), "2026-12-09", "测试", false); err != nil {
+		t.Fatalf("run 12-09: %v", err)
+	}
+
+	// 归并清场：105 的未结旧账（幽灵）被清掉；已结的是财务事实，保留
+	var staleGone, staleKept int64
+	db.Model(&models.SettlementBill{}).Where("supplier_user_id = 105 AND settlement_id = 0").Count(&staleGone)
+	db.Model(&models.SettlementBill{}).Where("supplier_user_id = 105 AND settlement_id = 88").Count(&staleKept)
+	if staleGone != 0 || staleKept != 1 {
+		t.Fatalf("stale sub bills: unsettled=%d settled=%d, want 0/1（清幽灵留事实）", staleGone, staleKept)
+	}
+
+	var bill101 models.SettlementBill
+	if err := db.Where("supplier_user_id = ? AND bill_date = ?", 101, "2026-12-08").First(&bill101).Error; err != nil {
+		t.Fatalf("bill101: %v", err)
+	}
+	// 合并后：usage 3.5+2.0=5.5、amount 1.9+1.0=2.9、rows 4+1=5
+	if bill101.UsageUsd != 5.5 || bill101.AmountUsd != 2.9 || bill101.LogRows != 5 {
+		t.Fatalf("bill101 = %+v, want usage 5.5 amount 2.9 rows 5（含子账号消耗）", bill101)
+	}
+	var items []models.SettlementBillItem
+	db.Where("bill_id = ?", bill101.Id).Order("model_name ASC").Find(&items)
+	byName := map[string]models.SettlementBillItem{}
+	for _, it := range items {
+		byName[it.ModelName] = it
+	}
+	// gpt-4o 合并口径：usage 1.5+2.0=3.5、amount 1.0+1.0=2.0
+	if it := byName["gpt-4o"]; it.UsageUsd != 3.5 || it.AmountUsd != 2.0 {
+		t.Fatalf("gpt-4o item = %+v, want usage 3.5 amount 2.0（合并子账号）", it)
+	}
+
+	// 子账号不出新账：105 名下只剩那张已结旧账（12-09，保留的财务事实），
+	// 重算没有给它出过任何新账
+	var bill105New int64
+	db.Model(&models.SettlementBill{}).Where("supplier_user_id = 105 AND settlement_id = 0").Count(&bill105New)
+	if bill105New != 0 {
+		t.Fatalf("sub105 unsettled bills = %d, want 0（子账号不出账）", bill105New)
+	}
+
+	var bill106 models.SettlementBill
+	if err := db.Where("supplier_user_id = ? AND bill_date = ?", 106, "2026-12-08").First(&bill106).Error; err != nil {
+		t.Fatalf("bill106: %v", err)
+	}
+	if bill106.AmountUsd != 0.5 {
+		t.Fatalf("bill106 = %+v, want amount 0.5（创建者不可出账 → 自账兜底）", bill106)
 	}
 }
 

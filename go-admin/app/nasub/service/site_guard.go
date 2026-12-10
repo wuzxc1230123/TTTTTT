@@ -57,6 +57,39 @@ func ReportSite(siteId int, ok bool, now time.Time) { siteGuard.report(siteId, o
 func AllowLogSite(siteId int, now time.Time) bool      { return logGuard.allow(siteId, now) }
 func ReportLogSite(siteId int, ok bool, now time.Time) { logGuard.report(siteId, ok, now) }
 
+// AllowLogSiteWait 阻塞重试直到可调用或超时（低频调用方专用）。结算对账
+// 与日志同步舰队共用 logGuard 的最小间隔，而两支舰队的 ticker 在
+// startWorkers 同一毫秒起跳、周期整除（600s 恰是 60s 的倍数）——每个对账
+// 拍都与同步轮同秒起跑，非阻塞 allow 在这个相位下永远输给先占位的同步
+// 轮，对账 stat 会被 1s 间隔一轮轮拒下去（实测连续数拍 error 的活锁）。
+// 等待循环让对账在间隔释放的空隙里插进去；熔断真打开时等满超时按不可用
+// 回，错误落痕照旧。轮询用真实时钟（守门间隔本就是真实节奏）。
+func AllowLogSiteWait(siteId int, maxWait time.Duration) bool {
+	deadline := time.Now().Add(maxWait)
+	for {
+		if AllowLogSite(siteId, time.Now()) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(gatePollEvery)
+	}
+}
+
+// LogSiteTripped 报日志侧熔断是否跳闸中（不看最小间隔——间隔语义由调用方
+// 按自己的节拍睡够，分段同步就是这么做的：判跳闸用舰队时钟（可注入），
+// 睡间隔用真实节奏，两个域分开才不把测试的冻结时钟卡死）。
+func LogSiteTripped(siteId int, now time.Time) bool {
+	logGuard.mu.Lock()
+	defer logGuard.mu.Unlock()
+	st := logGuard.sites[siteId]
+	return st != nil && now.Before(st.openUntil)
+}
+
+// gatePollEvery 是等待守门放行的轮询步长：间隔才 1s，200ms 一问足够细。
+const gatePollEvery = 200 * time.Millisecond
+
 // allow 报「现在能不能敲这个站点」（见包级 AllowSite 注释）。
 func (g *SiteGuard) allow(siteId int, now time.Time) bool {
 	g.mu.Lock()
