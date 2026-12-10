@@ -32,9 +32,11 @@ const (
 )
 
 // SettlementBill 是一张日账单（nasub_settlement_bill）：某供应商某一天的
-// 用量与结算金额，由结算 worker 从请求日志聚合生成（RunDaily 幂等，值不
-// 变不写）。供应商 × 账单日唯一；金额六位小数。明细按模型挂在
-// SettlementBillItem 上，与账单同事务成批重写。
+// 消耗，由结算 worker 从请求日志聚合生成（RunDaily 幂等，值不变不写）。
+// 供应商 × 账单日唯一；金额六位小数。明细按模型挂在 SettlementBillItem
+// 上，与账单同事务成批重写。未结算的账单只承载消耗（用量 + 逐模型折扣，
+// 折后金额是汇率折算的基数）；结算后的钱都在结算单上（母表
+// SettlementOrder：汇率/结算金额/备注），账单经 SettlementId 挂到结算单。
 //
 // SupplierUserId 指向 sys_user.user_id（供应商：nasub_portal 角色 + 档案
 // 行；或子代理：nasub_portal_sub 角色）——各自一本账。平台自传号的用量不
@@ -45,8 +47,9 @@ type SettlementBill struct {
 	BillDate       string `gorm:"size:10;uniqueIndex:idx_supplier_date;comment:账单日(2006-01-02)"`
 	// UsageUsd 是消耗面额合计（Σ quota ÷ 站点换算单位，未乘折扣）。
 	UsageUsd float64 `gorm:"type:decimal(18,6);comment:消耗合计(美元)"`
-	// AmountUsd 是结算金额合计（Σ 用量 × 推送规则逐模型折扣）。
-	AmountUsd float64 `gorm:"type:decimal(18,6);comment:结算金额(美元)"`
+	// AmountUsd 是折后金额合计（Σ 用量 × 推送规则逐模型折扣）——结算金额
+	// 的美元基数（结算金额 = 汇率 × 基数）。
+	AmountUsd float64 `gorm:"type:decimal(18,6);comment:折后金额(美元)"`
 	// LogRows 是聚合覆盖的日志行数快照：重算对账「值没变」的判据之一。
 	LogRows int64 `gorm:"comment:日志行数快照"`
 	// GeneratedName 记录最近一次生成的来路（worker 落「定时」，供页面对照）。
@@ -57,6 +60,13 @@ type SettlementBill struct {
 	// 显式重算（RunDaily reprice / 管理端「按当前折扣重算」）才刷新快照。
 	// 空串 = 旧数据/无折扣命中，重算按当前规则补齐。
 	RateSnapshot string `gorm:"type:text;comment:折扣快照JSON"`
+	// SettlementId 指向覆盖本账单的结算单（nasub_settlement_order.id）；
+	// 0 = 未结算（可被勾选结算）。写账/重算不碰它：账单改写不改变已结算
+	// 的事实关联，纠错走结算单的汇率/金额修改。列 NOT NULL DEFAULT 0：
+	// 可空列在老库留过 NULL 行——界面按未结显示（扫描 NULL→0），结算守卫
+	// 却只认「settlement_id = 0」，改不动 NULL 行即整单回滚
+	// （1860000000000 归零并收紧列）。
+	SettlementId int `gorm:"index;not null;default:0;comment:结算单ID(0=未结算)"`
 	models.ModelTime
 }
 
@@ -64,9 +74,9 @@ func (*SettlementBill) TableName() string    { return "nasub_settlement_bill" }
 func (e *SettlementBill) GetId() interface{} { return e.Id }
 
 // SettlementBillItem 是账单里的一条模型明细（nasub_settlement_bill_item）：
-// 某供应商某天在某模型上的用量、加权有效折扣与结算金额。行跟着账单整批
+// 某供应商某天在某模型上的用量、加权有效折扣与折后金额。行跟着账单整批
 // 重写，没有独立生命周期；Rate 是展示值（amount/usage 加权），同模型跨
-// 站点/分类折扣不一时它是唯一诚实的口径。
+// 站点/分类折扣不一时它是唯一诚实的口径。结算时按模型聚合进结算单子表。
 type SettlementBillItem struct {
 	models.Model
 	BillId int `gorm:"index;comment:账单ID"`
@@ -74,7 +84,7 @@ type SettlementBillItem struct {
 	ModelName string `gorm:"size:128;comment:模型名"`
 	UsageUsd  float64 `gorm:"type:decimal(18,6);comment:用量(美元)"`
 	Rate      float64 `gorm:"type:decimal(18,6);comment:加权有效折扣"`
-	AmountUsd float64 `gorm:"type:decimal(18,6);comment:结算金额(美元)"`
+	AmountUsd float64 `gorm:"type:decimal(18,6);comment:折后金额(美元)"`
 	models.ModelTime
 }
 

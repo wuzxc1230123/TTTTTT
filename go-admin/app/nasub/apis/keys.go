@@ -280,62 +280,6 @@ func (e SupplyKeys) KeyContent(c *gin.Context) {
 	e.OK(nil, "ok")
 }
 
-// Offline
-//
-//	@Summary      撤下密钥
-//	@Description  建成与在途渠道打待撤（对账轮 DeleteChannel / 推送侧收口），未建成行就地转 removed；行与日志保留
-//	@Tags         nasub-supply-keys
-//	@Accept       json
-//	@Param        body  body  dto.SupplyKeyIdReq  true  "id"
-//	@Security     Bearer
-//	@Success      200  {object} response.Response
-//	@Router       /api/v1/nasub/keys/offline [post]
-func (e SupplyKeys) Offline(c *gin.Context) {
-	s := service.Keys{}
-	req := dto.SupplyKeyIdReq{}
-	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
-		e.Errors = err
-		return
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		e.Error(400, err, "参数不合法")
-		return
-	}
-	if err := s.Offline(c.Request.Context(), user.GetUserId(c), req.Id); err != nil {
-		nasubBizErr(&e.Api, err)
-		return
-	}
-	e.OK(nil, "ok")
-}
-
-// Repush
-//
-//	@Summary      配置重推
-//	@Description  对账轮 UpdateChannel 下发冻结配置（推送名/模型名单），不碰 key
-//	@Tags         nasub-supply-keys
-//	@Accept       json
-//	@Param        body  body  dto.SupplyKeyIdReq  true  "id"
-//	@Security     Bearer
-//	@Success      200  {object} response.Response
-//	@Router       /api/v1/nasub/keys/repush [post]
-func (e SupplyKeys) Repush(c *gin.Context) {
-	s := service.Keys{}
-	req := dto.SupplyKeyIdReq{}
-	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
-		e.Errors = err
-		return
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		e.Error(400, err, "参数不合法")
-		return
-	}
-	if err := s.RepushConfig(c.Request.Context(), user.GetUserId(c), req.Id); err != nil {
-		nasubBizErr(&e.Api, err)
-		return
-	}
-	e.OK(nil, "ok")
-}
-
 // TestRow
 //
 //	@Summary      渠道测试

@@ -5,7 +5,7 @@
 
     <el-row :gutter="16">
       <el-col :span="24" :xs="24">
-        <ProTable :table="table" row-key="id" :actions-width="120" :paginated="false">
+        <ProTable :table="table" row-key="id" :paginated="false">
           <template #toolbar>
             <el-button type="primary" @click="openAdd">{{ $t('nasub.channelType.addTitle') }}</el-button>
           </template>

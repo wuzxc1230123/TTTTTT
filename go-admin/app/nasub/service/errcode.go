@@ -107,7 +107,7 @@ var ErrCodes = map[string]string{
 	"supplykeychannel.not_created":    "渠道尚未建成，无法改状态",
 	"supplykeychannel.remote_deleted": "站点渠道已删除，无法改状态",
 
-	// ── 请求日志管理（后台全局明细） ──
+	// ── 请求日志（后台全局明细） ──
 	"adminlog.time_invalid": "时间范围不合法",
 
 	// ── 折扣分组 ──

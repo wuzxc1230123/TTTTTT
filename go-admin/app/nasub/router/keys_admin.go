@@ -26,8 +26,6 @@ func registerAdminKeysRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMidd
 		admin.GET("/:submitId/logs", api.Logs)
 		// 生命周期（body 定位——gin 同层只能有一个通配符，查询面已占 :submitId）
 		admin.POST("/status", api.KeyStatus)
-		admin.POST("/offline", api.Offline)
-		admin.POST("/repush", api.Repush)
 		admin.POST("/channel-test", api.TestRow)
 	}
 
@@ -40,7 +38,7 @@ func registerAdminKeysRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMidd
 		channels.POST("/status", api.ChannelStatus)
 	}
 
-	// 请求日志管理：跨提交跨站点的全局消费明细（平铺，续页游标——日志
+	// 请求日志：跨提交跨站点的全局消费明细（平铺，续页游标——日志
 	// 表不给总数）。只读，GET 不进审计（与看板同口径，Audit 挂组上为将来
 	// 可能的写接口兜底不必要——本组纯读）。
 	logs := newGroup(v1, authMiddleware, "/nasub/admin/logs", nasubmw.SupplierGuard())

@@ -19,7 +19,11 @@ const mocks = vi.hoisted(() => ({
   setSupplierStatus: vi.fn(),
   listDiscountGroups: vi.fn(),
   listSupplierSettlements: vi.fn(),
-  listSettlementItems: vi.fn()
+  listSettlementItems: vi.fn(),
+  createSettlement: vi.fn(),
+  getSettlementOrder: vi.fn(),
+  updateSettlementOrder: vi.fn(),
+  listSettlementOrders: vi.fn()
 }))
 
 vi.mock('@/api/nasub', () => ({
@@ -29,7 +33,11 @@ vi.mock('@/api/nasub', () => ({
   setSupplierStatus: mocks.setSupplierStatus,
   listDiscountGroups: mocks.listDiscountGroups,
   listSupplierSettlements: mocks.listSupplierSettlements,
-  listSettlementItems: mocks.listSettlementItems
+  listSettlementItems: mocks.listSettlementItems,
+  createSettlement: mocks.createSettlement,
+  getSettlementOrder: mocks.getSettlementOrder,
+  updateSettlementOrder: mocks.updateSettlementOrder,
+  listSettlementOrders: mocks.listSettlementOrders
 }))
 
 const row = (over: Partial<{
@@ -109,10 +117,15 @@ beforeEach(() => {
   mocks.setSupplierStatus.mockResolvedValue({ code: 200, data: null })
   mocks.listDiscountGroups.mockResolvedValue(pageOf([group(), group({ id: 2, name: '停用组', enabled: false })]))
   mocks.listSupplierSettlements.mockResolvedValue({ code: 200, data: {
-    list: [{ id: 11, supplierUserId: 1, username: '', nickName: '', billDate: '2026-12-08', usageUsd: 3.5, amountUsd: 2.8, logRows: 1750000, generatedName: '定时', updatedAt: 1765300000 }],
-    count: 1, usageTotal: 3.5, amountTotal: 2.8
+    list: [{ id: 11, supplierUserId: 1, username: '', nickName: '', billDate: '2026-12-08',
+      usageUsd: 3.5, amountUsd: 2.8, updatedAt: 1765300000,
+      settled: false, settlementId: 0, settlementAmount: 0, exchangeRate: 0, remark: '', settledAt: 0 }],
+    count: 1, usageTotal: 3.5, amountTotal: 2.8, lastOrder: null
   }})
   mocks.listSettlementItems.mockResolvedValue({ code: 200, data: [] })
+  mocks.listSettlementOrders.mockResolvedValue({ code: 200, data: {
+    list: [], count: 0, usageTotal: 0, amountTotal: 0
+  }})
 })
 
 describe('SupplierPanel', () => {

@@ -27,12 +27,22 @@ import (
 // 的消费日志）按「出账主体 × UTC 自然日 × 模型」聚合，折扣当场查站点推送规则
 // （EffectiveRate 同语义：明细启用行 = rate，停用行/不在明细/无规则 = 面值
 // 1——折扣的编辑、启停即时作用于下一次出账），金额 = 用量 × 折扣六位小数
-// 量化，Σ明细 = 账单。
+// 量化，Σ明细 = 账单。账单只承载消耗（用量 + 逐模型折扣，折后金额是汇率
+// 折算的美元基数）。
+//
+// 「结算」是管理端动作（Settle）：勾选若干未结账单、按汇率落一张结算单
+// ——母表 nasub_settlement_order（合计/汇率/结算金额/备注/经手人）+ 子表
+// nasub_settlement_order_item（逐模型用量/折扣/金额 = 汇率 × 用量 × 折扣），
+// 覆盖的账单回填 settlement_id（0 = 未结算，关联本体在账单侧：结算单详情
+// 反查它列出「这次结的是哪几天的账」）。母表的汇率与结算金额可后改
+// （UpdateOrder：汇率改时子表金额重算）；结算后账单重算不追改结算单——
+// 它是落单那刻的财务事实快照。
 //
 // 出账主体 = 供应商（nasub_portal / nasub_portal_master 角色 + 档案行，
 // Level != 3）与子代理（nasub_portal_sub 角色）两类账号，各自一本账；平台
 // 自传号（工作台角色都不挂）的用量不出账。后台「结算记录」页看全库，工作
-// 台「结算记录」页（/nasub/portal/settlements）看调用者自己。
+// 台「结算记录」页（/nasub/portal/settlements）看调用者自己（行上带各自
+// 的结算字段，页头带最近一张结算单摘要）。
 //
 // 出账节律：账单日锚定 UTC，昨天的账在「日终 + SettlementDelaySec」（UTC
 // 01:00）后的首轮才首出——给日志同步舰队（60s 轮）留出收尾时宽；每天出账
@@ -731,10 +741,9 @@ func (e *Settlements) loadRateSnapshots(ctx context.Context, billDate string) ma
 
 // List 全库结算账单（「配置与运维 · 结算记录」页）：服务端分页，供应商
 // 关键字对用户名/昵称模糊匹配，start/end 收窄账单日（含端点，空 = 不限）；
-// 合计（用量/结算金额）覆盖全部筛选行（非仅本页）。每行带三口径：本次
-// （本行）、距上次结算（结算锚点之后的未结合计）、累计总（到本行日为止），
-// 以及该供应商当前的结算锚点日——四个聚合列全部查询时实时算（关联子查
-// 询，账单重算改写后数字跟着对），不是行内快照。
+// 合计（用量/折后基数）覆盖全部筛选行（非仅本页）。每行带消耗口径（用量/
+// 折后基数）与结算关联：已结行带该次结算单的金额/汇率/备注/时间（LEFT
+// JOIN 结算单，settlement_id = 0 即未结）。
 func (e *Settlements) List(ctx context.Context, req dto.SettlementGetPageReq, out *dto.SettlementPage) error {
 	if err := validDateRange(req.Start, req.End); err != nil {
 		return err
@@ -745,7 +754,7 @@ func (e *Settlements) List(ctx context.Context, req dto.SettlementGetPageReq, ou
 		q := e.Orm.WithContext(ctx).
 			Table("nasub_settlement_bill AS b").
 			Joins("JOIN sys_user AS u ON u.user_id = b.supplier_user_id").
-			Joins("LEFT JOIN nasub_settlement_mark AS mk ON mk.supplier_user_id = b.supplier_user_id")
+			Joins("LEFT JOIN nasub_settlement_order AS o ON o.id = b.settlement_id")
 		if req.Start != "" {
 			q = q.Where("b.bill_date >= ? AND b.bill_date <= ?", req.Start, req.End)
 		}
@@ -771,41 +780,12 @@ func (e *Settlements) List(ctx context.Context, req dto.SettlementGetPageReq, ou
 		e.Log.Errorf("nasub settlement sums: %s", err)
 		return err
 	}
-	var rows []struct {
-		Id             int
-		SupplierUserId int
-		Username       string
-		NickName       string
-		BillDate       string
-		UsageUsd       float64
-		AmountUsd      float64
-		LogRows        int64
-		GeneratedName  string
-		UpdatedAt      time.Time
-		SettledThrough *string
-		CumulativeUsage  float64
-		CumulativeAmount float64
-		SinceSettleUsage  float64
-		SinceSettleAmount float64
-		ReconcileLevel   int
-	}
+	var rows []settleRowScan
 	if err := dbx.PageScope(base().Select(
 		"b.id, b.supplier_user_id, u.username, u.nick_name, b.bill_date, "+
-			"b.usage_usd, b.amount_usd, b.log_rows, b.generated_name, b.updated_at, "+
-			"mk.settled_through AS settled_through, "+
-			"(SELECT COALESCE(SUM(x.usage_usd), 0) FROM nasub_settlement_bill x "+
-			"WHERE x.supplier_user_id = b.supplier_user_id AND x.bill_date <= b.bill_date) AS cumulative_usage, "+
-			"(SELECT COALESCE(SUM(x.amount_usd), 0) FROM nasub_settlement_bill x "+
-			"WHERE x.supplier_user_id = b.supplier_user_id AND x.bill_date <= b.bill_date) AS cumulative_amount, "+
-			"(SELECT COALESCE(SUM(x.usage_usd), 0) FROM nasub_settlement_bill x "+
-			"WHERE x.supplier_user_id = b.supplier_user_id AND x.bill_date > COALESCE(mk.settled_through, '') "+
-			"AND x.bill_date <= b.bill_date) AS since_settle_usage, "+
-			"(SELECT COALESCE(SUM(x.amount_usd), 0) FROM nasub_settlement_bill x "+
-			"WHERE x.supplier_user_id = b.supplier_user_id AND x.bill_date > COALESCE(mk.settled_through, '') "+
-			"AND x.bill_date <= b.bill_date) AS since_settle_amount, "+
-			"(SELECT MAX(CASE r.status WHEN 'diff' THEN 4 WHEN 'error' THEN 3 WHEN 'deferred' THEN 2 "+
-			"WHEN 'ok' THEN 1 ELSE 0 END) FROM nasub_settlement_reconcile r "+
-			"WHERE r.bill_date = b.bill_date) AS reconcile_level").
+			"b.usage_usd, b.amount_usd, b.settlement_id, b.updated_at, "+
+			"o.amount AS order_amount, o.exchange_rate AS order_rate, "+
+			"o.remark AS order_remark, o.created_at AS order_created_at").
 		Order("b.bill_date DESC, b.supplier_user_id ASC"), req.GetPageIndex(), req.GetPageSize()).
 		Scan(&rows).Error; err != nil {
 		e.Log.Errorf("nasub settlement page: %s", err)
@@ -813,20 +793,7 @@ func (e *Settlements) List(ctx context.Context, req dto.SettlementGetPageReq, ou
 	}
 	list := make([]dto.SettlementRow, 0, len(rows))
 	for i := range rows {
-		list = append(list, dto.SettlementRow{
-			Id: rows[i].Id, SupplierUserId: rows[i].SupplierUserId,
-			Username: rows[i].Username, NickName: rows[i].NickName,
-			BillDate:      rows[i].BillDate,
-			UsageUsd:      rows[i].UsageUsd, AmountUsd: rows[i].AmountUsd,
-			LogRows:       rows[i].LogRows, GeneratedName: rows[i].GeneratedName,
-			UpdatedAt:     rows[i].UpdatedAt.Unix(),
-			SettledThrough: derefStr(rows[i].SettledThrough),
-			SinceSettleUsage:  quantize6(rows[i].SinceSettleUsage),
-			SinceSettleAmount: quantize6(rows[i].SinceSettleAmount),
-			CumulativeUsage:   quantize6(rows[i].CumulativeUsage),
-			CumulativeAmount:  quantize6(rows[i].CumulativeAmount),
-			ReconcileState:    reconcileStateOf(rows[i].ReconcileLevel),
-		})
+		list = append(list, settleRowOf(&rows[i]))
 	}
 	*out = dto.SettlementPage{
 		List: list, Count: count,
@@ -835,12 +802,71 @@ func (e *Settlements) List(ctx context.Context, req dto.SettlementGetPageReq, ou
 	return nil
 }
 
+// settleRowScan 账单行的扫描载体（全库面与单供应商面共用；单供应商面
+// username/nickName 不查、留空）。
+type settleRowScan struct {
+	Id             int
+	SupplierUserId int
+	Username       string
+	NickName       string
+	BillDate       string
+	UsageUsd       float64
+	AmountUsd      float64
+	SettlementId   int
+	UpdatedAt      time.Time
+	OrderAmount    *float64
+	OrderRate      *float64
+	OrderRemark    *string
+	OrderCreatedAt *int64
+}
+
+// settleRowOf 把一行扫描结果折成 DTO：已结行带上结算单口径（金额/汇率/
+// 备注/时间）。
+func settleRowOf(r *settleRowScan) dto.SettlementRow {
+	row := dto.SettlementRow{
+		Id: r.Id, SupplierUserId: r.SupplierUserId,
+		Username: r.Username, NickName: r.NickName,
+		BillDate: r.BillDate,
+		UsageUsd: r.UsageUsd, AmountUsd: r.AmountUsd,
+		SettlementId: r.SettlementId,
+		UpdatedAt:  r.UpdatedAt.Unix(),
+	}
+	if r.SettlementId != 0 {
+		row.Settled = true
+		row.SettlementAmount = derefF64(r.OrderAmount)
+		row.ExchangeRate = derefF64(r.OrderRate)
+		row.Remark = derefStr(r.OrderRemark)
+		row.SettledAt = derefI64(r.OrderCreatedAt)
+	}
+	return row
+}
+
+// familyScope 一个出账主体的家族用户集（自己 + 名下创建的子供应商）：后
+// 台的结算面按家族出账单与结算单——子供应商各有自己的账本，行上带归属，
+// 结算时按归属各自落单。非供应商（子代理/无档案）家族只有自己。
+func (e *Settlements) familyScope(ctx context.Context, supplierId int) []int {
+	ids := []int{supplierId}
+	var level int
+	if err := e.Orm.WithContext(ctx).Model(&models.PortalProfile{}).
+		Where("user_id = ?", supplierId).Pluck("level", &level).Error; err != nil || level != models.LevelSupplier {
+		return ids
+	}
+	var childIds []int
+	if err := e.Orm.WithContext(ctx).Table("sys_user").
+		Where("create_by = ? AND deleted_at = 0", supplierId).
+		Pluck("user_id", &childIds).Error; err != nil {
+		return ids
+	}
+	return append(ids, childIds...)
+}
+
 // ListForSupplier 一个供应商的账单（供应商管理页行上的「结算」弹窗与工
-// 作台「结算记录」页同源）：同一套日期过滤与合计，供应商固定（不存在的
-// id 按人话拒绝）。每行带三口径（本次 / 距上次结算 / 累计总，实时聚合），
-// 页带结算锚点（mark：上次结算到哪天、结了多少、谁标的——「上次结算消
-// 耗多少刀」的答案；无锚点 = 从未结算，距上次结算退化为累计总）。
-func (e *Settlements) ListForSupplier(ctx context.Context, supplierId int, req dto.SettlementGetPageReq, out *dto.SettlementPage) error {
+// 作台「结算记录」页同源）：同一套日期过滤与合计；withFamily = true（后
+// 台结算面）按家族出——该供应商与名下子供应商的账单一起出，行上带归属
+// （username/nickName），lastOrder 同口径取家族最近一张；工作台面
+// （withFamily = false）只看调用者自己的账本。每行带消耗口径与结算关联
+// （已结行带该次结算单的金额/汇率/备注/时间）。
+func (e *Settlements) ListForSupplier(ctx context.Context, supplierId int, req dto.SettlementGetPageReq, out *dto.SettlementPage, withFamily bool) error {
 	if err := validDateRange(req.Start, req.End); err != nil {
 		return err
 	}
@@ -853,17 +879,20 @@ func (e *Settlements) ListForSupplier(ctx context.Context, supplierId int, req d
 	if user == 0 {
 		return verrf("供应商不存在")
 	}
-	mark := e.loadMarkView(ctx, supplierId)
-	anchor := ""
-	if mark != nil {
-		anchor = mark.SettledThrough
+	scope := []int{supplierId}
+	if withFamily {
+		scope = e.familyScope(ctx, supplierId)
 	}
-	// 三段查询各起一条新链（与 List 同因）。分页行查询换 Table 别名形态：
-	// 四个聚合列是关联子查询，锚点参数化（空串 = 从未结算，bill_date > ''
-	// 命中全部——距上次结算即累计总）。
+	// 三段查询各起一条新链（与 List 同因）。分页行走 Table 别名形态：结算
+	// 字段 LEFT JOIN 结算单（settlement_id = 0 时全部为 NULL → 未结行），
+	// 家族口径 JOIN sys_user 带归属。
 	base := func() *gorm.DB {
-		q := e.Orm.WithContext(ctx).Model(&models.SettlementBill{}).
-			Where("supplier_user_id = ?", supplierId)
+		q := e.Orm.WithContext(ctx).Model(&models.SettlementBill{})
+		if withFamily {
+			q = q.Where("supplier_user_id IN ?", scope)
+		} else {
+			q = q.Where("supplier_user_id = ?", supplierId)
+		}
 		if req.Start != "" {
 			q = q.Where("bill_date >= ? AND bill_date <= ?", req.Start, req.End)
 		}
@@ -884,32 +913,30 @@ func (e *Settlements) ListForSupplier(ctx context.Context, supplierId int, req d
 		return err
 	}
 	page := e.Orm.WithContext(ctx).Table("nasub_settlement_bill AS b").
-		Where("b.supplier_user_id = ?", supplierId)
+		Joins("LEFT JOIN nasub_settlement_order AS o ON o.id = b.settlement_id")
+	if withFamily {
+		page = page.Joins("JOIN sys_user AS u ON u.user_id = b.supplier_user_id")
+	}
+	if withFamily {
+		page = page.Where("b.supplier_user_id IN ?", scope)
+	} else {
+		page = page.Where("b.supplier_user_id = ?", supplierId)
+	}
 	if req.Start != "" {
 		page = page.Where("b.bill_date >= ? AND b.bill_date <= ?", req.Start, req.End)
 	}
-	var rows []struct {
-		models.SettlementBill
-		CumulativeUsage  float64
-		CumulativeAmount float64
-		SinceSettleUsage float64
-		SinceSettleAmount float64
-		ReconcileLevel   int
+	selectCols := "b.id, b.supplier_user_id, b.bill_date, b.usage_usd, b.amount_usd, " +
+		"b.settlement_id, b.updated_at, " +
+		"o.amount AS order_amount, o.exchange_rate AS order_rate, " +
+		"o.remark AS order_remark, o.created_at AS order_created_at"
+	if withFamily {
+		selectCols = "b.id, b.supplier_user_id, u.username, u.nick_name, b.bill_date, b.usage_usd, b.amount_usd, " +
+			"b.settlement_id, b.updated_at, " +
+			"o.amount AS order_amount, o.exchange_rate AS order_rate, " +
+			"o.remark AS order_remark, o.created_at AS order_created_at"
 	}
-	if err := dbx.PageScope(page.Select(
-		"b.*, "+
-			"(SELECT COALESCE(SUM(x.usage_usd), 0) FROM nasub_settlement_bill x "+
-			"WHERE x.supplier_user_id = b.supplier_user_id AND x.bill_date <= b.bill_date) AS cumulative_usage, "+
-			"(SELECT COALESCE(SUM(x.amount_usd), 0) FROM nasub_settlement_bill x "+
-			"WHERE x.supplier_user_id = b.supplier_user_id AND x.bill_date <= b.bill_date) AS cumulative_amount, "+
-			"(SELECT COALESCE(SUM(x.usage_usd), 0) FROM nasub_settlement_bill x "+
-			"WHERE x.supplier_user_id = b.supplier_user_id AND x.bill_date > ? AND x.bill_date <= b.bill_date) AS since_settle_usage, "+
-			"(SELECT COALESCE(SUM(x.amount_usd), 0) FROM nasub_settlement_bill x "+
-			"WHERE x.supplier_user_id = b.supplier_user_id AND x.bill_date > ? AND x.bill_date <= b.bill_date) AS since_settle_amount, "+
-			"(SELECT MAX(CASE r.status WHEN 'diff' THEN 4 WHEN 'error' THEN 3 WHEN 'deferred' THEN 2 "+
-			"WHEN 'ok' THEN 1 ELSE 0 END) FROM nasub_settlement_reconcile r "+
-			"WHERE r.bill_date = b.bill_date) AS reconcile_level",
-		anchor, anchor).
+	var rows []settleRowScan
+	if err := dbx.PageScope(page.Select(selectCols).
 		Order("b.bill_date DESC"), req.GetPageIndex(), req.GetPageSize()).
 		Scan(&rows).Error; err != nil {
 		e.Log.Errorf("nasub supplier settlement page: %s", err)
@@ -917,117 +944,364 @@ func (e *Settlements) ListForSupplier(ctx context.Context, supplierId int, req d
 	}
 	list := make([]dto.SettlementRow, 0, len(rows))
 	for i := range rows {
-		list = append(list, dto.SettlementRow{
-			Id: rows[i].Id, SupplierUserId: rows[i].SupplierUserId, BillDate: rows[i].BillDate,
-			UsageUsd: rows[i].UsageUsd, AmountUsd: rows[i].AmountUsd,
-			LogRows: rows[i].LogRows, GeneratedName: rows[i].GeneratedName,
-			UpdatedAt:        rows[i].UpdatedAt.Unix(),
-			SettledThrough:   anchor,
-			SinceSettleUsage:  quantize6(rows[i].SinceSettleUsage),
-			SinceSettleAmount: quantize6(rows[i].SinceSettleAmount),
-			CumulativeUsage:   quantize6(rows[i].CumulativeUsage),
-			CumulativeAmount:  quantize6(rows[i].CumulativeAmount),
-			ReconcileState:    reconcileStateOf(rows[i].ReconcileLevel),
-		})
+		list = append(list, settleRowOf(&rows[i]))
 	}
+	lastOrder := e.loadLastOrderView(ctx, scope)
 	*out = dto.SettlementPage{
-		List: list, Count: count, Mark: mark,
+		List: list, Count: count, LastOrder: lastOrder,
 		UsageTotal: quantize6(sums.Usage), AmountTotal: quantize6(sums.Amount),
 	}
 	return nil
 }
 
-// loadMarkView 读一个供应商的结算锚点（无锚点 = nil）：「上次结算到哪
-// 天、结了多少、谁标的」。区间合计是落锚那刻的快照——历史事实，不随区
-// 间内账单后续重算追改。
-func (e *Settlements) loadMarkView(ctx context.Context, supplierId int) *dto.SettlementMarkView {
-	var view dto.SettlementMarkView
+// ListOrders 结算单清单（后台「结算记录」页——只显示已结算的数据：每行
+// 一次「结算」动作；供应商结算弹窗的「结算日志」同源，supplierUserId 收
+// 窄到该供应商）：服务端分页，keyword 对供应商用户名/昵称模糊匹配，
+// start/end 收窄「结算到哪天」（settled_through，含端点）；合计（结算用
+// 量/结算金额）覆盖全部筛选行。行是母表口径（明细走 Order 单查），最近
+// 落的排前面（id DESC）。
+func (e *Settlements) ListOrders(ctx context.Context, req dto.SettlementOrderGetPageReq, out *dto.SettlementOrderPage) error {
+	if err := validDateRange(req.Start, req.End); err != nil {
+		return err
+	}
+	// 三段查询各起一条新链（count / 合计 / 分页行）：gorm 链在 finisher 执行
+	// 过后续接会踩脏语句，别复用同一条。includeSubs 与 supplierUserId 同用
+	// 时按家族出（该供应商 + 名下子供应商的单一起列，行上带归属）。
+	scope := []int{req.SupplierUserId}
+	if req.SupplierUserId > 0 && req.IncludeSubs {
+		scope = e.familyScope(ctx, req.SupplierUserId)
+	}
+	base := func() *gorm.DB {
+		q := e.Orm.WithContext(ctx).
+			Table("nasub_settlement_order AS o").
+			Joins("JOIN sys_user AS su ON su.user_id = o.supplier_user_id").
+			Joins("LEFT JOIN sys_user AS cb ON cb.user_id = o.created_by")
+		if req.SupplierUserId > 0 {
+			if req.IncludeSubs {
+				q = q.Where("o.supplier_user_id IN ?", scope)
+			} else {
+				q = q.Where("o.supplier_user_id = ?", req.SupplierUserId)
+			}
+		}
+		if req.Start != "" {
+			q = q.Where("o.settled_through >= ? AND o.settled_through <= ?", req.Start, req.End)
+		}
+		if kw := strings.TrimSpace(req.Keyword); kw != "" {
+			like := "%" + dbx.EscapeLike(kw) + "%"
+			q = q.Where("su.username LIKE ? ESCAPE '\\' OR su.nick_name LIKE ? ESCAPE '\\'", like, like)
+		}
+		return q
+	}
+	var count int64
+	if err := base().Count(&count).Error; err != nil {
+		e.Log.Errorf("nasub settlement orders count: %s", err)
+		return err
+	}
+	var sums struct {
+		Usage  float64 `gorm:"column:usage_total"`
+		Amount float64 `gorm:"column:amount_total"`
+	}
+	if err := base().Select("COALESCE(SUM(o.settled_usage), 0) AS usage_total, COALESCE(SUM(o.amount), 0) AS amount_total").
+		Scan(&sums).Error; err != nil {
+		e.Log.Errorf("nasub settlement orders sums: %s", err)
+		return err
+	}
+	var rows []dto.SettlementOrderView
+	if err := dbx.PageScope(base().Select(
+		"o.id, o.supplier_user_id, su.username, su.nick_name, o.settled_through, "+
+			"o.bill_count, o.settled_usage, o.exchange_rate, o.amount, o.remark, "+
+			"o.created_at, COALESCE(cb.username, '') AS created_by_name").
+		Order("o.id DESC"), req.GetPageIndex(), req.GetPageSize()).
+		Scan(&rows).Error; err != nil {
+		e.Log.Errorf("nasub settlement orders page: %s", err)
+		return err
+	}
+	if rows == nil {
+		rows = []dto.SettlementOrderView{}
+	}
+	*out = dto.SettlementOrderPage{
+		List: rows, Count: count,
+		UsageTotal: quantize6(sums.Usage), AmountTotal: quantize6(sums.Amount),
+	}
+	return nil
+}
+
+// loadLastOrderView 读一个家族最近一张结算单的母表摘要（无单 = nil）：
+// scope 是家族用户集——后台结算面按家族口径（子供应商的单也算数），工作
+// 台面单传自己。「上次结算到哪天、结算金额多少、汇率、备注、谁结的」。
+// 账单用量是落单那刻的快照——历史事实，不随账单后续重算追改。只填母表
+// 字段（Bills/Items 为 null），明细走 Order 单查。
+func (e *Settlements) loadLastOrderView(ctx context.Context, scope []int) *dto.SettlementOrderView {
+	var view dto.SettlementOrderView
 	err := e.Orm.WithContext(ctx).
-		Table("nasub_settlement_mark AS m").
-		Joins("LEFT JOIN sys_user AS u ON u.user_id = m.marked_by").
-		Where("m.supplier_user_id = ?", supplierId).
-		Select("m.settled_through, m.settled_usage, m.settled_amount, m.marked_at, COALESCE(u.username, '') AS marked_by_name").
+		Table("nasub_settlement_order AS o").
+		Joins("LEFT JOIN sys_user AS su ON su.user_id = o.supplier_user_id").
+		Joins("LEFT JOIN sys_user AS cb ON cb.user_id = o.created_by").
+		Where("o.supplier_user_id IN ?", scope).
+		Order("o.id DESC").
+		Select("o.id, o.supplier_user_id, su.username, su.nick_name, o.settled_through, o.bill_count, "+
+			"o.settled_usage, o.exchange_rate, o.amount, o.remark, o.created_at, "+
+			"COALESCE(cb.username, '') AS created_by_name").
 		Scan(&view).Error
 	if err != nil {
-		e.Log.Errorf("nasub settlement mark: %s", err)
+		e.Log.Errorf("nasub settlement last order: %s", err)
 		return nil
 	}
-	if view.SettledThrough == "" {
-		return nil // 没有锚点行：从未结算过
+	if view.Id == 0 {
+		return nil // 没有结算单：从未结算过
 	}
 	return &view
 }
 
-// MarkSettled 标记结算（管理端动作，审计在路由层）：把供应商的账「结算
-// 到 settledThrough（含）」——落锚后「距上次结算」从这天之后起算。区间
-// (旧锚点, 新锚点] 的用量/金额合计快照进锚点行。锚点只能前进（倒退/原地
-// 重打拒绝——倒退会让已结区间重新变欠账），只能标到已出账的日子（≤ 昨
-// 日 UTC），区间内必须真有账单（防手滑标到没账的日子）。
-func (e *Settlements) MarkSettled(ctx context.Context, supplierId int, settledThrough string, byId int, out *dto.SettlementMarkView) error {
+// Settle 结算（管理端动作，审计在路由层）：把 supplier 名下 billIds 这些
+// 未结账单落成一张结算单——母表（合计快照/汇率/结算金额/备注/经手人）+
+// 子表（逐模型用量/折扣/金额），覆盖账单回填 settlement_id。子表从覆盖账
+// 单的逐模型明细聚合快照；金额 = 汇率 × 用量 × 折扣（逐模型量化再求和）。
+// amount 收前端最终值（预填计算合计、可手改——人工调整与计算值的差只体
+// 现为母表金额与子表 Σ 的差，子表不动）。事务里回填账单并核影响行数：
+// 并发双结算抢先一步即整体回滚。
+func (e *Settlements) Settle(ctx context.Context, supplierId int, billIds []int, exchangeRate, amount float64, remark string, byId int, out *dto.SettlementOrderView) error {
+	if err := validOrderParams(exchangeRate, amount, remark); err != nil {
+		return err
+	}
 	var user int64
 	if err := e.Orm.WithContext(ctx).Table("sys_user").
 		Where("user_id = ?", supplierId).Count(&user).Error; err != nil {
-		e.Log.Errorf("nasub settlement mark supplier: %s", err)
+		e.Log.Errorf("nasub settlement settle supplier: %s", err)
 		return err
 	}
 	if user == 0 {
 		return verrf("供应商不存在")
 	}
-	if _, _, err := dayRange(settledThrough); err != nil {
-		return err // 账单日期不合法（应为 2006-01-02）
+	ids := dedupeBillIds(billIds)
+	if len(ids) == 0 {
+		return verrf("请勾选要结算的账单")
 	}
-	// 只能结算到已出账的日子：最晚昨天（UTC）。字符串同格式比较即日期序。
-	nowT := time.Unix(e.now(), 0).UTC()
-	yesterday := time.Date(nowT.Year(), nowT.Month(), nowT.Day(), 0, 0, 0, 0, time.UTC).
-		AddDate(0, 0, -1).Format("2006-01-02")
-	if settledThrough > yesterday {
-		return verrf("只能结算到已出账的日子（最晚 %s）", yesterday)
-	}
-	var old models.SettlementMark
-	findErr := e.Orm.WithContext(ctx).
-		Where("supplier_user_id = ?", supplierId).First(&old).Error
-	if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
-		e.Log.Errorf("nasub settlement mark get: %s", findErr)
-		return findErr
-	}
-	if findErr == nil && settledThrough <= old.SettledThrough {
-		return verrf("结算锚点只能前进（当前已结算到 %s）", old.SettledThrough)
-	}
-	// 区间合计：(旧锚点, 新锚点] 的账单用量与金额。空串起点命中全部。
-	var agg struct {
-		Rows   int64
-		Usage  float64 `gorm:"column:usage_total"`
-		Amount float64 `gorm:"column:amount_total"`
-	}
-	from := ""
-	if findErr == nil {
-		from = old.SettledThrough
-	}
-	if err := e.Orm.WithContext(ctx).Model(&models.SettlementBill{}).
-		Where("supplier_user_id = ? AND bill_date > ? AND bill_date <= ?", supplierId, from, settledThrough).
-		Select("COUNT(*) AS rows, COALESCE(SUM(usage_usd), 0) AS usage_total, COALESCE(SUM(amount_usd), 0) AS amount_total").
-		Scan(&agg).Error; err != nil {
-		e.Log.Errorf("nasub settlement mark sum: %s", err)
+	var bills []models.SettlementBill
+	if err := e.Orm.WithContext(ctx).Where("id IN ?", ids).Find(&bills).Error; err != nil {
+		e.Log.Errorf("nasub settlement settle bills: %s", err)
 		return err
 	}
-	if agg.Rows == 0 {
-		return verrf("结算区间内没有账单，无可结算（%s 之后还没有出账）", from)
+	if len(bills) != len(ids) {
+		return verrf("部分账单不存在，请刷新后重选")
 	}
-	row := models.SettlementMark{
-		SupplierUserId: supplierId, SettledThrough: settledThrough,
-		SettledUsage: quantize6(agg.Usage), SettledAmount: quantize6(agg.Amount),
-		MarkedBy: byId, MarkedAt: e.now(),
+	var settledUsage float64
+	maxDate := ""
+	for i := range bills {
+		if bills[i].SupplierUserId != supplierId {
+			return verrf("账单 %s 不属于该供应商", bills[i].BillDate)
+		}
+		if bills[i].SettlementId != 0 {
+			return verrf("账单 %s 已结算，请刷新后重选", bills[i].BillDate)
+		}
+		settledUsage += bills[i].UsageUsd
+		if bills[i].BillDate > maxDate {
+			maxDate = bills[i].BillDate
+		}
 	}
-	if err := e.Orm.WithContext(ctx).
-		Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "supplier_user_id"}},
-			DoUpdates: clause.AssignmentColumns([]string{"settled_through", "settled_usage", "settled_amount", "marked_by", "marked_at"}),
-		}).Create(&row).Error; err != nil {
-		e.Log.Errorf("nasub settlement mark write: %s", err)
+	// 子表快照：覆盖账单的逐模型明细按模型聚合（Σ用量、加权折扣）。
+	var items []models.SettlementBillItem
+	if err := e.Orm.WithContext(ctx).Where("bill_id IN ?", ids).Find(&items).Error; err != nil {
+		e.Log.Errorf("nasub settlement settle items: %s", err)
 		return err
 	}
-	*out = *e.loadMarkView(ctx, supplierId)
+	type itemAgg struct {
+		usage    float64
+		weighted float64 // Σ 用量 × 折扣（结算金额的美元基数）
+	}
+	aggOf := make(map[string]*itemAgg, len(items))
+	for i := range items {
+		a := aggOf[items[i].ModelName]
+		if a == nil {
+			a = &itemAgg{}
+			aggOf[items[i].ModelName] = a
+		}
+		a.usage += items[i].UsageUsd
+		a.weighted += items[i].UsageUsd * items[i].Rate
+	}
+	names := make([]string, 0, len(aggOf))
+	for name := range aggOf {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	orderItems := make([]models.SettlementOrderItem, 0, len(names))
+	for _, name := range names {
+		a := aggOf[name]
+		usage := quantize6(a.usage)
+		weighted := quantize6(a.weighted)
+		rate := quantize6(rateOfBill(weighted, usage))
+		orderItems = append(orderItems, models.SettlementOrderItem{
+			ModelName: name, UsageUsd: usage, Rate: rate,
+			Amount: quantize6(exchangeRate * usage * rate),
+		})
+	}
+	order := models.SettlementOrder{
+		SupplierUserId: supplierId, SettledThrough: maxDate, BillCount: len(ids),
+		SettledUsage: quantize6(settledUsage),
+		ExchangeRate: quantize6(exchangeRate), Amount: quantize6(amount),
+		Remark: remark, CreatedBy: byId, CreatedAt: e.now(),
+	}
+	err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&order).Error; err != nil {
+			return err
+		}
+		// 明细整批一次插入（空切片跳过——不试探 gorm 对空切片的方言差异）。
+		if len(orderItems) > 0 {
+			for i := range orderItems {
+				orderItems[i].OrderId = order.Id
+			}
+			if err := tx.Create(&orderItems).Error; err != nil {
+				return err
+			}
+		}
+		// 回填账单归属：条件带未结算谓词——0 之外 NULL 同样算未挂结算单
+		// （列收紧前的老库留过 NULL 行，界面按未结显示，这里一并认账），
+		// 并发双结算时后来者改不动行、影响行数对不上即整体回滚（连同刚建
+		// 的结算单）。
+		res := tx.Model(&models.SettlementBill{}).
+			Where("id IN ? AND (settlement_id = 0 OR settlement_id IS NULL)", ids).
+			Update("settlement_id", order.Id)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != int64(len(ids)) {
+			return verrf("部分账单刚被别的结算抢先结掉了，请刷新后重选")
+		}
+		return nil
+	})
+	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			e.Log.Errorf("nasub settlement settle write: %s", err)
+		}
+		return err
+	}
+	return e.loadOrderView(ctx, order.Id, out)
+}
+
+// Order 一张结算单的完整视图（母表 + 关联账单 + 逐模型子表）。
+func (e *Settlements) Order(ctx context.Context, orderId int, out *dto.SettlementOrderView) error {
+	return e.loadOrderView(ctx, orderId, out)
+}
+
+// UpdateOrder 修改结算单（管理端动作，审计在路由层）：只改母表的汇率/
+// 结算金额/备注。汇率变更时子表金额按新汇率重算（用量与折扣是账单事实
+// 快照，不动）；结算金额收最终值（改汇率时前端预填新计算合计、可手改）。
+// 覆盖的账单与用量快照不在修改范围——那是落单时的账单事实。
+func (e *Settlements) UpdateOrder(ctx context.Context, orderId int, exchangeRate, amount float64, remark string, out *dto.SettlementOrderView) error {
+	if err := validOrderParams(exchangeRate, amount, remark); err != nil {
+		return err
+	}
+	var order models.SettlementOrder
+	if err := e.Orm.WithContext(ctx).First(&order, "id = ?", orderId).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return verrf("结算单不存在或已删除")
+		}
+		e.Log.Errorf("nasub settlement order get: %s", err)
+		return err
+	}
+	rate := quantize6(exchangeRate)
+	err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&models.SettlementOrder{}).Where("id = ?", orderId).
+			Updates(map[string]interface{}{
+				"exchange_rate": rate, "amount": quantize6(amount), "remark": remark,
+			}).Error; err != nil {
+			return err
+		}
+		// 子表金额重算（逐行量化，与 Settle 同公式：汇率 × 用量 × 折扣）。
+		var items []models.SettlementOrderItem
+		if err := tx.Where("order_id = ?", orderId).Find(&items).Error; err != nil {
+			return err
+		}
+		for i := range items {
+			if err := tx.Model(&models.SettlementOrderItem{}).Where("id = ?", items[i].Id).
+				Update("amount", quantize6(rate*items[i].UsageUsd*items[i].Rate)).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		e.Log.Errorf("nasub settlement order update: %s", err)
+		return err
+	}
+	return e.loadOrderView(ctx, orderId, out)
+}
+
+// loadOrderView 读一张结算单的完整视图：母表（经手人名 join 解析）+ 关联
+// 账单（settlement_id 反查——「这次结的是哪几天的账」）+ 逐模型子表
+// （金额降序、模型名次序稳定）。不存在按人话拒绝。
+func (e *Settlements) loadOrderView(ctx context.Context, orderId int, out *dto.SettlementOrderView) error {
+	var view dto.SettlementOrderView
+	err := e.Orm.WithContext(ctx).
+		Table("nasub_settlement_order AS o").
+		Joins("LEFT JOIN sys_user AS su ON su.user_id = o.supplier_user_id").
+		Joins("LEFT JOIN sys_user AS cb ON cb.user_id = o.created_by").
+		Where("o.id = ?", orderId).
+		Select("o.id, o.supplier_user_id, su.username, su.nick_name, o.settled_through, o.bill_count, "+
+			"o.settled_usage, o.exchange_rate, o.amount, o.remark, o.created_at, "+
+			"COALESCE(cb.username, '') AS created_by_name").
+		Scan(&view).Error
+	if err != nil {
+		e.Log.Errorf("nasub settlement order: %s", err)
+		return err
+	}
+	if view.Id == 0 {
+		return verrf("结算单不存在或已删除")
+	}
+	var bills []models.SettlementBill
+	if err := e.Orm.WithContext(ctx).Where("settlement_id = ?", orderId).
+		Order("bill_date ASC").Find(&bills).Error; err != nil {
+		e.Log.Errorf("nasub settlement order bills: %s", err)
+		return err
+	}
+	view.Bills = make([]dto.SettlementOrderBillView, 0, len(bills))
+	for i := range bills {
+		view.Bills = append(view.Bills, dto.SettlementOrderBillView{
+			Id: bills[i].Id, BillDate: bills[i].BillDate, UsageUsd: bills[i].UsageUsd,
+		})
+	}
+	var items []models.SettlementOrderItem
+	if err := e.Orm.WithContext(ctx).Where("order_id = ?", orderId).
+		Order("amount DESC, model_name ASC").Find(&items).Error; err != nil {
+		e.Log.Errorf("nasub settlement order items: %s", err)
+		return err
+	}
+	view.Items = make([]dto.SettlementOrderItemView, 0, len(items))
+	for i := range items {
+		view.Items = append(view.Items, dto.SettlementOrderItemView{
+			ModelName: items[i].ModelName, UsageUsd: items[i].UsageUsd,
+			Rate: items[i].Rate, Amount: items[i].Amount,
+		})
+	}
+	*out = view
 	return nil
+}
+
+// validOrderParams 结算单母表参数校验：汇率 > 0、金额 ≥ 0、备注 ≤ 512。
+func validOrderParams(exchangeRate, amount float64, remark string) error {
+	if exchangeRate <= 0 {
+		return verrf("汇率必须大于 0")
+	}
+	if amount < 0 {
+		return verrf("结算金额不能为负")
+	}
+	if len([]rune(remark)) > 512 {
+		return verrf("备注最多 512 个字符")
+	}
+	return nil
+}
+
+// dedupeBillIds 勾选去重（正数才收；重放/手搓请求不放心）。
+func dedupeBillIds(billIds []int) []int {
+	seen := make(map[int]bool, len(billIds))
+	ids := make([]int, 0, len(billIds))
+	for _, id := range billIds {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // Items 一张账单的逐模型明细（金额降序、模型名次序稳定）。
@@ -1046,7 +1320,7 @@ func (e *Settlements) Items(ctx context.Context, billId int, out *[]dto.Settleme
 // PortalList 工作台「结算记录」：调用者自己的账单（供应商与子代理同一
 // 入口，各自一本账；可见面由服务端写死为 caller，不收归属参数）。
 func (e *Settlements) PortalList(ctx context.Context, callerId int, req dto.SettlementGetPageReq, out *dto.SettlementPage) error {
-	return e.ListForSupplier(ctx, callerId, req, out)
+	return e.ListForSupplier(ctx, callerId, req, out, false)
 }
 
 // PortalItems 工作台明细：只能看自己的账单——别人的一律按「不存在」回，
@@ -1078,7 +1352,87 @@ func (e *Settlements) loadItems(ctx context.Context, billId int, out *[]dto.Sett
 	for i := range rows {
 		list = append(list, dto.SettlementItemView{
 			ModelName: rows[i].ModelName, UsageUsd: rows[i].UsageUsd,
-			Rate: rows[i].Rate, AmountUsd: rows[i].AmountUsd,
+			Rate: rows[i].Rate,
+		})
+	}
+	*out = list
+	return nil
+}
+
+// BillUsages 一张账单的用量下钻（管理端面）：该账单日里「站点 × 渠道 ×
+// 模型」的消耗明细——哪个渠道的哪个模型刷了多少用量。渠道名是站点侧推送
+// 名（聚批渠道的钥串行共用同一渠道 id 与名字）。请求日志保留 30 天，更早
+// 的账单下钻不出明细（空表即答案）。
+func (e *Settlements) BillUsages(ctx context.Context, billId int, out *[]dto.SettlementBillUsageView) error {
+	var bill models.SettlementBill
+	if err := e.Orm.WithContext(ctx).First(&bill, "id = ?", billId).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return verrf("账单不存在或已删除")
+		}
+		e.Log.Errorf("nasub settlement bill: %s", err)
+		return err
+	}
+	return e.billUsages(ctx, &bill, out)
+}
+
+// PortalBillUsages 工作台用量下钻：只能看自己的账单——别人的一律按
+// 「不存在」回，不泄露账单归属面。
+func (e *Settlements) PortalBillUsages(ctx context.Context, callerId, billId int, out *[]dto.SettlementBillUsageView) error {
+	var bill models.SettlementBill
+	if err := e.Orm.WithContext(ctx).First(&bill, "id = ?", billId).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return verrf("账单不存在或已删除")
+		}
+		e.Log.Errorf("nasub settlement bill: %s", err)
+		return err
+	}
+	if bill.SupplierUserId != callerId {
+		return verrf("账单不存在或已删除")
+	}
+	return e.billUsages(ctx, &bill, out)
+}
+
+// billUsages 用量下钻主体：请求日志按 (站点, 渠道, 模型) 聚合。用量按各
+// 自站点的换算单位折美元（单位随分组行携带，跨站点不可共用一个除数）；
+// 聚批渠道多行共享同一站点渠道 id，MIN(channel_name) 收拢名字、行数按
+// DISTINCT l.id 计（join 放大会虚增计数）。
+func (e *Settlements) billUsages(ctx context.Context, bill *models.SettlementBill, out *[]dto.SettlementBillUsageView) error {
+	start, end, err := dayRange(bill.BillDate)
+	if err != nil {
+		return err
+	}
+	var rows []struct {
+		SiteName    string  `gorm:"column:site_name"`
+		ChannelName string  `gorm:"column:channel_name"`
+		ModelName   string  `gorm:"column:model_name"`
+		Requests    int64   `gorm:"column:requests"`
+		QuotaSum    int64   `gorm:"column:quota_sum"`
+		Unit        float64 `gorm:"column:unit"`
+	}
+	if err := e.Orm.WithContext(ctx).
+		Table("nasub_key_request_log AS l").
+		Joins("LEFT JOIN nasub_site AS s ON s.id = l.site_id").
+		Joins("LEFT JOIN nasub_supply_key_channel AS c ON c.site_id = l.site_id AND c.newapi_channel_id = l.newapi_channel_id").
+		Where("l.owner_user_id = ? AND l.created_at >= ? AND l.created_at < ?", bill.SupplierUserId, start, end).
+		Select("COALESCE(s.name, '') AS site_name, COALESCE(MIN(c.channel_name), '') AS channel_name, "+
+			"l.model_name AS model_name, COUNT(DISTINCT l.log_id) AS requests, SUM(l.quota) AS quota_sum, "+
+			"COALESCE(s.quota_per_unit, 0) AS unit").
+		Group("l.site_id, l.newapi_channel_id, l.model_name, s.name, s.quota_per_unit").
+		Order("quota_sum DESC, model_name ASC, channel_name ASC").
+		Scan(&rows).Error; err != nil {
+		e.Log.Errorf("nasub settlement bill usages: %s", err)
+		return err
+	}
+	list := make([]dto.SettlementBillUsageView, 0, len(rows))
+	for i := range rows {
+		unit := rows[i].Unit
+		if unit <= 0 {
+			unit = 500000 // new-api 默认换算单位，与出账/请求日志同口径
+		}
+		list = append(list, dto.SettlementBillUsageView{
+			SiteName: rows[i].SiteName, ChannelName: rows[i].ChannelName,
+			ModelName: rows[i].ModelName, Requests: rows[i].Requests,
+			UsageUsd: quantize6(float64(rows[i].QuotaSum) / unit),
 		})
 	}
 	*out = list
@@ -1117,20 +1471,20 @@ func quantize6(v float64) float64 {
 	return math.Round(v*1e6) / 1e6
 }
 
-// reconcileStateOf 把对账等级（SQL CASE 聚合的 MAX）翻回状态串：差 > 错 >
-// 让路 > 一致；0 = 无读数（未核对）。
-func reconcileStateOf(level int) string {
-	switch level {
-	case 4:
-		return models.SettleReconcileDiff
-	case 3:
-		return models.SettleReconcileError
-	case 2:
-		return models.SettleReconcileDeferred
-	case 1:
-		return models.SettleReconcileOK
+// derefF64 解引用可空浮点（LEFT JOIN 的结算单列：未结行为 nil → 0）。
+func derefF64(p *float64) float64 {
+	if p == nil {
+		return 0
 	}
-	return ""
+	return *p
+}
+
+// derefI64 解引用可空整数（同 derefF64 的场景）。
+func derefI64(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
 }
 
 func (e *Settlements) now() int64 {

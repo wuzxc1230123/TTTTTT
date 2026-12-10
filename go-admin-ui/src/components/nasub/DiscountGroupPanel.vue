@@ -5,7 +5,7 @@
 
     <el-row :gutter="16">
       <el-col :span="24" :xs="24">
-        <ProTable :table="table" row-key="id" :actions-width="160">
+        <ProTable :table="table" row-key="id">
           <template #search>
             <el-form-item :label="$t('nasub.discountGroup.searchName')">
               <el-input v-model="table.query.name" clearable :placeholder="$t('nasub.discountGroup.namePh')" />

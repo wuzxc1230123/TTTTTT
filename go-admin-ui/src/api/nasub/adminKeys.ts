@@ -18,6 +18,8 @@ export function listAdminSupplyKeys(params: {
   pageSize?: number
   channelType?: string
   label?: string
+  includeChildren?: boolean
+  ownerId?: number
   owner?: string
 }) {
   return request<ApiResponse<PageResult<AdminSupplyKeyItem>>>({
@@ -53,20 +55,6 @@ export function listAdminKeyLogs(submitId: string, params: {
 export function setAdminKeyStatus(id: number, enabled: boolean) {
   return request<ApiResponse<KeyStatusResult>>({
     url: '/api/v1/nasub/admin/keys/status', method: 'post', data: { id, enabled }
-  })
-}
-
-/** 撤下一把密钥（建成行对账轮删除，未建成行就地收口）。 */
-export function offlineAdminKey(id: number) {
-  return request<ApiResponse<null>>({
-    url: '/api/v1/nasub/admin/keys/offline', method: 'post', data: { id }
-  })
-}
-
-/** 配置重推（冻结配置下发站点，failed 行拨回重走）。 */
-export function repushAdminKeyConfig(id: number) {
-  return request<ApiResponse<null>>({
-    url: '/api/v1/nasub/admin/keys/repush', method: 'post', data: { id }
   })
 }
 

@@ -23,6 +23,25 @@ services:
     networks:
       - nasub-net
 
+  # nasub 推送队列 + 分流攒批计数器的 Redis（settings.yml 的
+  # extend.nasub.redis 指向它）：高并发上传的触发器——分流计数到阈值即
+  # kick worker 立即冲刷；不配时推送退回 sweep 节拍（最终一致不受影响）。
+  # appendonly 落卷，容器重启不丢计数。
+  redis:
+    image: redis:7-alpine
+    container_name: nasub-redis
+    restart: always
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - nasub-net
+
   goadmin:
     build:
       context: ../go-admin
@@ -32,6 +51,8 @@ services:
     restart: always
     depends_on:
       mysql:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     environment:
       GOADMIN_JWT_SECRET: ${GOADMIN_JWT_SECRET}
@@ -99,6 +120,7 @@ services:
 
 volumes:
   mysql-data:
+  redis-data:
   newapi-data:
   newapi-logs:
 

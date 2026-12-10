@@ -40,9 +40,22 @@ func (e AdminSupplyKeys) List(c *gin.Context) {
 		e.Errors = err
 		return
 	}
-	if err := s.AdminList(c.Request.Context(), req, &list, &count); err != nil {
+	if req.OwnerId <= 0 || !req.IncludeChildren {
+		if err := s.AdminList(c.Request.Context(), req, &list, &count); err != nil {
+			nasubBizErr(&e.Api, err)
+			return
+		}
+		e.PageOK(list, int(count), req.GetPageIndex(), req.GetPageSize(), "ok")
+		return
+	}
+	base := make([]dto.SupplyKeyItem, 0)
+	scopeOwner := req.OwnerId
+	if err := s.List(c.Request.Context(), scopeOwner, dto.SupplyKeyGetPageReq{Pagination: req.Pagination, Label: req.Label, ChannelType: req.ChannelType, Supplier: req.Owner}, &base, &count); err != nil {
 		nasubBizErr(&e.Api, err)
 		return
+	}
+	for _, item := range base {
+		list = append(list, dto.AdminSupplyKeyItem{SupplyKeyItem: item})
 	}
 	e.PageOK(list, int(count), req.GetPageIndex(), req.GetPageSize(), "ok")
 }
@@ -237,62 +250,6 @@ func (e AdminSupplyKeys) KeyStatus(c *gin.Context) {
 		return
 	}
 	e.OK(gin.H{"synced": synced, "message": note}, "ok")
-}
-
-// Offline
-//
-//	@Summary      撤下密钥（后台运维）
-//	@Description  建成与在途渠道打待撤（对账轮 DeleteChannel / 推送侧收口），未建成行就地转 removed
-//	@Tags         nasub-admin-keys
-//	@Accept       json
-//	@Param        body  body  dto.SupplyKeyIdReq  true  "id"
-//	@Security     Bearer
-//	@Success      200  {object} response.Response
-//	@Router       /api/v1/nasub/admin/keys/offline [post]
-func (e AdminSupplyKeys) Offline(c *gin.Context) {
-	s := service.Keys{}
-	req := dto.SupplyKeyIdReq{}
-	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
-		e.Errors = err
-		return
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		e.Error(400, err, "参数不合法")
-		return
-	}
-	if err := s.AdminOffline(c.Request.Context(), req.Id); err != nil {
-		nasubBizErr(&e.Api, err)
-		return
-	}
-	e.OK(nil, "ok")
-}
-
-// Repush
-//
-//	@Summary      配置重推（后台运维）
-//	@Description  对账轮 UpdateChannel 下发冻结配置，不碰 key；failed 行拨回 pending
-//	@Tags         nasub-admin-keys
-//	@Accept       json
-//	@Param        body  body  dto.SupplyKeyIdReq  true  "id"
-//	@Security     Bearer
-//	@Success      200  {object} response.Response
-//	@Router       /api/v1/nasub/admin/keys/repush [post]
-func (e AdminSupplyKeys) Repush(c *gin.Context) {
-	s := service.Keys{}
-	req := dto.SupplyKeyIdReq{}
-	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
-		e.Errors = err
-		return
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		e.Error(400, err, "参数不合法")
-		return
-	}
-	if err := s.AdminRepushConfig(c.Request.Context(), req.Id); err != nil {
-		nasubBizErr(&e.Api, err)
-		return
-	}
-	e.OK(nil, "ok")
 }
 
 // TestRow

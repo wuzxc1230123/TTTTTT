@@ -27,8 +27,6 @@ func registerSupplyKeysRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMid
 		// 生命周期（body 定位——gin 同层只能有一个通配符，查询面已占 :submitId）
 		wb.POST("/status", api.KeyStatus)
 		wb.PUT("/content", api.KeyContent)
-		wb.POST("/offline", api.Offline)
-		wb.POST("/repush", api.Repush)
 		wb.POST("/channel-test", api.TestRow)
 	}
 

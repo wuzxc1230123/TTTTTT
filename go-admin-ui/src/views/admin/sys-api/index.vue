@@ -1,6 +1,6 @@
 <template>
   <PageContainer>
-    <ProTable :table="table" row-key="id" :actions-width="80">
+    <ProTable :table="table" row-key="id">
       <template #search>
         <el-form-item :label="$t('admin.sysApi.title')">
           <el-input

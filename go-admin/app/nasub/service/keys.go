@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -20,6 +21,7 @@ import (
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/dto"
+	"go-admin/app/nasub/service/secret"
 	"go-admin/app/nasub/service/syncinfra"
 )
 
@@ -39,6 +41,22 @@ const nameAlphabet = "abcdefghjkmnpqrstuvwxyz23456789"
 // Keys 上传密钥（工作台路由组，WorkbenchGuard 在路由层挡无档案账号）。
 type Keys struct {
 	service.Service
+	// kicker 覆写分流计数/触发端口（测试注入桩；nil = runtime.Queue 的
+	// Redis 队列，未配 Redis 时其 nil 接收者方法全部安全退位走 sweep）
+	kicker syncinfra.PushKicker
+}
+
+// pushKicker 取分流计数/触发端口：测试注入优先，缺省走进程级 Redis 队列
+// （未配 Redis 返回 nil 接口——直接跳过计数循环，避免类型化 nil 接口绕过
+// 调用方的 nil 判断）。
+func (e *Keys) pushKicker() syncinfra.PushKicker {
+	if e.kicker != nil {
+		return e.kicker
+	}
+	if q := runtime.Queue(); q != nil {
+		return q
+	}
+	return nil
 }
 
 // UploadOptions 上号选项：上传页的分类候选——只有「启用站点 × 启用规则 ×
@@ -92,7 +110,7 @@ func (e *Keys) Create(ctx context.Context, callerId int, req dto.SupplyKeyCreate
 	}
 
 	// ---- 3. 密钥解析 ----
-	keys, err := parseSubmitKeys(req.Mode, req.Key)
+	keys, err := parseSubmitKeys(req.Mode, ct.Value, req.Key)
 	if err != nil {
 		return nil, err
 	}
@@ -119,8 +137,47 @@ func (e *Keys) Create(ctx context.Context, callerId int, req dto.SupplyKeyCreate
 		return nil, err
 	}
 
-	if req.Rpm < 0 || req.Rpm > models.SupplyKeyRpmMax || utf8.RuneCountInString(req.Condition) > models.SupplyKeyConditionMax || utf8.RuneCountInString(req.Remark) > models.SupplyKeyRemarkMax {
+	if req.Tpm < 0 || req.Tpm > models.SupplyKeyTpmMax ||
+		req.Rpm < 0 || req.Rpm > models.SupplyKeyRpmMax ||
+		utf8.RuneCountInString(req.Remark) > models.SupplyKeyRemarkMax {
 		return nil, verrf("高级选项超出允许范围")
+	}
+	// 部署地区：仅 Vertex 分类接受；纯区域字符串原样冻结，JSON 形态须是
+	// 「区域名 → 区域」的对象（值全为字符串）。
+	region := strings.TrimSpace(req.Region)
+	if region == "" && isVertexCategory(ct.Value) {
+		region = "global"
+	}
+	if region != "" {
+		if !isVertexCategory(ct.Value) {
+			return nil, verrf("该分类不支持部署地区")
+		}
+		if len(region) > models.SupplyKeyRegionMax {
+			return nil, verrf("部署地区配置过长")
+		}
+		if strings.HasPrefix(region, "{") {
+			var m map[string]string
+			var values map[string]interface{}
+			if err := json.Unmarshal([]byte(region), &values); err != nil {
+				return nil, verrf("部署地区 JSON 格式不正确")
+			}
+			m = map[string]string{"default": "global"}
+			for k, v := range values {
+				name, ok := v.(string)
+				if !ok || strings.TrimSpace(name) == "" {
+					return nil, verrf("部署地区 JSON 的值须为区域字符串（%s）", k)
+				}
+				m[k] = strings.TrimSpace(name)
+			}
+			raw, _ := json.Marshal(m)
+			region = string(raw)
+			if len(region) > models.SupplyKeyRegionMax {
+				return nil, verrf("部署地区配置过长")
+			}
+		}
+	}
+	if len(matches) > 0 && len(req.Models) == 0 {
+		return nil, verrf("请至少选择一个模型")
 	}
 	allowed := map[string]bool{}
 	for _, m := range matches {
@@ -131,12 +188,17 @@ func (e *Keys) Create(ctx context.Context, callerId int, req dto.SupplyKeyCreate
 		}
 	}
 	selected := map[string]bool{}
+	selectedNames := make([]string, 0, len(req.Models))
 	for _, name := range req.Models {
 		if !allowed[name] {
 			return nil, verrf("所选模型不可用")
 		}
-		selected[name] = true
+		if !selected[name] {
+			selected[name] = true
+			selectedNames = append(selectedNames, name)
+		}
 	}
+	selectedJSON, _ := json.Marshal(selectedNames)
 	filtered := make([]matchRuleMatch, 0, len(matches))
 	for _, m := range matches {
 		if req.Group != "" {
@@ -151,22 +213,20 @@ func (e *Keys) Create(ctx context.Context, callerId int, req dto.SupplyKeyCreate
 			}
 			m.group = req.Group
 		}
-		if len(selected) > 0 {
-			var names []string
-			_ = json.Unmarshal([]byte(m.modelsJSON), &names)
-			keep := []string{}
-			for _, name := range names {
-				if selected[name] {
-					keep = append(keep, name)
-				}
+		var names []string
+		_ = json.Unmarshal([]byte(m.modelsJSON), &names)
+		keep := []string{}
+		for _, name := range names {
+			if selected[name] {
+				keep = append(keep, name)
 			}
-			if len(keep) == 0 {
-				continue
-			}
-			raw, _ := json.Marshal(keep)
-			m.modelsJSON = string(raw)
-			m.modelCount = len(keep)
 		}
+		if len(keep) == 0 {
+			continue
+		}
+		raw, _ := json.Marshal(keep)
+		m.modelsJSON = string(raw)
+		m.modelCount = len(keep)
 		filtered = append(filtered, m)
 	}
 	matches = filtered
@@ -189,28 +249,54 @@ func (e *Keys) Create(ctx context.Context, callerId int, req dto.SupplyKeyCreate
 	if err != nil {
 		return nil, err
 	}
+	// awsb_proxy 行内带 BaseURL：聚批会让多把密钥共享同一外呼地址——强制
+	// 一把一渠道（回执按 split=1 如实显示）。
+	if ct.Value == ChannelValueAwsbProxy {
+		for i := range matches {
+			matches[i].split = 1
+		}
+	}
 	tag := PushName(label)
 	err = e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		byKey := make(map[string]*models.SupplyKey, len(keys))
-		for i, key := range keys {
+		// 提交者折扣分组的路由快照：优先级与权重都在上传那一刻冻结——之后
+		// 改分组不追溯已落库的行，推送按冻结值下发。
+		var routing struct {
+			DiscountGroupId int
+			Priority        int
+			Weight          int
+		}
+		if err := tx.Table("nasub_portal_profile AS profile").
+			Select("profile.discount_group_id, COALESCE(discount.priority, 0) AS priority, COALESCE(discount.weight, 0) AS weight").
+			Joins("LEFT JOIN nasub_discount_group AS discount ON discount.id = profile.discount_group_id AND discount.deleted_at = 0").
+			Where("profile.user_id = ?", callerId).Scan(&routing).Error; err != nil {
+			return err
+		}
+		rows := make([]*models.SupplyKey, len(keys))
+		for i := range keys {
 			row := &models.SupplyKey{
 				OwnerUserId: callerId, Label: tag, ChannelType: ct.Value,
-				Condition: strings.TrimSpace(req.Condition), Remark: strings.TrimSpace(req.Remark), Rpm: req.Rpm,
-				KeySealed: box.Seal("supply_key", []byte(key)),
+				Remark: strings.TrimSpace(req.Remark), Tpm: req.Tpm, Rpm: req.Rpm,
+				Models: string(selectedJSON), BaseURL: keys[i].BaseURL, VertexRegion: region,
+				Mode: req.Mode, GroupName: req.Group,
+				DiscountGroupId: routing.DiscountGroupId, Priority: routing.Priority, Weight: routing.Weight,
+				KeySealed: box.Seal("supply_key", []byte(keys[i].Key)),
 				SubmitId:  submitId, LineNo: i, Status: models.SupplyKeyStatusOn,
 			}
 			row.CreateBy = callerId
 			if err := tx.Create(row).Error; err != nil {
 				return err
 			}
-			byKey[key] = row
+			rows[i] = row
 		}
 		for _, m := range matches {
-			for _, key := range keys {
+			for i := range keys {
 				sub := &models.SupplyKeyChannel{
-					SupplyKeyId: byKey[key].Id, SiteId: m.siteId, RuleId: m.ruleId,
+					SupplyKeyId: rows[i].Id, SiteId: m.siteId, RuleId: m.ruleId,
 					ChannelType: ct.Value, GroupName: m.group, Models: m.modelsJSON,
-					Split: m.split, State: models.SupplyKeyChannelPending, Rpm: req.Rpm,
+					Priority: &routing.Priority, Weight: &routing.Weight,
+					Split: m.split, State: models.SupplyKeyChannelPending,
+					Tpm: req.Tpm, Rpm: req.Rpm, BaseURL: keys[i].BaseURL,
+					VertexRegion:  region,
 					ChannelName:   PushName(label),
 					Remark:        fmt.Sprintf("portal:u%d:%s", callerId, randHex(8)),
 					NextAttemptAt: time.Now().Unix(),
@@ -232,11 +318,25 @@ func (e *Keys) Create(ctx context.Context, callerId int, req dto.SupplyKeyCreate
 		return nil, err
 	}
 
-	// ---- 7. 提交后：尽力投递推送 kick（sweep 是兜底，投递失败只慢不丢）----
-	if q := runtime.Queue(); q != nil {
+	// ---- 7. 提交后：分流计数与触发 kick（sweep 是兜底，投递失败只慢不丢）----
+	if q := e.pushKicker(); q != nil {
 		for _, m := range matches {
-			if err := q.EnqueueKeyPush(ctx, syncinfra.KeyPushPayload{SiteId: m.siteId, RuleId: m.ruleId}); err != nil {
-				e.Log.Warnf("nasub supply key kick site=%d rule=%d: %s", m.siteId, m.ruleId, err)
+			// 攒批计数（Redis 原子 INCRBY，高并发提交不丢数）：本提交为该
+			// 组记 N 把（命中即记，与提交次数无关）；到阈值的那次 kick
+			// worker 立即冲刷并清零计数。计数只是触发时机——攒批事实在 DB
+			// 行上，worker 只冲凑满冻结阈值的整块，不足的攒着等。
+			n, err := q.IncrPushBatch(ctx, m.siteId, m.ruleId, int64(len(keys)))
+			if err != nil {
+				e.Log.Warnf("nasub push batch incr site=%d rule=%d: %s", m.siteId, m.ruleId, err)
+				continue
+			}
+			if n >= int64(max(1, m.split)) {
+				if err := q.ResetPushBatch(ctx, m.siteId, m.ruleId); err != nil {
+					e.Log.Warnf("nasub push batch reset site=%d rule=%d: %s", m.siteId, m.ruleId, err)
+				}
+				if err := q.EnqueueKeyPush(ctx, syncinfra.KeyPushPayload{SiteId: m.siteId, RuleId: m.ruleId}); err != nil {
+					e.Log.Warnf("nasub supply key kick site=%d rule=%d: %s", m.siteId, m.ruleId, err)
+				}
 			}
 		}
 	}
@@ -263,7 +363,37 @@ func (e *Keys) Create(ctx context.Context, callerId int, req dto.SupplyKeyCreate
 // 不落冗余列）。label 模糊、分类精确过滤；最新提交排最前。
 func (e *Keys) List(ctx context.Context, callerId int, req dto.SupplyKeyGetPageReq,
 	list *[]dto.SupplyKeyItem, count *int64) error {
-	return e.listSubmits(ctx, e.ownerScope(ctx, callerId), req.Pagination, req.Label, req.ChannelType, req.Owner, list, count)
+	scope := e.ownerScope(ctx, callerId)
+	if name := strings.TrimSpace(req.Supplier); name != "" {
+		var matched []int
+		if err := e.Orm.WithContext(ctx).Table("sys_user").Where("user_id IN ? AND username LIKE ? AND deleted_at = 0", scope, "%"+dbx.EscapeLike(name)+"%").Pluck("user_id", &matched).Error; err != nil {
+			return err
+		}
+		if len(matched) == 0 {
+			*list = []dto.SupplyKeyItem{}
+			*count = 0
+			return nil
+		}
+		scope = matched
+	}
+	if err := e.listSubmits(ctx, scope, req.Pagination, req.Label, req.ChannelType, req.Owner, list, count); err != nil {
+		return err
+	}
+	if len(*list) == 0 {
+		return nil
+	}
+	var profiles []models.PortalProfile
+	if err := e.Orm.WithContext(ctx).Where("user_id IN ?", scope).Find(&profiles).Error; err != nil {
+		return err
+	}
+	subOwners := make(map[int]bool)
+	for _, profile := range profiles {
+		subOwners[profile.UserId] = profile.Level == models.LevelSub
+	}
+	for i := range *list {
+		(*list)[i].OwnerIsSubSupplier = subOwners[(*list)[i].OwnerUserId]
+	}
+	return nil
 }
 
 // AdminList 后台「密钥管理」清单：全部供应商的提交（归属人随行——用户
@@ -287,7 +417,7 @@ func (e *Keys) AdminList(ctx context.Context, req dto.AdminSupplyKeyGetPageReq,
 		}
 	}
 	base := make([]dto.SupplyKeyItem, 0)
-	if err := e.listSubmits(ctx, ownerIds, req.Pagination, req.Label, req.ChannelType, 0, &base, count); err != nil {
+	if err := e.listSubmits(ctx, ownerIds, req.Pagination, req.Label, req.ChannelType, req.OwnerId, &base, count); err != nil {
 		return err
 	}
 	out := make([]dto.AdminSupplyKeyItem, 0, len(base))
@@ -365,6 +495,9 @@ func (e *Keys) listSubmits(ctx context.Context, ownerIds []int, page dto.Paginat
 		keyIdsBySubmit := make(map[string][]int, len(rows))
 		statusBySubmit := make(map[string]int, len(rows))
 		updatedBySubmit := make(map[string]int64, len(rows))
+		// lastAtBySubmit 是本批最后更新时间的候选（密钥行侧）——渠道子表
+		// 行的 updated_at 随后并入取大
+		lastAtBySubmit := make(map[string]time.Time, len(rows))
 		for i := range keyRows {
 			if _, ok := firstAt[keyRows[i].SubmitId]; !ok {
 				firstAt[keyRows[i].SubmitId] = keyRows[i].CreatedAt
@@ -376,6 +509,37 @@ func (e *Keys) listSubmits(ctx context.Context, ownerIds []int, page dto.Paginat
 			Order("id ASC").Find(&metaRows).Error; err != nil {
 			e.Log.Errorf("nasub supply key list meta: %s", err)
 			return err
+		}
+		maskedBySubmit := make(map[string][]string)
+		modelsBySubmit := make(map[string][]string)
+		box, _ := runtime.MasterBox()
+		for _, key := range metaRows {
+			maskedBySubmit[key.SubmitId] = append(maskedBySubmit[key.SubmitId], maskSecret(box, key.KeySealed))
+		}
+		var pushed []struct {
+			SubmitId string
+			Models   string
+		}
+		if err := e.Orm.WithContext(ctx).Table("nasub_supply_key_channel AS c").Select("k.submit_id, c.models").Joins("JOIN nasub_supply_key AS k ON k.id = c.supply_key_id").Where("k.submit_id IN ?", submitIds).Scan(&pushed).Error; err != nil {
+			return err
+		}
+		for _, channel := range pushed {
+			var names []string
+			if json.Unmarshal([]byte(channel.Models), &names) != nil {
+				continue
+			}
+			for _, name := range names {
+				found := false
+				for _, existing := range modelsBySubmit[channel.SubmitId] {
+					if existing == name {
+						found = true
+						break
+					}
+				}
+				if !found {
+					modelsBySubmit[channel.SubmitId] = append(modelsBySubmit[channel.SubmitId], name)
+				}
+			}
 		}
 		for i := range metaRows {
 			keyIdsBySubmit[metaRows[i].SubmitId] = append(keyIdsBySubmit[metaRows[i].SubmitId], metaRows[i].Id)
@@ -389,6 +553,30 @@ func (e *Keys) listSubmits(ctx context.Context, ownerIds []int, page dto.Paginat
 			}
 			if u := metaRows[i].KeyUpdatedAt; u > updatedBySubmit[metaRows[i].SubmitId] {
 				updatedBySubmit[metaRows[i].SubmitId] = u
+			}
+			if metaRows[i].UpdatedAt.After(lastAtBySubmit[metaRows[i].SubmitId]) {
+				lastAtBySubmit[metaRows[i].SubmitId] = metaRows[i].UpdatedAt
+			}
+		}
+		// 最后更新时间的渠道侧：子表行整批取 updated_at 列（推进/对账/停启
+		// 都落这张表——批次任何一动都算）。列直取不聚合：MIN/MAX 的返回形
+		// 态随驱动漂移，与首行 created_at 同一口径，大小在 Go 里比
+		var chanTimes []struct {
+			SubmitId  string
+			UpdatedAt time.Time
+		}
+		if err := e.Orm.WithContext(ctx).
+			Table("nasub_supply_key_channel AS c").
+			Joins("JOIN nasub_supply_key AS k ON k.id = c.supply_key_id").
+			Where("k.submit_id IN ?", submitIds).
+			Select("k.submit_id AS submit_id, c.updated_at AS updated_at").
+			Scan(&chanTimes).Error; err != nil {
+			e.Log.Errorf("nasub supply key list channel times: %s", err)
+			return err
+		}
+		for i := range chanTimes {
+			if chanTimes[i].UpdatedAt.After(lastAtBySubmit[chanTimes[i].SubmitId]) {
+				lastAtBySubmit[chanTimes[i].SubmitId] = chanTimes[i].UpdatedAt
 			}
 		}
 		// 推进计数：子表按 (提交, 状态) 一把抓——不逐行 N+1
@@ -507,6 +695,7 @@ func (e *Keys) listSubmits(ctx context.Context, ownerIds []int, page dto.Paginat
 				ownerName = fmt.Sprintf("u%d", rows[i].OwnerUserId)
 			}
 			item := dto.SupplyKeyItem{
+				KeysMasked: maskedBySubmit[rows[i].SubmitId], PushModels: modelsBySubmit[rows[i].SubmitId],
 				SubmitId: rows[i].SubmitId, Label: rows[i].Label,
 				ChannelType: rows[i].ChannelType, KeyCount: rows[i].KeyCount,
 				Status:      statusBySubmit[rows[i].SubmitId],
@@ -515,6 +704,9 @@ func (e *Keys) listSubmits(ctx context.Context, ownerIds []int, page dto.Paginat
 			}
 			if at := firstAt[rows[i].SubmitId]; !at.IsZero() {
 				item.CreatedAt = at.Unix()
+			}
+			if at := lastAtBySubmit[rows[i].SubmitId]; !at.IsZero() {
+				item.UpdatedAt = at.Unix()
 			}
 			if u := updatedBySubmit[rows[i].SubmitId]; u > 0 {
 				item.KeyUpdatedAt = u
@@ -600,6 +792,7 @@ func (e *Keys) keyChannelsCore(ctx context.Context, req dto.SupplyKeyChannelGetR
 		LastError       string
 		UpdatedAt       time.Time
 		SiteName        string
+		KeySealed       []byte
 		WantStatus      int
 		StatusDirty     bool
 		Excluded        bool
@@ -611,6 +804,7 @@ func (e *Keys) keyChannelsCore(ctx context.Context, req dto.SupplyKeyChannelGetR
 	}
 	if err := dbx.PageScope(q.Select("c.id, c.supply_key_id, c.state, c.group_name, c.models, "+
 		"c.split, c.newapi_channel_id, c.channel_name, c.attempts, c.last_error, c.updated_at, c.site_id, "+
+		"k.key_sealed, "+
 		"c.want_status, c.status_dirty, c.excluded, c.keys_dirty, c.config_dirty, "+
 		"c.cached_status, c.cached_used_quota, c.remote_deleted, s.name AS site_name").
 		Order("c.id ASC"), req.GetPageIndex(), req.GetPageSize()).
@@ -632,10 +826,18 @@ func (e *Keys) keyChannelsCore(ctx context.Context, req dto.SupplyKeyChannelGetR
 		siteIds = append(siteIds, id)
 	}
 	usedOf := e.channelUsedOf(ctx, siteIds, chIds)
+	statOf := e.channelReqStatOf(ctx, siteIds, chIds)
+	// 密钥盒不在场（未配置）脱敏列全空：展示列不该让坏数据炸掉清单
+	box, boxErr := runtime.MasterBox()
+	if boxErr != nil {
+		box = nil
+	}
 	for i := range rows {
 		var used float64
+		var st reqStat
 		if rows[i].NewapiChannelId != nil {
 			used = usedOf[int64(rows[i].SiteId)][int64(*rows[i].NewapiChannelId)]
+			st = statOf[int64(rows[i].SiteId)][int64(*rows[i].NewapiChannelId)]
 		}
 		out = append(out, dto.SupplyKeyChannelItem{
 			Id: rows[i].Id, SupplyKeyId: rows[i].SupplyKeyId,
@@ -644,7 +846,10 @@ func (e *Keys) keyChannelsCore(ctx context.Context, req dto.SupplyKeyChannelGetR
 			Split: rows[i].Split, NewapiChannelId: rows[i].NewapiChannelId,
 			ChannelName: rows[i].ChannelName, Attempts: rows[i].Attempts,
 			LastError: rows[i].LastError, UpdatedAt: rows[i].UpdatedAt.Unix(),
-			WantStatus: rows[i].WantStatus, StatusDirty: rows[i].StatusDirty,
+			KeyMasked:  maskSecret(box, rows[i].KeySealed),
+			ReqSuccess: st.ok, ReqFailed: st.fail,
+			SuccessRate: st.rate(),
+			WantStatus:  rows[i].WantStatus, StatusDirty: rows[i].StatusDirty,
 			Excluded: rows[i].Excluded, KeysDirty: rows[i].KeysDirty,
 			ConfigDirty:  rows[i].ConfigDirty,
 			CachedStatus: rows[i].CachedStatus, CachedUsedQuota: rows[i].CachedUsedQuota,
@@ -656,6 +861,102 @@ func (e *Keys) keyChannelsCore(ctx context.Context, req dto.SupplyKeyChannelGetR
 	return nil
 }
 
+// reqStat 是一个站点渠道的请求成败计数（日志口径）：ok 数消费日志（一次
+// 成功请求一行），fail 数错误日志（站点记下的一次失败请求）——成功率 =
+// ok/(ok+fail)，保留期 30 天即统计窗口。聚批渠道共享站点渠道，行上的数
+// 与同伴行同值。
+type reqStat struct {
+	ok, fail int64
+}
+
+// total 是成败合计（0 = 该渠道还没有任何请求可谈成功率）。
+func (s reqStat) total() int64 { return s.ok + s.fail }
+
+// rate 是百分数 0~100；无请求为 0（调用方按 total 显示 —）。
+func (s reqStat) rate() float64 {
+	if s.total() == 0 {
+		return 0
+	}
+	return float64(s.ok) / float64(s.total()) * 100
+}
+
+// maskSecret 把密钥密文解封成脱敏展示（首 4 + **** + 尾 4）：明文只在解
+// 封的那一眼存在，页面永远只见打码值。密钥盒不在场或解不开留空——明细
+// 列不因坏数据炸掉清单。
+func maskSecret(box *secret.Key, sealed []byte) string {
+	if box == nil || len(sealed) == 0 {
+		return ""
+	}
+	plain, err := box.Open("supply_key", sealed)
+	if err != nil {
+		return ""
+	}
+	r := []rune(strings.TrimSpace(string(plain)))
+	if len(r) <= 8 {
+		return "****"
+	}
+	return string(r[:4]) + "****" + string(r[len(r)-4:])
+}
+
+// channelReqStatOf 渠道请求成败查表（日志口径）：(站点, 渠道) → 成败计数。
+// 成功数来自消费日志、失败数来自错误日志（同步 worker 同一趟窗口抄回），
+// 两表同构、同幂等键、同保留期。一把抓涉及的站点号与渠道号（跨方言写不
+// 出元组 IN），Go 里按对配回。
+func (e *Keys) channelReqStatOf(ctx context.Context, siteIds, chIds []int64) map[int64]map[int64]reqStat {
+	out := map[int64]map[int64]reqStat{}
+	if len(siteIds) == 0 || len(chIds) == 0 {
+		return out
+	}
+	count := func(model interface{}) map[int64]map[int64]int64 {
+		m := map[int64]map[int64]int64{}
+		var rows []struct {
+			SiteId          int64
+			NewapiChannelId int64
+			N               int64
+		}
+		if err := e.Orm.WithContext(ctx).Model(model).
+			Select("site_id, newapi_channel_id, COUNT(*) AS n").
+			Where("site_id IN ? AND newapi_channel_id IN ?", siteIds, chIds).
+			Group("site_id, newapi_channel_id").Scan(&rows).Error; err != nil {
+			e.Log.Errorf("nasub channel req stat: %s", err)
+			return m
+		}
+		for i := range rows {
+			s := rows[i].SiteId
+			if m[s] == nil {
+				m[s] = map[int64]int64{}
+			}
+			m[s][rows[i].NewapiChannelId] = rows[i].N
+		}
+		return m
+	}
+	ok := count(&models.KeyRequestLog{})
+	fail := count(&models.KeyErrorLog{})
+	for i := range ok {
+		for ch, n := range ok[i] {
+			s := out[i]
+			if s == nil {
+				s = map[int64]reqStat{}
+				out[i] = s
+			}
+			s[ch] = reqStat{ok: n}
+		}
+	}
+	for i := range fail {
+		for ch, n := range fail[i] {
+			s := out[i]
+			if s == nil {
+				s = map[int64]reqStat{}
+				out[i] = s
+			}
+			cur := s[ch]
+			cur.fail = n
+			s[ch] = cur
+		}
+	}
+	return out
+}
+
 // AdminChannels 后台「渠道管理」的全局渠道清单：跨提交跨站点看所有渠道
 // 行，每行带所属提交（submitId/label/ownerName）指回密钥管理页。可见域
 // 在路由层（SupplierGuard 挡供应商），服务层不再过滤。
@@ -665,6 +966,24 @@ func (e *Keys) AdminChannels(ctx context.Context, req dto.AdminSupplyKeyChannelG
 		Table("nasub_supply_key_channel AS c").
 		Joins("JOIN nasub_supply_key AS k ON k.id = c.supply_key_id").
 		Joins("JOIN nasub_site AS s ON s.id = c.site_id")
+	if name := dbx.EscapeLike(strings.TrimSpace(req.SiteName)); name != "" {
+		q = q.Where("s.name LIKE ?", "%"+name+"%")
+	}
+	if identifier := dbx.EscapeLike(strings.TrimSpace(req.Identifier)); identifier != "" {
+		q = q.Where("k.submit_id LIKE ?", "%"+identifier+"%")
+	}
+
+	switch strings.TrimSpace(req.Status) {
+	case "1":
+		q = q.Where("c.state = ? AND c.remote_deleted = ? AND c.excluded = ? AND c.cached_status = ?", models.SupplyKeyChannelCreated, false, false, 1)
+	case "2":
+		q = q.Where("c.state = ? AND c.remote_deleted = ? AND (c.excluded = ? OR c.cached_status = ?)", models.SupplyKeyChannelCreated, false, true, 2)
+	case "3":
+		q = q.Where("c.state = ? AND c.remote_deleted = ? AND c.excluded = ? AND c.cached_status = ?", models.SupplyKeyChannelCreated, false, false, 3)
+	case "pending", "pushing", "created", "failed", "removed":
+		q = q.Where("c.state = ?", strings.TrimSpace(req.Status))
+	}
+
 	switch strings.TrimSpace(req.State) {
 	case models.SupplyKeyChannelPending, models.SupplyKeyChannelPushing,
 		models.SupplyKeyChannelCreated, models.SupplyKeyChannelFailed, models.SupplyKeyChannelRemoved:
@@ -1086,7 +1405,10 @@ func (e *Keys) replay(ctx context.Context, submitId string) (*dto.SupplyKeyCreat
 		sr := [2]int{subs[i].SiteId, subs[i].RuleId}
 		if _, ok := bySiteRule[sr]; !ok {
 			siteIds = append(siteIds, subs[i].SiteId)
-			bySiteRule[sr] = &dto.SupplyKeyMatch{SiteId: subs[i].SiteId, Group: subs[i].GroupName, Split: subs[i].Split}
+			bySiteRule[sr] = &dto.SupplyKeyMatch{
+				SiteId: subs[i].SiteId, Group: subs[i].GroupName, Split: subs[i].Split,
+				Models: frozenModelsCount(subs[i].Models),
+			}
 		}
 		keysPerRule[sr]++
 	}
@@ -1127,9 +1449,44 @@ func validSubmitLabel(label string) (string, error) {
 	return label, nil
 }
 
+// submitKey 是解析后的一个密钥单元：Key 是封进主表的密钥原文；BaseURL
+// 仅 awsb_proxy（行内联站点外呼地址）落值，其余分类恒空。
+type submitKey struct {
+	Key     string
+	BaseURL string
+}
+
+// ChannelValueAwsbProxy 是「Claude 代理 (api.aws) · 新版」分类：密钥行内联
+// 「APIKey<空格|逗号>BaseURL」，BaseURL 白名单限定 AWS 官方地址格式
+// （tokenrio 同款口径）；该分类上传后强制一把一渠道（split=1），BaseURL
+// 冻结进渠道子表随建渠道下发。
+const ChannelValueAwsbProxy = "awsb_proxy"
+
+// Vertex 两分类：上传时接受「部署地区」配置（region），随渠道 other 下发
+// ——new-api 的 vertex 适配器按 GetModelRegion(other, model) 解析：纯字符
+// 串 = 全模型默认区域，JSON 形态 {"default":...,"模型":...} = 按模型专用。
+const (
+	ChannelValueVertexGemini = "vertexai"
+	ChannelValueVertexClaude = "vertexai_claude"
+)
+
+// isVertexCategory 报告分类是否接受部署地区配置。
+func isVertexCategory(value string) bool {
+	return value == ChannelValueVertexGemini || value == ChannelValueVertexClaude
+}
+
+// awsbProxyBaseURLRE 官方地址白名单：bedrock-mantle.{region}.api.aws、
+// bedrock-runtime.{region}.amazonaws.com、aws-external-anthropic.{region}.api.aws
+// （{region} 填 AWS 地区，如 us-east-1）。其它网址一律拒收。
+var awsbProxyBaseURLRE = regexp.MustCompile(
+	`^https://(?:bedrock-mantle|aws-external-anthropic)\.[a-z0-9-]+\.api\.aws/?$` +
+		`|^https://bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com/?$`)
+
 // parseSubmitKeys 解析密钥文本：single 整段一把（多行仅当 JSON 凭据——
-// Vertex 的服务账号缩进不是多把）；batch 逐行拆、去空行、保序去重。
-func parseSubmitKeys(mode, raw string) ([]string, error) {
+// Vertex 的服务账号缩进不是多把；awsb_proxy 无此例外，它的密钥是单行）；
+// batch 逐行拆、去空行、保序去重。awsb_proxy 每行再拆「APIKey<空格|逗号>
+// BaseURL」并过官方域白名单，不符整单拒绝。
+func parseSubmitKeys(mode, channelValue, raw string) ([]submitKey, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, verrf("请粘贴密钥")
@@ -1137,30 +1494,62 @@ func parseSubmitKeys(mode, raw string) ([]string, error) {
 	if len(raw) > models.SupplyKeyMaxBytes {
 		return nil, verrf("密钥文本过大（上限 64KB）")
 	}
+	proxy := channelValue == ChannelValueAwsbProxy
+	var units []string
 	switch mode {
 	case models.SupplyKeyModeSingle:
-		if strings.Contains(raw, "\n") && !strings.HasPrefix(raw, "{") && !strings.HasPrefix(raw, "[") {
-			return nil, verrf("单个上传只能填一个密钥（多把密钥请用批量上传，多行 JSON 凭据除外）")
+		if strings.Contains(raw, "\n") {
+			// 多行放行的唯一口子：整体是一份 JSON 凭据。Vertex 分类从紧——
+			// 必须整体解析成 JSON 对象才算一把（逐行多个服务账号、多行
+			// AIza 都是「多把」，去批量上传）；其余分类沿用旧的 { / [ 前缀
+			// 口径（缩进美化的整段凭据）。
+			one := false
+			if isVertexCategory(channelValue) {
+				var doc map[string]interface{}
+				if json.Unmarshal([]byte(raw), &doc) == nil && doc != nil {
+					one = true
+				}
+			} else if strings.HasPrefix(raw, "{") || strings.HasPrefix(raw, "[") {
+				one = true
+			}
+			if !one {
+				return nil, verrf("单个上传只能填一个密钥（多把密钥请用批量上传，多行 JSON 凭据除外）")
+			}
 		}
-		return []string{raw}, nil
+		units = []string{raw}
 	case models.SupplyKeyModeBatch:
-		var keys []string
 		seen := make(map[string]bool)
 		for line := range strings.Lines(raw) {
 			if line = strings.TrimSpace(line); line != "" && !seen[line] {
 				seen[line] = true
-				keys = append(keys, line)
+				units = append(units, line)
 			}
 		}
-		if len(keys) == 0 {
+		if len(units) == 0 {
 			return nil, verrf("请粘贴密钥")
 		}
-		if len(keys) > models.SupplyKeyMaxLines {
+		if len(units) > models.SupplyKeyMaxLines {
 			return nil, verrf("一次最多上传 50 把密钥")
 		}
-		return keys, nil
+	default:
+		return nil, verrf("mode 只能为 single 或 batch")
 	}
-	return nil, verrf("mode 只能为 single 或 batch")
+	keys := make([]submitKey, 0, len(units))
+	for _, unit := range units {
+		if !proxy {
+			keys = append(keys, submitKey{Key: unit})
+			continue
+		}
+		parts := strings.FieldsFunc(unit, func(r rune) bool { return r == ' ' || r == '\t' || r == ',' })
+		if len(parts) != 2 {
+			return nil, verrf("AWS 代理密钥每行须为「APIKey<空格或逗号>BaseURL」，例如：sk-ant-xxx https://bedrock-mantle.us-east-1.api.aws")
+		}
+		if !awsbProxyBaseURLRE.MatchString(parts[1]) {
+			return nil, verrf("BaseURL 只能是 AWS 官方地址：bedrock-mantle.{region}.api.aws、bedrock-runtime.{region}.amazonaws.com、aws-external-anthropic.{region}.api.aws")
+		}
+		keys = append(keys, submitKey{Key: parts[0], BaseURL: strings.TrimSuffix(parts[1], "/")})
+	}
+	return keys, nil
 }
 
 // PushName 生成推送名「标签-YYYYMMDD-HHMMSS-rand6」；标签留空即纯「日期-

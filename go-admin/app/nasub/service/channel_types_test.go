@@ -15,9 +15,9 @@ import (
 	"go-admin/app/nasub/service/dto"
 )
 
-// seedChannelTypes 给测试库装上分类目录表并播种既有 8 类——生产里由迁移
-// （1826000000000）完成，测试里各 DB 助手按需调用。value/name 与迁移播种
-// 清单逐字一致。
+// seedChannelTypes 给测试库装上分类目录表并播种既有 9 类——生产里由迁移
+// （1826000000000 + 1826100000000）完成，测试里各 DB 助手按需调用。
+// value/name 与迁移播种清单逐字一致。
 func seedChannelTypes(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	if err := db.AutoMigrate(&models.ChannelType{}); err != nil {
@@ -32,6 +32,7 @@ func seedChannelTypes(t *testing.T, db *gorm.DB) {
 		{Value: "azure_claude", Name: "Azure Claude", Sort: 6, Enabled: true},
 		{Value: "vertexai", Name: "Vertex AI Gemini", Sort: 7, Enabled: true},
 		{Value: "vertexai_claude", Name: "Vertex AI Claude", Sort: 8, Enabled: true},
+		{Value: "awsb_proxy", Name: "Claude 代理 (api.aws) · 新版", Sort: 9, Enabled: true},
 	}
 	for i := range seed {
 		if err := db.Create(&seed[i]).Error; err != nil {
@@ -69,8 +70,8 @@ func TestChannelTypeLifecycle(t *testing.T) {
 	if err := s.List(ctx, &list); err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	if len(list) != 8 || list[0].Value != "anthropic" || list[7].Value != "vertexai_claude" {
-		t.Fatalf("list = %d rows, first=%s last=%s", len(list), list[0].Value, list[7].Value)
+	if len(list) != 9 || list[0].Value != "anthropic" || list[8].Value != "awsb_proxy" {
+		t.Fatalf("list = %d rows, first=%s last=%s", len(list), list[0].Value, list[len(list)-1].Value)
 	}
 
 	// 新建：sort 排到末尾；value 归一 trim
@@ -78,8 +79,8 @@ func TestChannelTypeLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("add: %v", err)
 	}
-	if view.Value != "deepseek" || view.Sort != 9 || !view.Enabled {
-		t.Fatalf("added = %+v, want value=deepseek sort=9 enabled", view)
+	if view.Value != "deepseek" || view.Sort != 10 || !view.Enabled {
+		t.Fatalf("added = %+v, want value=deepseek sort=10 enabled", view)
 	}
 
 	// 新建拒绝：空标识 / 格式 / 重复 / 空显示名 / 超长显示名

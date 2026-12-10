@@ -1,7 +1,7 @@
 // logs.go is the log-reading face of the client (自 git 历史的 newapi/logs.go
-// 回植精简)：密钥请求日志的定时同步用它按增量窗口翻站点的消费日志清单。
-// /api/log/export 流式导出随消费方出现再回植；/api/log/stat 聚合在
-// stats.go（看板用）。
+// 回植精简)：密钥请求日志的定时同步用它按增量窗口翻站点的日志清单（一趟
+// 全类型，消费/错误由同步侧按行类型分Route）。/api/log/export 流式导出随
+// 消费方出现再回植；/api/log/stat 聚合在 stats.go（看板用）。
 package newapi
 
 import (
@@ -36,6 +36,9 @@ type LogRow struct {
 
 // new-api's log types, in its own numbering (它自己注释：勿重编号).
 const (
+	// LogTypeUnknown is new-api's "no type filter" (0): the window query reads
+	// every type and the sync routes consume/error by the row's own Type.
+	LogTypeUnknown = 0
 	LogTypeConsume = 2
 )
 
@@ -85,10 +88,11 @@ type ExportStat struct {
 	Reported int
 }
 
-// StreamLogs streams consume logs (type=2) in [start, end] via GET
-// /api/log/export — one NDJSON line per log, a single call with no 100-row
-// pagination. fn's error ends the stream and is the answer. The sync falls
-// back to LogPage on ErrExportUnsupported.
+// StreamLogs streams the site's log rows (all types — the sync routes consume
+// from error by the row's own Type) in [start, end] via GET /api/log/export —
+// one NDJSON line per log, a single call with no 100-row pagination. fn's
+// error ends the stream and is the answer. The sync falls back to LogPage on
+// ErrExportUnsupported.
 func (c *Client) StreamLogs(ctx context.Context, start, end int64, fn func(LogRow) error) (ExportStat, error) {
 	stat, err := c.streamOnce(ctx, start, end, fn)
 	if err != nil && stat.Lines == 0 && c.loginMode && IsStatus(err, http.StatusUnauthorized) {
@@ -110,7 +114,7 @@ func (c *Client) streamOnce(ctx context.Context, start, end int64, fn func(LogRo
 	if err != nil {
 		return stat, err
 	}
-	path := fmt.Sprintf("/api/log/export?start_timestamp=%d&end_timestamp=%d&type=%d", start, end, LogTypeConsume)
+	path := fmt.Sprintf("/api/log/export?start_timestamp=%d&end_timestamp=%d&type=%d", start, end, LogTypeUnknown)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
 	if err != nil {
 		return stat, err

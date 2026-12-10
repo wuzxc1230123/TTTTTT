@@ -23,6 +23,9 @@ export interface AdminSupplyKeyChannelItem extends SupplyKeyChannelItem {
 export function listAdminChannels(params: {
   pageIndex?: number
   pageSize?: number
+  siteName?: string
+  identifier?: string
+  status?: string
   state?: string
   siteId?: number
   channelType?: string

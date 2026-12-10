@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -12,7 +13,7 @@ import (
 
 // admin_logs.go —— 「请求日志」平铺明细的服务面，两个入口共用一份核心：
 //
-//   - 后台「请求日志管理」（配置与运维目录，AdminLogs）：跨提交跨站点
+//   - 后台「请求日志」（配置与运维目录，AdminLogs）：跨提交跨站点
 //     全库读，运维检索面；
 //   - 工作台「请求日志」（渠道目录，PortalLogs）：家族口径——供应商
 //     （Level 1）= 自己 + 名下子供应商（sys_user.create_by 链），子供应
@@ -30,13 +31,45 @@ import (
 // 归属随行：行上带批次（标签 + 主表行 id）与提交人（用户名，用户已删给
 // u<id>）——清单里每一行都要能指回它属于谁。
 func (e *Keys) AdminLogs(ctx context.Context, req dto.AdminLogGetReq, out *dto.AdminLogPage) error {
-	return e.logsPage(ctx, nil, req, out)
+	var owners []int
+	if req.FamilyOwner > 0 {
+		owners = e.ownerScope(ctx, req.FamilyOwner)
+	}
+	if err := e.logsPage(ctx, owners, req, out); err != nil {
+		return err
+	}
+	return e.markLogSubSuppliers(ctx, out)
 }
 
 // PortalLogs 工作台「请求日志」：家族可见集（ownerScope——供应商带名下
 // 子供应商，子供应商仅自己；范围恒非空，不会放空成「不加过滤」）。
 func (e *Keys) PortalLogs(ctx context.Context, callerId int, req dto.AdminLogGetReq, out *dto.AdminLogPage) error {
-	return e.logsPage(ctx, e.ownerScope(ctx, callerId), req, out)
+	if err := e.logsPage(ctx, e.ownerScope(ctx, callerId), req, out); err != nil {
+		return err
+	}
+	return e.markLogSubSuppliers(ctx, out)
+}
+
+func (e *Keys) markLogSubSuppliers(ctx context.Context, out *dto.AdminLogPage) error {
+	ids := []int{}
+	for _, row := range out.List {
+		ids = append(ids, row.OwnerUserId)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var profiles []models.PortalProfile
+	if err := e.Orm.WithContext(ctx).Where("user_id IN ?", ids).Find(&profiles).Error; err != nil {
+		return err
+	}
+	subs := map[int]bool{}
+	for _, profile := range profiles {
+		subs[profile.UserId] = profile.Level == models.LevelSub
+	}
+	for i := range out.List {
+		out.List[i].OwnerIsSubSupplier = subs[out.List[i].OwnerUserId]
+	}
+	return nil
 }
 
 // logsPage 明细查询主体（owners = nil 表示不过滤归属：后台全库口径）。
@@ -59,9 +92,18 @@ func (e *Keys) logsPage(ctx context.Context, owners []int, req dto.AdminLogGetRe
 		Table("nasub_key_request_log AS l").
 		Joins("JOIN nasub_site AS s ON s.id = l.site_id").
 		Joins("LEFT JOIN nasub_supply_key AS k ON k.id = l.supply_key_id").
+		Joins("LEFT JOIN nasub_supply_key_channel AS ch ON ch.id = l.channel_row_id AND ch.supply_key_id = l.supply_key_id AND ch.site_id = l.site_id").
+		Joins("LEFT JOIN nasub_channel_types AS ct ON ct.value = k.channel_type").
 		Where("l.created_at >= ? AND l.created_at < ?", req.Start, req.End)
 	if owners != nil {
 		q = q.Where("l.owner_user_id IN ?", owners)
+	}
+	if name := strings.TrimSpace(req.Supplier); name != "" {
+		q = q.Where("l.owner_user_id IN (SELECT user_id FROM sys_user WHERE username LIKE ?)", "%"+dbx.EscapeLike(name)+"%")
+	}
+	if category := strings.TrimSpace(req.ChannelType); category != "" {
+		pattern := "%" + dbx.EscapeLike(category) + "%"
+		q = q.Where("(k.channel_type LIKE ? OR ct.name LIKE ?)", pattern, pattern)
 	}
 	if req.Owner > 0 {
 		// 提交人收窄：与可见域 AND（工作台面 = 家族内挑一个；后台面 =
@@ -82,6 +124,9 @@ func (e *Keys) logsPage(ctx context.Context, owners []int, req dto.AdminLogGetRe
 
 	// 多取一行：第 limit+1 行存在才有下一页
 	var rows []struct {
+		PushModels       string
+		ChannelType      string
+		ChannelTypeName  string
 		SiteId           int64
 		CreatedAt        int64
 		LogId            int64
@@ -96,7 +141,7 @@ func (e *Keys) logsPage(ctx context.Context, owners []int, req dto.AdminLogGetRe
 		SiteName         string
 		QuotaPerUnit     float64
 	}
-	if err := q.Select("l.site_id, l.created_at, l.log_id, l.supply_key_id, k.label AS supply_label, " +
+	if err := q.Select("COALESCE(ch.models, '[]') AS push_models, COALESCE(k.channel_type, '') AS channel_type, COALESCE(ct.name, '') AS channel_type_name, l.site_id, l.created_at, l.log_id, l.supply_key_id, k.label AS supply_label, " +
 		"l.owner_user_id, l.model_name, l.prompt_tokens, l.completion_tokens, l.quota, l.use_time, " +
 		"s.name AS site_name, s.quota_per_unit").
 		Order("l.created_at DESC, l.log_id DESC, l.site_id DESC").
@@ -151,7 +196,13 @@ func (e *Keys) logsPage(ctx context.Context, owners []int, req dto.AdminLogGetRe
 		if unit <= 0 {
 			unit = 500000
 		}
+		pushModels := []string{}
+		if err := json.Unmarshal([]byte(rows[i].PushModels), &pushModels); err != nil {
+			pushModels = []string{}
+		}
 		list = append(list, dto.AdminLogItem{
+			PushModels:  pushModels,
+			ChannelType: rows[i].ChannelType, ChannelTypeName: rows[i].ChannelTypeName,
 			SiteId: rows[i].SiteId, SiteName: rows[i].SiteName,
 			LogId:       rows[i].LogId,
 			SupplyKeyId: rows[i].SupplyKeyId, SupplyLabel: derefStr(rows[i].SupplyLabel),

@@ -5,7 +5,7 @@
 
     <el-row :gutter="16">
       <el-col :span="24" :xs="24">
-        <ProTable :table="table" row-key="id" :actions-width="80">
+        <ProTable :table="table" row-key="id">
           <template #search>
             <el-form-item :label="$t('nasub.subSupplier.searchKeyword')">
               <el-input v-model="table.query.keyword" clearable :placeholder="$t('nasub.subSupplier.keywordPh')" />
@@ -57,6 +57,8 @@
           </el-table-column>
 
           <template #actions="{ row }">
+            <el-button link type="primary" @click="openKeys(row)">{{ $t('nasub.keysPortal.manage') }}</el-button>
+            <el-button link type="primary" @click="openLogs(row)">{{ $t('nasub.requestLogs.title') }}</el-button>
             <el-button link type="primary" @click="openEdit(row)">{{ $t('common.edit') }}</el-button>
           </template>
 
@@ -66,6 +68,14 @@
         </ProTable>
       </el-col>
     </el-row>
+
+    <el-dialog v-model="keys.visible" :title="`${$t('nasub.keysPortal.manage')} · ${keys.row?.username || ''}`" width="90%" append-to-body destroy-on-close>
+      <KeysAdminPanel v-if="keys.visible && keys.row" :key="keys.row.id" :owner-id="keys.row.id" />
+    </el-dialog>
+
+    <el-dialog v-model="logs.visible" :title="`${$t('nasub.requestLogs.title')} · ${logs.row?.username || ''}`" width="90%" append-to-body destroy-on-close>
+      <AdminRequestLogsPanel v-if="logs.visible && logs.row" :key="logs.row.id" :owner-id="logs.row.id" />
+    </el-dialog>
 
     <!-- 编辑弹窗：昵称/密码（创建端点已下线，表单只剩编辑态；用户名只读
          展示，密码留空 = 不修改） -->
@@ -109,7 +119,9 @@ import { useI18n } from 'vue-i18n'
 import type { FormInstance, FormRules } from 'element-plus'
 import { ElMessage } from 'element-plus'
 
+import KeysAdminPanel from '@/components/nasub/KeysAdminPanel.vue'
 import ProTable from '@/components/ProTable/index.vue'
+import AdminRequestLogsPanel from '@/components/nasub/AdminRequestLogsPanel.vue'
 import DateCell from '@/components/DateCell/index.vue'
 import { useTable } from '@/composables'
 import {
@@ -137,6 +149,16 @@ const table = useTable<SubSupplierItem, { keyword?: string; status?: string }>({
   defaultQuery: () => ({ keyword: undefined, status: '2' })
 })
 
+const logs = reactive<{ visible: boolean; row: SubSupplierItem | null }>({ visible: false, row: null })
+function openLogs(row: SubSupplierItem) {
+  logs.row = row
+  logs.visible = true
+}
+const keys = reactive<{ visible: boolean; row: SubSupplierItem | null }>({ visible: false, row: null })
+function openKeys(row: SubSupplierItem) {
+  keys.row = row
+  keys.visible = true
+}
 const saving = ref(false)
 // 启停按行显示 busy：共享 saving 会把全部行的开关一起禁用，看不出哪行在忙
 const pendingRows = ref<Set<number>>(new Set())

@@ -52,7 +52,10 @@ export interface SupplyKeyCreateResult {
   skipped: SupplyKeySkip[]
 }
 
-/** 上传表单：mode single 整段一把（多行 JSON 凭据除外），batch 逐行拆。 */
+/** 上传表单：mode single 整段一把（多行 JSON 凭据除外），batch 逐行拆；
+ * tpm/rpm 是速率保护上限（0 = 不限，随渠道 setting 冻结下发）；region 是
+ * 部署地区（仅 Vertex 分类：纯区域字符串或 {"default":...,"模型":"区域"}
+ * JSON，随渠道 other 冻结下发）。 */
 export interface SupplyKeyCreatePayload {
   channelType: string
   label: string
@@ -61,8 +64,9 @@ export interface SupplyKeyCreatePayload {
   requestId: string
   group?: string
   models?: string[]
+  tpm?: number
   rpm?: number
-  condition?: string
+  region?: string
   remark?: string
 }
 
@@ -77,6 +81,9 @@ export function uploadKeys(data: SupplyKeyCreatePayload) {
 /** 一行提交（按 submitId 聚合）：tasks 是渠道任务总数，pending/created/
  * failed 是推进计数（现查现算）；logCount/used* 是同步抄回的用量聚合。 */
 export interface SupplyKeyItem {
+  ownerIsSubSupplier?: boolean
+  keysMasked?: string[]
+  pushModels?: string[]
   submitId: string
   label: string
   channelType: string
@@ -89,6 +96,8 @@ export interface SupplyKeyItem {
   createdAt: number
   /** 换钥时间（0 = 未换过） */
   keyUpdatedAt: number
+  /** 最后更新时间（密钥行与渠道子表行取大，unix 秒；0 = 未动过） */
+  updatedAt: number
   /** 1 启用 / 2 停用（同批共享） */
   status: number
   /** 本批密钥主表行 id（生命周期操作定位） */
@@ -117,6 +126,7 @@ export function listSupplyKeys(params: {
   channelType?: string
   label?: string
   owner?: number
+  supplier?: string
 }) {
   return request<ApiResponse<PageResult<SupplyKeyItem>>>({
     url: '/api/v1/nasub/keys', method: 'get', params
@@ -161,6 +171,15 @@ export interface SupplyKeyChannelItem {
   lastError: string
   /** unix 秒 */
   updatedAt: number
+
+  /** 本行密钥的脱敏展示（首 4 + **** + 尾 4；解不开为空串） */
+  keyMasked: string
+  /** 请求成败计数（日志口径，30 天保留期即窗口）：成功数消费日志、失败
+   * 数错误日志；聚批渠道的行与同伴行同值 */
+  reqSuccess: number
+  reqFailed: number
+  /** 成功率百分数 0~100（两计数都为 0 时为 0，页面按总数显示 —） */
+  successRate: number
 
   wantStatus: number
   statusDirty: boolean
@@ -237,20 +256,6 @@ export function setKeyStatus(id: number, enabled: boolean) {
 export function changeKeyContent(id: number, key: string) {
   return request<ApiResponse<unknown>>({
     url: '/api/v1/nasub/keys/content', method: 'put', data: { id, key }
-  })
-}
-
-/** 撤下：建成渠道对账轮 DeleteChannel（行转 removed 保留历史）。 */
-export function offlineKey(id: number) {
-  return request<ApiResponse<unknown>>({
-    url: '/api/v1/nasub/keys/offline', method: 'post', data: { id }
-  })
-}
-
-/** 配置重推：对账轮 UpdateChannel 下发冻结配置（不碰 key）。 */
-export function repushKeyConfig(id: number) {
-  return request<ApiResponse<unknown>>({
-    url: '/api/v1/nasub/keys/repush', method: 'post', data: { id }
   })
 }
 

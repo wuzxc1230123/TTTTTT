@@ -13,12 +13,12 @@ import (
 	"go-admin/app/nasub/service/dto"
 )
 
-// adminLogsDB 给请求日志管理测试装库：密钥测试库之外加 sys_user（提交人
+// adminLogsDB 给请求日志测试装库：密钥测试库之外加 sys_user（提交人
 // 用户名随行）。
 func adminLogsDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db := keysDB(t)
-	if err := db.AutoMigrate(&adminmodels.SysUser{}); err != nil {
+	if err := db.AutoMigrate(&adminmodels.SysUser{}, &models.PortalProfile{}); err != nil {
 		t.Fatalf("migrate admin logs: %v", err)
 	}
 	return db
@@ -170,6 +170,70 @@ func TestPortalLogsScope(t *testing.T) {
 		t.Fatalf("supplier scope = %+v", page.List)
 	}
 
+	if !page.List[0].OwnerIsSubSupplier || page.List[1].OwnerIsSubSupplier {
+		t.Fatal("incorrect sub supplier markers")
+	}
+	for _, tc := range []struct {
+		name  string
+		count int
+	}{{"su", 2}, {"sub", 1}, {"other", 0}, {"%", 0}} {
+		if err := svc.PortalLogs(ctx, 7, dto.AdminLogGetReq{Start: 1, End: 9999, Supplier: tc.name}, &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.List) != tc.count {
+			t.Fatalf("supplier %q: got %d", tc.name, len(page.List))
+		}
+	}
+	if err := db.Create(&models.SupplyKeyChannel{SupplyKeyId: 22, SiteId: 1, Models: "[\"pushed-a\",\"pushed-b\"]"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	var channel models.SupplyKeyChannel
+	if err := db.Where("supply_key_id = ?", 22).First(&channel).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&models.KeyRequestLog{}).Where("log_id = ?", 42).Update("channel_row_id", channel.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.PortalLogs(ctx, 7, dto.AdminLogGetReq{Start: 1, End: 9999, Owner: 8}, &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.List) != 1 || len(page.List[0].PushModels) != 2 || page.List[0].PushModels[0] != "pushed-a" {
+		t.Fatalf("sub supplier push models: %+v", page.List)
+	}
+	if err := svc.PortalLogs(ctx, 7, dto.AdminLogGetReq{Start: 1, End: 9999, Owner: 9}, &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.List) != 0 {
+		t.Fatal("foreign supplier logs leaked")
+	}
+	if err := svc.AdminLogs(ctx, dto.AdminLogGetReq{Start: 1, End: 9999}, &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.List) != 3 {
+		t.Fatalf("admin scope: %+v", page.List)
+	}
+	if err := svc.AdminLogs(ctx, dto.AdminLogGetReq{Start: 1, End: 9999, Supplier: "su"}, &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.List) != 2 || !page.List[0].OwnerIsSubSupplier || page.List[1].OwnerIsSubSupplier || len(page.List[0].PushModels) != 2 {
+		t.Fatalf("admin supplier metadata: %+v", page.List)
+	}
+	for _, tc := range []struct {
+		req   dto.AdminLogGetReq
+		count int
+	}{
+		{dto.AdminLogGetReq{Start: 1, End: 9999, FamilyOwner: 7}, 2},
+		{dto.AdminLogGetReq{Start: 1, End: 9999, FamilyOwner: 7, Supplier: "other"}, 0},
+		{dto.AdminLogGetReq{Start: 1, End: 9999, Owner: 8}, 1},
+		{dto.AdminLogGetReq{Start: 1, End: 9999, FamilyOwner: 8}, 1},
+	} {
+		if err := svc.AdminLogs(ctx, tc.req, &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.List) != tc.count {
+			t.Fatalf("admin scoped logs: %+v, rows %+v", tc.req, page.List)
+		}
+	}
 	// 子供应商（8）：仅自己一行
 	if err := svc.PortalLogs(ctx, 8, dto.AdminLogGetReq{Start: 1, End: 9999}, &page); err != nil {
 		t.Fatalf("sub logs: %v", err)
@@ -206,6 +270,20 @@ func TestPortalLogsScope(t *testing.T) {
 	}
 	if len(page.List) != 1 || page.List[0].SupplyLabel != "批次A" {
 		t.Fatalf("label scope = %+v", page.List)
+	}
+	if err := db.Create(&models.ChannelType{Value: "log_category", Name: "Log Category"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&models.SupplyKey{}).Where("id IN ?", []int{21, 23}).Update("channel_type", "log_category").Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, category := range []string{"log", "Category"} {
+		if err := svc.PortalLogs(ctx, 7, dto.AdminLogGetReq{Start: 1, End: 9999, ChannelType: category}, &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.List) != 1 || page.List[0].ChannelTypeName != "Log Category" {
+			t.Fatalf("category filter: %+v", page.List)
+		}
 	}
 }
 

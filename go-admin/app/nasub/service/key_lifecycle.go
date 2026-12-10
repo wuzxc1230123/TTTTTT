@@ -433,7 +433,8 @@ func (e *Keys) setKeyStatusCore(ctx context.Context, keyId int, enabled bool) (b
 			// 含义是「恢复服务」，失败行也是熄灯——只复活撤下行会让全失败
 			// 的密钥开了开关什么都不发生，再与状态回卷互相拉锯；撤下留下
 			// 的历史行保留 ChannelName 与冻结配置；渠道在站点上已不在——
-			// 旧渠道 id 一并清掉，重推建成即落新 id）
+			// 旧渠道 id 一并清掉，重推建成即落新 id。split 就地改 1：重建是
+			// 恢复不是攒批，启用一把钥不能等一个可能永不到来的伙伴凑数）
 			if err := tx.Model(&models.SupplyKeyChannel{}).
 				Where("supply_key_id = ? AND state IN ?", keyId,
 					[]string{models.SupplyKeyChannelRemoved, models.SupplyKeyChannelFailed}).
@@ -442,7 +443,7 @@ func (e *Keys) setKeyStatusCore(ctx context.Context, keyId int, enabled bool) (b
 					"newapi_channel_id": nil, "want_delete": false, "excluded": false,
 					"status_dirty": false, "keys_dirty": false, "config_dirty": false,
 					"want_status": models.SupplyKeyStatusOn, "attempts": 0,
-					"next_attempt_at": now, "last_error": "",
+					"split": 1, "next_attempt_at": now, "last_error": "",
 				}).Error; err != nil {
 				return err
 			}
@@ -624,12 +625,13 @@ func (e *Keys) repushConfigCore(ctx context.Context, keyId int) error {
 			return err
 		}
 		// 补推：终态 failed 的行拨回 pending 重走建渠道（显式人工动作；重
-		// 复建渠道的残余风险由推送时按名找回兜底）
+		// 复建渠道的残余风险由推送时按名找回兜底；split 就地改 1——补推是
+		// 恢复不是攒批，与启用接回同口径）
 		return tx.Model(&models.SupplyKeyChannel{}).
 			Where("supply_key_id = ? AND state = ? AND abandoned = false", keyId, models.SupplyKeyChannelFailed).
 			Updates(map[string]interface{}{
 				"state": models.SupplyKeyChannelPending, "attempts": 0,
-				"next_attempt_at": now, "last_error": "",
+				"split": 1, "next_attempt_at": now, "last_error": "",
 			}).Error
 	})
 	if err != nil {

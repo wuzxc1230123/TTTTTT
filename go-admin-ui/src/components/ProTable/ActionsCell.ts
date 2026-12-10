@@ -1,9 +1,31 @@
-import { defineComponent, h, ref, nextTick, onMounted, onBeforeUnmount, cloneVNode, Comment, Fragment, Teleport, watch, type PropType, type VNode } from 'vue'
+import { defineComponent, h, inject, ref, nextTick, onMounted, onBeforeUnmount, cloneVNode, Comment, Fragment, Teleport, watch, type InjectionKey, type PropType, type VNode } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { More } from '@element-plus/icons-vue'
 
 /** Element Plus spaces adjacent buttons 12px apart (.el-button + .el-button). */
 const GAP = 12
+
+/** The action cell's own horizontal padding (.cell 的 12px × 2)。 */
+const CELL_PAD = 24
+
+/**
+ * 数量定则的行内上限：不超过三枚的动作全部平铺；多于三枚的前三枚行内、
+ * 其余收进「更多」。列宽由 ProTable 按各行实测自适应，行内前缀永远放得
+ * 下，形态只由数量决定——同样的行在任何列宽下答案一致。
+ */
+const INLINE_MAX = 3
+
+/**
+ * ProTable 提供的动作列宽登记表：每个动作单元格把自己实测需要的 width 报
+ * 上去，列宽取各行最大值——页面不再猜列宽。
+ */
+export interface ActionsWidthRegistry {
+  register: () => number
+  update: (id: number, width: number) => void
+  unregister: (id: number) => void
+}
+
+export const PROTABLE_ACTIONS_REGISTRY: InjectionKey<ActionsWidthRegistry> = Symbol('ProTableActionsWidth')
 
 /**
  * A compiled `<slot>` outlet returns the page's actions wrapped in a Fragment,
@@ -27,16 +49,15 @@ const flattenActions = (nodes: VNode[]): VNode[] =>
   })
 
 /**
- * One row's action cell, with a per-button fit.
+ * One row's action cell.
  *
- * `actionsWidth` is the page's guess about how wide its buttons render, and
- * guesses go stale -- a button is added, a label translates longer, a
- * permission keeps one the guess did not count. Clipping at the cell's
- * ellipsis used to be the answer, which left real actions nobody could reach;
- * collapsing the whole row into 「更多」 was the second answer, which hid
- * actions that fit just to be consistent. This is the third: the buttons are
- * measured as they render, the prefix that fits stays inline, and only the
- * rest go into the 「更多」 flyout.
+ * The shape is decided by the button count alone: a run of up to three shows
+ * everything flat (a menu on a row that could have shown everything is one
+ * more click for nothing); a longer run keeps the first three inline and puts
+ * the rest behind the 「更多」 flyout. Width plays no part in the shape --
+ * the column width itself is measured off these very rows (ghost run, reported
+ * up through the registry), so the inline prefix always fits and clipping is
+ * not a state this cell can reach.
  *
  * Measuring runs against a ghost -- the full button run, absolutely positioned
  * and invisible, that re-renders whenever the page re-renders the actions for
@@ -55,14 +76,17 @@ export default defineComponent({
     const { t } = useI18n()
 
     /**
-     * -2 measuring (everything inline, trigger invisible), -1 everything fits
-     * and stays inline, n ≥ 0 the first n buttons inline and the rest behind
-     * the trigger.
+     * -2 measuring (everything inline, trigger invisible), -1 everything
+     * inline, n ≥ 0 the first n buttons inline and the rest behind the
+     * trigger.
      */
     const split = ref(-2)
     const open = ref(false)
     const ghostEl = ref<HTMLElement>()
     const cellEl = ref<HTMLElement>()
+
+    const registry = inject(PROTABLE_ACTIONS_REGISTRY, null)
+    const registryId = registry?.register() ?? 0
 
     const measure = () => {
       const ghost = ghostEl.value
@@ -72,44 +96,29 @@ export default defineComponent({
       const cs = getComputedStyle(cell)
       const avail = cell.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0)
       // Zero means hidden, not narrow -- a keep-alive'd page measures to
-      // nothing and would collapse every row sight unseen. Wait for a real
+      // nothing and would report a bogus width sight unseen. Wait for a real
       // layout; something (a refetch, the tab coming back) mutates the ghost.
       if (avail <= 0) return
       const kids = Array.from(ghost.children) as HTMLElement[]
       // The ghost's last child is the trigger: same markup as the real one,
       // so its width is the width the visible trigger will need.
       const triggerW = kids[kids.length - 1]?.offsetWidth ?? 0
-      // Fewer than three buttons never collapse: a row with one or two
-      // actions shows them all inline, overflow or not -- a menu on a row
-      // that could have shown everything is one more click for nothing. The
-      // threshold is on the button count, not the width, so the same row
-      // answers the same way at any column size.
-      const buttonCount = kids.length - 1
-      if (buttonCount < 3) {
-        if (split.value !== -1) {
-          split.value = -1
-          open.value = false
-        }
-        return
-      }
-      let acc = 0
-      let k = 0
-      for (const kid of kids.slice(0, -1)) {
-        const need = kid.offsetWidth + (k > 0 ? GAP : 0)
-        if (acc + need + GAP + triggerW <= avail) {
-          acc += need
-          k++
-        } else break
-      }
-      // Every button fits (even with the trigger): keep them all inline. The
-      // trigger has to be *shown* to be measured, so a fitting run also
-      // proves the run without it fits.
-      const target = k >= kids.length - 1 ? -1 : k
+      const count = kids.length - 1
+      const target = count > INLINE_MAX ? INLINE_MAX : -1
       if (target !== split.value) {
         split.value = target
         // Stale menu: the row's actions changed under it.
         open.value = false
       }
+      // 列宽上报：可见内容需要的宽度——≤3 枚取全行宽，>3 枚取「前缀 + 间
+      // 距 + 触发器」——再加单元格内边距。ProTable 取各行最大值当列宽。
+      let need = 0
+      const inlineCount = Math.min(count, INLINE_MAX)
+      for (let i = 0; i < inlineCount; i++) {
+        need += kids[i].offsetWidth + (i > 0 ? GAP : 0)
+      }
+      if (count > INLINE_MAX) need += GAP + triggerW
+      registry?.update(registryId, need > 0 ? Math.ceil(need) + CELL_PAD : 0)
     }
 
     let observer: MutationObserver | undefined
@@ -132,6 +141,7 @@ export default defineComponent({
     onBeforeUnmount(() => {
       observer?.disconnect()
       ghostResize?.disconnect()
+      registry?.unregister(registryId)
       stopMenuListeners()
     })
 

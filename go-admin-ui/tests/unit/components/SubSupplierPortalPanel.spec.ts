@@ -37,6 +37,7 @@ async function mountPanel() {
       plugins: [ElementPlus],
       stubs: {
         teleport: true,
+        RequestLogsPanel: { props: ['portal', 'supplierId'], template: '<div class="request-logs-stub" :data-owner="supplierId" />' },
         // el-select 在 jsdom 下递归自更新（布局观察循环），状态过滤又不
         // 在本 spec 的射程内，stub 掉换稳定挂载
         'el-select': true,
@@ -55,7 +56,7 @@ const dialogInput = (wrapper: ReturnType<typeof mount>, index: number) =>
   wrapper.findAll('.el-dialog .el-input__inner')[index]
 
 const overlayHidden = (wrapper: ReturnType<typeof mount>) =>
-  (wrapper.find('.el-overlay').element as HTMLElement).style.display === 'none'
+  !wrapper.findAll('.el-overlay').some(overlay => (overlay.element as HTMLElement).style.display !== 'none')
 
 beforeAll(() => {
   // jsdom 没有 ResizeObserver（el-table/el-dialog 挂载时要观察容器）
@@ -170,4 +171,13 @@ describe('SubSupplierPortalPanel', () => {
     const roots = wrapper.findAll('.el-table .el-switch')
     expect(roots[1].classes()).not.toContain('is-checked')
   })
+})
+
+it('opens request logs for the selected sub supplier', async() => {
+  mocks.listPortalSubSuppliers.mockResolvedValue(pageOf([row({ id: 18 })]))
+  const wrapper = await mountPanel()
+  await buttonByText(wrapper, '请求日志').trigger('click')
+  await flushPromises()
+  expect(wrapper.find('.request-logs-stub').attributes('data-owner')).toBe('18')
+  wrapper.unmount()
 })

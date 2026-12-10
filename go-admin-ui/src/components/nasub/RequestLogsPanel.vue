@@ -1,42 +1,36 @@
 <template>
   <div class="request-logs-panel">
     <!-- 说明条：明细的来龙去脉与保留期 -->
-    <el-alert type="info" :closable="false" class="hint">{{ $t(props.portal ? 'nasub.requestLogs.hintPortal' : 'nasub.requestLogs.hint') }}</el-alert>
+    <el-alert v-if="!props.supplierId" type="info" :closable="false" class="hint">{{ $t(props.portal ? 'nasub.requestLogs.hintPortal' : 'nasub.requestLogs.hint') }}</el-alert>
 
     <el-row :gutter="16">
       <el-col :span="24" :xs="24">
         <!-- 布局与密钥管理页同一副骨架：ProTable 卡片 + search 槽筛选。
              端点是游标续页（日志没有总数），paginated 关掉 ProTable 自带的
              页码器，游标状态由本面板自己持有（见下）。 -->
-        <ProTable :table="table" row-key="logKey" :paginated="false">
+        <ProTable :table="table" row-key="logKey" :paginated="false" :panels="!props.supplierId">
           <template #search>
-            <el-form-item :label="$t('nasub.requestLogs.label')">
+            <el-form-item :label="$t(props.portal ? 'nasub.requestLogs.identifier' : 'nasub.requestLogs.label')">
               <el-input
                 v-model="table.query.label"
                 clearable
                 :placeholder="$t('nasub.requestLogs.labelPh')"
-                @keyup.enter="table.search()"
                 @clear="table.search()"
               />
             </el-form-item>
-            <el-form-item :label="$t('nasub.requestLogs.model')">
+            <el-form-item v-if="!props.portal" :label="$t('nasub.requestLogs.model')">
               <el-input
                 v-model="table.query.model"
                 clearable
                 :placeholder="$t('nasub.requestLogs.modelPh')"
-                @keyup.enter="table.search()"
                 @clear="table.search()"
               />
             </el-form-item>
-            <el-form-item v-if="props.portal && family.length > 1" :label="$t('nasub.requestLogs.owner')">
-              <el-select
-                v-model="ownerSel"
-                clearable
-                :placeholder="$t('nasub.requestLogs.ownerAll')"
-                @change="table.search()"
-              >
-                <el-option v-for="m in family" :key="m.userId" :label="m.username" :value="m.userId" />
-              </el-select>
+            <el-form-item v-if="props.portal" :label="$t('nasub.requestLogs.category')">
+              <el-input v-model="table.query.channelType" clearable :placeholder="$t('nasub.requestLogs.categoryPh')" />
+            </el-form-item>
+            <el-form-item v-if="props.portal && !props.supplierId" :label="$t('nasub.keysPortal.supplier')">
+              <el-input v-model="table.query.supplier" clearable :placeholder="$t('nasub.keysPortal.supplierPh')" />
             </el-form-item>
             <!-- 时间范围必填——范围是排序与裁剪的把手；单次最多 30 天（同
                  保留期），超了按终点收窄并提示 -->
@@ -58,16 +52,28 @@
 
           <!-- 平铺明细：一条有归属的消费日志一行，时间倒序；行上带着它所属
                标签（批次名 / #主表行）与提交人。 -->
+          <el-table-column v-if="props.portal && !props.supplierId" :label="$t('nasub.keysPortal.supplier')" prop="ownerName" min-width="150">
+            <template #default="{ row }">
+              {{ row.ownerName }}
+              <el-tag v-if="row.ownerIsSubSupplier" size="small" type="info">{{ $t('nasub.keysPortal.subSupplier') }}</el-tag>
+            </template>
+          </el-table-column>
           <el-table-column :label="$t('nasub.requestLogs.batchName')" min-width="170">
             <template #default="{ row }">
               <div>{{ row.supplyLabel || '—' }}</div>
               <div class="sub-line">#{{ row.supplyKeyId }}</div>
             </template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.requestLogs.colTime')" width="165">
+          <el-table-column v-if="props.portal" :label="$t('nasub.requestLogs.category')" min-width="130">
+            <template #default="{ row }">{{ row.channelTypeName || row.channelType || '—' }}</template>
+          </el-table-column>
+          <el-table-column v-if="props.supplierId" :label="$t('nasub.keysPortal.pushModels')" min-width="180" show-overflow-tooltip>
+            <template #default="{ row }">{{ row.pushModels?.join(', ') || '—' }}</template>
+          </el-table-column>
+          <el-table-column v-if="!props.portal" :label="$t('nasub.requestLogs.colTime')" min-width="165">
             <template #default="{ row }">{{ fmtTime(row.createdAt) }}</template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.requestLogs.colSite')" prop="siteName" min-width="130" show-overflow-tooltip />
+          <el-table-column v-if="!props.portal" :label="$t('nasub.requestLogs.colSite')" prop="siteName" min-width="130" show-overflow-tooltip />
           <el-table-column :label="$t('nasub.requestLogs.model')" prop="modelName" min-width="180" show-overflow-tooltip />
           <el-table-column :label="$t('nasub.requestLogs.tokensInOut')" min-width="140">
             <template #default="{ row }">{{ num(row.promptTokens) }} / {{ num(row.completionTokens) }}</template>
@@ -76,8 +82,8 @@
           <el-table-column :label="$t('nasub.requestLogs.used')" min-width="120">
             <template #default="{ row }">${{ money(row.quotaUsd) }}</template>
           </el-table-column>
-          <el-table-column :label="$t('nasub.requestLogs.useTime')" prop="useTime" width="90" />
-          <el-table-column :label="$t('nasub.requestLogs.owner')" prop="ownerName" min-width="110" show-overflow-tooltip />
+          <el-table-column :label="$t('nasub.requestLogs.useTime')" prop="useTime" min-width="90" />
+          <el-table-column v-if="!props.portal" :label="$t('nasub.requestLogs.owner')" prop="ownerName" min-width="110" show-overflow-tooltip />
 
           <template #empty>
             <el-empty :description="$t('nasub.requestLogs.empty')" />
@@ -116,10 +122,10 @@ import { ElMessage } from 'element-plus'
 import ProTable from '@/components/ProTable/index.vue'
 import { useTable } from '@/composables'
 import { fmtSecond, money } from '@/utils/format'
-import { listAdminLogs, listPortalLogs, listPortalFamily, type AdminLogItem, type AdminLogCursor, type FamilyMember } from '@/api/nasub'
+import { listAdminLogs, listPortalLogs, type AdminLogItem, type AdminLogCursor } from '@/api/nasub'
 
 /**
- * 「请求日志」平铺面板，两个入口共用：后台「请求日志管理」（配置与运
+ * 「请求日志」平铺面板，两个入口共用：后台「请求日志」（配置与运
  * 维目录，portal=false，全库）与工作台「请求日志」（渠道目录，portal=
  * true，家族口径——供应商=自己+名下子供应商，子供应商=仅自己，可见集
  * 由服务端写死）。一条有归属的消费日志一行（标签 / 时间 / 站点 / 模型 /
@@ -136,7 +142,7 @@ import { listAdminLogs, listPortalLogs, listPortalFamily, type AdminLogItem, typ
 defineOptions({ name: 'NaSubRequestLogsPanel' })
 
 /** portal 模式走 /nasub/portal/…：服务端把可见集写死为调用者的家族。 */
-const props = defineProps<{ portal?: boolean }>()
+const props = defineProps<{ portal?: boolean; supplierId?: number }>()
 
 /** portal 模式走工作台端点，否则走后台端点。 */
 const listLogs = props.portal ? listPortalLogs : listAdminLogs
@@ -146,14 +152,6 @@ const { t } = useI18n()
 // 提交人筛选项：家族成员（自己 + 名下子供应商）——子供应商的家族只有
 // 自己一人，筛选项随之隐藏。仅 portal 模式需要；后台面是全库清单，暂
 // 不按提交人收窄。
-const family = ref<FamilyMember[]>([])
-const ownerSel = ref<number>()
-if (props.portal) {
-  listPortalFamily().then(res => {
-    family.value = res.data ?? []
-  }).catch(() => { /* 拦截器已上报；筛选项缺席不拦页面 */ })
-}
-
 // 保留期、单次查询的上限、日期选择器能选到的最早日期，是同一个数（天）：
 // 后端拒绝更宽的范围，页面上干脆不给选。
 const KEEP_DAYS = 30
@@ -184,11 +182,11 @@ let lastKey = ''
 /** 行键：日志幂等键三件套拼一个（行没有单一 id 列）。 */
 const rowKeyOf = (r: AdminLogItem) => `${r.siteId}-${r.createdAt}-${r.logId}`
 
-const table = useTable<AdminLogItem & { logKey: string }, { label?: string; model?: string }>({
+const table = useTable<AdminLogItem & { logKey: string }, { label?: string; model?: string; channelType?: string; supplier?: string }>({
   paginated: false,
   idKey: 'logKey',
   api: async q => {
-    const key = `${q.label || ''}|${q.model || ''}|${ownerSel.value ?? ''}|${range.value[0]}|${range.value[1]}|${pageSize.value}`
+    const key = `${props.supplierId || ''}|${q.label || ''}|${q.model || ''}|${q.channelType || ''}|${q.supplier || ''}|${range.value[0]}|${range.value[1]}|${pageSize.value}`
     if (key !== lastKey) {
       lastKey = key
       cursors = [null]
@@ -197,9 +195,11 @@ const table = useTable<AdminLogItem & { logKey: string }, { label?: string; mode
     const cursor = cursors[page.value - 1] ?? null
     const res = await listLogs({
       start: range.value[0], end: range.value[1],
+      owner: props.portal ? props.supplierId : undefined,
       label: (q.label || '').trim() || undefined,
       modelName: (q.model || '').trim() || undefined,
-      owner: props.portal ? (ownerSel.value || undefined) : undefined,
+      channelType: props.portal ? q.channelType?.trim() || undefined : undefined,
+      supplier: props.portal ? q.supplier?.trim() || undefined : undefined,
       cursorAt: cursor?.createdAt,
       cursorLogId: cursor?.logId,
       cursorSiteId: cursor?.siteId,

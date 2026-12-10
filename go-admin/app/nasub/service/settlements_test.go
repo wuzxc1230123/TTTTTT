@@ -30,7 +30,8 @@ func settlementsDB(t *testing.T) *gorm.DB {
 		&models.SupplyKey{}, &models.KeyRequestLog{},
 		&models.SupplyKeyChannel{}, &models.KeyLogCursor{},
 		&models.SettlementBill{}, &models.SettlementBillItem{},
-		&models.SettlementMark{}, &models.SettlementReconcile{},
+		&models.SettlementOrder{}, &models.SettlementOrderItem{},
+		&models.SettlementReconcile{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -603,13 +604,13 @@ func TestSettlementQueries(t *testing.T) {
 	}
 
 	// 单供应商清单
-	if err := s.ListForSupplier(ctx, 101, dto.SettlementGetPageReq{}, &page); err != nil {
+	if err := s.ListForSupplier(ctx, 101, dto.SettlementGetPageReq{}, &page, false); err != nil {
 		t.Fatalf("list for supplier: %v", err)
 	}
 	if page.Count != 1 || page.List[0].UsageUsd != 3.5 || page.AmountTotal != 2.8 {
 		t.Fatalf("supplier page = %+v", page)
 	}
-	if err := s.ListForSupplier(ctx, 424242, dto.SettlementGetPageReq{}, &page); err == nil || !strings.Contains(err.Error(), "供应商不存在") {
+	if err := s.ListForSupplier(ctx, 424242, dto.SettlementGetPageReq{}, &page, false); err == nil || !strings.Contains(err.Error(), "供应商不存在") {
 		t.Fatalf("unknown supplier: err = %v", err)
 	}
 
@@ -673,15 +674,13 @@ func TestSettlementPortalScope(t *testing.T) {
 	}
 }
 
-// 三口径与结算锚点：本次（本行）/ 距上次结算（锚点之后的未结合计）/ 累
-// 计总（到本行日为止）实时聚合；MarkSettled 落锚后「距上次结算」从锚点
-// 之后起算、锚点行快照该次结算的用量与金额；无锚点时「距上次结算」退
-// 化为累计总。
-func TestSettlementThreeTotalsAndMark(t *testing.T) {
+// 结算全流程：勾选未结账单按汇率落结算单（母表快照 + 关联账单 + 逐模型
+// 子表），清单行带结算字段、lastOrder 摘要、结算单视图与修改（汇率改时子
+// 表金额重算），重算不动结算归属。
+func TestSettlementSettleFlow(t *testing.T) {
 	db := settlementsDB(t)
 	seedSettlementWorld(t, db, "2026-12-08")
-	// 12-07 给 supplier1 再补一天用量（1.0 × 0.5）：两天的账可谈「距上次
-	// 结算」与「累计」
+	// 12-07 给 supplier1 再补一天用量（1.0 × 0.5）：两天的账可谈结算
 	day7, _ := billDay(t, "2026-12-07")
 	row := models.KeyRequestLog{
 		SiteId: 1, LogId: 321, CreatedAt: day7 + 100,
@@ -693,7 +692,6 @@ func TestSettlementThreeTotalsAndMark(t *testing.T) {
 	}
 	s := settlementsSvc(db)
 	ctx := context.Background()
-	// 时钟拨到 12-10 正午（UTC）：昨天 = 12-09，12-07/12-08 都可标记
 	day10, _ := billDay(t, "2026-12-10")
 	s.nowf = func() int64 { return day10 + 12*3600 }
 	if _, err := s.RunDaily(ctx, "2026-12-07", "定时", false); err != nil {
@@ -702,93 +700,229 @@ func TestSettlementThreeTotalsAndMark(t *testing.T) {
 	if _, err := s.RunDaily(ctx, "2026-12-08", "定时", false); err != nil {
 		t.Fatalf("run 12-08: %v", err)
 	}
+	var bills []models.SettlementBill
+	db.Where("supplier_user_id = ?", 101).Order("bill_date ASC").Find(&bills)
+	if len(bills) != 2 {
+		t.Fatalf("bills = %d, want 2", len(bills))
+	}
 
-	// ---- 无锚点：距上次结算 = 累计总（从未结算） ----
+	// ---- 未结算：行不带结算字段，页无 lastOrder ----
 	var page dto.SettlementPage
-	if err := s.ListForSupplier(ctx, 101, dto.SettlementGetPageReq{}, &page); err != nil {
+	if err := s.ListForSupplier(ctx, 101, dto.SettlementGetPageReq{}, &page, false); err != nil {
 		t.Fatalf("list: %v", err)
 	}
 	if page.Count != 2 || len(page.List) != 2 {
 		t.Fatalf("page = %d rows (count %d), want 2", len(page.List), page.Count)
 	}
-	if page.Mark != nil {
-		t.Fatalf("mark = %+v, want nil（从未结算）", page.Mark)
+	if page.LastOrder != nil {
+		t.Fatalf("lastOrder = %+v, want nil（从未结算）", page.LastOrder)
 	}
 	// 行序 bill_date DESC：首行 12-08（3.5/2.8），次行 12-07（1.0/0.5）
 	r8, r7 := page.List[0], page.List[1]
 	if r8.BillDate != "2026-12-08" || r7.BillDate != "2026-12-07" {
 		t.Fatalf("order = %s, %s, want 12-08 first", r8.BillDate, r7.BillDate)
 	}
-	if r8.CumulativeUsage != 4.5 || r8.CumulativeAmount != 3.3 || r8.SinceSettleUsage != 4.5 || r8.SinceSettleAmount != 3.3 {
-		t.Fatalf("12-08 row = %+v, want cumulative/since 4.5/3.3", r8)
+	if r8.UsageUsd != 3.5 || r8.AmountUsd != 2.8 || r8.Settled || r8.SettlementId != 0 {
+		t.Fatalf("12-08 row = %+v, want 3.5/2.8 unsettled", r8)
 	}
-	if r7.CumulativeUsage != 1.0 || r7.CumulativeAmount != 0.5 || r7.SinceSettleUsage != 1.0 || r7.SinceSettleAmount != 0.5 {
-		t.Fatalf("12-07 row = %+v, want cumulative/since 1.0/0.5", r7)
+	if r7.UsageUsd != 1.0 || r7.AmountUsd != 0.5 || r7.Settled {
+		t.Fatalf("12-07 row = %+v, want 1.0/0.5 unsettled", r7)
 	}
 
-	// ---- 落锚到 12-07：快照该次结算（1.0/0.5），距上次结算从 12-08 起算 ----
-	var mark dto.SettlementMarkView
-	if err := s.MarkSettled(ctx, 101, "2026-12-07", 104, &mark); err != nil {
-		t.Fatalf("mark 12-07: %v", err)
+	// ---- 结算两天（汇率 7.2，金额按计算值 23.76）----
+	// 子表口径：claude-3 1.0×0.8、gpt-4o 2.5×0.6（加权）、gpt-4o-mini 1.0×1
+	// → Σ(用量×折扣) = 3.3，结算金额 = 7.2 × 3.3 = 23.76
+	var order dto.SettlementOrderView
+	ids := []int{bills[0].Id, bills[1].Id, bills[1].Id} // 重复 id 去重后照结
+	if err := s.Settle(ctx, 101, ids, 7.2, 23.76, "首次结算", 104, &order); err != nil {
+		t.Fatalf("settle: %v", err)
 	}
-	if mark.SettledThrough != "2026-12-07" || mark.SettledUsage != 1.0 || mark.SettledAmount != 0.5 {
-		t.Fatalf("mark view = %+v, want through 12-07 with 1.0/0.5", mark)
+	if order.SettledThrough != "2026-12-08" || order.BillCount != 2 || order.SettledUsage != 4.5 {
+		t.Fatalf("order master = %+v, want through 12-08 / 2 bills / 4.5", order)
 	}
-	if err := s.ListForSupplier(ctx, 101, dto.SettlementGetPageReq{}, &page); err != nil {
-		t.Fatalf("list after mark: %v", err)
+	if order.ExchangeRate != 7.2 || order.Amount != 23.76 || order.Remark != "首次结算" {
+		t.Fatalf("order money = %+v, want 7.2 / 23.76", order)
 	}
-	if page.Mark == nil || page.Mark.SettledThrough != "2026-12-07" || page.Mark.SettledAmount != 0.5 {
-		t.Fatalf("page mark = %+v", page.Mark)
+	if order.CreatedByName != "admin" {
+		t.Fatalf("order creator = %q, want admin", order.CreatedByName)
+	}
+	// 关联账单：哪几天的账、各耗多少（升序）
+	if len(order.Bills) != 2 || order.Bills[0].BillDate != "2026-12-07" ||
+		order.Bills[0].UsageUsd != 1.0 || order.Bills[1].BillDate != "2026-12-08" ||
+		order.Bills[1].UsageUsd != 3.5 {
+		t.Fatalf("order bills = %+v, want 12-07 (1.0) + 12-08 (3.5)", order.Bills)
+	}
+	// 子表：金额降序 gpt-4o (2.5×0.6×7.2=10.8) > gpt-4o-mini (7.2) > claude-3 (5.76)
+	if len(order.Items) != 3 {
+		t.Fatalf("order items = %d, want 3", len(order.Items))
+	}
+	want := []struct {
+		name   string
+		usage  float64
+		rate   float64
+		amount float64
+	}{
+		{"gpt-4o", 2.5, 0.6, 10.8},
+		{"gpt-4o-mini", 1.0, 1.0, 7.2},
+		{"claude-3", 1.0, 0.8, 5.76},
+	}
+	for i := range want {
+		got := order.Items[i]
+		if got.ModelName != want[i].name || got.UsageUsd != want[i].usage ||
+			got.Rate != want[i].rate || got.Amount != want[i].amount {
+			t.Fatalf("item[%d] = %+v, want %+v", i, got, want[i])
+		}
+	}
+
+	// ---- 清单行带结算字段，lastOrder 摘要在位 ----
+	if err := s.ListForSupplier(ctx, 101, dto.SettlementGetPageReq{}, &page, false); err != nil {
+		t.Fatalf("list after settle: %v", err)
 	}
 	r8, r7 = page.List[0], page.List[1]
-	if r8.SinceSettleUsage != 3.5 || r8.SinceSettleAmount != 2.8 || r8.CumulativeUsage != 4.5 || r8.CumulativeAmount != 3.3 {
-		t.Fatalf("12-08 row after mark = %+v, want since 3.5/2.8 cumulative 4.5/3.3", r8)
+	if !r8.Settled || r8.SettlementId != order.Id || r8.SettlementAmount != 23.76 ||
+		r8.ExchangeRate != 7.2 || r8.Remark != "首次结算" || r8.SettledAt == 0 {
+		t.Fatalf("12-08 row after settle = %+v", r8)
 	}
-	// 12-07 的行：已结清（≤ 锚点），距上次结算归零；累计仍含它
-	if r7.SinceSettleUsage != 0 || r7.SinceSettleAmount != 0 || r7.CumulativeUsage != 1.0 {
-		t.Fatalf("12-07 row after mark = %+v, want since 0 cumulative 1.0", r7)
+	if !r7.Settled || r7.SettlementId != order.Id {
+		t.Fatalf("12-07 row after settle = %+v", r7)
 	}
-
-	// ---- 再标到 12-08：区间 (12-07, 12-08] = 3.5/2.8，全部结清 ----
-	if err := s.MarkSettled(ctx, 101, "2026-12-08", 104, &mark); err != nil {
-		t.Fatalf("mark 12-08: %v", err)
+	if page.LastOrder == nil || page.LastOrder.Id != order.Id ||
+		page.LastOrder.Amount != 23.76 || page.LastOrder.CreatedByName != "admin" {
+		t.Fatalf("lastOrder = %+v, want order %d by admin", page.LastOrder, order.Id)
 	}
-	if mark.SettledThrough != "2026-12-08" || mark.SettledUsage != 3.5 || mark.SettledAmount != 2.8 {
-		t.Fatalf("mark view = %+v, want through 12-08 with 3.5/2.8", mark)
-	}
-	if err := s.ListForSupplier(ctx, 101, dto.SettlementGetPageReq{}, &page); err != nil {
-		t.Fatalf("list after mark 12-08: %v", err)
-	}
-	if page.List[0].SinceSettleAmount != 0 || page.List[1].SinceSettleAmount != 0 {
-		t.Fatalf("after settle-all, since should be 0: %+v", page.List)
+	// lastOrder 只填母表（明细走单查）
+	if page.LastOrder.Bills != nil || page.LastOrder.Items != nil {
+		t.Fatalf("lastOrder carries details: %+v", page.LastOrder)
 	}
 
-	// ---- 全库面每行带锚点日 ----
+	// ---- 全库面：supplier1 的行带结算字段 ----
 	if err := s.List(ctx, dto.SettlementGetPageReq{}, &page); err != nil {
 		t.Fatalf("admin list: %v", err)
 	}
 	for i := range page.List {
-		if page.List[i].SupplierUserId == 101 && page.List[i].SettledThrough != "2026-12-08" {
-			t.Fatalf("admin row settledThrough = %q, want 2026-12-08", page.List[i].SettledThrough)
+		if page.List[i].SupplierUserId == 101 && (!page.List[i].Settled || page.List[i].SettlementId != order.Id) {
+			t.Fatalf("admin row = %+v, want settled into order %d", page.List[i], order.Id)
 		}
 	}
-	// 操作者用户名由清单 join 解析（104 = admin）
-	if page.Mark != nil {
-		t.Fatalf("admin page mark should be nil, got %+v", page.Mark)
+	if page.LastOrder != nil {
+		t.Fatalf("admin page lastOrder should be nil, got %+v", page.LastOrder)
 	}
 
-	// ---- 工作台面（PortalList 同源）：供应商自己看得到锚点 ----
+	// ---- 工作台面（PortalList 同源）：供应商自己看得到 lastOrder ----
 	if err := s.PortalList(ctx, 101, dto.SettlementGetPageReq{}, &page); err != nil {
 		t.Fatalf("portal list: %v", err)
 	}
-	if page.Mark == nil || page.Mark.SettledThrough != "2026-12-08" || page.Mark.MarkedByName != "admin" {
-		t.Fatalf("portal mark = %+v, want through 12-08 by admin", page.Mark)
+	if page.LastOrder == nil || page.LastOrder.SettledThrough != "2026-12-08" || page.LastOrder.CreatedByName != "admin" {
+		t.Fatalf("portal lastOrder = %+v, want through 12-08 by admin", page.LastOrder)
+	}
+
+	// ---- 结算单视图（Order）：与 Settle 回承同口径 ----
+	var view dto.SettlementOrderView
+	if err := s.Order(ctx, order.Id, &view); err != nil {
+		t.Fatalf("order view: %v", err)
+	}
+	if view.Id != order.Id || view.Amount != 23.76 || len(view.Bills) != 2 || len(view.Items) != 3 {
+		t.Fatalf("order view = %+v", view)
+	}
+	// 不存在的结算单人话拒绝
+	if err := s.Order(ctx, order.Id+1000, &view); err == nil || !strings.Contains(err.Error(), "结算单不存在") {
+		t.Fatalf("missing order: err = %v", err)
+	}
+
+	// ---- 修改：汇率 8.0（子表金额重算、用量/折扣不动）+ 手改金额 + 备注 ----
+	if err := s.UpdateOrder(ctx, order.Id, 8.0, 26.0, "汇率更正，抹零", &view); err != nil {
+		t.Fatalf("update order: %v", err)
+	}
+	if view.ExchangeRate != 8.0 || view.Amount != 26.0 || view.Remark != "汇率更正，抹零" {
+		t.Fatalf("updated master = %+v", view)
+	}
+	// gpt-4o 2.5×0.6×8=12.0、gpt-4o-mini 8.0、claude-3 6.4；Σ=26.4 ≠ 26（手改）
+	if len(view.Items) != 3 || view.Items[0].Amount != 12.0 || view.Items[1].Amount != 8.0 || view.Items[2].Amount != 6.4 {
+		t.Fatalf("updated items = %+v, want 12.0/8.0/6.4", view.Items)
+	}
+	if view.Items[0].UsageUsd != 2.5 || view.Items[0].Rate != 0.6 {
+		t.Fatalf("usage/rate drifted on update: %+v", view.Items[0])
+	}
+	// 用量快照与关联不动
+	if view.SettledUsage != 4.5 || view.BillCount != 2 || len(view.Bills) != 2 {
+		t.Fatalf("updated order changed facts: %+v", view)
+	}
+
+	// ---- 重算不动结算归属：12-08 迟到一条日志，账单改写、结算单冻结 ----
+	late := models.KeyRequestLog{
+		SiteId: 1, LogId: 322, CreatedAt: day7 + 86400 + 100,
+		SupplyKeyId: 1, ChannelRowId: 1, NewapiChannelId: 1,
+		OwnerUserId: 101, ModelName: "gpt-4o", Quota: 250000,
+	}
+	if err := db.Create(&late).Error; err != nil {
+		t.Fatalf("seed late log: %v", err)
+	}
+	if _, err := s.RunDaily(ctx, "2026-12-08", "定时", false); err != nil {
+		t.Fatalf("rerun 12-08: %v", err)
+	}
+	var bill8 models.SettlementBill
+	db.Where("supplier_user_id = ? AND bill_date = ?", 101, "2026-12-08").First(&bill8)
+	if bill8.UsageUsd != 4.0 || bill8.SettlementId != order.Id {
+		t.Fatalf("bill after rerun = %+v, want usage 4.0 still in order %d", bill8, order.Id)
+	}
+	if err := s.Order(ctx, order.Id, &view); err != nil {
+		t.Fatalf("order after rerun: %v", err)
+	}
+	if view.SettledUsage != 4.5 || view.Items[0].UsageUsd != 2.5 {
+		t.Fatalf("order drifted after bill rerun: %+v", view)
+	}
+
+	// ---- 已结账单不可再结（刷新后重选的口径）----
+	var again dto.SettlementOrderView
+	if err := s.Settle(ctx, 101, []int{bills[1].Id}, 7.2, 1, "", 104, &again); err == nil ||
+		!strings.Contains(err.Error(), "已结算") {
+		t.Fatalf("re-settle settled bill: err = %v", err)
 	}
 }
 
-// MarkSettled 的校验口径：供应商存在性、日期格式、只能标到已出账的日子
-// （≤ 昨日 UTC）、锚点只能前进、区间内必须有账单。
-func TestSettlementMarkValidations(t *testing.T) {
+// 亚分位结算：口径例 0.0042 用量 × 0.5 折扣 × 6.7 汇率 = 0.01407——六位
+// 小数量化贯穿出账与结算，亚分位金额不许在任何一段被抹成两位小数。
+func TestSettlementSettleSubCent(t *testing.T) {
+	db := settlementsDB(t)
+	// 种子落在 12-01（本测不出那天的账）；账单日 12-06 只有下面这一行日志
+	seedSettlementWorld(t, db, "2026-12-01")
+	day6, _ := billDay(t, "2026-12-06")
+	row := models.KeyRequestLog{
+		SiteId: 1, LogId: 421, CreatedAt: day6 + 100,
+		SupplyKeyId: 1, ChannelRowId: 1, NewapiChannelId: 1,
+		OwnerUserId: 101, ModelName: "gpt-4o", Quota: 2100, // 2100/500000 = 0.0042 用量
+	}
+	if err := db.Create(&row).Error; err != nil {
+		t.Fatalf("seed sub-cent log: %v", err)
+	}
+	s := settlementsSvc(db)
+	ctx := context.Background()
+	if _, err := s.RunDaily(ctx, "2026-12-06", "定时", false); err != nil {
+		t.Fatalf("run daily: %v", err)
+	}
+	var bill models.SettlementBill
+	if err := db.Where("supplier_user_id = ? AND bill_date = ?", 101, "2026-12-06").First(&bill).Error; err != nil {
+		t.Fatalf("bill: %v", err)
+	}
+	if bill.UsageUsd != 0.0042 || bill.AmountUsd != 0.0021 {
+		t.Fatalf("bill = %+v, want usage 0.0042 amount 0.0021", bill)
+	}
+	var order dto.SettlementOrderView
+	if err := s.Settle(ctx, 101, []int{bill.Id}, 6.7, 0.01407, "", 104, &order); err != nil {
+		t.Fatalf("settle: %v", err)
+	}
+	if order.Amount != 0.01407 {
+		t.Fatalf("order amount = %v, want 0.01407", order.Amount)
+	}
+	if len(order.Items) != 1 || order.Items[0].UsageUsd != 0.0042 ||
+		order.Items[0].Rate != 0.5 || order.Items[0].Amount != 0.01407 {
+		t.Fatalf("order items = %+v, want 0.0042×0.5×6.7 = 0.01407", order.Items)
+	}
+}
+
+// Settle / UpdateOrder 的校验口径：供应商存在性、勾选非空、汇率 > 0、金额
+// ≥ 0、备注长度、账单归属与未结约束、并发抢先（影响行数）互斥。
+func TestSettlementSettleValidations(t *testing.T) {
 	db := settlementsDB(t)
 	seedSettlementWorld(t, db, "2026-12-08")
 	s := settlementsSvc(db)
@@ -798,38 +932,131 @@ func TestSettlementMarkValidations(t *testing.T) {
 	if _, err := s.RunDaily(ctx, "2026-12-08", "定时", false); err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	var out dto.SettlementMarkView
+	var bills101, bills102 []models.SettlementBill
+	db.Where("supplier_user_id = ?", 101).Find(&bills101)
+	db.Where("supplier_user_id = ?", 102).Find(&bills102)
+	var out dto.SettlementOrderView
 
-	if err := s.MarkSettled(ctx, 424242, "2026-12-08", 104, &out); err == nil || !strings.Contains(err.Error(), "供应商不存在") {
+	if err := s.Settle(ctx, 424242, []int{bills101[0].Id}, 7.2, 1, "", 104, &out); err == nil || !strings.Contains(err.Error(), "供应商不存在") {
 		t.Fatalf("unknown supplier: err = %v", err)
 	}
-	if err := s.MarkSettled(ctx, 101, "2026/12/08", 104, &out); err == nil || !strings.Contains(err.Error(), "日期不合法") {
-		t.Fatalf("bad date: err = %v", err)
+	if err := s.Settle(ctx, 101, nil, 7.2, 1, "", 104, &out); err == nil || !strings.Contains(err.Error(), "勾选") {
+		t.Fatalf("empty selection: err = %v", err)
 	}
-	// 今天（12-10）与明天都不行：只能标到已出账的日子（≤ 昨日 12-09）
-	for _, d := range []string{"2026-12-10", "2026-12-11"} {
-		if err := s.MarkSettled(ctx, 101, d, 104, &out); err == nil || !strings.Contains(err.Error(), "已出账") {
-			t.Fatalf("future date %s: err = %v", d, err)
-		}
+	if err := s.Settle(ctx, 101, []int{bills101[0].Id}, 0, 1, "", 104, &out); err == nil || !strings.Contains(err.Error(), "汇率") {
+		t.Fatalf("zero rate: err = %v", err)
 	}
-	// 标到没有账单的日子：区间内无账可结
-	if err := s.MarkSettled(ctx, 101, "2026-12-01", 104, &out); err == nil || !strings.Contains(err.Error(), "没有账单") {
-		t.Fatalf("empty interval: err = %v", err)
+	if err := s.Settle(ctx, 101, []int{bills101[0].Id}, 7.2, -1, "", 104, &out); err == nil || !strings.Contains(err.Error(), "负") {
+		t.Fatalf("negative amount: err = %v", err)
 	}
-	// 首标成功后：倒退与原地重打都拒绝
-	if err := s.MarkSettled(ctx, 101, "2026-12-08", 104, &out); err != nil {
-		t.Fatalf("first mark: %v", err)
+	if err := s.Settle(ctx, 101, []int{bills101[0].Id}, 7.2, 1, strings.Repeat("备", 513), 104, &out); err == nil || !strings.Contains(err.Error(), "备注") {
+		t.Fatalf("long remark: err = %v", err)
 	}
-	for _, d := range []string{"2026-12-07", "2026-12-08"} {
-		if err := s.MarkSettled(ctx, 101, d, 104, &out); err == nil || !strings.Contains(err.Error(), "只能前进") {
-			t.Fatalf("backward mark %s: err = %v", d, err)
-		}
+	// 别人的账单：不属于该供应商
+	if err := s.Settle(ctx, 101, []int{bills102[0].Id}, 7.2, 1, "", 104, &out); err == nil || !strings.Contains(err.Error(), "不属于") {
+		t.Fatalf("foreign bill: err = %v", err)
 	}
-	// 一供应商一行：标记两次（前进）后表里仍是一行
-	var marks int64
-	db.Model(&models.SettlementMark{}).Where("supplier_user_id = ?", 101).Count(&marks)
-	if marks != 1 {
-		t.Fatalf("mark rows = %d, want 1", marks)
+	// 不存在的账单
+	if err := s.Settle(ctx, 101, []int{bills101[0].Id + 1000}, 7.2, 1, "", 104, &out); err == nil || !strings.Contains(err.Error(), "不存在") {
+		t.Fatalf("missing bill: err = %v", err)
+	}
+
+	// ---- 正常结算一次，之后的修改与重复结算走校验 ----
+	if err := s.Settle(ctx, 101, []int{bills101[0].Id}, 7.2, 2.0, "", 104, &out); err != nil {
+		t.Fatalf("settle: %v", err)
+	}
+	// 已结账单再选：拒绝
+	if err := s.Settle(ctx, 101, []int{bills101[0].Id}, 7.2, 1, "", 104, &out); err == nil || !strings.Contains(err.Error(), "已结算") {
+		t.Fatalf("re-settle: err = %v", err)
+	}
+	// 并发抢先口径：直改账单 settlement_id 模拟另一结算先回填 → 影响行数
+	// 对不上即整体回滚（这里直接断言错误文案）
+	db.Model(&models.SettlementBill{}).Where("id = ?", bills102[0].Id).
+		Update("settlement_id", 999)
+	if err := s.Settle(ctx, 102, []int{bills102[0].Id}, 7.2, 1, "", 104, &out); err == nil || !strings.Contains(err.Error(), "已结算") {
+		t.Fatalf("preempted bill: err = %v", err)
+	}
+	// 修改不存在的结算单
+	if err := s.UpdateOrder(ctx, 424242, 7.2, 1, "", &out); err == nil || !strings.Contains(err.Error(), "结算单不存在") {
+		t.Fatalf("update missing order: err = %v", err)
+	}
+	// 修改的参数校验与 Settle 同款
+	if err := s.UpdateOrder(ctx, out.Id, 0, 1, "", &out); err == nil || !strings.Contains(err.Error(), "汇率") {
+		t.Fatalf("update zero rate: err = %v", err)
+	}
+	if err := s.UpdateOrder(ctx, out.Id, 7.2, -1, "", &out); err == nil || !strings.Contains(err.Error(), "负") {
+		t.Fatalf("update negative amount: err = %v", err)
+	}
+	if err := s.UpdateOrder(ctx, out.Id, 7.2, 1, strings.Repeat("备", 513), &out); err == nil || !strings.Contains(err.Error(), "备注") {
+		t.Fatalf("update long remark: err = %v", err)
+	}
+}
+
+// 列收紧前的老库 settlement_id 可空、存量行是 NULL：界面按「未结算」显示
+// （扫描 NULL→0、LEFT JOIN 挂不上结算单），结算守卫也得认这笔账——NULL
+// 同样算未挂结算单，照常落单，不再触发「部分账单刚被别的结算抢先结掉了」
+// 的整体回滚（线上踩过：那批 NULL 行谁都结不掉）。1860000000000 负责把列
+// 收紧，这里守的是守卫语义本身。
+func TestSettlementSettleNullSettlementId(t *testing.T) {
+	db := settlementsDB(t)
+	s := settlementsSvc(db)
+	ctx := context.Background()
+	if err := db.Create(&adminmodels.SysUser{UserId: 101, Username: "supplier1", NickName: "甲供应商", RoleId: 5, Status: "2"}).Error; err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	bill := models.SettlementBill{SupplierUserId: 101, BillDate: "2026-12-08", UsageUsd: 3.5, AmountUsd: 2.8, LogRows: 7}
+	if err := db.Create(&bill).Error; err != nil {
+		t.Fatalf("seed bill: %v", err)
+	}
+	// 打回老形态：sqlite 不支持改列，换原生 DDL 重建——列与模型同名同型，
+	// 唯独 settlement_id 可空（1854000000000 给存量表补列后的形状），NULL 行
+	// 就能落进去。
+	if err := db.Exec(`DROP TABLE nasub_settlement_bill`).Error; err != nil {
+		t.Fatalf("drop migrated table: %v", err)
+	}
+	if err := db.Exec(`CREATE TABLE nasub_settlement_bill (
+		id integer PRIMARY KEY AUTOINCREMENT,
+		supplier_user_id bigint,
+		bill_date text,
+		usage_usd decimal(18,6),
+		amount_usd decimal(18,6),
+		log_rows bigint,
+		generated_name text,
+		rate_snapshot text,
+		settlement_id bigint,
+		created_at datetime,
+		updated_at datetime,
+		deleted_at bigint
+	)`).Error; err != nil {
+		t.Fatalf("rebuild legacy table: %v", err)
+	}
+	legacy := bill
+	legacy.Id = bill.Id
+	if err := db.Create(&legacy).Error; err != nil {
+		t.Fatalf("reseed legacy bill: %v", err)
+	}
+	if err := db.Exec(`UPDATE nasub_settlement_bill SET settlement_id = NULL`).Error; err != nil {
+		t.Fatalf("null out settlement_id: %v", err)
+	}
+
+	var order dto.SettlementOrderView
+	if err := s.Settle(ctx, 101, []int{bill.Id}, 6.7, 11.73, "NULL 行补结", 104, &order); err != nil {
+		t.Fatalf("settle NULL row: %v", err)
+	}
+	if order.BillCount != 1 || order.SettledUsage != 3.5 || order.Amount != 11.73 {
+		t.Fatalf("order master = %+v, want 1 bill / 3.5 / 11.73", order)
+	}
+	// 回填落上：NULL 行挂进了结算单
+	var back models.SettlementBill
+	if err := db.First(&back, "id = ?", bill.Id).Error; err != nil {
+		t.Fatalf("reload bill: %v", err)
+	}
+	if back.SettlementId != order.Id {
+		t.Fatalf("bill settlement_id = %d, want order %d", back.SettlementId, order.Id)
+	}
+	// 结过的账单再选：人话拒绝（NULL→单号之后走常规已结路径）
+	if err := s.Settle(ctx, 101, []int{bill.Id}, 6.7, 11.73, "", 104, &order); err == nil || !strings.Contains(err.Error(), "已结算") {
+		t.Fatalf("re-settle: err = %v", err)
 	}
 }
 
@@ -1005,15 +1232,10 @@ func TestSettlementReconcile(t *testing.T) {
 	if calls != 10 {
 		t.Fatalf("stat calls = %d, want 10（两重算日 × 5 渠道问询）", calls)
 	}
-	// 清单行带对账状态
+	// 清单仍可读（对账读数在 reconcile 表，不再上账单行）
 	var page dto.SettlementPage
 	if err := s.List(ctx, dto.SettlementGetPageReq{}, &page); err != nil {
 		t.Fatalf("list: %v", err)
-	}
-	for i := range page.List {
-		if page.List[i].BillDate == "2026-12-08" && page.List[i].ReconcileState != models.SettleReconcileOK {
-			t.Fatalf("row reconcileState = %q, want ok", page.List[i].ReconcileState)
-		}
 	}
 
 	// ---- 节流：数据没变再跑一轮，ok 读数六小时内不重问 ----
@@ -1043,14 +1265,6 @@ func TestSettlementReconcile(t *testing.T) {
 	db.Where("supplier_user_id = ? AND bill_date = ?", 101, "2026-12-08").First(&bill)
 	if bill.AmountUsd != 2.8 {
 		t.Fatalf("bill after diff = %+v, want amount 2.8（对账不改账）", bill)
-	}
-	if err := s.List(ctx, dto.SettlementGetPageReq{}, &page); err != nil {
-		t.Fatalf("list after diff: %v", err)
-	}
-	for i := range page.List {
-		if page.List[i].BillDate == "2026-12-08" && page.List[i].ReconcileState != models.SettleReconcileDiff {
-			t.Fatalf("row reconcileState = %q, want diff", page.List[i].ReconcileState)
-		}
 	}
 
 	// ---- error：站点问不到——非差异不误报；首渠道失败即收口（error 行）----
@@ -1151,5 +1365,193 @@ func TestSettlementRunDailyBadDate(t *testing.T) {
 	db.Model(&models.SettlementBill{}).Count(&bills)
 	if bills != 0 {
 		t.Fatalf("bills = %d, want 0", bills)
+	}
+}
+
+// 结算单清单（后台「结算记录」页与供应商结算弹窗「结算日志」同源）：只
+// 显示已结算的数据（每行一次结算动作）；过滤口径（供应商关键字 / 结算到
+// 哪天范围 / 供应商收窄）与合计、行序（id DESC）各守一条。
+func TestSettlementListOrders(t *testing.T) {
+	db := settlementsDB(t)
+	seedSettlementWorld(t, db, "2026-12-08")
+	s := settlementsSvc(db)
+	ctx := context.Background()
+	day10, _ := billDay(t, "2026-12-10")
+	s.nowf = func() int64 { return day10 + 12*3600 }
+	if _, err := s.RunDaily(ctx, "2026-12-08", "定时", false); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	// 两家各结一单（先后落库：supplier1 先、supplier2 后 → id DESC 后者排前）
+	var o1, o2 dto.SettlementOrderView
+	if err := s.Settle(ctx, 101, []int{1}, 7.2, 2.016, "首单", 104, &o1); err != nil {
+		t.Fatalf("settle 101: %v", err)
+	}
+	if err := s.Settle(ctx, 102, []int{2}, 7.0, 0.14, "二号单", 104, &o2); err != nil {
+		t.Fatalf("settle 102: %v", err)
+	}
+
+	var page dto.SettlementOrderPage
+	if err := s.ListOrders(ctx, dto.SettlementOrderGetPageReq{}, &page); err != nil {
+		t.Fatalf("list orders: %v", err)
+	}
+	if page.Count != 2 || len(page.List) != 2 {
+		t.Fatalf("page = %d rows (count %d), want 2", len(page.List), page.Count)
+	}
+	// 行是母表口径（明细走单查）+ 最近落库排前
+	if page.List[0].Id != o2.Id || page.List[1].Id != o1.Id {
+		t.Fatalf("order = [%d, %d], want latest first", page.List[0].Id, page.List[1].Id)
+	}
+	if page.List[1].Bills != nil || page.List[1].Items != nil {
+		t.Fatalf("list rows carry details: %+v", page.List[1])
+	}
+	// 供应商列与母表口径齐；合计覆盖全部筛选行（Σ用量/Σ金额）
+	first := page.List[0]
+	if first.Username != "supplier2" || first.NickName != "乙供应商" || first.CreatedByName != "admin" {
+		t.Fatalf("row = %+v, want supplier2/乙供应商 by admin", first)
+	}
+	if page.List[1].Username != "supplier1" || page.List[1].Remark != "首单" {
+		t.Fatalf("row = %+v", page.List[1])
+	}
+	if page.UsageTotal != 4.5 || page.AmountTotal != 2.156 {
+		t.Fatalf("totals = %v/%v, want 4.5/2.156", page.UsageTotal, page.AmountTotal)
+	}
+
+	// 关键字收窄（用户名/昵称）
+	if err := s.ListOrders(ctx, dto.SettlementOrderGetPageReq{Keyword: "甲供应商"}, &page); err != nil {
+		t.Fatalf("keyword list: %v", err)
+	}
+	if page.Count != 1 || page.List[0].Id != o1.Id {
+		t.Fatalf("keyword page = %d rows, want o1 only", page.Count)
+	}
+
+	// 供应商收窄（结算日志口径）
+	if err := s.ListOrders(ctx, dto.SettlementOrderGetPageReq{SupplierUserId: 102}, &page); err != nil {
+		t.Fatalf("supplier list: %v", err)
+	}
+	if page.Count != 1 || page.List[0].Id != o2.Id {
+		t.Fatalf("supplier page = %d rows, want o2 only", page.Count)
+	}
+
+	// 结算到哪天范围（含端点）：只有 12-08 一天的单
+	if err := s.ListOrders(ctx, dto.SettlementOrderGetPageReq{Start: "2026-12-01", End: "2026-12-07"}, &page); err != nil {
+		t.Fatalf("range list: %v", err)
+	}
+	if page.Count != 0 {
+		t.Fatalf("early range = %d rows, want 0", page.Count)
+	}
+	if err := s.ListOrders(ctx, dto.SettlementOrderGetPageReq{Start: "2026-12-08", End: "2026-12-08"}, &page); err != nil {
+		t.Fatalf("range list: %v", err)
+	}
+	if page.Count != 2 {
+		t.Fatalf("hit range = %d rows, want 2", page.Count)
+	}
+
+	// 没结算过的人：空页（而不是报错）
+	if err := s.ListOrders(ctx, dto.SettlementOrderGetPageReq{SupplierUserId: 103}, &page); err != nil {
+		t.Fatalf("unsettled supplier list: %v", err)
+	}
+	if page.Count != 0 || page.List == nil {
+		t.Fatalf("unsettled supplier page = %+v, want empty non-nil", page)
+	}
+}
+
+// 家族视角与用量下钻：后台结算面按家族出（供应商 + 名下子供应商的账单
+// 一起列，行上带归属；lastOrder 同口径），工作台面只看自己的；结算单清
+// 单的 includeSubs 同口径；账单用量下钻按 (站点, 渠道, 模型) 聚合、按站
+// 点换算单位折美元，别人的账单按不存在回。
+func TestSettlementFamilyScopeAndUsages(t *testing.T) {
+	db := settlementsDB(t)
+	seedSettlementWorld(t, db, "2026-12-08")
+	// 103（子供应商）设为 101 的名下：家族 = 101 + 103
+	if err := db.Model(&adminmodels.SysUser{}).Where("user_id = ?", 103).
+		Update("create_by", 101).Error; err != nil {
+		t.Fatalf("adopt sub: %v", err)
+	}
+	s := settlementsSvc(db)
+	ctx := context.Background()
+	if _, err := s.RunDaily(ctx, "2026-12-08", "定时", false); err != nil {
+		t.Fatalf("run daily: %v", err)
+	}
+
+	// 家族面：两家的账单一起出（101 的 3.5 + 103 的 2.0），归属随行
+	var family dto.SettlementPage
+	if err := s.ListForSupplier(ctx, 101, dto.SettlementGetPageReq{}, &family, true); err != nil {
+		t.Fatalf("family list: %v", err)
+	}
+	if family.Count != 2 || len(family.List) != 2 {
+		t.Fatalf("family page = %d rows (count %d), want 2", len(family.List), family.Count)
+	}
+	owners := map[string]string{}
+	for i := range family.List {
+		owners[family.List[i].Username] = family.List[i].BillDate
+	}
+	if owners["supplier1"] == "" || owners["sub1"] == "" {
+		t.Fatalf("family owners = %v, want supplier1 + sub1", owners)
+	}
+	// 自己面：只有自己的账本
+	var own dto.SettlementPage
+	if err := s.ListForSupplier(ctx, 101, dto.SettlementGetPageReq{}, &own, false); err != nil {
+		t.Fatalf("own list: %v", err)
+	}
+	if own.Count != 1 {
+		t.Fatalf("own count = %d, want 1", own.Count)
+	}
+
+	// 按归属各自落单（子供应商的账单以 103 名义结算），家族清单看到两张
+	var bills []models.SettlementBill
+	db.Where("supplier_user_id IN ?", []int{101, 103}).Order("supplier_user_id ASC").Find(&bills)
+	if len(bills) != 2 {
+		t.Fatalf("bills = %d, want 2", len(bills))
+	}
+	var order101, order103 dto.SettlementOrderView
+	if err := s.Settle(ctx, 101, []int{bills[0].Id}, 7.2, 20.16, "母账结算", 104, &order101); err != nil {
+		t.Fatalf("settle 101: %v", err)
+	}
+	if err := s.Settle(ctx, 103, []int{bills[1].Id}, 7.2, 7.2, "", 104, &order103); err != nil {
+		t.Fatalf("settle 103: %v", err)
+	}
+	var orders dto.SettlementOrderPage
+	if err := s.ListOrders(ctx, dto.SettlementOrderGetPageReq{SupplierUserId: 101, IncludeSubs: true}, &orders); err != nil {
+		t.Fatalf("family orders: %v", err)
+	}
+	if orders.Count != 2 || len(orders.List) != 2 {
+		t.Fatalf("family orders = %d rows (count %d), want 2", len(orders.List), orders.Count)
+	}
+	// 不带 includeSubs：只有自己的单
+	if err := s.ListOrders(ctx, dto.SettlementOrderGetPageReq{SupplierUserId: 101}, &orders); err != nil {
+		t.Fatalf("own orders: %v", err)
+	}
+	if orders.Count != 1 || orders.List[0].SupplierUserId != 101 {
+		t.Fatalf("own orders = %+v, want only 101", orders.List)
+	}
+
+	// 用量下钻：101 的账单按 (站点, 渠道, 模型) 聚合——site1 渠道 1 三模型
+	// 各 1.0（unit 500000），site2 渠道 1 的 gpt-4o 0.5（缺单位兜默认）
+	var bill101 models.SettlementBill
+	db.Where("supplier_user_id = ?", 101).First(&bill101)
+	var usages []dto.SettlementBillUsageView
+	if err := s.BillUsages(ctx, bill101.Id, &usages); err != nil {
+		t.Fatalf("usages: %v", err)
+	}
+	if len(usages) != 4 {
+		t.Fatalf("usages = %+v (%d), want 4 groups", usages, len(usages))
+	}
+	byKey := map[string]dto.SettlementBillUsageView{}
+	for _, u := range usages {
+		byKey[u.SiteName+"/"+u.ChannelName+"/"+u.ModelName] = u
+	}
+	if u := byKey["site1//gpt-4o"]; u.Requests != 1 || u.UsageUsd != 1.0 {
+		t.Fatalf("site1 gpt-4o = %+v, want 1 request / 1.0", u)
+	}
+	if u := byKey["site2//gpt-4o"]; u.UsageUsd != 0.5 {
+		t.Fatalf("site2 gpt-4o = %+v, want 0.5", u)
+	}
+	// 工作台面：自己的可读，别人的按不存在回
+	if err := s.PortalBillUsages(ctx, 101, bill101.Id, &usages); err != nil {
+		t.Fatalf("portal usages own: %v", err)
+	}
+	if err := s.PortalBillUsages(ctx, 103, bill101.Id, &usages); err == nil ||
+		!strings.Contains(err.Error(), "账单不存在") {
+		t.Fatalf("portal usages others: err = %v", err)
 	}
 }

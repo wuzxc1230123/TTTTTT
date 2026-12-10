@@ -15,15 +15,14 @@ import (
 // testTimeout is the channel-test budget: a test runs a real model call.
 const testTimeout = 120 * time.Second
 
-// UpdateChannel patches name and models; nothing else. new-api's PUT writes
-// every non-zero field it is sent, the key and base URL too, so this fixed
-// body is the whole point: a config re-push cannot wipe the key.
-func (c *Client) UpdateChannel(ctx context.Context, id int, name, models string) error {
+// UpdateChannel patches the name, models and the priority captured at upload.
+func (c *Client) UpdateChannel(ctx context.Context, id int, name, models string, priority *int) error {
 	_, err := c.do(ctx, http.MethodPut, "/api/channel/", struct {
-		ID     int    `json:"id"`
-		Name   string `json:"name"`
-		Models string `json:"models"`
-	}{id, name, models})
+		ID       int    `json:"id"`
+		Name     string `json:"name"`
+		Models   string `json:"models"`
+		Priority *int   `json:"priority,omitempty"`
+	}{id, name, models, priority})
 	return err
 }
 

@@ -1,23 +1,13 @@
 <template>
   <div class="channels-admin-panel">
-    <!-- 说明条：全局视角与只读口径 -->
-    <el-alert type="info" :closable="false" class="hint">{{ $t('nasub.channels.hint') }}</el-alert>
-
-    <!-- 全部渠道：跨提交跨站点，每行指回密钥管理页的那次提交 -->
-    <div class="list-head">
-      <h3 class="list-title">{{ $t('nasub.channels.listTitle') }}</h3>
-      <el-button link type="primary" @click="table.getList()">{{ $t('nasub.uploadKeys.refresh') }}</el-button>
-    </div>
     <ProTable :table="table" row-key="id">
       <template #search>
         <el-form-item :label="$t('nasub.uploadKeys.colState')">
-          <el-select v-model="table.query.state" clearable :placeholder="$t('nasub.uploadKeys.stateAll')" class="state-select">
+          <el-select v-model="table.query.status" clearable :placeholder="$t('nasub.uploadKeys.stateAll')" class="state-select">
+            <el-option :value="'1'" :label="$t('nasub.uploadKeys.siteEnabled')" />
+            <el-option :value="'2'" :label="$t('nasub.uploadKeys.siteDisabled')" />
+            <el-option :value="'3'" :label="$t('nasub.uploadKeys.siteAuto')" />
             <el-option v-for="s in STATES" :key="s" :label="$t(`nasub.uploadKeys.state.${s}`)" :value="s" />
-          </el-select>
-        </el-form-item>
-        <el-form-item :label="$t('nasub.uploadKeys.colSite')">
-          <el-select v-model="table.query.siteId" clearable filterable :placeholder="$t('nasub.uploadKeys.siteAll')" class="site-select">
-            <el-option v-for="s in sites" :key="s.id" :label="s.name" :value="s.id" />
           </el-select>
         </el-form-item>
         <el-form-item :label="$t('nasub.uploadKeys.category')">
@@ -25,34 +15,30 @@
             <el-option v-for="t in types" :key="t.value" :label="t.name" :value="t.value" />
           </el-select>
         </el-form-item>
-        <el-form-item :label="$t('nasub.uploadKeys.label')">
-          <el-input v-model="table.query.label" clearable :placeholder="$t('nasub.uploadKeys.searchLabelPh')" />
-        </el-form-item>
       </template>
 
-      <el-table-column :label="$t('nasub.channels.colSubmit')" min-width="200" show-overflow-tooltip fixed="left">
+      <el-table-column :label="$t('nasub.channels.supplier')" prop="ownerName" min-width="120" show-overflow-tooltip />
+      <el-table-column :label="$t('nasub.uploadKeys.label')" prop="label" min-width="140" show-overflow-tooltip />
+      <el-table-column :label="$t('nasub.uploadKeys.colChannelName')" prop="channelName" min-width="220" show-overflow-tooltip>
+        <template #default="{ row }"><div>{{ row.channelName || '—' }}</div><div class="muted">{{ row.siteName }}</div></template>
+      </el-table-column>
+      <el-table-column :label="$t('nasub.uploadKeys.colError')" prop="lastError" min-width="170" show-overflow-tooltip>
         <template #default="{ row }">
-          <div class="submit-cell">
-            <span class="label-cell">{{ row.label }}</span>
-            <span class="muted sub-line">{{ row.submitId }} · {{ row.ownerName }}</span>
-          </div>
+          <span :class="{ 'hint-danger': row.state === 'failed' }">{{ row.lastError || '—' }}</span>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.uploadKeys.colSite')" prop="siteName" min-width="130" show-overflow-tooltip />
-      <el-table-column :label="$t('nasub.uploadKeys.colState')" prop="state" width="140">
+      <el-table-column :label="$t('nasub.uploadKeys.colTime')" prop="updatedAt" min-width="140">
         <template #default="{ row }">
-          <el-tag :type="stateTagType(row.state)" size="small">{{ stateText(row.state) }}</el-tag>
-          <el-tag v-if="row.excluded" type="info" size="small" class="excluded-tag">
-            {{ $t('nasub.uploadKeys.excluded') }}
-          </el-tag>
+          <DateCell :value="row.updatedAt ? row.updatedAt * 1000 : null" />
         </template>
       </el-table-column>
+
       <!-- 站点侧现状：建成行即开关（行级启停——落意图后当场下发站点：聚批
            有同伴走摘钥/接回，独占渠道走渠道级）。开关读数跟站点走：摘出 =
            灭灯（本钥不在串里）；脏标/请求在途 = 本地意图 + 点名「同步中」；
            干净 = 站点现状（定时回读每 2 分钟刷快照，他处改了这里如实显示），
            自动禁用照常点名（拨回即重推启用），站点删除/未建成不可拨 -->
-      <el-table-column :label="$t('nasub.uploadKeys.colSiteState')" width="120">
+      <el-table-column :label="$t('nasub.uploadKeys.colState')" prop="status" width="120">
         <template #default="{ row }">
           <el-tag v-if="row.remoteDeleted" type="danger" size="small">{{ $t('nasub.uploadKeys.siteDeleted') }}</el-tag>
           <template v-else-if="canToggle(row)">
@@ -70,47 +56,16 @@
           <el-tag v-else-if="row.cachedStatus === 3" type="danger" size="small">{{ $t('nasub.uploadKeys.siteAuto') }}</el-tag>
           <el-tag v-else-if="row.cachedStatus === 2" type="warning" size="small">{{ $t('nasub.uploadKeys.siteDisabled') }}</el-tag>
           <el-tag v-else-if="row.cachedStatus === 1" type="success" size="small">{{ $t('nasub.uploadKeys.siteEnabled') }}</el-tag>
-          <span v-else class="muted">—</span>
+          <el-tag v-else :type="stateTagType(row.state)">{{ stateText(row.state) }}</el-tag>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('nasub.uploadKeys.colGroup')" prop="groupName" min-width="100" show-overflow-tooltip />
-      <el-table-column :label="$t('nasub.uploadKeys.colModels')" prop="models" width="70" />
-      <el-table-column :label="$t('nasub.uploadKeys.colSplit')" prop="split" width="70" />
-      <el-table-column :label="$t('nasub.uploadKeys.colChannelId')" prop="newapiChannelId" width="90">
-        <template #default="{ row }">
-          <span v-if="row.newapiChannelId" class="label-cell">#{{ row.newapiChannelId }}</span>
-          <span v-else class="muted">—</span>
-        </template>
-      </el-table-column>
-      <!-- 渠道消耗（日志口径，与结算账单同源）：该站点渠道的请求日志配
-           额合计折美元——日志同步每 60 秒一轮，本地日志与站点日志逐行
-           一致（已对账），消耗永远对得上账单；聚批渠道行上是整渠道的
-           消耗（与同伴行同值）；日志保留 30 天，口径即近 30 天 -->
-      <el-table-column :label="$t('nasub.channels.colUsed')" prop="usedUsd" width="110">
-        <template #default="{ row }">
-          <span v-if="row.newapiChannelId" class="money-cell">${{ money(row.usedUsd) }}</span>
-          <span v-else class="muted">—</span>
-        </template>
-      </el-table-column>
-      <el-table-column :label="$t('nasub.uploadKeys.colAttempts')" prop="attempts" width="70" />
-      <el-table-column :label="$t('nasub.uploadKeys.colError')" prop="lastError" min-width="170" show-overflow-tooltip>
-        <template #default="{ row }">
-          <span :class="{ 'hint-danger': row.state === 'failed' }">{{ row.lastError || '—' }}</span>
-        </template>
-      </el-table-column>
-      <el-table-column :label="$t('nasub.uploadKeys.colTime')" prop="updatedAt" width="150">
-        <template #default="{ row }">
-          <DateCell :value="row.updatedAt ? row.updatedAt * 1000 : null" />
-        </template>
-      </el-table-column>
-
       <template #actions="{ row }">
         <el-button
           v-if="row.newapiChannelId && !row.remoteDeleted"
           v-permisaction="['nasub:adminchannels:test']"
           link
           type="primary"
-          :disabled="rowBusy(row.id)"
+          :disabled="rowBusy(row.id) || testLoading"
           @click="testRow(row)"
         >
           {{ $t('nasub.uploadKeys.test') }}
@@ -121,6 +76,12 @@
         <div class="muted">{{ $t('nasub.uploadKeys.channelsEmpty') }}</div>
       </template>
     </ProTable>
+    <el-dialog v-model="testVisible" :title="$t('nasub.uploadKeys.test')" width="600px" append-to-body>
+      <p>{{ testName }}</p>
+      <div v-loading="testLoading" style="min-height: 80px">
+        <el-alert v-if="testResult" :type="testResult.ok ? 'success' : 'error'" :closable="false" :title="testResult.ok ? $t('nasub.uploadKeys.testOk', { secs: testResult.seconds.toFixed(2) }) : $t('nasub.uploadKeys.testFail', { msg: testResult.msg || '—' })" />
+      </div>
+    </el-dialog>
   </div>
 </template>
 
@@ -131,11 +92,10 @@ import { ElMessage } from 'element-plus'
 
 import ProTable from '@/components/ProTable/index.vue'
 import DateCell from '@/components/DateCell/index.vue'
-import { money } from '@/utils/format'
 import { useTable } from '@/composables'
 import {
-  listChannelTypes, listSites, listAdminChannels, testAdminKeyChannel, setAdminChannelStatus,
-  type ChannelTypeItem, type SiteItem
+  listChannelTypes, listAdminChannels, testAdminKeyChannel, setAdminChannelStatus,
+  type ChannelTypeItem
 } from '@/api/nasub'
 import type { SupplyKeyChannelState } from '@/api/nasub/keys'
 import type { AdminSupplyKeyChannelItem } from '@/api/nasub/adminChannels'
@@ -160,29 +120,25 @@ const stateText = (s: SupplyKeyChannelState) => t(`nasub.uploadKeys.state.${s}`)
 
 // 分类与站点过滤选项：启用目录（与密钥管理面板同源）
 const types = ref<ChannelTypeItem[]>([])
-const sites = ref<SiteItem[]>([])
+
 onMounted(async() => {
   try {
     const res = await listChannelTypes()
-    types.value = (res.data ?? []).filter(item => item.enabled)
-  } catch { /* 拦截器已上报 */ }
-  try {
-    const res = await listSites({ status: 'enabled', pageIndex: 1, pageSize: 100 })
-    sites.value = res.data?.list ?? []
+    types.value = res.data ?? []
   } catch { /* 拦截器已上报 */ }
 })
 
 // ---- 全部渠道清单 ----
 const table = useTable<AdminSupplyKeyChannelItem, {
-  state?: string; siteId?: number; channelType?: string; label?: string
+  status?: string; siteName?: string; channelType?: string; identifier?: string
 }>({
   api: q => listAdminChannels({
-    state: q.state || undefined, siteId: q.siteId || undefined,
-    channelType: q.channelType || undefined, label: q.label || undefined,
+    status: q.status || undefined, siteName: q.siteName || undefined,
+    channelType: q.channelType || undefined, identifier: q.identifier || undefined,
     pageIndex: q.pageIndex, pageSize: q.pageSize
   }),
   idKey: 'id',
-  defaultQuery: () => ({ state: undefined, siteId: undefined, channelType: undefined, label: undefined })
+  defaultQuery: () => ({ status: undefined, siteName: undefined, channelType: undefined, identifier: undefined })
 })
 
 // ---- 行级启停 / 渠道测试（行级 busy 共用） ----
@@ -213,6 +169,7 @@ const switchValue = (row: AdminSupplyKeyChannelItem): 1 | 2 => {
 async function onSwitch(row: AdminSupplyKeyChannelItem, value: number) {
   const enabled = value === 1
   // 乐观意图（在途显示读它；失败回滚）
+  const previous = row.wantStatus
   row.wantStatus = value
   pendingRows.value.add(row.id)
   try {
@@ -224,22 +181,28 @@ async function onSwitch(row: AdminSupplyKeyChannelItem, value: number) {
     }
     await table.getList()
   } catch {
-    row.wantStatus = enabled ? 2 : 1
+    row.wantStatus = previous
   } finally {
     pendingRows.value.delete(row.id)
   }
 }
 
+const testVisible = ref(false)
+const testLoading = ref(false)
+const testName = ref('')
+const testResult = ref<{ ok: boolean; msg: string; seconds: number } | null>(null)
 async function testRow(row: AdminSupplyKeyChannelItem) {
+  testName.value = row.channelName || row.label
+  testResult.value = null
+  testVisible.value = true
+  testLoading.value = true
   pendingRows.value.add(row.id)
   try {
-    const r = (await testAdminKeyChannel(row.id)).data
-    if (r.ok) {
-      ElMessage.success(t('nasub.uploadKeys.testOk', { secs: r.seconds.toFixed(1) }))
-    } else {
-      ElMessage.warning(t('nasub.uploadKeys.testFail', { msg: r.msg || '—' }))
-    }
+    testResult.value = (await testAdminKeyChannel(row.id)).data
+  } catch {
+    testVisible.value = false
   } finally {
+    testLoading.value = false
     pendingRows.value.delete(row.id)
   }
 }

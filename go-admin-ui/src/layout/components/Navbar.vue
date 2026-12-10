@@ -25,8 +25,8 @@
       <el-dropdown class="avatar-container" trigger="hover">
         <div class="avatar-wrapper">
           <user-avatar :size="32" class="user-avatar" />
-          <!-- 只亮登录账号（昵称/角色不再展示）；窄屏收起只留头像 -->
-          <span v-if="device!=='mobile'" class="user-account">{{ account }}</span>
+          <!-- 只亮登录账号（昵称/角色不再展示）；窄屏收起只留头像；title 兜底极端超长账号 -->
+          <span v-if="device!=='mobile'" class="user-account" :title="account">{{ account }}</span>
           <i class="ri-arrow-down-s-fill" />
         </div>
         <template #dropdown>
@@ -251,10 +251,14 @@ export default {
           cursor: pointer;
         }
 
-        // 头像右侧只亮登录账号：窄屏由模板上的 device 判断收起，宽窗里
-        // 超长账号截断省略，别把图标行挤跑。
+        // 头像右侧只亮登录账号：窄屏由模板上的 device 判断收起。宽度上限不再卡
+        // 160px——账号创建口径本就是 32 字符（maxlength=32），32em 按最宽的全角
+        // 字符算也装得下，正常账号永远完整直显。flex 子项一旦带 overflow:hidden
+        // 自动最小宽度就归零，空间一紧会被挤到只剩开头几个字，flex-shrink:0 把
+        // 这条路堵死。省略号只留给 32em 也装不下的怪物账号，悬停 title 亮全名。
         .user-account {
-          max-width: 160px;
+          flex-shrink: 0;
+          max-width: 32em;
           font-size: 14px;
           font-weight: 600;
           color: var(--ga-text-1);

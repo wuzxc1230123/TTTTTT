@@ -40,7 +40,7 @@ export default {
   NaSubAdminChannelTypes: 'Channel Types', // 渠道分类
   NaSubAdminKeys: 'Supply Keys', // 密钥管理
   NaSubAdminChannels: 'Channels', // 渠道管理
-  NaSubAdminLogs: 'Request Logs', // 请求日志管理
+  NaSubAdminLogs: 'Request Logs', // 请求日志
   NaSubPortalRequestLogs: 'My Request Logs', // 请求日志
   NaSubPortalKeys: 'My Keys', // 密钥管理
   NaSubAdminSubSuppliers: 'Sub Suppliers', // 子供应商管理

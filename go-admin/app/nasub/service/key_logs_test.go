@@ -39,7 +39,7 @@ func TestKeyLogSyncRound(t *testing.T) {
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
 	if _, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b\nsk-c", RequestID: "req-log",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -54,7 +54,7 @@ func TestKeyLogSyncRound(t *testing.T) {
 		{ID: 2, CreatedAt: NOW - 90, Type: models.KeyLogConsume, ChannelID: 999,
 			ModelName: "claude-opus-4-5", PromptTokens: 9, CompletionTokens: 9, Quota: 9, UseTime: 1},
 		{ID: 3, CreatedAt: NOW - 120, Type: 5, ChannelID: 102,
-			ModelName: "claude-opus-4-5", PromptTokens: 7, CompletionTokens: 7, Quota: 7, UseTime: 1},
+			ModelName: "claude-opus-4-5", Quota: 7, UseTime: 1, Content: "upstream 401 with key sk-abcdef123456"},
 		{ID: 4, CreatedAt: NOW - 150, Type: models.KeyLogConsume, ChannelID: 102,
 			ModelName: "glm-4", PromptTokens: 30, CompletionTokens: 20, Quota: 80, UseTime: 3},
 	}
@@ -67,7 +67,8 @@ func TestKeyLogSyncRound(t *testing.T) {
 		t.Fatalf("round sites = %d, want 1", n)
 	}
 
-	// 只落有归属的消费日志：101、102 的两行；999（无归属）与 type=5 被丢
+	// 只落有归属的行：消费明细 101、102 两行；999（无归属）不落，type=5
+	// 的行落错误表（同窗同Route），充值/管理类既不是用量也不是失败，丢弃
 	var logs []models.KeyRequestLog
 	if err := db.Order("log_id ASC").Find(&logs).Error; err != nil {
 		t.Fatalf("load logs: %v", err)
@@ -82,12 +83,24 @@ func TestKeyLogSyncRound(t *testing.T) {
 	if logs[1].LogId != 4 || logs[1].NewapiChannelId != 102 {
 		t.Fatalf("log 4 = %+v", logs[1])
 	}
-	// 游标推进到窗口顶
+	// 错误表：type=5 的行带着归属与文案落库（成功率的分母）
+	var errs []models.KeyErrorLog
+	if err := db.Order("log_id ASC").Find(&errs).Error; err != nil {
+		t.Fatalf("load error logs: %v", err)
+	}
+	if len(errs) != 1 {
+		t.Fatalf("error logs = %d, want 1", len(errs))
+	}
+	if errs[0].LogId != 3 || errs[0].SupplyKeyId <= 0 || errs[0].OwnerUserId != 7 ||
+		errs[0].NewapiChannelId != 102 || errs[0].Content == "" {
+		t.Fatalf("error log 3 = %+v", errs[0])
+	}
+	// 游标推进到窗口顶（LastRows 含错误行）
 	var cur models.KeyLogCursor
 	if err := db.First(&cur, "site_id = ?", 1).Error; err != nil {
 		t.Fatalf("load cursor: %v", err)
 	}
-	if cur.CursorAt != NOW || cur.LastRows != 2 || cur.LastError != "" {
+	if cur.CursorAt != NOW || cur.LastRows != 3 || cur.LastError != "" {
 		t.Fatalf("cursor = %+v", cur)
 	}
 
@@ -130,7 +143,7 @@ func TestKeyLogSyncBacklog(t *testing.T) {
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
 	if _, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeSingle, Key: "sk-a", RequestID: "req-backlog",
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-a", RequestID: "req-backlog",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
 	}
@@ -188,7 +201,7 @@ func TestKeyLogsQuery(t *testing.T) {
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
 	if _, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b", RequestID: "req-q", Label: "查询批次",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -244,6 +257,84 @@ func TestKeyLogsQuery(t *testing.T) {
 	}
 }
 
+// 渠道明细的新读数：Key 脱敏（首 4 + **** + 尾 4，明文永不回显）与成功率
+// （消费/错误两表按站点渠道聚合，聚批渠道的行与同伴行同值）；主表行的
+// 最后更新时间随子表行推进。
+func TestKeyChannelsMaskedKeyAndSuccessRate(t *testing.T) {
+	f := newFakeChannelSite(t)
+	db := keysDB(t)
+	typeCode(t, db, "anthropic", 14)
+	seedModelList(t, db, "anthropic", "claude-opus-4-5")
+	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
+
+	ctx := context.Background()
+	if _, err := keysSvc(db).Create(ctx, 7, dto.SupplyKeyCreateReq{
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
+		Key: "sk-abcdefgh12345678\nsk-second-key-9999", RequestID: "req-mask",
+	}); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	// 两行各自建成（split=1 一行一个站点渠道：201 与 202）
+	var subs []models.SupplyKeyChannel
+	if err := db.Order("id ASC").Find(&subs).Error; err != nil {
+		t.Fatalf("load subs: %v", err)
+	}
+	if len(subs) != 2 {
+		t.Fatalf("subs = %d, want 2", len(subs))
+	}
+	for i := range subs {
+		if err := db.Model(&models.SupplyKeyChannel{}).Where("id = ?", subs[i].Id).
+			Updates(map[string]interface{}{"state": models.SupplyKeyChannelCreated, "newapi_channel_id": 201 + i}).Error; err != nil {
+			t.Fatalf("mark created: %v", err)
+		}
+	}
+
+	const NOW = NOWConst
+	// 渠道 201：8 成功 2 失败 → 80%；渠道 202：零请求 → 无成功率可谈
+	for i := int64(0); i < 8; i++ {
+		if err := db.Create(&models.KeyRequestLog{SiteId: 1, LogId: 11 + i, CreatedAt: NOW - 100 - i,
+			SupplyKeyId: subs[0].SupplyKeyId, ChannelRowId: subs[0].Id, NewapiChannelId: 201,
+			OwnerUserId: 7, ModelName: "claude-opus-4-5", Quota: 10, UseTime: 1}).Error; err != nil {
+			t.Fatalf("seed ok log: %v", err)
+		}
+	}
+	for i := int64(0); i < 2; i++ {
+		if err := db.Create(&models.KeyErrorLog{SiteId: 1, LogId: 101 + i, CreatedAt: NOW - 300 - i,
+			SupplyKeyId: subs[0].SupplyKeyId, ChannelRowId: subs[0].Id, NewapiChannelId: 201,
+			OwnerUserId: 7, ModelName: "claude-opus-4-5", Content: "upstream 401", UseTime: 1}).Error; err != nil {
+			t.Fatalf("seed fail log: %v", err)
+		}
+	}
+
+	s := keysSvc(db)
+	channels := make([]dto.SupplyKeyChannelItem, 0)
+	var count int64
+	if err := s.KeyChannels(ctx, 7, dto.SupplyKeyChannelGetReq{SubmitId: "req-mask"}, &channels, &count); err != nil {
+		t.Fatalf("channels: %v", err)
+	}
+	if count != 2 || len(channels) != 2 {
+		t.Fatalf("count=%d len=%d, want 2", count, len(channels))
+	}
+	if channels[0].KeyMasked != "sk-a****5678" || channels[1].KeyMasked != "sk-s****9999" {
+		t.Fatalf("masked = %q / %q", channels[0].KeyMasked, channels[1].KeyMasked)
+	}
+	if channels[0].ReqSuccess != 8 || channels[0].ReqFailed != 2 || channels[0].SuccessRate != 80 {
+		t.Fatalf("rate row1 = %d/%d %v, want 8/2 80%%", channels[0].ReqSuccess, channels[0].ReqFailed, channels[0].SuccessRate)
+	}
+	if channels[1].ReqSuccess != 0 || channels[1].ReqFailed != 0 || channels[1].SuccessRate != 0 {
+		t.Fatalf("rate row2 = %d/%d %v, want 0/0 0（无请求显示 —）", channels[1].ReqSuccess, channels[1].ReqFailed, channels[1].SuccessRate)
+	}
+
+	// 清单的最后更新时间：子表行一动就顶上来（≥提交时刻）
+	list := make([]dto.SupplyKeyItem, 0)
+	if err := s.List(ctx, 7, dto.SupplyKeyGetPageReq{}, &list, &count); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(list) != 1 || list[0].UpdatedAt < list[0].CreatedAt {
+		t.Fatalf("updatedAt = %d, want ≥ createdAt %d", list[0].UpdatedAt, list[0].CreatedAt)
+	}
+}
+
 // streamSeed 起一台「有建成渠道」的最小环境，回同步器与它所用的库。
 func streamSeed(t *testing.T, f *fakeChannelSite, keys, requestID string) (*KeyLogSync, *gorm.DB) {
 	t.Helper()
@@ -252,7 +343,7 @@ func streamSeed(t *testing.T, f *fakeChannelSite, keys, requestID string) (*KeyL
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 	if _, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch, Key: keys, RequestID: requestID,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch, Key: keys, RequestID: requestID,
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
 	}

@@ -1,6 +1,6 @@
 <template>
   <PageContainer>
-    <ProTable :table="table" selection row-key="roleId" :actions-width="180">
+    <ProTable :table="table" selection row-key="roleId">
       <template #search>
         <el-form-item :label="$t('admin.sysRole.roleName')">
           <el-input

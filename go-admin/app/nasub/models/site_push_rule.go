@@ -30,7 +30,7 @@ type SitePushRule struct {
 	SiteId      int    `gorm:"index;uniqueIndex:idx_site_type;comment:站点ID"`
 	ChannelType string `gorm:"size:32;uniqueIndex:idx_site_type;comment:渠道分类"` // 渠道分类目录的 value
 	GroupName   string `gorm:"size:255;comment:上游分组(逗号分隔)"`                    // 默认 default
-	Split       int    `gorm:"default:1;comment:分流:每N条密钥推送一次"`                 // 1-10
+	Split       int    `gorm:"default:1;comment:分流:每N把命中密钥合推一条渠道"`                 // 1-10
 	// Models 是模型明细：JSON 数组 [{"模型名": 折扣, enabled}]——逐模型折扣
 	// 与启停的唯一定义处。enabled = 推送并按 rate 结算；disabled = 不推送
 	// （原「不推模型」黑名单由它接管）；不在数组里的模型按面值正常推送。

@@ -19,9 +19,11 @@ import (
 )
 
 // key_logs.go —— 密钥请求日志的定时同步：每个「启用站点 × 有建成渠道」
-// 的组合，按增量窗口抄站点的消费日志，能归到本系统渠道的行落进
-// nasub_key_request_log。最终一致的老三样在这里同样成立：DB 游标落盘、
-// 重叠重读、幂等主键去重——一轮崩了重读一小段，永不跳段、永不重复。
+// 的组合，按增量窗口抄站点的日志清单，能归到本系统渠道的行落进
+// nasub_key_request_log（消费，type=2）与 nasub_key_error_log（错误，
+// type=5）——同一趟窗口按行类型分Route，成功率的分母（失败请求）从错误
+// 表来。最终一致的老三样在这里同样成立：DB 游标落盘、重叠重读、幂等主键
+// 去重——一轮崩了重读一小段，永不跳段、永不重复。
 //
 // 归属映射：站点渠道 id → 渠道子表行，**凡拿到过站点渠道 id 的行都在归
 // 属内（不限当前状态）**——被站点禁用/待撤下的渠道可能仍在产生用量，数
@@ -195,24 +197,29 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 	start -= models.KeyLogOverlapSec
 	inserted := int64(0)
 
-	// ingestRow 把一行抄进明细（类型/归属/时间复核 + 无 id 哈希顶替），
-	// 返回实际入库行数。流式分段与分页两条路共用。
+	// ingestRow 把一行抄进明细（类型分Route + 归属/时间复核 + 无 id 哈希
+	// 顶替），返回实际入库行数。消费（type=2）落用量明细，错误（type=5）
+	// 落错误表——成功率的分母；其余类型（充值/管理/系统/退款）既不是用量
+	// 也不是请求失败，丢弃。流式分段与分页两条路共用。
 	ingestRow := func(r newapi.LogRow) int64 {
-		// 类型复核：窗口查询带了 type=2，但不复核的话，忽略过滤参数的
-		// 部署会把错误/退款行当用量抄进来
-		if r.Type != models.KeyLogConsume {
-			return 0
-		}
+		// 类型分Route：窗口查询带了 type=0（全类型），不复核的话，充值/
+		// 管理行会冒充用量入库
 		o, ok := owned[r.ChannelID]
 		if !ok || r.CreatedAt <= 0 {
-			return 0 // 无归属或时间损坏的行：不入库
+			return 0 // 无归因或时间损坏的行：不入库
 		}
 		if r.ID <= 0 {
 			// 无 id 的部署：content 哈希顶替幂等键（负数，与站点的正 id
 			// 永不相撞）
 			r.ID = contentHash(&r)
 		}
-		return e.insertRow(ctx, site.Id, &r, o, keyOwner)
+		switch r.Type {
+		case models.KeyLogConsume:
+			return e.insertRow(ctx, site.Id, &r, o, keyOwner)
+		case models.KeyLogError:
+			return e.insertErrorRow(ctx, site.Id, &r, o, keyOwner)
+		}
+		return 0
 	}
 
 	// ---- 欠账轮：直接分页清单（低水位追账见 syncByPages 收口）。 ----
@@ -298,7 +305,7 @@ func (e *KeyLogSync) syncByPages(ctx context.Context, client *newapi.Client, sit
 	more := false
 	for page := 1; page <= models.KeyLogPagesMax; page++ {
 		rows, total, err := client.LogPage(ctx, newapi.LogQuery{
-			Type: models.KeyLogConsume, Start: start, End: end,
+			Type: newapi.LogTypeUnknown, Start: start, End: end,
 			Page: page, PageSize: models.KeyLogPageSize,
 		})
 		ReportLogSite(site.Id, err == nil, time.Unix(now, 0))
@@ -381,6 +388,38 @@ func (e *KeyLogSync) insertRow(ctx context.Context, siteId int, r *newapi.LogRow
 	return res.RowsAffected
 }
 
+// insertErrorRow 入一行请求错误（与消费日志同一份幂等键与去重口径）：
+// Content 先打码再收列宽——站点文案可能引用密钥，落库前过 MaskKeys。
+// 返回实际入库行数（0/1）。
+func (e *KeyLogSync) insertErrorRow(ctx context.Context, siteId int, r *newapi.LogRow,
+	o keyLogOwner, keyOwner map[int]int) int64 {
+	row := models.KeyErrorLog{
+		SiteId:          int64(siteId),
+		LogId:           r.ID,
+		CreatedAt:       r.CreatedAt,
+		SupplyKeyId:     o.supplyKeyId,
+		ChannelRowId:    o.channelRowId,
+		NewapiChannelId: r.ChannelID,
+		OwnerUserId:     keyOwner[o.supplyKeyId],
+		ModelName:       clipModelName(r.ModelName),
+		Content:         clipErr(newapi.MaskKeys(r.Content)),
+		UseTime:         r.UseTime,
+	}
+	onConflict := clause.OnConflict{DoNothing: true}
+	if e.Orm.Dialector.Name() == "mysql" {
+		onConflict = clause.OnConflict{
+			Columns:   []clause.Column{{Name: "site_id"}, {Name: "log_id"}, {Name: "created_at"}},
+			DoUpdates: clause.Assignments(map[string]interface{}{"log_id": gorm.Expr("log_id")}),
+		}
+	}
+	res := e.Orm.WithContext(ctx).Clauses(onConflict).Create(&row)
+	if res.Error != nil {
+		e.errorf("nasub key error log insert site=%d log=%d: %s", siteId, r.ID, res.Error)
+		return 0
+	}
+	return res.RowsAffected
+}
+
 // loadCursor 读站点游标；没有行 = 从未同步（CursorAt 0，调用方按回看窗算）。
 func (e *KeyLogSync) loadCursor(ctx context.Context, siteId int) models.KeyLogCursor {
 	var row models.KeyLogCursor
@@ -407,8 +446,9 @@ func (e *KeyLogSync) recordCursor(ctx context.Context, siteId int, cursorAt, bac
 	}
 }
 
-// prune 删过期段（保留期外整段丢弃——日志只插不改，没有软删）。MySQL
-// 分批删（无界 DELETE 是小时级长事务）；其余方言（测试 sqlite）一条删完。
+// prune 删过期段（保留期外整段丢弃——日志只插不改，没有软删）。消费明细
+// 与错误明细同窗同保留期，一起清。MySQL 分批删（无界 DELETE 是小时级长
+// 事务）；其余方言（测试 sqlite）一条删完。
 func (e *KeyLogSync) prune(ctx context.Context, now int64) {
 	cutoff := now - models.KeyLogRetentionSec
 	if e.Orm.Dialector.Name() != "mysql" {
@@ -417,19 +457,26 @@ func (e *KeyLogSync) prune(ctx context.Context, now int64) {
 			Delete(&models.KeyRequestLog{}).Error; err != nil {
 			e.errorf("nasub key log prune: %s", err)
 		}
+		if err := e.Orm.WithContext(ctx).
+			Where("created_at < ?", cutoff).
+			Delete(&models.KeyErrorLog{}).Error; err != nil {
+			e.errorf("nasub key error log prune: %s", err)
+		}
 		return
 	}
-	for {
-		res := e.Orm.WithContext(ctx).
-			Where("created_at < ?", cutoff).
-			Limit(models.KeyLogPruneBatch).
-			Delete(&models.KeyRequestLog{})
-		if res.Error != nil {
-			e.errorf("nasub key log prune: %s", res.Error)
-			return
-		}
-		if res.RowsAffected < models.KeyLogPruneBatch {
-			return
+	for _, model := range []interface{}{&models.KeyRequestLog{}, &models.KeyErrorLog{}} {
+		for {
+			res := e.Orm.WithContext(ctx).
+				Where("created_at < ?", cutoff).
+				Limit(models.KeyLogPruneBatch).
+				Delete(model)
+			if res.Error != nil {
+				e.errorf("nasub key log prune: %s", res.Error)
+				break
+			}
+			if res.RowsAffected < models.KeyLogPruneBatch {
+				break
+			}
 		}
 	}
 }

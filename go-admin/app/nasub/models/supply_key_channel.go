@@ -42,19 +42,33 @@ const (
 // 推送规则」一行。Group/Split/Models 在上传那一刻从规则冻结——规则之后
 // 改动不追溯已排队的任务，与「折扣当场查、配置冻结推」的整体口径一致。
 //
-// Split>1 时同一 (站点,规则) 的连续子表行在推送时按冻结阈值聚批：N 行合
-// 成站点上一个多钥渠道（multi_to_single），同块各行共享 NewapiChannelId
-// 与块首行的 ChannelName；Split=1 一行一个单钥渠道，块即行本身。
+// Split 的计数单位是命中该规则的密钥（每把记 1，跨提交攒批，与一次提交
+// 含几把无关）：(站点,规则) 下凑满冻结阈值的一整块才推——N 行合成站点上
+// 一个多钥渠道（multi_to_single），同块各行共享 NewapiChannelId 与块首行
+// 的 ChannelName（块配置整包沿用块首）；不足阈值的尾块留在 pending 攒着
+// 等下一次钥匙到达凑满再冲。Split=1 一行一个单钥渠道，块即行本身。
 type SupplyKeyChannel struct {
+	Tpm int `gorm:"default:0"`
 	Rpm int `gorm:"default:0"`
+	// BaseURL 是该渠道的站点外呼地址冻结值（仅 awsb_proxy 这类「密钥行内
+	// 带 Base URL」的分类落值；split 强制 1 保证一行一渠道一地址），其余
+	// 分类留空 = 站点按自身主机调用。
+	BaseURL string `gorm:"size:255;comment:冻结站点外呼地址(空=站点本机)"`
+	// VertexRegion 是部署地区冻结值（仅 vertexai/vertexai_claude 落值，随
+	// 渠道 other 下发）：纯区域字符串（全模型默认）或 JSON 形态
+	// {"default":"global","模型":"区域"}（按模型专用区域），与 new-api
+	// vertex 适配器 GetModelRegion 的口径一致。
+	VertexRegion string `gorm:"size:512;comment:冻结部署地区(区域名或JSON,仅Vertex分类)"`
 	models.Model
 	SupplyKeyId     int    `gorm:"index;comment:密钥ID"`
 	SiteId          int    `gorm:"index;comment:站点ID"`
 	RuleId          int    `gorm:"comment:推送规则ID"`
 	ChannelType     string `gorm:"size:32;index;comment:渠道分类"`
 	GroupName       string `gorm:"size:255;comment:冻结上游分组"`
+	Priority        *int   `gorm:"comment:冻结渠道优先级(旧记录未采集)"`
+	Weight          *int   `gorm:"comment:冻结渠道权重(旧记录未采集)"`
 	Models          string `gorm:"type:text;comment:冻结推送模型JSON"`
-	Split           int    `gorm:"default:1;comment:冻结分流阈值"`
+	Split           int    `gorm:"default:1;comment:冻结分流阈值(每N把密钥一条渠道,跨提交攒批)"`
 	State           string `gorm:"size:16;index;default:pending;comment:pending/pushing/created/failed/removed"`
 	NewapiChannelId *int   `gorm:"comment:站点渠道ID"`
 	ChannelName     string `gorm:"size:128;index;comment:站点侧推送名(唯一)"`

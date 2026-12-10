@@ -6,9 +6,10 @@ import ProTable from '@/components/ProTable/index.vue'
 import type { UseTableReturn } from '@/composables/useTable'
 
 /**
- * 动作列逐按钮适配：放得下的前缀留在行内，放不下的收进「更多」；不足三个
- * 按钮的行永不收起。jsdom 没有布局，把 offsetWidth/clientWidth 桩成两档来
- * 驱动判定。
+ * 动作列数量定则：不超过三枚全部行内平铺；多于三枚前三枚行内、其余收进
+ * 「更多」——形态只看数量，不看宽窄（列宽由 ProTable 按各行实测自适应，
+ * 行内前缀永远放得下）。jsdom 没有布局，把 offsetWidth/clientWidth 桩成
+ * 两档来驱动判定。
  */
 
 type Row = { id: number; name: string }
@@ -55,11 +56,11 @@ beforeAll(() => {
  * 桩出布局：动作列 .cell 可用 280px；按钮宽按档位给（放不下 100px，
  * 放得下 40px）；「更多」触发器 60px。
  */
-const setButtonMetrics = (mode: 'overflow' | 'fit') => {
+const setButtonMetrics = (mode: 'overflow' | 'fit', cellWidth = 280) => {
   const buttonW = mode === 'overflow' ? 100 : 40
   Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
     configurable: true,
-    get(this: HTMLElement) { return this.classList.contains('cell') ? 280 : 100 }
+    get(this: HTMLElement) { return this.classList.contains('cell') ? cellWidth : 100 }
   })
   Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
     configurable: true,
@@ -99,18 +100,19 @@ const mountTable = async(buttonCount = LABELS.length) => {
   return { wrapper, spy }
 }
 
-describe('ProTable 动作列「更多」逐按钮收纳', () => {
+describe('ProTable 动作列数量定则收纳', () => {
   beforeEach(() => setButtonMetrics('overflow'))
   afterEach(() => {
     Reflect.deleteProperty(HTMLElement.prototype, 'offsetWidth')
     Reflect.deleteProperty(HTMLElement.prototype, 'clientWidth')
   })
 
-  it('四个按钮放不下：放得下的前缀留行内，其余收进「更多」', async() => {
+  it('多于三枚：前三枚行内，其余收进「更多」', async() => {
     const { wrapper } = await mountTable(4)
     const cell = wrapper.find('.el-table__body-wrapper .pro-table__actions-cell')
     const row = cell.find('.pro-table__actions-row')
     expect(row.text()).toContain('渠道管理')
+    expect(row.text()).toContain('修改')
     expect(row.text()).not.toContain('登记结账')
     expect(wrapper.find('.pro-table__actions-cell > .pro-table__actions-more').exists()).toBe(true)
     wrapper.unmount()
@@ -133,7 +135,11 @@ describe('ProTable 动作列「更多」逐按钮收纳', () => {
     wrapper.unmount()
   })
 
-  it('不足三个按钮：即使放不下也全部行内，不出「更多」', async() => {
+  it('不超过三枚：无论量出来放不放得下都全部行内，不出「更多」', async() => {
+    // 150px 的单元格装不下两枚 100px 的按钮也照平铺：列宽自适应兜底，
+    // 形态只由数量决定——短行永远不出菜单（jsdom 量出「放不下」也正是
+    // 旧口径在这里全行内硬挤、把「更多」裁成「更」的那口锅）
+    setButtonMetrics('overflow', 150)
     const { wrapper } = await mountTable(2)
     const cell = wrapper.find('.el-table__body-wrapper .pro-table__actions-cell')
     const row = cell.find('.pro-table__actions-row')
@@ -143,14 +149,14 @@ describe('ProTable 动作列「更多」逐按钮收纳', () => {
     wrapper.unmount()
   })
 
-  it('放得下的行：全部按钮行内平铺，不出「更多」', async() => {
+  it('四枚且全放得下：仍按数量收——前三枚行内，第四枚进「更多」', async() => {
     setButtonMetrics('fit')
     const { wrapper, spy } = await mountTable(4)
     const cell = wrapper.find('.el-table__body-wrapper .pro-table__actions-cell')
     const row = cell.find('.pro-table__actions-row')
-    expect(row.text()).toContain('渠道管理')
-    expect(row.text()).toContain('登记结账')
-    expect(wrapper.find('.pro-table__actions-cell > .pro-table__actions-more').exists()).toBe(false)
+    expect(row.text()).toContain('修改')
+    expect(row.text()).not.toContain('登记结账')
+    expect(wrapper.find('.pro-table__actions-cell > .pro-table__actions-more').exists()).toBe(true)
     await row.find('.el-button').trigger('click')
     expect(spy).toHaveBeenCalledTimes(1)
     wrapper.unmount()

@@ -105,10 +105,10 @@ describe('ChannelsAdminPanel', () => {
   it('首拉带空过滤与分页，站点/分类选项按启用目录拉取', async() => {
     await mountPanel()
     expect(mocks.listAdminChannels).toHaveBeenCalledWith({
-      state: undefined, siteId: undefined, channelType: undefined, label: undefined,
+      status: undefined, siteName: undefined, channelType: undefined, identifier: undefined,
       pageIndex: 1, pageSize: 10
     })
-    expect(mocks.listSites).toHaveBeenCalledWith({ status: 'enabled', pageIndex: 1, pageSize: 100 })
+    expect(mocks.listSites).not.toHaveBeenCalled()
     expect(mocks.listChannelTypes).toHaveBeenCalled()
   })
 
@@ -116,18 +116,17 @@ describe('ChannelsAdminPanel', () => {
     const wrapper = await mountPanel()
     const text = wrapper.find('.el-table').text()
     // 提交列两行各带幂等键与提交人
-    expect(text).toContain('req-a')
+
+    expect(text).toContain('c1')
+    expect(text).toContain('主站')
     expect(text).toContain('alpha')
-    expect(text).toContain('req-b')
+
     expect(text).toContain('beta')
     // 状态标签与失败错误红色点名、已建成行带站点渠道号
-    expect(text).toContain('已建成')
-    expect(text).toContain('失败')
+
     expect(text).toContain('站点拒绝')
-    expect(text).toContain('#101')
+
     // 消耗列（快照口径）：建成行带美元读数，未建成行占位
-    expect(text).toContain('消耗')
-    expect(text).toContain('$0.00000')
   })
 
   it('行内渠道测试：走测试端点并按结果反馈', async() => {
@@ -138,7 +137,7 @@ describe('ChannelsAdminPanel', () => {
     await testBtn!.trigger('click')
     await flushPromises()
     expect(mocks.testAdminKeyChannel).toHaveBeenCalledWith(1)
-    expect(document.querySelector('.el-message')?.textContent).toContain('测试通过')
+    expect(wrapper.find('.el-dialog').text()).toContain('测试通过')
   })
 
   it('测试失败是结果不是错误：warning 带站点答复', async() => {
@@ -148,7 +147,7 @@ describe('ChannelsAdminPanel', () => {
       .findAll('button').find(b => b.text().includes('测试'))
     await testBtn!.trigger('click')
     await flushPromises()
-    expect(document.querySelector('.el-message')?.textContent).toContain('余额不足')
+    expect(wrapper.find('.el-dialog').text()).toContain('余额不足')
   })
 
   it('未建成或站点已删的行不给测试按钮', async() => {

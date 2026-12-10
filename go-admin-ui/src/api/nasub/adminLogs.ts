@@ -18,6 +18,10 @@ export interface AdminLogCursor {
 
 /** 一行有归属的消费日志：批次与提交人随行，额度按站点换算单位折算。 */
 export interface AdminLogItem {
+  pushModels: string[]
+  channelType: string
+  channelTypeName: string
+  ownerIsSubSupplier: boolean
   siteId: number
   siteName: string
   /** 站点日志 id（行身份，与 siteId/createdAt 构成幂等键） */
@@ -52,8 +56,11 @@ export interface AdminLogPage {
  * 上限 200；续页带游标三件套。
  */
 export function listAdminLogs(params: {
+  familyOwner?: number
   start: number
   end: number
+  channelType?: string
+  supplier?: string
   label?: string
   modelName?: string
   owner?: number
@@ -74,6 +81,8 @@ export function listAdminLogs(params: {
 export function listPortalLogs(params: {
   start: number
   end: number
+  channelType?: string
+  supplier?: string
   label?: string
   modelName?: string
   owner?: number

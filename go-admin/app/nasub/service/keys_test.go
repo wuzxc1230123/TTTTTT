@@ -22,12 +22,14 @@ import (
 	"go-admin/app/nasub/service/dto"
 )
 
-// keysDB 给密钥测试装库：站点与规则之外，还要模型目录与两张密钥表。
+// keysDB 给密钥测试装库：站点与规则之外，还要模型目录、两张密钥表与
+// 消费/错误两张日志表。
 func keysDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db := siteDB(t)
 	if err := db.AutoMigrate(&models.ModelConfig{}, &models.SupplyKey{}, &models.SupplyKeyChannel{},
-		&models.KeyRequestLog{}, &models.KeyLogCursor{}, &adminmodels.SysUser{}); err != nil {
+		&models.PortalProfile{}, &models.DiscountGroup{},
+		&models.KeyRequestLog{}, &models.KeyErrorLog{}, &models.KeyLogCursor{}, &adminmodels.SysUser{}); err != nil {
 		t.Fatalf("migrate supply keys: %v", err)
 	}
 	return db
@@ -117,15 +119,19 @@ type newapiCreateBody struct {
 	Mode         string `json:"mode"`
 	MultiKeyMode string `json:"multi_key_mode"`
 	Channel      struct {
-		Type    int    `json:"type"`
-		Key     string `json:"key"`
-		Name    string `json:"name"`
-		BaseURL string `json:"base_url"`
-		Models  string `json:"models"`
-		Group   string `json:"group"`
-		Status  int    `json:"status"`
-		Remark  string `json:"remark"`
-		Tag     string `json:"tag"`
+		Type     int    `json:"type"`
+		Key      string `json:"key"`
+		Name     string `json:"name"`
+		BaseURL  string `json:"base_url"`
+		Other    string `json:"other"`
+		Setting  string `json:"setting"`
+		Models   string `json:"models"`
+		Group    string `json:"group"`
+		Priority int    `json:"priority"`
+		Weight   int    `json:"weight"`
+		Status   int    `json:"status"`
+		Remark   string `json:"remark"`
+		Tag      string `json:"tag"`
 	} `json:"channel"`
 }
 
@@ -402,8 +408,17 @@ func TestSupplyKeysCreateLifecycle(t *testing.T) {
 
 	s := keysSvc(db)
 	ctx := context.Background()
+	for _, selection := range [][]string{nil, {}, {"unsupported-model"}} {
+		_, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
+			ChannelType: "anthropic", Mode: models.SupplyKeyModeSingle,
+			Key: "sk-a", Models: selection,
+		})
+		if err == nil || !strings.Contains(err.Error(), "模型") {
+			t.Fatalf("invalid selection %v: %v", selection, err)
+		}
+	}
 	res, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b\n\nsk-a\n", RequestID: "req-1",
 	})
 	if err != nil {
@@ -444,6 +459,9 @@ func TestSupplyKeysCreateLifecycle(t *testing.T) {
 		if keyRows[i].OwnerUserId != 7 || keyRows[i].SubmitId != "req-1" || keyRows[i].Label != res.Label {
 			t.Fatalf("key row %d = %+v", i, keyRows[i])
 		}
+		if keyRows[i].Models != `["claude-opus-4-5"]` || keyRows[i].Mode != models.SupplyKeyModeBatch {
+			t.Fatalf("key row %d upload settings = %s / %s", i, keyRows[i].Models, keyRows[i].Mode)
+		}
 		raw, err := box.Open("supply_key", keyRows[i].KeySealed)
 		if err != nil {
 			t.Fatalf("open sealed key: %v", err)
@@ -476,7 +494,7 @@ func TestSupplyKeysCreateLifecycle(t *testing.T) {
 
 	// 幂等回放：同 requestId 再交 = 回放，不新增行
 	res2, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b\n", RequestID: "req-1",
 	})
 	if err != nil {
@@ -546,7 +564,7 @@ func TestSupplyKeysCreateSkipsAndNoMatch(t *testing.T) {
 		t.Fatalf("disable openai: %v", err)
 	}
 	_, err = ks.Create(ctx, 1, dto.SupplyKeyCreateReq{
-		ChannelType: "openai", Mode: models.SupplyKeyModeSingle, Key: "sk-z", RequestID: "r2",
+		ChannelType: "openai", Models: []string{"gpt-4o"}, Mode: models.SupplyKeyModeSingle, Key: "sk-z", RequestID: "r2",
 	})
 	if err == nil || !strings.Contains(err.Error(), "渠道分类不存在或已停用") {
 		t.Fatalf("disabled type: err = %v", err)
@@ -554,7 +572,7 @@ func TestSupplyKeysCreateSkipsAndNoMatch(t *testing.T) {
 
 	// 类型码缺失：整单拒绝
 	_, err = ks.Create(ctx, 1, dto.SupplyKeyCreateReq{
-		ChannelType: "vertexai_claude", Mode: models.SupplyKeyModeSingle, Key: "sk-w", RequestID: "r3",
+		ChannelType: "vertexai_claude", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-w", RequestID: "r3",
 	})
 	if err == nil || !strings.Contains(err.Error(), "未配置类型码") {
 		t.Fatalf("missing type code: err = %v", err)
@@ -570,30 +588,211 @@ func TestSupplyKeysCreateSkipsAndNoMatch(t *testing.T) {
 	}
 }
 
-// 表单边界：mode、single 多行、批量行数上限、标签长度。
+// awsb_proxy 上传：行内 BaseURL 过白名单、规则 split 被强制成 1（一把一
+// 渠道一地址）、RPM/TPM 冻结进主表与子表。
+func TestSupplyKeysCreateAwsbProxy(t *testing.T) {
+	f := newFakeChannelSite(t)
+	db := keysDB(t)
+	typeCode(t, db, ChannelValueAwsbProxy, 42)
+	seedModelList(t, db, ChannelValueAwsbProxy, "claude-opus-4-5")
+	s := siteSvc(db)
+	view, err := s.Create(context.Background(), dto.SiteControl{
+		Name: "代理站", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken, Token: "sk-1",
+	}, 1, "a")
+	if err != nil {
+		t.Fatalf("create site: %v", err)
+	}
+	// 规则故意给 split=5：该分类必须被覆盖成 1
+	if err := s.AddRule(context.Background(), view.Id, dto.SitePushRuleAddReq{
+		ChannelType: ChannelValueAwsbProxy, GroupName: "default", Split: 5,
+	}); err != nil {
+		t.Fatalf("add rule: %v", err)
+	}
+	if err := s.SetRuleStatus(context.Background(), view.Id, ChannelValueAwsbProxy, true); err != nil {
+		t.Fatalf("enable rule: %v", err)
+	}
+
+	res, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
+		ChannelType: ChannelValueAwsbProxy, Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
+		Key: "sk-ant-a https://bedrock-mantle.us-east-1.api.aws\nsk-ant-b,https://bedrock-runtime.eu-west-3.amazonaws.com/",
+		Tpm: 600000, Rpm: 300, RequestID: "req-proxy",
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if res.Matches[0].Split != 1 {
+		t.Fatalf("split = %d, want 1（行内 BaseURL 禁止聚批）", res.Matches[0].Split)
+	}
+	var keyRows []models.SupplyKey
+	if err := db.Order("line_no ASC").Find(&keyRows).Error; err != nil {
+		t.Fatalf("load keys: %v", err)
+	}
+	if len(keyRows) != 2 || keyRows[0].Rpm != 300 || keyRows[0].Tpm != 600000 {
+		t.Fatalf("key rows rpm/tpm = %+v", keyRows)
+	}
+	var subs []models.SupplyKeyChannel
+	if err := db.Order("supply_key_id ASC").Find(&subs).Error; err != nil {
+		t.Fatalf("load subs: %v", err)
+	}
+	if len(subs) != 2 {
+		t.Fatalf("sub rows = %d, want 2", len(subs))
+	}
+	if subs[0].BaseURL != "https://bedrock-mantle.us-east-1.api.aws" ||
+		subs[1].BaseURL != "https://bedrock-runtime.eu-west-3.amazonaws.com" {
+		t.Fatalf("base_url freeze = %q / %q（尾斜杠应剥掉）", subs[0].BaseURL, subs[1].BaseURL)
+	}
+	if subs[0].Split != 1 || subs[0].Rpm != 300 || subs[0].Tpm != 600000 {
+		t.Fatalf("sub row = %+v", subs[0])
+	}
+}
+
+// Vertex 部署地区：region 随渠道子表冻结；非 Vertex 分类拒收；JSON 形态
+// 值须全为字符串；推送随渠道 other 下发。
+func TestSupplyKeysCreateVertexRegion(t *testing.T) {
+	f := newFakeChannelSite(t)
+	db := keysDB(t)
+	typeCode(t, db, ChannelValueVertexGemini, 24)
+	typeCode(t, db, "anthropic", 14)
+	seedModelList(t, db, ChannelValueVertexGemini, "gemini-2.0-flash")
+	seedModelList(t, db, "anthropic", "claude-opus-4-5")
+	// 两个分类各配一条启用规则（同站点同 split）
+	s := siteSvc(db)
+	view, err := s.Create(context.Background(), dto.SiteControl{
+		Name: "Vertex站", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken, Token: "sk-1",
+	}, 1, "a")
+	if err != nil {
+		t.Fatalf("create site: %v", err)
+	}
+	for _, ct := range []string{ChannelValueVertexGemini, "anthropic"} {
+		if err := s.AddRule(context.Background(), view.Id, dto.SitePushRuleAddReq{
+			ChannelType: ct, GroupName: "default", Split: 1,
+		}); err != nil {
+			t.Fatalf("add rule %s: %v", ct, err)
+		}
+		if err := s.SetRuleStatus(context.Background(), view.Id, ct, true); err != nil {
+			t.Fatalf("enable rule %s: %v", ct, err)
+		}
+	}
+	ks := keysSvc(db)
+	ctx := context.Background()
+
+	// 非 Vertex 分类带 region：整单拒绝
+	_, err = ks.Create(ctx, 7, dto.SupplyKeyCreateReq{
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle,
+		Key: "sk-a", Region: "global", RequestID: "r-vertex-a",
+	})
+	if err == nil || !strings.Contains(err.Error(), "该分类不支持部署地区") {
+		t.Fatalf("non-vertex region: err = %v", err)
+	}
+
+	// JSON 值非字符串：拒绝
+	_, err = ks.Create(ctx, 7, dto.SupplyKeyCreateReq{
+		ChannelType: ChannelValueVertexGemini, Models: []string{"gemini-2.0-flash"}, Mode: models.SupplyKeyModeSingle,
+		Key: "AIza-a", Region: `{"default":"global","gemini-2.0-flash":1}`, RequestID: "r-vertex-b",
+	})
+	if err == nil || !strings.Contains(err.Error(), "区域字符串") {
+		t.Fatalf("region non-string value: err = %v", err)
+	}
+
+	// 坏 JSON：拒绝
+	_, err = ks.Create(ctx, 7, dto.SupplyKeyCreateReq{
+		ChannelType: ChannelValueVertexGemini, Models: []string{"gemini-2.0-flash"}, Mode: models.SupplyKeyModeSingle,
+		Key: "AIza-a", Region: `{"default":`, RequestID: "r-vertex-c",
+	})
+	if err == nil || !strings.Contains(err.Error(), "JSON 格式不正确") {
+		t.Fatalf("region bad json: err = %v", err)
+	}
+
+	// 合法 JSON：冻结进子表
+	if _, err = ks.Create(ctx, 7, dto.SupplyKeyCreateReq{
+		ChannelType: ChannelValueVertexGemini, Models: []string{"gemini-2.0-flash"}, Mode: models.SupplyKeyModeBatch,
+		Key: "AIza-a\nAIza-b", Region: `{"default":"global","gemini-2.0-flash":"europe-west2"}`,
+		RequestID: "r-vertex-d",
+	}); err != nil {
+		t.Fatalf("vertex create: %v", err)
+	}
+	var subs []models.SupplyKeyChannel
+	if err := db.Where("channel_type = ?", ChannelValueVertexGemini).Find(&subs).Error; err != nil {
+		t.Fatalf("load subs: %v", err)
+	}
+	if len(subs) != 2 {
+		t.Fatalf("vertex sub rows = %d, want 2", len(subs))
+	}
+	for i := range subs {
+		if subs[i].VertexRegion != `{"default":"global","gemini-2.0-flash":"europe-west2"}` {
+			t.Fatalf("vertex region freeze = %q", subs[i].VertexRegion)
+		}
+	}
+	// anthropic 行不存在（带 region 的那次提交被整单拒绝）
+	var anthropicRows int64
+	db.Model(&models.SupplyKeyChannel{}).Where("channel_type = ?", "anthropic").Count(&anthropicRows)
+	if anthropicRows != 0 {
+		t.Fatalf("anthropic rows = %d, want 0（提交被拒不应落行）", anthropicRows)
+	}
+}
+
+// 表单边界：mode、single 多行、批量行数上限、标签长度、awsb_proxy 行内 BaseURL。
 func TestSupplyKeysParseAndValidate(t *testing.T) {
-	if _, err := parseSubmitKeys("bogus", "sk-a"); err == nil || !strings.Contains(err.Error(), "mode 只能") {
+	if _, err := parseSubmitKeys("bogus", "openai", "sk-a"); err == nil || !strings.Contains(err.Error(), "mode 只能") {
 		t.Fatalf("bogus mode: err = %v", err)
 	}
-	if _, err := parseSubmitKeys(models.SupplyKeyModeSingle, "sk-a\nsk-b"); err == nil ||
+	if _, err := parseSubmitKeys(models.SupplyKeyModeSingle, "openai", "sk-a\nsk-b"); err == nil ||
 		!strings.Contains(err.Error(), "单个上传只能填一个密钥") {
 		t.Fatalf("single multi-line: err = %v", err)
 	}
-	keys, err := parseSubmitKeys(models.SupplyKeyModeSingle, "{\n  \"key\": \"v\"\n}")
-	if err != nil || len(keys) != 1 {
+	keys, err := parseSubmitKeys(models.SupplyKeyModeSingle, "openai", "{\n  \"key\": \"v\"\n}")
+	if err != nil || len(keys) != 1 || keys[0].Key == "" || keys[0].BaseURL != "" {
 		t.Fatalf("single JSON credential: keys = %v err = %v", keys, err)
 	}
 	many := make([]string, models.SupplyKeyMaxLines+1)
 	for i := range many {
 		many[i] = "sk-" + string(rune('a'+i%26)) + string(rune('0'+i/26))
 	}
-	_, err = parseSubmitKeys(models.SupplyKeyModeBatch, strings.Join(many, "\n"))
+	_, err = parseSubmitKeys(models.SupplyKeyModeBatch, "openai", strings.Join(many, "\n"))
 	if err == nil || !strings.Contains(err.Error(), "一次最多上传 50 把密钥") {
 		t.Fatalf("over cap: err = %v", err)
 	}
-	if _, err = parseSubmitKeys(models.SupplyKeyModeBatch, ""); err == nil ||
+	if _, err = parseSubmitKeys(models.SupplyKeyModeBatch, "openai", ""); err == nil ||
 		!strings.Contains(err.Error(), "请粘贴密钥") {
 		t.Fatalf("empty: err = %v", err)
+	}
+	// awsb_proxy：行内「APIKey<空格|逗号>BaseURL」，白名单外的地址整单拒绝。
+	proxyOK, err := parseSubmitKeys(models.SupplyKeyModeBatch, ChannelValueAwsbProxy,
+		"sk-ant-a https://bedrock-mantle.us-east-1.api.aws\nsk-ant-b,https://bedrock-runtime.eu-west-3.amazonaws.com")
+	if err != nil || len(proxyOK) != 2 ||
+		proxyOK[0].BaseURL != "https://bedrock-mantle.us-east-1.api.aws" ||
+		proxyOK[1].Key != "sk-ant-b" ||
+		proxyOK[1].BaseURL != "https://bedrock-runtime.eu-west-3.amazonaws.com" {
+		t.Fatalf("awsb_proxy parse: keys = %+v err = %v", proxyOK, err)
+	}
+	if _, err = parseSubmitKeys(models.SupplyKeyModeBatch, ChannelValueAwsbProxy,
+		"sk-ant-a https://evil.example.com"); err == nil || !strings.Contains(err.Error(), "BaseURL 只能是 AWS 官方地址") {
+		t.Fatalf("awsb_proxy foreign base_url: err = %v", err)
+	}
+	if _, err = parseSubmitKeys(models.SupplyKeyModeBatch, ChannelValueAwsbProxy, "sk-ant-a"); err == nil ||
+		!strings.Contains(err.Error(), "每行须为") {
+		t.Fatalf("awsb_proxy missing base_url: err = %v", err)
+	}
+	if _, err = parseSubmitKeys(models.SupplyKeyModeSingle, ChannelValueAwsbProxy, "sk-ant-a\nsk-ant-b"); err == nil ||
+		!strings.Contains(err.Error(), "单个上传只能填一个密钥") {
+		t.Fatalf("awsb_proxy single multi-line: err = %v", err)
+	}
+	// Vertex 单个上传从紧：整体一份 JSON 对象 = 一把；逐行多个服务账号 /
+	// 多行 AIza = 多把，一律拒绝。
+	oneDoc, err := parseSubmitKeys(models.SupplyKeyModeSingle, ChannelValueVertexGemini,
+		"{\n  \"project_id\": \"p\",\n  \"private_key\": \"k\"\n}")
+	if err != nil || len(oneDoc) != 1 {
+		t.Fatalf("vertex single pretty json: keys = %v err = %v", oneDoc, err)
+	}
+	if _, err = parseSubmitKeys(models.SupplyKeyModeSingle, ChannelValueVertexGemini,
+		"{\"project_id\":\"a\"}\n{\"project_id\":\"b\"}"); err == nil ||
+		!strings.Contains(err.Error(), "单个上传只能填一个密钥") {
+		t.Fatalf("vertex single multi json lines: err = %v", err)
+	}
+	if _, err = parseSubmitKeys(models.SupplyKeyModeSingle, ChannelValueVertexClaude,
+		"AIza-a\nAIza-b"); err == nil ||
+		!strings.Contains(err.Error(), "单个上传只能填一个密钥") {
+		t.Fatalf("vertex single multi api keys: err = %v", err)
 	}
 	if _, err = validSubmitLabel(strings.Repeat("标", models.SupplyKeyLabelMax+1)); err == nil ||
 		!strings.Contains(err.Error(), "标签须为") {
@@ -643,14 +842,14 @@ func TestSupplyKeysListAndChannels(t *testing.T) {
 	ctx := context.Background()
 	// 提交一：三把密钥 → 3 个任务；提交二：一把 → 1 个任务
 	res1, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b\nsk-c", RequestID: "req-1", Label: "七月批次",
 	})
 	if err != nil {
 		t.Fatalf("submit 1: %v", err)
 	}
 	res2, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeSingle,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle,
 		Key: "sk-d", RequestID: "req-2",
 	})
 	if err != nil {

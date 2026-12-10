@@ -7,11 +7,12 @@ import (
 	"gorm.io/gorm"
 
 	adminmodels "go-admin/app/admin/models"
-	"go-admin/app/nasub/models"
 	common "go-admin/common/models"
 )
 
-// 标记结算迁移：锚点表、写端点、按钮与授权一次落齐，重放无害。
+// 标记结算迁移：锚点表、写端点、按钮与授权一次落齐，重放无害。锚点已于
+// 1854000000000 退役（运行时模型删除），这里 AutoMigrate 用迁移文件内的
+// legacy 快照结构——1851000000000 当时建的表长什么样，只有它知道。
 func TestNasubSettlementMarkMigration(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	if err != nil {
@@ -20,7 +21,7 @@ func TestNasubSettlementMarkMigration(t *testing.T) {
 	if err := db.AutoMigrate(
 		&adminmodels.SysApi{}, &adminmodels.SysMenu{}, &adminmodels.SysRole{},
 		&common.Migration{},
-		&models.SettlementMark{},
+		&legacySettlementMark{},
 	); err != nil {
 		t.Fatalf("migrate base: %v", err)
 	}
@@ -63,11 +64,11 @@ func TestNasubSettlementMarkMigration(t *testing.T) {
 	}
 
 	// ---- 锚点表：唯一索引在位（一供应商一行） ----
-	if err := db.Create(&models.SettlementMark{SupplierUserId: 101, SettledThrough: "2026-12-08",
+	if err := db.Create(&legacySettlementMark{SupplierUserId: 101, SettledThrough: "2026-12-08",
 		SettledUsage: 1, SettledAmount: 1, MarkedBy: 1, MarkedAt: 1}).Error; err != nil {
 		t.Fatalf("seed mark: %v", err)
 	}
-	dup := models.SettlementMark{SupplierUserId: 101, SettledThrough: "2026-12-09"}
+	dup := legacySettlementMark{SupplierUserId: 101, SettledThrough: "2026-12-09"}
 	if err := db.Create(&dup).Error; err == nil {
 		t.Fatalf("duplicate mark row accepted, want unique index rejection")
 	}

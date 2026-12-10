@@ -168,8 +168,8 @@
           <el-table-column v-if="selection" type="selection" width="45" />
           <slot />
           <!--
-            The pinned action column is rendered here rather than by each page, so the
-            class the nowrap rule needs cannot be misspelled or forgotten. Pages that
+            The pinned action column is rendered here rather than by each page, so
+            the class the nowrap rule needs cannot be misspelled or forgotten. Pages that
             wrote it themselves used at least two different class conventions, none of
             them documented, and getting it wrong wraps the cell -- which changes the
             row height of the pinned column only, so the pinned rows stop lining up
@@ -179,16 +179,16 @@
             v-if="$slots.actions"
             :label="$t('common.actions')"
             fixed="right"
-            :width="actionsWidth"
+            :width="actionsWidth ?? (autoActionsWidth || 120)"
             class-name="pro-table__actions"
           >
             <!--
-              The fit is per button, not per row: ActionsCell measures the
-              page's buttons as they render, keeps the prefix that fits inline,
-              and puts only the rest behind a 「更多」 flyout. Before this,
-              anything past the width was clipped by the cell's ellipsis and
-              simply unreachable -- a button users cannot click is worse than a
-              column they have to scroll for.
+              The fit is by button count, not by width: up to three actions render
+              flat, a longer run keeps the first three inline and folds the rest
+              into the 「更多」 flyout. The column width itself is measured off
+              these rows (ActionsCell reports each row's needs; the widest wins),
+              so pages size nothing and no run can be clipped -- a page may still
+              pin `actionsWidth` by hand when it knows better.
             -->
             <template #default="scope">
               <ActionsCell :scope="scope">
@@ -257,11 +257,11 @@
 </template>
 
 <script setup lang="ts" generic="TRow extends object, TQuery extends object">
-import { ref, computed, watch, useSlots, type Ref } from 'vue'
+import { ref, reactive, computed, watch, useSlots, provide, type Ref } from 'vue'
 import { ElCard } from 'element-plus'
 import { ArrowDown, Plus, Refresh, Search } from '@element-plus/icons-vue'
 import Pagination from '@/components/Pagination/index.vue'
-import ActionsCell from './ActionsCell'
+import ActionsCell, { PROTABLE_ACTIONS_REGISTRY } from './ActionsCell'
 import MobileCards from './MobileCards.vue'
 import { readCardColumns } from './columns'
 import { searchFieldSpans, colsFor, collapseTo } from './search'
@@ -314,10 +314,11 @@ const props = withDefaults(defineProps<{
    */
   paginated?: boolean
   /**
-   * Width of the action column. Two text buttons need about 120px. Keep it
-   * tight: this column is pinned, so whatever it takes is taken from the
-   * columns that have to scroll past it. A floor, not a promise -- actions a
-   * row cannot fit collapse into its 「更多」 menu rather than being clipped.
+   * Width of the action column. Left unset (the norm), the column measures
+   * itself off the rendered rows -- the widest visible action run plus the
+   * cell padding -- so pages size nothing and no run gets clipped. Pass a
+   * number only to pin it by hand when the measurement would be wrong for a
+   * reason the component cannot see.
    */
   actionsWidth?: number | string
   /**
@@ -340,13 +341,30 @@ const props = withDefaults(defineProps<{
   selection: false,
   rowKey: '',
   paginated: true,
-  actionsWidth: 120,
+  actionsWidth: undefined,
   panels: true
 })
 
 const tableRef = ref()
 const rootRef = ref<HTMLElement>()
 const panelWidth = useElementWidth(rootRef)
+
+// ---- 动作列宽自适应：各行动作单元格实测上报，取最大值当列宽 ----
+const actionWidths = reactive(new Map<number, number>())
+let actionSeq = 0
+provide(PROTABLE_ACTIONS_REGISTRY, {
+  register: () => ++actionSeq,
+  update: (id: number, width: number) => {
+    if (width > 0) actionWidths.set(id, width)
+    else actionWidths.delete(id)
+  },
+  unregister: (id: number) => actionWidths.delete(id)
+})
+const autoActionsWidth = computed(() => {
+  let max = 0
+  actionWidths.forEach(w => { if (w > max) max = w })
+  return max
+})
 
 /**
  * resetQuery drops the sort key from the query, but the header keeps drawing

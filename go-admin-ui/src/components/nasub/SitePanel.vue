@@ -7,7 +7,7 @@
       <el-col :span="24" :xs="24">
         <!-- 三个动作（修改/测试连接/推送规则）按 12px 间距 + 触发器实测
              需要 ~270px：190 曾把它们折进「更多」，推送规则入口从此看不见 -->
-        <ProTable :table="table" row-key="id" :actions-width="270">
+        <ProTable :table="table" row-key="id">
           <template #search>
             <el-form-item :label="$t('nasub.site.searchName')">
               <el-input v-model="table.query.name" clearable :placeholder="$t('nasub.site.namePh')" />

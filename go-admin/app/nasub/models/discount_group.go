@@ -12,8 +12,7 @@ const (
 	DiscountGroupItemsMax = 500
 	DiscountGroupRateMin  = 0
 	DiscountGroupRateMax  = 99
-	// DiscountGroupNumberMin/Max 是优先级与权重的共用界：两个字段都是仅登记
-	// 展示的备注性整数（不参与排序与选用），界放宽到四位数即可。
+	// DiscountGroupNumberMin/Max 是优先级与权重的共用界。
 	DiscountGroupNumberMin = 0
 	DiscountGroupNumberMax = 9999
 )
@@ -21,14 +20,13 @@ const (
 // DiscountGroup 是一个折扣分组（nasub_discount_group，「配置与运维 · 折扣
 // 分组」页）：命名的逐模型折扣目录——组下每 (渠道类型, 模型) 至多一项，
 // 没设折扣的模型不在组内（明细视图里与模型目录并集后以「无折扣」示人）。
-// Enabled 是选用开关，停用即整组退出选用范围，不删行。Priority 与 Weight
-// 是备注性数值（仅登记展示，不参与排序与选用），留给运营侧手工标注。
+// Enabled 是选用开关。Priority 与 Weight 都随新上传的渠道配置冻结下发。
 type DiscountGroup struct {
 	models.Model
 	Name        string `gorm:"size:64;uniqueIndex;comment:分组名称"` // 一名分组全局唯一
 	Enabled     bool   `gorm:"default:true;comment:启用"`
-	Priority    int    `gorm:"default:0;comment:优先级"` // 备注性数值，仅登记展示
-	Weight      int    `gorm:"default:0;comment:权重"`   // 备注性数值，仅登记展示
+	Priority    int    `gorm:"default:0;comment:优先级"`
+	Weight      int    `gorm:"default:0;comment:权重"`  // 随新上传冻结进渠道下发
 	UpdatedName string `gorm:"size:64;comment:最近修改人"` // 写路径随手冗余，免 join sys_user
 	models.ControlBy
 	models.ModelTime

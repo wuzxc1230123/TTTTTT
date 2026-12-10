@@ -1,20 +1,24 @@
 package dto
 
 // SupplyKeyCreateReq 上传密钥的表单：channelType 须在启用目录内且有类型码；
-// key 是原始文本（single 整段一把，batch 逐行拆）；label 留空 = 服务端自动
-// 生成；group 是分组过滤（空 = 该分类全部接收分组，非空须在命中规则的分
-// 组名单内）；models 是模型范围（空 = 全部可推模型，逐项须在分类启用名单
-// 内——只能从启用站点启用的渠道的可推模型里选）；rpm 是 RPM 保护上限
-// （0 = 不限，随渠道 setting 冻结下发）；condition/remark 是提交级元数据
-// （号况/备注，落本系统，不进站点渠道）；requestId 是客户端幂等键（UUID），
-// 重试重发靠它挡重复建行。
+// key 是原始文本（single 整段一把，batch 逐行拆；awsb_proxy 行内联
+// 「APIKey<空格|逗号>BaseURL」，BaseURL 走官方域白名单）；label 留空 =
+// 服务端自动生成；group 是分组过滤（空 = 该分类全部接收分组，非空须在命
+// 中规则的分组名单内）；models 是必填模型范围（至少一项，逐项须在
+// 分类启用名单内——只能从启用站点启用的渠道的可推模型里选）；tpm/rpm 是
+// TPM/RPM 速率保护上限（0 = 不限，随渠道 setting 冻结下发）；region 是
+// 部署地区（仅 Vertex 分类接受：纯区域字符串 = 全模型默认，或 JSON 形态
+// {"default":...,"模型":"区域"} = 按模型专用区域，随渠道 other 冻结下发）；
+// remark 是提交级元数据（落本系统，不进站点渠道）；requestId 是客户端幂
+// 等键（UUID），重试重发靠它挡重复建行。
 type SupplyKeyCreateReq struct {
 	ChannelType string   `json:"channelType"`
 	Label       string   `json:"label"`
 	Group       string   `json:"group"`
 	Models      []string `json:"models"`
+	Tpm         int      `json:"tpm"`
 	Rpm         int      `json:"rpm"`
-	Condition   string   `json:"condition"`
+	Region      string   `json:"region"`
 	Remark      string   `json:"remark"`
 	Mode        string   `json:"mode"` // single / batch
 	Key         string   `json:"key"`
@@ -74,31 +78,41 @@ type SupplyKeyGetPageReq struct {
 	ChannelType string `form:"channelType"`
 	Label       string `form:"label"`
 	Owner       int    `form:"owner"`
+	Supplier    string `form:"supplier"`
 }
 
 // AdminSupplyKeyGetPageReq 后台「密钥管理」清单搜索：工作台口径之上加
 // 提交人用户名模糊过滤（owner）；可见域在路由层（SupplierGuard 挡供应商）。
 type AdminSupplyKeyGetPageReq struct {
-	Pagination  `search:"-"`
-	ChannelType string `form:"channelType"`
-	Label       string `form:"label"`
-	Owner       string `form:"owner"`
+	IncludeChildren bool `form:"includeChildren"`
+	OwnerId         int  `form:"ownerId" binding:"omitempty,min=1"`
+	Pagination      `search:"-"`
+	ChannelType     string `form:"channelType"`
+	Label           string `form:"label"`
+	Owner           string `form:"owner"`
 }
 
 // SupplyKeyItem 一行提交（按 submit_id 聚合）：标签、分类、密钥数、渠道
 // 任务的推进计数与用量聚合（同步抄回的消费日志汇总）。
 type SupplyKeyItem struct {
-	SubmitId     string `json:"submitId"`
-	Label        string `json:"label"`
-	ChannelType  string `json:"channelType"`
-	KeyCount     int    `json:"keyCount"`
-	Tasks        int    `json:"tasks"`
-	Pending      int    `json:"pending"`
-	Pushed       int    `json:"created"`
-	Failed       int    `json:"failed"`
-	CreatedAt    int64  `json:"createdAt"`    // 首把密钥的落库时间（unix 秒）
-	KeyUpdatedAt int64  `json:"keyUpdatedAt"` // 换钥时间（0 = 未换过）
-	Status       int    `json:"status"`       // 1 启用 / 2 停用（聚合口径：全批启用才算启用）
+	OwnerIsSubSupplier bool     `json:"ownerIsSubSupplier"`
+	KeysMasked         []string `json:"keysMasked"`
+	PushModels         []string `json:"pushModels"`
+	SubmitId           string   `json:"submitId"`
+	Label              string   `json:"label"`
+	ChannelType        string   `json:"channelType"`
+	KeyCount           int      `json:"keyCount"`
+	Tasks              int      `json:"tasks"`
+	Pending            int      `json:"pending"`
+	Pushed             int      `json:"created"`
+	Failed             int      `json:"failed"`
+	CreatedAt          int64    `json:"createdAt"`    // 首把密钥的落库时间（unix 秒）
+	KeyUpdatedAt       int64    `json:"keyUpdatedAt"` // 换钥时间（0 = 未换过）
+	// UpdatedAt 是本批的最后更新时间（密钥主表行与渠道子表行取大，unix
+	// 秒）——批次任何一动（停启/换钥/推进/对账）都算，清单的时间列按它
+	// 说话
+	UpdatedAt int64 `json:"updatedAt"`
+	Status    int   `json:"status"` // 1 启用 / 2 停用（聚合口径：全批启用才算启用）
 	// KeyIds 是本批密钥主表行的 id（生命周期操作定位用——一行一把密钥，
 	// 停用/撤下等批量操作由前端按 ids 逐把下发）
 	KeyIds []int `json:"keyIds"`
@@ -150,6 +164,17 @@ type SupplyKeyChannelItem struct {
 	LastError       string `json:"lastError"`
 	UpdatedAt       int64  `json:"updatedAt"` // unix 秒
 
+	// KeyMasked 是本行密钥的脱敏展示（首 4 + **** + 尾 4）：明细弹窗给人
+	// 对行用的，明文永不回显——解封失败留空（展示列不让坏数据炸掉清单）
+	KeyMasked string `json:"keyMasked"`
+	// ReqSuccess/ReqFailed 是本行站点渠道的请求成败计数（日志口径：消费
+	// 日志数成功、错误日志数失败，保留期 30 天即统计窗口）；SuccessRate
+	// 是百分数 0~100（两计数都为 0 时为 0，前端按总数显示 —）。聚批渠
+	// 道共享站点渠道，行上的数与同伴行同值
+	ReqSuccess  int64   `json:"reqSuccess"`
+	ReqFailed   int64   `json:"reqFailed"`
+	SuccessRate float64 `json:"successRate"`
+
 	WantStatus      int   `json:"wantStatus"`
 	StatusDirty     bool  `json:"statusDirty"`
 	Excluded        bool  `json:"excluded"` // 已摘出站点钥串（聚批渠道的逐钥停用）
@@ -171,6 +196,9 @@ type SupplyKeyChannelItem struct {
 // 页）：跨提交跨站点的所有渠道行。state 过滤（五态；空 = 全部）、站点、
 // 分类精确，提交标签模糊。
 type AdminSupplyKeyChannelGetReq struct {
+	Status      string `form:"status"`
+	SiteName    string `form:"siteName"`
+	Identifier  string `form:"identifier"`
 	State       string `form:"state"`
 	SiteId      int    `form:"siteId"`
 	ChannelType string `form:"channelType"`
@@ -211,21 +239,24 @@ type SupplyKeyLogItem struct {
 	CreatedAt        int64   `json:"createdAt"` // 站点请求时间（unix 秒）
 }
 
-// ---- 请求日志管理（全局平铺明细，续页游标）：与 SupplyKeyLogGetReq 的
+// ---- 请求日志（全局平铺明细，续页游标）：与 SupplyKeyLogGetReq 的
 // 分页形态刻意不同——日志表不给总数（数大范围的行数正是日志表不该跑的
 // 查询），续页靠游标三件套。----
 
-// AdminLogGetReq 全局请求日志搜索（两个入口共用：后台「请求日志管理」
+// AdminLogGetReq 全局请求日志搜索（两个入口共用：后台「请求日志」
 // 与工作台「请求日志」）：start/end 必填（unix 秒，左闭右开），单次最多
 // 30 天（同保留期）；label 模糊（批次标签）、modelName 精确、owner 提交
 // 人 user id 精确（0 = 全部——工作台面在家族可见集内收窄，后台面全库）；
 // limit 默认 20、上限 200。
 type AdminLogGetReq struct {
-	Start     int64  `form:"start"`
-	End       int64  `form:"end"`
-	Label     string `form:"label"`
-	ModelName string `form:"modelName"`
-	Owner     int    `form:"owner"`
+	FamilyOwner int    `form:"familyOwner"`
+	ChannelType string `form:"channelType"`
+	Supplier    string `form:"supplier"`
+	Start       int64  `form:"start"`
+	End         int64  `form:"end"`
+	Label       string `form:"label"`
+	ModelName   string `form:"modelName"`
+	Owner       int    `form:"owner"`
 
 	// 游标三件套 = 上一页最后一行的排序键（created_at/log_id/site_id 均
 	// 倒序），第一页不带（0 值）。
@@ -246,20 +277,24 @@ type AdminLogCursor struct {
 // AdminLogItem 一行有归属的消费日志（全局清单）：批次（标签/主表行）与
 // 提交人随行——比密钥管理页按提交收窄的明细多了「这行属于谁」的定位。
 type AdminLogItem struct {
-	SiteId           int64   `json:"siteId"`
-	SiteName         string  `json:"siteName"`
-	LogId            int64   `json:"logId"` // 站点日志 id（行身份，与 siteId/createdAt 构成幂等键）
-	SupplyKeyId      int     `json:"supplyKeyId"`
-	SupplyLabel      string  `json:"supplyLabel"`
-	OwnerUserId      int     `json:"ownerUserId"`
-	OwnerName        string  `json:"ownerName"` // 提交人用户名（用户已删给 u<id>）
-	ModelName        string  `json:"modelName"`
-	PromptTokens     int64   `json:"promptTokens"`
-	CompletionTokens int64   `json:"completionTokens"`
-	Quota            int64   `json:"quota"` // 站点原始配额（不换算）
-	QuotaUsd         float64 `json:"quotaUsd"`
-	UseTime          int64   `json:"useTime"`
-	CreatedAt        int64   `json:"createdAt"` // 站点请求时间（unix 秒）
+	PushModels         []string `json:"pushModels"`
+	ChannelType        string   `json:"channelType"`
+	ChannelTypeName    string   `json:"channelTypeName"`
+	OwnerIsSubSupplier bool     `json:"ownerIsSubSupplier"`
+	SiteId             int64    `json:"siteId"`
+	SiteName           string   `json:"siteName"`
+	LogId              int64    `json:"logId"` // 站点日志 id（行身份，与 siteId/createdAt 构成幂等键）
+	SupplyKeyId        int      `json:"supplyKeyId"`
+	SupplyLabel        string   `json:"supplyLabel"`
+	OwnerUserId        int      `json:"ownerUserId"`
+	OwnerName          string   `json:"ownerName"` // 提交人用户名（用户已删给 u<id>）
+	ModelName          string   `json:"modelName"`
+	PromptTokens       int64    `json:"promptTokens"`
+	CompletionTokens   int64    `json:"completionTokens"`
+	Quota              int64    `json:"quota"` // 站点原始配额（不换算）
+	QuotaUsd           float64  `json:"quotaUsd"`
+	UseTime            int64    `json:"useTime"`
+	CreatedAt          int64    `json:"createdAt"` // 站点请求时间（unix 秒）
 }
 
 // AdminLogPage 一页明细：时间倒序；next 为下一页游标（null = 没有了）。
@@ -299,11 +334,6 @@ type SupplyKeyChannelStatusReq struct {
 type SupplyKeyContentReq struct {
 	Id  int    `json:"id"`
 	Key string `json:"key"`
-}
-
-// SupplyKeyIdReq 定位一把密钥（撤下/配置重推）。
-type SupplyKeyIdReq struct {
-	Id int `json:"id"`
 }
 
 // SupplyKeyRowTestReq 测一个渠道子行（new-api 渠道测试，真实模型调用）。

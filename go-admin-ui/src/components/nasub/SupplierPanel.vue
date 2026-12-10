@@ -5,7 +5,7 @@
 
     <el-row :gutter="16">
       <el-col :span="24" :xs="24">
-        <ProTable :table="table" row-key="id" :actions-width="80">
+        <ProTable :table="table" row-key="id">
           <template #search>
             <el-form-item :label="$t('nasub.supplier.searchKeyword')">
               <el-input v-model="table.query.keyword" clearable :placeholder="$t('nasub.supplier.keywordPh')" />
@@ -60,7 +60,12 @@
           </el-table-column>
 
           <template #actions="{ row }">
+            <el-button link type="primary" @click="openKeys(row)">{{ $t('nasub.keysPortal.manage') }}</el-button>
+            <el-button link type="primary" @click="openLogs(row)">{{ $t('nasub.requestLogs.title') }}</el-button>
             <el-button link type="primary" @click="openSettle(row)">{{ $t('nasub.supplier.settle') }}</el-button>
+            <el-button link type="primary" @click="openSettle(row, 'orders')">
+              {{ $t('nasub.supplier.settleOrders') }}
+            </el-button>
             <el-button link type="primary" @click="openEdit(row)">{{ $t('common.edit') }}</el-button>
           </template>
 
@@ -70,6 +75,14 @@
         </ProTable>
       </el-col>
     </el-row>
+
+    <el-dialog v-model="keys.visible" :title="`${$t('nasub.keysPortal.manage')} · ${keys.row?.username || ''}`" width="90%" append-to-body destroy-on-close>
+      <KeysAdminPanel v-if="keys.visible && keys.row" :key="keys.row.id" :owner-id="keys.row.id" include-children />
+    </el-dialog>
+
+    <el-dialog v-model="logs.visible" :title="`${$t('nasub.requestLogs.title')} · ${logs.row?.username || ''}`" width="90%" append-to-body destroy-on-close>
+      <AdminRequestLogsPanel v-if="logs.visible && logs.row" :key="logs.row.id" :owner-id="logs.row.id" include-children />
+    </el-dialog>
 
     <!-- 添加/编辑共用弹窗：用户名/昵称/密码/折扣分组；角色由服务端固定为
          默认「供应商」，表单里没有角色位。编辑时用户名不可改（登录身份），
@@ -131,7 +144,7 @@
     </el-dialog>
 
     <!-- 结算：该供应商的日账单（按天按模型自动出账，只读；明细在弹窗里展开） -->
-    <SupplierSettlementsDialog v-model:visible="settle.visible" :supplier="settle.row" />
+    <SupplierSettlementsDialog v-model:visible="settle.visible" :supplier="settle.row" :initial-tab="settle.tab" />
   </div>
 </template>
 
@@ -142,6 +155,8 @@ import type { FormInstance, FormRules } from 'element-plus'
 import { ElMessage } from 'element-plus'
 
 import ProTable from '@/components/ProTable/index.vue'
+import KeysAdminPanel from '@/components/nasub/KeysAdminPanel.vue'
+import AdminRequestLogsPanel from '@/components/nasub/AdminRequestLogsPanel.vue'
 import DateCell from '@/components/DateCell/index.vue'
 import SupplierSettlementsDialog from '@/components/nasub/SupplierSettlementsDialog.vue'
 import { useTable } from '@/composables'
@@ -185,6 +200,16 @@ async function loadGroups() {
   }
 }
 
+const keys = reactive<{ visible: boolean; row: SupplierItem | null }>({ visible: false, row: null })
+function openKeys(row: SupplierItem) {
+  keys.row = row
+  keys.visible = true
+}
+const logs = reactive<{ visible: boolean; row: SupplierItem | null }>({ visible: false, row: null })
+function openLogs(row: SupplierItem) {
+  logs.row = row
+  logs.visible = true
+}
 const saving = ref(false)
 // 启停按行显示 busy：共享 saving 会把全部行的开关一起禁用，看不出哪行在忙
 const pendingRows = ref<Set<number>>(new Set())
@@ -293,10 +318,13 @@ async function toggleStatus(row: SupplierItem) {
   }
 }
 
-// ---- 结算（行上弹窗）：该供应商的日账单 ----
-const settle = reactive<{ visible: boolean; row: SupplierItem | null }>({ visible: false, row: null })
-function openSettle(row: SupplierItem) {
+// ---- 结算（行上弹窗）：家族口径的日账单与结算单（tab 选落哪一页签）----
+const settle = reactive<{ visible: boolean; row: SupplierItem | null; tab: 'bills' | 'orders' }>({
+  visible: false, row: null, tab: 'bills'
+})
+function openSettle(row: SupplierItem, tab: 'bills' | 'orders' = 'bills') {
   settle.row = row
+  settle.tab = tab
   settle.visible = true
 }
 

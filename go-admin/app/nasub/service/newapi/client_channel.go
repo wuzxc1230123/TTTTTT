@@ -31,7 +31,10 @@ type Extra struct {
 
 // ChannelInput is the channel object of POST /api/channel/.
 type ChannelInput struct {
-	Setting  string `json:"setting,omitempty"`
+	Setting string `json:"setting,omitempty"`
+	// Other 是渠道的杂项配置：vertex 分类上是部署地区（纯区域字符串或
+	// {"default":...,"模型":...} JSON，站点侧 GetModelRegion 解析）。
+	Other    string `json:"other,omitempty"`
 	Type     int    `json:"type"`
 	Key      string `json:"key"`
 	Name     string `json:"name"`

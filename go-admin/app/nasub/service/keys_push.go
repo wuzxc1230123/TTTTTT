@@ -264,18 +264,24 @@ func (e *KeyPush) ProcessGroup(ctx context.Context, siteId, ruleId int) {
 		keyById[keyRows[i].Id] = keyRows[i]
 	}
 
-	// 分流聚批：冻结阈值切块——1 一行一块（单钥渠道），N 连续 N 行一块
-	// （一个多钥渠道，块内各行共享站点渠道 id 与块首行的推送名）。
-	split := owned[0].Split
-	if split < 1 {
-		split = 1
-	}
-	for start := 0; start < len(owned); start += split {
-		end := start + split
-		if end > len(owned) {
-			end = len(owned)
+	// 按钥数攒批（每个推送规则独立计数）：一把密钥命中该规则记 1，跨提交
+	// 凑满冻结阈值的一整块才冲——pushChunk 建一条 multi_to_single 渠道装
+	// 下块内全部钥。块配置整包沿用块首行（模型/速率/分组/优先级/权重/地
+	// 区/地址，与渠道名同源）。不足阈值的尾块攒着等：不推、不罚（攒批是
+	// 设计不是错误），下一次有钥匙到达（Redis 计数到阈值 kick，或 sweep
+	// 轮到）凑满即冲。重建/补推的行由生命周期路径落 split=1——恢复不是
+	// 攒批，启用一把钥不能等一个可能永不到来的伙伴凑数。
+	start := 0
+	for start < len(owned) {
+		size := max(1, owned[start].Split)
+		if start+size > len(owned) {
+			break // 尾块不足阈值：攒着等
 		}
-		e.pushChunk(ctx, client, site.Id, ct.TypeCode, owned[start:end], keyById, box)
+		e.pushChunk(ctx, client, site.Id, ct.TypeCode, owned[start:start+size], keyById, box)
+		start += size
+	}
+	if start < len(owned) {
+		e.holdBack(owned[start:])
 	}
 }
 
@@ -301,7 +307,10 @@ func (e *KeyPush) pushChunk(ctx context.Context, client *newapi.Client, siteId i
 		}
 		keys = append(keys, string(plain))
 		valid = append(valid, chunk[i])
-		label = kr.Label
+		// 块首有效行的标签：跨提交聚批时渠道名与标签同源于块首
+		if label == "" {
+			label = kr.Label
+		}
 		// 主表已停用的密钥：渠道按停用建——停用发生在推送前时，SetStatus
 		// 的脏标记只打建成行，这里不尊重它，pending 行就会建成启用渠道
 		if kr.Status == models.SupplyKeyStatusOff {
@@ -319,11 +328,20 @@ func (e *KeyPush) pushChunk(ctx context.Context, client *newapi.Client, siteId i
 	creq := newapi.CreateRequest{
 		Mode: "single",
 		Channel: newapi.ChannelInput{
-			Type: typeCode, Key: keys[0], Setting: fmt.Sprintf(`{"rpm":%d}`, chunk[0].Rpm),
-			Name: chunk[0].ChannelName, BaseURL: "",
+			Type: typeCode, Key: keys[0],
+			Setting: fmt.Sprintf(`{"tpm":%d,"rpm":%d}`, chunk[0].Tpm, chunk[0].Rpm),
+			Other:   chunk[0].VertexRegion,
+			Name:    chunk[0].ChannelName, BaseURL: chunk[0].BaseURL,
 			Models: strings.Join(modelNames, ","), Group: chunk[0].GroupName,
 			Status: status, Remark: chunk[0].Remark, Extra: newapi.Extra{Tag: label},
 		},
+	}
+	if priority := chunk[0].Priority; priority != nil {
+		creq.Channel.Priority = int64(*priority)
+	}
+	// 权重同法冻结下发：旧记录（列出现前落库）没有冻结值就不带，走站点默认
+	if weight := chunk[0].Weight; weight != nil {
+		creq.Channel.Weight = *weight
 	}
 	if len(keys) > 1 {
 		creq.Mode = "multi_to_single"
@@ -430,6 +448,17 @@ func (e *KeyPush) pause(rows []models.SupplyKeyChannel, reason string) {
 			"last_error":      clipErr(reason),
 		}, "paused")
 	}
+}
+
+// holdBack 让凑不满阈值的尾块回 pending 攒批等待：不推不罚——攒批是设计
+// 不是错误，不动 last_error（那列只装失败原因）。next_attempt_at 归 now，
+// 下一次 kick/sweep 立刻重判；等待行每轮被重认领再让路的代价是两次小
+// UPDATE，换冲刷零延迟。
+func (e *KeyPush) holdBack(rows []models.SupplyKeyChannel) {
+	e.applyChunk(rows, map[string]interface{}{
+		"state":           models.SupplyKeyChannelPending,
+		"next_attempt_at": e.now(),
+	}, "holdback")
 }
 
 // applyChunk 把一份 updates 落到块内各行，失败记日志（best effort：行已经
@@ -709,7 +738,7 @@ func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteI
 	}
 	// ---- 配置 ----
 	if row.ConfigDirty {
-		err := client.UpdateChannel(ctx, *row.NewapiChannelId, row.ChannelName, frozenModelsCSV(row.Models))
+		err := client.UpdateChannel(ctx, *row.NewapiChannelId, row.ChannelName, frozenModelsCSV(row.Models), row.Priority)
 		ReportSite(siteId, err == nil, time.Unix(now, 0))
 		switch {
 		case err == nil:

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -70,7 +71,7 @@ func TestKeyFamilyScope(t *testing.T) {
 	s := keySvcOf(db)
 	ctx := context.Background()
 	if _, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeSingle, Key: "sk-a", RequestID: "req-f1",
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-a", RequestID: "req-f1",
 	}); err != nil {
 		t.Fatalf("submit: %v", err)
 	}
@@ -115,7 +116,7 @@ func TestKeyLifecycleStatus(t *testing.T) {
 
 	s := keySvcOf(db)
 	if _, err := s.Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b", RequestID: "req-st",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -179,7 +180,7 @@ func TestAdminChannelStatus(t *testing.T) {
 	s := keySvcOf(db)
 	ctx := context.Background()
 	if _, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b\nsk-c", RequestID: "req-cst",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -301,7 +302,7 @@ func TestAdminChannelStatus(t *testing.T) {
 
 	// 拒绝面：未建成（pending）、站点侧已删、不存在
 	if _, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeSingle, Key: "sk-z", RequestID: "req-cst2",
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-z", RequestID: "req-cst2",
 	}); err != nil {
 		t.Fatalf("upload2: %v", err)
 	}
@@ -340,7 +341,7 @@ func TestKeyStatusRollupAndRevive(t *testing.T) {
 	// 三把密钥三行：key 1 行转 failed（都报错）；key 2 行保持 pending
 	// （在途）；key 3 行建成
 	if _, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b\nsk-c", RequestID: "req-rv",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -399,7 +400,7 @@ func TestKeyChannelUsage(t *testing.T) {
 	s := keySvcOf(db)
 	ctx := context.Background()
 	if _, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b", RequestID: "req-cu",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -463,7 +464,7 @@ func TestKeyStatusSyncPush(t *testing.T) {
 	s := keySvcOf(db)
 	ctx := context.Background()
 	if _, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeSingle, Key: "sk-a", RequestID: "req-sp",
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-a", RequestID: "req-sp",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
 	}
@@ -491,8 +492,12 @@ func TestKeyStatusSyncPush(t *testing.T) {
 			t.Fatalf("row %d = dirty %v want %d cached %d", i, row.StatusDirty, row.WantStatus, row.CachedStatus)
 		}
 	}
-	f1.mu.Lock(); n1 := f1.sets; f1.mu.Unlock()
-	f2.mu.Lock(); n2 := f2.sets; f2.mu.Unlock()
+	f1.mu.Lock()
+	n1 := f1.sets
+	f1.mu.Unlock()
+	f2.mu.Lock()
+	n2 := f2.sets
+	f2.mu.Unlock()
 	if n1 != 1 || n2 != 1 {
 		t.Fatalf("site SetStatus calls = %d/%d, want 1/1（两站各一次）", n1, n2)
 	}
@@ -538,7 +543,7 @@ func TestStatusDirtyCASKeepsNewerIntent(t *testing.T) {
 	s := keySvcOf(db)
 	ctx := context.Background()
 	if _, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeSingle, Key: "sk-a", RequestID: "req-cas",
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-a", RequestID: "req-cas",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
 	}
@@ -595,7 +600,7 @@ func TestKeyLifecycleChangeKey(t *testing.T) {
 	enabledSiteWithRule(t, db, f.URL, "vip", 2, nil) // split=2：3 把聚 2 块
 
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b\nsk-c", RequestID: "req-ck",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -665,7 +670,7 @@ func TestKeyLifecycleOffline(t *testing.T) {
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b", RequestID: "req-off",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -721,7 +726,7 @@ func TestKeyStateReconcile(t *testing.T) {
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b", RequestID: "req-state",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -762,7 +767,7 @@ func TestKeyTestRow(t *testing.T) {
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeSingle, Key: "sk-a", RequestID: "req-test",
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-a", RequestID: "req-test",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
 	}
@@ -776,7 +781,7 @@ func TestKeyTestRow(t *testing.T) {
 	}
 	// 未建成的行不可测
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeSingle, Key: "sk-z", RequestID: "req-test2",
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-z", RequestID: "req-test2",
 	}); err != nil {
 		t.Fatalf("upload2: %v", err)
 	}
@@ -872,7 +877,7 @@ func TestKeyRepushConfig(t *testing.T) {
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b", RequestID: "req-rp",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -917,7 +922,7 @@ func TestKeyLifecycleRefusalKeepsIntent(t *testing.T) {
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b", RequestID: "req-refuse",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -955,7 +960,7 @@ func TestReconcileStatesClosesWithdrawnOnDeleted(t *testing.T) {
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b", RequestID: "req-gone",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -999,9 +1004,9 @@ func TestAdminKeysListAcrossOwners(t *testing.T) {
 	}
 	s := keySvcOf(db)
 	for i, req := range []dto.SupplyKeyCreateReq{
-		{ChannelType: "anthropic", Mode: models.SupplyKeyModeSingle, Key: "sk-1", RequestID: "req-a21", Label: "alpha 批"},
-		{ChannelType: "anthropic", Mode: models.SupplyKeyModeSingle, Key: "sk-2", RequestID: "req-a22", Label: "beta 批"},
-		{ChannelType: "anthropic", Mode: models.SupplyKeyModeSingle, Key: "sk-3", RequestID: "req-a23", Label: "gamma 批"},
+		{ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-1", RequestID: "req-a21", Label: "alpha 批"},
+		{ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-2", RequestID: "req-a22", Label: "beta 批"},
+		{ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-3", RequestID: "req-a23", Label: "gamma 批"},
 	} {
 		if _, err := s.Create(context.Background(), 21+i, req); err != nil {
 			t.Fatalf("submit %d: %v", i, err)
@@ -1085,7 +1090,7 @@ func TestKeyStatusExcludeWithSiblings(t *testing.T) {
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 2, nil)
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b\nsk-c", RequestID: "req-ex",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -1132,7 +1137,7 @@ func TestKeyStatusRejoinAfterExclude(t *testing.T) {
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 2, nil)
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b\nsk-c", RequestID: "req-rejoin",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -1182,7 +1187,7 @@ func TestChangeKeySkipsExcludedRows(t *testing.T) {
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 2, nil)
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b\nsk-c", RequestID: "req-ck-ex",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -1224,7 +1229,7 @@ func TestEnableAfterRemovalRepends(t *testing.T) {
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	siteId := enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b\nsk-c", RequestID: "req-reup",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -1272,7 +1277,7 @@ func TestExcludeThenOfflineLastActiveRebuilds(t *testing.T) {
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	siteId := enabledSiteWithRule(t, db, f.URL, "vip", 2, nil)
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch,
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
 		Key: "sk-a\nsk-b", RequestID: "req-corner",
 	}); err != nil {
 		t.Fatalf("upload: %v", err)
@@ -1331,12 +1336,12 @@ func TestAdminChannelsList(t *testing.T) {
 	}
 	s := keySvcOf(db)
 	if _, err := s.Create(context.Background(), 21, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeBatch, Key: "sk-a\nsk-b", RequestID: "req-c21", Label: "alpha batch",
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch, Key: "sk-a\nsk-b", RequestID: "req-c21", Label: "alpha batch",
 	}); err != nil {
 		t.Fatalf("submit 21: %v", err)
 	}
 	if _, err := s.Create(context.Background(), 22, dto.SupplyKeyCreateReq{
-		ChannelType: "anthropic", Mode: models.SupplyKeyModeSingle, Key: "sk-c", RequestID: "req-c22", Label: "beta batch",
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-c", RequestID: "req-c22", Label: "beta batch",
 	}); err != nil {
 		t.Fatalf("submit 22: %v", err)
 	}
@@ -1440,5 +1445,46 @@ func TestAdminChannelsList(t *testing.T) {
 	}
 	if count != 3 || len(list) != 1 {
 		t.Fatalf("page 2 = %d/%d, want 3/1", count, len(list))
+	}
+}
+
+func TestKeySupplierTextFilter(t *testing.T) {
+	f := newFakeChannelSite(t)
+	db := lifecycleDB(t)
+	typeCode(t, db, "anthropic", 14)
+	seedModelList(t, db, "anthropic", "claude-opus-4-5")
+	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
+	seedFamily(t, db)
+	for id, name := range map[int]string{7: "main", 8: "child-supplier", 9: "child-outsider"} {
+		if err := db.Table("sys_user").Where("user_id = ?", id).Update("username", name).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := keySvcOf(db)
+	ctx := context.Background()
+	for _, id := range []int{7, 8, 9} {
+		if _, err := s.Create(ctx, id, dto.SupplyKeyCreateReq{ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-test", RequestID: fmt.Sprintf("text-%d", id)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		caller int
+		text   string
+		count  int64
+		sub    bool
+	}{
+		{7, "", 2, false}, {7, "child", 1, true}, {7, "outsider", 0, false}, {7, "missing", 0, false}, {8, "main", 0, false}, {8, "child", 1, true},
+	} {
+		var list []dto.SupplyKeyItem
+		var count int64
+		if err := s.List(ctx, tc.caller, dto.SupplyKeyGetPageReq{Supplier: tc.text}, &list, &count); err != nil {
+			t.Fatal(err)
+		}
+		if count != tc.count {
+			t.Fatalf("caller=%d filter=%q count=%d want=%d", tc.caller, tc.text, count, tc.count)
+		}
+		if count == 1 && list[0].OwnerIsSubSupplier != tc.sub {
+			t.Fatalf("incorrect sub-supplier marker: %+v", list[0])
+		}
 	}
 }

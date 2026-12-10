@@ -5,7 +5,7 @@
 
     <el-row :gutter="16">
       <el-col :span="24" :xs="24">
-        <ProTable :table="table" row-key="id" :actions-width="80">
+        <ProTable :table="table" row-key="id">
           <template #search>
             <el-form-item :label="$t('nasub.subSupplierPortal.searchKeyword')">
               <el-input v-model="table.query.keyword" clearable :placeholder="$t('nasub.subSupplierPortal.keywordPh')" />
@@ -53,6 +53,8 @@
           </el-table-column>
 
           <template #actions="{ row }">
+            <el-button link type="primary" @click="openKeys(row)">{{ $t('nasub.keysPortal.manage') }}</el-button>
+            <el-button link type="primary" @click="openLogs(row)">{{ $t('nasub.requestLogs.title') }}</el-button>
             <el-button link type="primary" @click="openEdit(row)">{{ $t('common.edit') }}</el-button>
           </template>
 
@@ -62,6 +64,14 @@
         </ProTable>
       </el-col>
     </el-row>
+
+    <el-dialog v-model="keysVisible" :title="`${$t('nasub.keysPortal.manage')} · ${keysSupplier?.username || ''}`" width="90%" append-to-body destroy-on-close>
+      <KeysPortalPanel v-if="keysVisible && keysSupplier" :key="keysSupplier.id" :supplier-id="keysSupplier.id" />
+    </el-dialog>
+
+    <el-dialog v-model="logsVisible" :title="`${$t('nasub.requestLogs.title')} · ${logsSupplier?.username || ''}`" width="90%" append-to-body destroy-on-close>
+      <RequestLogsPanel v-if="logsVisible && logsSupplier" :key="logsSupplier.id" portal :supplier-id="logsSupplier.id" />
+    </el-dialog>
 
     <!-- 创建弹窗：用户名/密码必填、昵称可选；角色固定「子供应商」、折扣
          分组继承自己——表单里没有这两样，就不给「可挑选」的错觉 -->
@@ -141,6 +151,8 @@ import type { FormInstance, FormRules } from 'element-plus'
 import { ElMessage } from 'element-plus'
 
 import ProTable from '@/components/ProTable/index.vue'
+import KeysPortalPanel from '@/components/nasub/KeysPortalPanel.vue'
+import RequestLogsPanel from '@/components/nasub/RequestLogsPanel.vue'
 import DateCell from '@/components/DateCell/index.vue'
 import { useTable } from '@/composables'
 import {
@@ -168,7 +180,19 @@ const table = useTable<SubSupplierItem, { keyword?: string; status?: string }>({
   defaultQuery: () => ({ keyword: undefined, status: '2' })
 })
 
+const logsVisible = ref(false)
+const logsSupplier = ref<SubSupplierItem | null>(null)
+function openLogs(row: SubSupplierItem) {
+  logsSupplier.value = row
+  logsVisible.value = true
+}
 const saving = ref(false)
+const keysVisible = ref(false)
+const keysSupplier = ref<SubSupplierItem | null>(null)
+function openKeys(row: SubSupplierItem) {
+  keysSupplier.value = row
+  keysVisible.value = true
+}
 // 启停按行显示 busy：共享 saving 会把全部行的开关一起禁用，看不出哪行在忙
 const pendingRows = ref<Set<number>>(new Set())
 const rowBusy = (id: number) => pendingRows.value.has(id)

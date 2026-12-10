@@ -6,7 +6,7 @@
     <el-row :gutter="16">
       <el-col :span="24" :xs="24">
         <!-- 布局与代理池页同构：搜索面板 + 工具栏走 ProTable 插槽 -->
-        <ProTable :table="table" row-key="id" :actions-width="80">
+        <ProTable :table="table" row-key="id">
           <template #search>
             <el-form-item :label="$t('nasub.broadcast.searchLabel')">
               <el-input v-model="table.query.keyword" clearable :placeholder="$t('nasub.broadcast.keywordPh')" />
