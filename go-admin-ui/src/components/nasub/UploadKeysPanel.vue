@@ -55,8 +55,6 @@
                 :placeholder="$t('nasub.uploadKeys.modelsNone')"
                 multiple
                 filterable
-                collapse-tags
-                collapse-tags-tooltip
                 clearable
               />
               <div class="form-hint">{{ $t('nasub.uploadKeys.modelsHint') }}</div>

@@ -68,8 +68,6 @@
             filterable
             allow-create
             default-first-option
-            collapse-tags
-            collapse-tags-tooltip
             :placeholder="$t('nasub.site.pushRules.groupPh')"
             :loading="groupsLoading"
             class="w-full"
@@ -105,8 +103,6 @@
             filterable
             allow-create
             default-first-option
-            collapse-tags
-            collapse-tags-tooltip
             :placeholder="$t('nasub.site.pushRules.groupPh')"
             :loading="groupsLoading"
             class="w-full"
@@ -230,8 +226,6 @@
               v-model="addModelsForm.picks"
               multiple
               filterable
-              collapse-tags
-              collapse-tags-tooltip
               :loading="catalogLoading"
               :placeholder="$t('nasub.site.pushRules.addModelsPh')"
               class="w-full"
