@@ -150,20 +150,18 @@
               </div>
             </template>
             <template v-else>
-              <!-- AWS 两分类：密钥形式/录入形式选择行——awsb 三选一（AK/SK /
-               Bedrock API Key / 混传），awsb_proxy 二选一（同行内联 / 分开
-               填写），选择驱动占位、格式说明与逐行校验 -->
+              <!-- AWS 统一分类：AK/SK、Bedrock API Key、带 Base URL；
+                   带地址的形式支持同行内联或分开填写。 -->
               <div v-if="isAwsb || isAwsbProxy" class="key-format-row">
                 <span class="key-format-label">
-                  {{ isAwsbProxy ? $t('nasub.uploadKeys.proxyInputForm') : $t('nasub.uploadKeys.keyFormat') }}
+                  {{ $t('nasub.uploadKeys.keyFormat') }}
                 </span>
-                <!-- AWS Bedrock 密钥形式二选一（不支持混传）：AK/SK 或 Bedrock
-                     API Key，选择驱动占位、格式说明与逐行段校验 -->
                 <el-radio-group v-if="isAwsb" v-model="awsbFormat" size="small">
                   <el-radio-button value="aksk">{{ $t('nasub.uploadKeys.awsbAksk') }}</el-radio-button>
                   <el-radio-button value="absk">{{ $t('nasub.uploadKeys.awsbAbsk') }}</el-radio-button>
+                  <el-radio-button value="baseurl">{{ $t('nasub.uploadKeys.awsbBaseUrl') }}</el-radio-button>
                 </el-radio-group>
-                <el-radio-group v-else v-model="proxyInput" size="small">
+                <el-radio-group v-if="isAwsbProxy" v-model="proxyInput" size="small">
                   <el-radio-button value="inline">{{ $t('nasub.uploadKeys.proxyInline') }}</el-radio-button>
                   <el-radio-button value="split">{{ $t('nasub.uploadKeys.proxySplit') }}</el-radio-button>
                 </el-radio-group>
@@ -332,15 +330,22 @@ const inputMode = ref<'file' | 'paste'>('file')
 const vertexFileInput = ref<HTMLInputElement | null>(null)
 const saCount = ref(0)
 const vertexFileBad = ref('')
-// AWS 分类：密钥形式三选一（AK/SK / Bedrock API Key / 混传）；Claude 代理
-// 分类：录入形式二选一（同行内联 / 分开填写 API Key + Base URL——分开填写
-// 提交时拼回同行内联格式，后端零改动）
+// AWS 统一分类的三种密钥形式；带 Base URL 时支持内联与分栏输入。
 const isAwsb = computed(() => selectedType.value?.value === 'awsb')
-const isAwsbProxy = computed(() => selectedType.value?.value === 'awsb_proxy')
+// 保留旧分类识别以兼容升级期间的缓存选项；新目录只有 awsb。
+const isAwsbProxy = computed(() => selectedType.value?.value === 'awsb_proxy' ||
+  (isAwsb.value && awsbFormat.value === 'baseurl'))
 const awsbFormat = ref<AwsbFormat>('aksk')
 const proxyInput = ref<'inline' | 'split'>('inline')
 const proxyKey = ref('')
 const proxyUrl = ref('')
+watch(awsbFormat, () => {
+  keyRaw.value = ''
+  proxyKey.value = ''
+  proxyUrl.value = ''
+  proxyInput.value = 'inline'
+  requestId.value = nextRequestId()
+})
 // 部署地区：默认区域下拉（默认 global）+ 模型专用区域行；上送值与站点侧
 // GetModelRegion 同口径（纯字符串 / {"default":...}）
 const regionDefault = ref('global')
@@ -506,8 +511,8 @@ const activeSegments = computed(() =>
   isAwsb.value ? AWSB_FORMAT_SEGMENTS[awsbFormat.value] : typeTemplate.value.segments
 )
 const typeHint = computed(() => {
-  if (isAwsb.value) {
-    const keys: Record<AwsbFormat, string> = { aksk: 'awsbAksk', absk: 'awsbAbsk' }
+  if (isAwsb.value && !isAwsbProxy.value) {
+    const keys: Record<AwsbFormat, string> = { aksk: 'awsbAksk', absk: 'awsbAbsk', baseurl: 'awsb_proxy' }
     return t(`nasub.uploadKeys.typeHints.${keys[awsbFormat.value]}`)
   }
   if (isAwsbProxy.value) {
@@ -540,7 +545,8 @@ const vertexApikeyHint = computed(() => t('nasub.uploadKeys.vertexApikeyHint'))
 // 逐行校验：awsb 随密钥形式切段数；awsb_proxy 内联走行内 BaseURL 白名单；
 // 其余按模板段数（批量逐行，单个整段一把；JSON 凭据不按行拆，跳过）
 const checkLines = computed(() => {
-  if (typeTemplate.value.proxyLine) {
+  if (isAwsbProxy.value && proxyInput.value === 'split') return []
+  if (isAwsbProxy.value) {
     if (mode.value === 'batch') return scan.value.keys
     const raw = keyRaw.value.trim()
     return raw === '' ? [] : [raw]
@@ -553,7 +559,7 @@ const checkLines = computed(() => {
 })
 const segCheck = computed(() => checkKeySegments(activeSegments.value, checkLines.value))
 const proxyCheck = computed(() =>
-  typeTemplate.value.proxyLine ? checkProxyLines(checkLines.value) : { bad: 0, firstBad: 0 }
+  isAwsbProxy.value ? checkProxyLines(checkLines.value) : { bad: 0, firstBad: 0 }
 )
 
 const modelOptions = computed(() => (selectedType.value?.models ?? []).map(model => ({ label: model, value: model })))

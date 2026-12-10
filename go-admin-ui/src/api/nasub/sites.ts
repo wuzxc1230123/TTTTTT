@@ -19,7 +19,6 @@ export interface SiteItem {
   /** unix 秒 */
   updatedAt: number
   updatedName: string
-  proxy: string
 }
 
 /** 新建/修改表单：凭据按 platform 收敛——token 收 token，login 收 username+password；修改时留空 = 保持原凭据。 */
@@ -30,8 +29,6 @@ export interface SiteControl {
   token?: string
   username?: string
   password?: string
-  /** 出口代理（http(s)/socks5(h)，可含账号密码；空 = 直连） */
-  proxy?: string
 }
 
 /** 站点列表（服务端分页）；name 对站点名称模糊匹配，status 取 enabled / disabled（空 = 全部）。 */

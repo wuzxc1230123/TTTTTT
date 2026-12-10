@@ -204,6 +204,23 @@ describe('UploadKeysPanel', () => {
     expect(mocks.uploadKeys.mock.calls[1][0].channelType).toBe('awsb_proxy')
   })
 
+  it('awsb：选择 Base URL 格式后校验地址，并使用统一分类提交', async() => {
+    const wrapper = await mountPanel()
+    wrapper.findComponent({ ref: 'categorySelect' }).vm.$emit('update:modelValue', 'awsb')
+    await flushPromises()
+    await selectAllModels(wrapper)
+    await pickRadio(wrapper, '.key-format-row', 2)
+    await flushPromises()
+    await keyTextarea(wrapper).setValue('sk-ant-a https://evil.example.com')
+    expect((buttonByText(wrapper, '提交').element as HTMLButtonElement).disabled).toBe(true)
+    await keyTextarea(wrapper).setValue('sk-ant-a https://bedrock-mantle.us-east-1.api.aws')
+    await buttonByText(wrapper, '提交').trigger('click')
+    await flushPromises()
+    expect(mocks.uploadKeys.mock.calls[0][0]).toMatchObject({
+      channelType: 'awsb', key: 'sk-ant-a https://bedrock-mantle.us-east-1.api.aws'
+    })
+  })
+
   it('awsb_proxy：行内 BaseURL 逐行校验，坏行禁提交并点名行号；官方地址放行', async() => {
     const wrapper = await mountPanel()
     wrapper.findComponent({ ref: 'categorySelect' }).vm.$emit('update:modelValue', seedOptions[3].value)
@@ -501,14 +518,14 @@ describe('UploadKeysPanel', () => {
     expect((buttonByText(wrapper, '提交').element as HTMLButtonElement).disabled).toBe(false)
   })
 
-  it('AWS Bedrock 密钥形式二选一：占位与段校验随形式切换（AK/SK 两段 / ABSK 单段），不支持混传', async() => {
+  it('AWS 三种格式：切换清空旧密钥，AK/SK 与 ABSK 分别校验', async() => {
     const wrapper = await mountPanel()
     wrapper.findComponent({ ref: 'categorySelect' }).vm.$emit('update:modelValue', seedOptions[2].value)
     await flushPromises() // awsb
     await selectAllModels(wrapper)
     await flushPromises()
-    // 默认 AK/SK：格式行两枚（无混传档）+ 占位 AK/SK 口径 + 说明完整含竖线格式
-    expect(wrapper.findAll('.key-format-row .el-radio-button')).toHaveLength(2)
+    // 默认 AK/SK：三种格式（AK/SK、ABSK、带 Base URL），不提供混传档。
+    expect(wrapper.findAll('.key-format-row .el-radio-button')).toHaveLength(3)
     expect(keyTextarea(wrapper).attributes('placeholder')).toContain('AKIAxxx|SecretKey')
     expect(wrapper.find('.template-alert').text()).toContain('AK/SK')
     expect(wrapper.find('.template-alert').text()).toContain('AccessKey|SecretAccessKey')
@@ -525,6 +542,8 @@ describe('UploadKeysPanel', () => {
     await pickRadio(wrapper, '.key-format-row', 1)
     await flushPromises()
     expect(keyTextarea(wrapper).attributes('placeholder')).toContain('ABSKxxx1')
+    expect((keyTextarea(wrapper).element as HTMLTextAreaElement).value).toBe('')
+    await keyTextarea(wrapper).setValue('AKIA1|s1\nABSKpure')
     expect(wrapper.find('.key-hint').text()).toContain('单段')
     expect((buttonByText(wrapper, '提交').element as HTMLButtonElement).disabled).toBe(true)
     await keyTextarea(wrapper).setValue('ABSK1\nABSK2')

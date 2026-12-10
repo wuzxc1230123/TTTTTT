@@ -646,6 +646,69 @@ func TestSupplyKeysCreateAwsbProxy(t *testing.T) {
 	}
 }
 
+// 统一 AWS 分类仍须冻结每把密钥的地址，且不能按规则聚批。
+func TestSupplyKeysCreateAwsbWithBaseURL(t *testing.T) {
+	f := newFakeChannelSite(t)
+	db := keysDB(t)
+	typeCode(t, db, "awsb", 33)
+	seedModelList(t, db, "awsb", "claude-opus-4-5")
+	s := siteSvc(db)
+	view, err := s.Create(context.Background(), dto.SiteControl{
+		Name: "AWS", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken, Token: "sk-1",
+	}, 1, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddRule(context.Background(), view.Id, dto.SitePushRuleAddReq{
+		ChannelType: "awsb", GroupName: "default", Split: 5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetRuleStatus(context.Background(), view.Id, "awsb", true); err != nil {
+		t.Fatal(err)
+	}
+	res, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
+		ChannelType: "awsb", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
+		Key:       "sk-ant-a https://bedrock-mantle.us-east-1.api.aws\nsk-ant-b,https://bedrock-runtime.eu-west-3.amazonaws.com/",
+		RequestID: "req-aws-baseurl",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Matches[0].Split != 1 {
+		t.Fatalf("split = %d", res.Matches[0].Split)
+	}
+	var rows []models.SupplyKeyChannel
+	if err := db.Order("supply_key_id ASC").Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].ChannelType != "awsb" || rows[0].BaseURL != "https://bedrock-mantle.us-east-1.api.aws" || rows[1].BaseURL != "https://bedrock-runtime.eu-west-3.amazonaws.com" {
+		t.Fatalf("incorrect frozen AWS channels: %+v", rows)
+	}
+	resetSiteGuard()
+	keyPushSvc(db).Sweep(context.Background())
+	creates, _ := f.snapshot()
+	if len(creates) != 2 {
+		t.Fatalf("created %d channels, want 2 individual channels", len(creates))
+	}
+	for i := range creates {
+		if creates[i].Channel.Type != 33 || creates[i].Channel.BaseURL != rows[i].BaseURL {
+			t.Fatalf("AWS type or URL lost in downstream request: %+v", creates[i].Channel)
+		}
+	}
+	for _, raw := range []string{"sk-ant-a https://evil.example", "sk-ant-a http://bedrock-mantle.us-east-1.api.aws"} {
+		if _, err := parseSubmitKeys(models.SupplyKeyModeSingle, "awsb", raw); err == nil {
+			t.Fatal("accepted invalid AWS URL")
+		}
+	}
+	for _, raw := range []string{"AKIAxxx|secret", "ABSKxxx"} {
+		keys, err := parseSubmitKeys(models.SupplyKeyModeSingle, "awsb", raw)
+		if err != nil || len(keys) != 1 || keys[0].Key != raw || keys[0].BaseURL != "" {
+			t.Fatalf("ordinary AWS key changed: %v", err)
+		}
+	}
+}
+
 // Vertex 部署地区：region 随渠道子表冻结；非 Vertex 分类拒收；JSON 形态
 // 值须全为字符串；推送随渠道 other 下发。
 func TestSupplyKeysCreateVertexRegion(t *testing.T) {

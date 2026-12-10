@@ -153,10 +153,6 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 			return err
 		}
 	}
-	proxy, err := validProxy(c.Proxy)
-	if err != nil {
-		return err
-	}
 	if hasCred {
 		box, err := requireMasterBox()
 		if err != nil {
@@ -180,7 +176,7 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 		// 换凭据 = 旧登录会话作废：清列 + 版本栅栏 +1，让在飞的旧 client
 		// 的会话回存落不进来。
 		updates := map[string]interface{}{
-			"name": name, "base_url": baseUrl, "proxy": proxy,
+			"name": name, "base_url": baseUrl,
 			"credential":    sealed,
 			"login_session": nil, "version": row.Version + 1,
 			"update_by": by, "updated_name": byName,
@@ -193,7 +189,7 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 		return e.applyUpdate(ctx, id, updates)
 	}
 	updates := map[string]interface{}{
-		"name": name, "base_url": baseUrl, "proxy": proxy,
+		"name": name, "base_url": baseUrl,
 		"update_by": by, "updated_name": byName,
 	}
 	if baseUrl != row.BaseUrl {
@@ -272,12 +268,8 @@ func (e *Sites) buildRow(c dto.SiteControl, by int, byName string) (*models.Site
 	if err != nil {
 		return nil, nil, err
 	}
-	proxy, err := validProxy(c.Proxy)
-	if err != nil {
-		return nil, nil, err
-	}
 	row := &models.Site{
-		Name: name, BaseUrl: baseUrl, Platform: c.Platform, Enabled: true, Proxy: proxy,
+		Name: name, BaseUrl: baseUrl, Platform: c.Platform, Enabled: true,
 		CreateBy: by, UpdateBy: by, UpdatedName: byName, Version: 1,
 	}
 	return row, cred, nil
@@ -508,23 +500,8 @@ func siteViews(rows []models.Site) []dto.SiteView {
 
 func siteView(r models.Site) dto.SiteView {
 	return dto.SiteView{
-		Id: r.Id, Name: r.Name, BaseUrl: r.BaseUrl, Platform: r.Platform, Proxy: r.Proxy,
+		Id: r.Id, Name: r.Name, BaseUrl: r.BaseUrl, Platform: r.Platform,
 		Enabled: r.Enabled, CredentialSet: len(r.Credential) > 0,
 		UpdatedAt: r.UpdatedAt.Unix(), UpdatedName: r.UpdatedName,
 	}
-}
-
-// validProxy 收敛出口代理：空 = 直连；非空须是 http(s)/socks5(h) 完整地址
-// （可含账号密码）——客户端传输层按它拨出口。
-func validProxy(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", nil
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" ||
-		!(u.Scheme == "http" || u.Scheme == "https" || u.Scheme == "socks5" || u.Scheme == "socks5h") {
-		return "", verrf("代理地址须为 http(s):// 或 socks5(h)://host[:port]（可含账号密码）")
-	}
-	return raw, nil
 }

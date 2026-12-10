@@ -116,11 +116,6 @@
             />
           </el-form-item>
         </template>
-        <!-- 出口代理：本系统对站点的全部管理调用（推送/对账/日志同步）走它 -->
-        <el-form-item :label="$t('nasub.site.formProxy')" prop="proxy">
-          <el-input v-model="form.proxy" clearable :maxlength="255" :placeholder="$t('nasub.site.proxyPh')" />
-          <div class="form-hint">{{ $t('nasub.site.proxyHint') }}</div>
-        </el-form-item>
         <div class="form-hint cred-hint">
           {{ form.id ? $t('nasub.site.editCredHint') : $t('nasub.site.formHint') }}
         </div>
@@ -181,10 +176,10 @@ const rowBusy = (id: number) => pendingRows.value.has(id)
 const formRef = ref<FormInstance>()
 const form = reactive<{
   visible: boolean; id: number | null; platform: SitePlatform
-  name: string; baseUrl: string; token: string; username: string; password: string; proxy: string
+  name: string; baseUrl: string; token: string; username: string; password: string
 }>({
   visible: false, id: null, platform: 'newapi_token',
-  name: '', baseUrl: '', token: '', username: '', password: '', proxy: ''
+  name: '', baseUrl: '', token: '', username: '', password: ''
 })
 
 // 校验随编辑态变化：编辑时凭据可留空（保持原值）；平台类型已锁定，
@@ -230,7 +225,6 @@ function openAdd() {
   form.token = ''
   form.username = ''
   form.password = ''
-  form.proxy = ''
   form.visible = true
   formRef.value?.clearValidate()
 }
@@ -243,7 +237,6 @@ function openEdit(row: SiteItem) {
   form.token = ''
   form.username = ''
   form.password = ''
-  form.proxy = row.proxy ?? ''
   form.visible = true
   formRef.value?.clearValidate()
 }
@@ -258,7 +251,6 @@ async function submit() {
       name: form.name.trim(),
       baseUrl: form.baseUrl.trim().replace(/\/+$/, ''),
       platform: form.platform,
-      proxy: form.proxy.trim(),
       ...(form.platform === 'newapi_token'
         ? (form.token.trim() ? { token: form.token.trim() } : {})
         : {

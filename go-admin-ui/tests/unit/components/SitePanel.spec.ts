@@ -41,9 +41,8 @@ vi.mock('@/api/nasub', () => ({
   listModelConfigs: mocks.listModelConfigs
 }))
 
-const row = (over: Partial<{ id: number; name: string; platform: string; enabled: boolean; proxy: string }> = {}) => ({
+const row = (over: Partial<{ id: number; name: string; platform: string; enabled: boolean }> = {}) => ({
   id: 1, name: '主站', baseUrl: 'https://a.example.com', platform: 'newapi_token',
-  proxy: '',
   enabled: true, credentialSet: true, updatedAt: 1765300000, updatedName: '张三', ...over
 })
 
@@ -102,7 +101,7 @@ beforeEach(() => {
   // 上一条用例的 ElMessage 还挂在 body 上（3 秒后才关），先清掉再挂载
   document.body.innerHTML = ''
   mocks.listSites.mockResolvedValue(pageOf([row(), row({ id: 2, name: '登录站', platform: 'newapi_login',
-    proxy: '', enabled: false })], 25))
+    enabled: false })], 25))
   mocks.addSite.mockResolvedValue({ code: 200, data: row() })
   mocks.updateSite.mockResolvedValue({ code: 200, data: null })
   mocks.setSiteStatus.mockResolvedValue({ code: 200, data: null })
@@ -136,7 +135,7 @@ describe('SitePanel', () => {
 
     expect(mocks.addSite).toHaveBeenCalledWith({
       name: '新站', baseUrl: 'https://b.example.com', platform: 'newapi_token',
-      proxy: '', token: 'sk-token-1'
+      token: 'sk-token-1'
     })
     expect(document.querySelector('.el-message')?.textContent).toContain('已保存')
   })
@@ -159,7 +158,6 @@ describe('SitePanel', () => {
 
     expect(mocks.addSite).toHaveBeenCalledWith({
       name: '登录站', baseUrl: 'https://c.example.com', platform: 'newapi_login',
-      proxy: '',
       username: 'admin', password: 'p@ss:word'
     })
   })
@@ -220,7 +218,7 @@ describe('SitePanel', () => {
     await flushPromises()
 
     expect(mocks.updateSite).toHaveBeenCalledWith(1, {
-      name: '主站-新', baseUrl: 'https://a.example.com', platform: 'newapi_token', proxy: ''
+      name: '主站-新', baseUrl: 'https://a.example.com', platform: 'newapi_token'
     })
     // 上送体里没有 token 键 = 保持原值
     const sent = mocks.updateSite.mock.calls[0][1] as Record<string, unknown>

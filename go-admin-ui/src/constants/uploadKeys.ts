@@ -94,20 +94,21 @@ export function categoryMetaOf(value: string): UploadCategoryMeta {
   return CATEGORY_META[value] ?? { subtitleKey: '', accent: '' }
 }
 
-/** AWS Bedrock 密钥形式（上传页二选一，不支持混传）：AK/SK 两段、Bedrock
- * API Key 单段。值 = 逐行段数校验的段数。 */
-export type AwsbFormat = 'aksk' | 'absk'
+/** AWS 三种密钥形式；带地址的形式使用独立的 Base URL 校验。 */
+export type AwsbFormat = 'aksk' | 'absk' | 'baseurl'
 
-export const AWSB_FORMAT_SEGMENTS: Record<AwsbFormat, number> = { aksk: 2, absk: 1 }
+export const AWSB_FORMAT_SEGMENTS: Record<AwsbFormat, number> = { aksk: 2, absk: 1, baseurl: 0 }
 
 export const AWSB_PLACEHOLDERS: Record<AwsbFormat, string> = {
   aksk: 'AKIAxxx|SecretKey',
-  absk: 'ABSKxxx'
+  absk: 'ABSKxxx',
+  baseurl: 'sk-ant-xxx https://bedrock-mantle.us-east-1.api.aws'
 }
 
 export const AWSB_BATCH_PLACEHOLDERS: Record<AwsbFormat, string> = {
   aksk: 'AKIAxxx1|secret1\nAKIAxxx2|secret2',
-  absk: 'ABSKxxx1\nABSKxxx2'
+  absk: 'ABSKxxx1\nABSKxxx2',
+  baseurl: 'sk-ant-xxx1 https://bedrock-mantle.us-east-1.api.aws\nsk-ant-xxx2 https://bedrock-runtime.eu-west-3.amazonaws.com'
 }
 
 /**

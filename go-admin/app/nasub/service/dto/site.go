@@ -20,7 +20,6 @@ type SiteControl struct {
 	Token    string `json:"token"`
 	Username string `json:"username"`
 	Password string `json:"password"`
-	Proxy    string `json:"proxy"`
 }
 
 // SiteIdReq 定位一个站点（修改/启停/测试）。
@@ -45,7 +44,6 @@ type SiteView struct {
 	CredentialSet bool   `json:"credentialSet"`
 	UpdatedAt     int64  `json:"updatedAt"` // unix 秒
 	UpdatedName   string `json:"updatedName"`
-	Proxy         string `json:"proxy"`
 }
 
 // ---- 推送规则（每站点按渠道分类至多一条；表格按需添加，没添加的不显示）----

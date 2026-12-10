@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -249,9 +250,9 @@ func (e *Keys) Create(ctx context.Context, callerId int, req dto.SupplyKeyCreate
 	if err != nil {
 		return nil, err
 	}
-	// awsb_proxy 行内带 BaseURL：聚批会让多把密钥共享同一外呼地址——强制
+	// 带 BaseURL 的 AWS 密钥：聚批会让多把密钥共享同一外呼地址——强制
 	// 一把一渠道（回执按 split=1 如实显示）。
-	if ct.Value == ChannelValueAwsbProxy {
+	if slices.ContainsFunc(keys, func(key submitKey) bool { return key.BaseURL != "" }) {
 		for i := range matches {
 			matches[i].split = 1
 		}
@@ -1450,7 +1451,7 @@ func validSubmitLabel(label string) (string, error) {
 }
 
 // submitKey 是解析后的一个密钥单元：Key 是封进主表的密钥原文；BaseURL
-// 仅 awsb_proxy（行内联站点外呼地址）落值，其余分类恒空。
+// AWS 带地址形式落值；普通 AK/SK、ABSK 和其它分类留空。
 type submitKey struct {
 	Key     string
 	BaseURL string
@@ -1536,7 +1537,9 @@ func parseSubmitKeys(mode, channelValue, raw string) ([]submitKey, error) {
 	}
 	keys := make([]submitKey, 0, len(units))
 	for _, unit := range units {
-		if !proxy {
+		// AWS 统一分类也接受同行 BaseURL；普通 AK/SK 和 ABSK 保持原样。
+		inlineURL := channelValue == "awsb" && strings.ContainsAny(unit, " \t,")
+		if !proxy && !inlineURL {
 			keys = append(keys, submitKey{Key: unit})
 			continue
 		}
