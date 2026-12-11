@@ -96,6 +96,9 @@ type fakeChannelSite struct {
 	bareList       bool   // /api/log/ 回裸数组（无 items/total 信封）
 	exportHits     int    // 导出流被请求的次数
 	testModel      string // 最近一次渠道测试的 model 查询参数（透传断言用）
+	testChannelId  int    // 最近一次渠道测试路径里的渠道 id（挑行断言用）
+	testFail       bool   // 渠道测试回 success=false（站点判失败是结果不是错误）
+	testDelay      time.Duration // 渠道测试应答前的延迟（异步在途窗口断言用）
 }
 
 // fakePutBody 是 PUT /api/channel/ 请求体的测试解码（SetKey/UpdateChannel）。
@@ -291,9 +294,19 @@ func (f *fakeChannelSite) handleChannel(w http.ResponseWriter, r *http.Request) 
 	}
 	// 渠道测试（GET /api/channel/test/<id>）
 	if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/test/") {
+		id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/api/channel/test/"))
 		f.mu.Lock()
 		f.testModel = r.URL.Query().Get("model")
+		f.testChannelId = id
+		fail, delay := f.testFail, f.testDelay
 		f.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		if fail {
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "message": "无可用渠道", "time": 0})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "message": "测试通过", "time": 1.2})
 		return
 	}

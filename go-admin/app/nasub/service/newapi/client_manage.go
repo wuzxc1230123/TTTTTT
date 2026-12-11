@@ -15,28 +15,30 @@ import (
 // testTimeout is the channel-test budget: a test runs a real model call.
 const testTimeout = 120 * time.Second
 
-// UpdateChannel patches the name, models and the priority captured at upload.
+// UpdateChannel patches the models and the priority captured at upload.
+// 不携带 name：new-api 的 update 是 patch（省略即保持原值），而部分站点
+// fork 禁止修改渠道名称（渠道名是供应商索引把手，站点侧自行加前缀）——
+// 带 name 会被「渠道名称创建后不可修改」类校验拒绝（2026-12-11 实测）。
 func (c *Client) UpdateChannel(ctx context.Context, id int, name, models string, priority *int) error {
 	_, err := c.do(ctx, http.MethodPut, "/api/channel/", struct {
 		ID       int    `json:"id"`
-		Name     string `json:"name"`
 		Models   string `json:"models"`
 		Priority *int   `json:"priority,omitempty"`
-	}{id, name, models, priority})
+	}{id, models, priority})
 	return err
 }
 
 // SetKey patches a channel's key (empty key is omitted — new-api's update is
-// a patch, absent fields keep their values); the current name/models ride
-// along. Tag 属于 Extra 一并带上，重推后站点渠道的批次把手不变。
+// a patch, absent fields keep their values); the current models ride along.
+// 同 UpdateChannel 不携带 name（站点 fork 禁改渠道名）。Tag 属于 Extra 一并
+// 带上，重推后站点渠道的批次把手不变。
 func (c *Client) SetKey(ctx context.Context, id int, key, name, models, tag string) error {
 	_, err := c.do(ctx, http.MethodPut, "/api/channel/", struct {
 		ID     int    `json:"id"`
-		Name   string `json:"name"`
 		Models string `json:"models"`
 		Key    string `json:"key,omitempty"`
 		Extra
-	}{id, name, models, key, Extra{Tag: tag}})
+	}{id, models, key, Extra{Tag: tag}})
 	return err
 }
 
@@ -62,12 +64,7 @@ func (c *Client) SetStatus(ctx context.Context, id, status int) (changed bool, e
 	return changed, nil
 }
 
-// TestOptions are the optional parameters of a channel test.
-type TestOptions struct {
-	Model        string `json:"model"`
-	EndpointType string `json:"endpoint_type"`
-	Stream       bool   `json:"stream"`
-}
+// TestOptions 的类型定义已迁入 service/platform（见 aliases.go 的别名）。
 
 // TestChannel runs new-api's channel test. A failed test (success=false)
 // is a result, not an error.
@@ -93,15 +90,7 @@ func (c *Client) TestChannel(ctx context.Context, id int, opts TestOptions) (ok 
 	return env.Success, env.Message, env.Time, nil
 }
 
-// ListedChannelRow is one row of the admin channel list with the fields the
-// state reconciliation reads: id, name, status (1 enabled / 2 manually
-// disabled / 3 automatically disabled) and the site's own used-quota counter.
-type ListedChannelRow struct {
-	ID        int    `json:"id"`
-	Name      string `json:"name"`
-	Status    int    `json:"status"`
-	UsedQuota int64  `json:"used_quota"`
-}
+// ListedChannelRow 的类型定义已迁入 service/platform（见 aliases.go 的别名）。
 
 // Channel reads the actual state when an idempotent status write says that
 // nothing changed. A successful transport alone is not a status acknowledgement.

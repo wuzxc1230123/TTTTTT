@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/go-admin-team/go-admin-core/v2/logger"
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
 	"gorm.io/gorm"
 
@@ -17,6 +19,7 @@ import (
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/dto"
 	"go-admin/app/nasub/service/newapi"
+	"go-admin/app/nasub/service/platform"
 	"go-admin/app/nasub/service/secret"
 )
 
@@ -122,8 +125,10 @@ func (e *Sites) Create(ctx context.Context, c dto.SiteControl, by int, byName st
 
 // Update 修改站点。凭据留空 = 保持原值（此时地址也不得变——凭据是绑定
 // 站点的，改了地址旧凭据没有意义）；凭据或地址变更现场探测，名称单改不
-// 探测（站点临时失联不该锁死改名）。平台类型落库即定：前端编辑弹窗锁定，
-// 这里兜底拒绝——凭据形态绑定站点，换类型等于换站点，应删掉重建。
+// 探测（站点临时失联不该锁死改名）。平台类型可切换（2026-12-11）：凭据
+// 形态跟类型走，切类型旧凭据对新形态无意义——必须同时提交新凭据并现场
+// 探测；地址不变则站点侧一切事实（分组缓存/换算单位/日志游标/渠道归属）
+// 全保留，只换凭据与会话（hasCred 路径本就清 login_session）。
 func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, byName string) error {
 	var row models.Site
 	if err := e.Orm.WithContext(ctx).First(&row, "id = ?", id).Error; err != nil {
@@ -136,9 +141,6 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 	if c.Platform != "" && !models.ValidPlatform(c.Platform) {
 		return verrf("平台类型不在支持范围")
 	}
-	if c.Platform != "" && c.Platform != row.Platform {
-		return verrf("平台类型创建后不可修改")
-	}
 	baseUrl := NormalizeBaseUrl(c.BaseUrl)
 	if err := ValidateBaseUrl(baseUrl); err != nil {
 		return err
@@ -147,10 +149,15 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 		return verrf("请填写站点名称（最多 64 个字符）")
 	}
 	name := strings.TrimSpace(c.Name)
-	// 地址是否动了：动了就必须同时给新凭据。
+	platformSwitched := c.Platform != "" && c.Platform != row.Platform
+	// 地址是否动了：动了就必须同时给新凭据。类型切换同理——旧凭据对新
+	// 形态没有意义，留着只会让下次复用踩空。
 	hasCred := siteHasCredential(c)
 	if baseUrl != row.BaseUrl && !hasCred {
 		return verrf("地址变更需同时填写新凭据")
+	}
+	if platformSwitched && !hasCred {
+		return verrf("平台类型变更需同时填写新凭据")
 	}
 	if name != row.Name || baseUrl != row.BaseUrl {
 		if err := e.checkUnique(ctx, name, baseUrl, id); err != nil {
@@ -162,7 +169,13 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 		if err != nil {
 			return err
 		}
-		cred, err := buildCredential(row.Platform, c)
+		// 凭据按「生效平台」构建：表单带了类型用表单的（切换/重申），没带
+		// 用行上既有类型。
+		effectivePlatform := row.Platform
+		if c.Platform != "" {
+			effectivePlatform = c.Platform
+		}
+		cred, err := buildCredential(effectivePlatform, c)
 		if err != nil {
 			return err
 		}
@@ -192,6 +205,9 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 			"credential":    sealed,
 			"login_session": sessionCol, "version": row.Version + 1,
 			"update_by": by, "updated_name": byName,
+		}
+		if platformSwitched {
+			updates["platform"] = effectivePlatform
 		}
 		if baseUrl != row.BaseUrl {
 			// 地址变更 = 旧站的一切事实对新站无效（全量审计 2026-12-11
@@ -432,6 +448,166 @@ func (e *Sites) Test(ctx context.Context, id int) error {
 	return nil
 }
 
+// Probe 全接口探测：Test 的展开版——按降级组把对接用的每个站点接口逐个
+// 打一遍（newapi.ProbeAll：读接口 + 推送写链路的建删回环），逐项回报可用
+// 性/耗时/摘要，并按组裁决 pass/degrade/fail。组全挂 = 该能力在本站点走
+// 不通，errorf 落日志（调用侧各有备胎：日志 export→分页、分组→缓存、
+// 模型→本地目录、无 id→按名找回、无变化→按 id 读回）。认证失败时不逐个
+// 撞后续接口（每次都是一次完整登录尝试，会把站点登录限流烧穿），后续行
+// 标 skipped。账号密码站点同样经 SessionStore 预热落库会话。同步入口，
+// 保留给测试；页面走 StartProbe/ProbeStatus 的异步两段式（点按钮立即
+// 回骨架，后台边测边更新，前端轮询渐进填充——探测动辄十几秒，同步等
+// 会让页面干等）。
+func (e *Sites) Probe(ctx context.Context, id int) (*newapi.ProbeReport, error) {
+	var row models.Site
+	if err := e.Orm.WithContext(ctx).First(&row, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, verrf("站点不存在或已删除")
+		}
+		e.Log.Errorf("nasub site get: %s", err)
+		return nil, err
+	}
+	client, err := e.clientFor(row)
+	if err != nil {
+		return nil, err
+	}
+	if err := client.SetProxy(row.Proxy); err != nil {
+		return nil, err
+	}
+	report := client.StreamProbe(ctx, func(platform.ProbeResult) {})
+	logProbeVerdicts(e.Log, row.Id, report)
+	return report, nil
+}
+
+// ---- 异步探测任务：启动即回 + 轮询渐进（页面不卡等）----
+
+// probeJob 是一轮在途探测：report 由探测 goroutine 逐行推进（mu 护快照），
+// 轮询端拿到的是当前已完成的渐进视图。
+type probeJob struct {
+	mu      sync.Mutex
+	siteId  int
+	report  *newapi.ProbeReport
+	done    bool
+	started time.Time
+}
+
+func (j *probeJob) snapshot() (*newapi.ProbeReport, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.report, j.done
+}
+
+func (j *probeJob) set(row newapi.ProbeResult) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for i := range j.report.Rows {
+		if j.report.Rows[i].Key == row.Key {
+			j.report.Rows[i] = row
+			return
+		}
+	}
+	j.report.Rows = append(j.report.Rows, row)
+}
+
+func (j *probeJob) finish(report *newapi.ProbeReport) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.report = report
+	j.done = true
+}
+
+// probeJobs 是进程内任务注册表：探测与站点行一样是短生命周期的实时动作，
+// 不落库——TTL 到期即清（管理页轮询期间的 10 分钟窗口远够用）。
+var probeJobs = struct {
+	mu sync.Mutex
+	m  map[string]*probeJob
+}{m: map[string]*probeJob{}}
+
+const probeJobTTL = 10 * time.Minute
+
+// StartProbe 异步启动一轮全接口探测：校验站点/凭据（失败立即报），发全
+// pending 骨架随任务号立即返回，探测在后台 goroutine 里边测边推进——HTTP
+// 请求本身不再扛十几秒的探测时长。同站点已有在途探测时直接复用其任务号
+// （双击/重复点击不叠加真实探测）。返回任务号与初始骨架报告。
+func (e *Sites) StartProbe(ctx context.Context, id int) (string, *newapi.ProbeReport, error) {
+	var row models.Site
+	if err := e.Orm.WithContext(ctx).First(&row, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", nil, verrf("站点不存在或已删除")
+		}
+		e.Log.Errorf("nasub site get: %s", err)
+		return "", nil, err
+	}
+	client, err := e.clientFor(row)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := client.SetProxy(row.Proxy); err != nil {
+		return "", nil, err
+	}
+
+	probeJobs.mu.Lock()
+	// 同站点在途任务直接复用；顺带清 TTL 尸体
+	for key, job := range probeJobs.m {
+		if job.done && time.Since(job.started) > probeJobTTL {
+			delete(probeJobs.m, key)
+		}
+	}
+	for key, job := range probeJobs.m {
+		if !job.done && job.siteId == row.Id {
+			report, _ := job.snapshot()
+			probeJobs.mu.Unlock()
+			return key, report, nil
+		}
+	}
+	probeId := fmt.Sprintf("%d-%d", row.Id, time.Now().UnixNano())
+	job := &probeJob{siteId: row.Id, report: client.ProbeSkeleton(), started: time.Now()}
+	probeJobs.m[probeId] = job
+	probeJobs.mu.Unlock()
+
+	// 探测脱离请求生命周期：请求一返回 goroutine 继续跑（130s 上界由
+	// StreamProbe 自己的整轮预算封顶）。
+	go func() {
+		report := client.StreamProbe(context.Background(), job.set)
+		job.finish(report)
+		logProbeVerdicts(e.Log, row.Id, report)
+	}()
+	return probeId, job.report, nil
+}
+
+// ProbeStatus 轮询一轮异步探测的当前快照：rows 渐进填充（pending 行尚未
+// 轮到），done 标记整轮结束（Groups 只在结束时给裁决）。任务不存在/过期
+// 显式报错。
+func (e *Sites) ProbeStatus(_ context.Context, siteId int, probeId string) (*newapi.ProbeReport, bool, error) {
+	probeJobs.mu.Lock()
+	job, ok := probeJobs.m[probeId]
+	probeJobs.mu.Unlock()
+	if !ok || job.siteId != siteId {
+		return nil, false, verrf("探测任务不存在或已过期，请重新发起")
+	}
+	report, done := job.snapshot()
+	return report, done, nil
+}
+
+// logProbeVerdicts 把组裁决落日志：全挂组 errorf（能力走不通是运营事故），
+// 其余 info 一行总览。
+func logProbeVerdicts(log *logger.Helper, siteId int, report *newapi.ProbeReport) {
+	for _, g := range report.Groups {
+		if g.Verdict == "fail" {
+			log.Errorf("nasub site probe %d: group %s ALL interfaces unusable: %s",
+				siteId, g.Key, g.Detail)
+		}
+	}
+	var passed, total int
+	for _, g := range report.Groups {
+		total++
+		if g.Verdict == "pass" {
+			passed++
+		}
+	}
+	log.Infof("nasub site probe %d: %d/%d capability groups pass", siteId, passed, total)
+}
+
 // ---- 组装与校验 ----
 
 // buildRow 校验表单并组装新站点行（Create 专用）。
@@ -553,7 +729,7 @@ func openCredential(box *secret.Key, id int, sealed []byte) (*siteCredential, er
 }
 
 // clientFor 用行上已保存的凭据组 client（Test 用）：委托包级 SiteClient。
-func (e *Sites) clientFor(row models.Site) (*newapi.Client, error) {
+func (e *Sites) clientFor(row models.Site) (platform.SiteAPI, error) {
 	box, err := requireMasterBox()
 	if err != nil {
 		return nil, err
@@ -562,34 +738,51 @@ func (e *Sites) clientFor(row models.Site) (*newapi.Client, error) {
 }
 
 // SiteClient 用行上已保存的凭据组 client——站点模块内共享的组连接入口
-// （Test 与看板 runner 同源）：账号密码站点接上 SessionStore，持久化的
-// 会话先被领养，认证链从复用开始。主密钥缺失/凭据解不开按调用方的错误
-// 口径上抛（service 的 ValidationError 固定文案 / board 视为该站点本轮
-// 不可用）。
-func SiteClient(orm *gorm.DB, box *secret.Key, row models.Site) (*newapi.Client, error) {
+// （Test 与看板 runner 同源）：按平台描述符注册表组装（凭据槽投影 +
+// Build），会话持久化由描述符声明（newapi_login=true），持久化的会话先
+// 被领养，认证链从复用开始。主密钥缺失/凭据解不开按调用方的错误口径上
+// 抛（service 的 ValidationError 固定文案 / board 视为该站点本轮不可用）。
+func SiteClient(orm *gorm.DB, box *secret.Key, row models.Site) (platform.SiteAPI, error) {
 	cred, err := openCredential(box, row.Id, row.Credential)
 	if err != nil {
 		return nil, err
 	}
-	client, err := clientForCredential(row.BaseUrl, cred)
-	if err != nil {
-		return nil, err
-	}
-	if cred.Kind == models.PlatformNewAPILogin {
-		client.SetSessionStore(siteSessionStore(orm, box, row.Id, row.Version))
-	}
-	return client, nil
+	return buildFor(row.BaseUrl, cred, platform.PlatformHooks{
+		SessionStore: siteSessionStore(orm, box, row.Id, row.Version),
+	})
 }
 
-// clientForCredential 用未落库的明文凭据组 client（Create/Update 探测用）。
-func clientForCredential(baseUrl string, cred *siteCredential) (*newapi.Client, error) {
-	switch cred.Kind {
-	case models.PlatformNewAPIToken:
-		return newapi.NewTokenClient(baseUrl, cred.Token), nil
-	case models.PlatformNewAPILogin:
-		return newapi.NewLoginClient(baseUrl, cred.Username, cred.Password), nil
+// clientForCredential 用未落库的明文凭据组 client（Create/Update 探测用）：
+// 查平台注册表组装，不接会话持久化（无行可回写）。
+func clientForCredential(baseUrl string, cred *siteCredential) (platform.SiteAPI, error) {
+	return buildFor(baseUrl, cred, platform.PlatformHooks{})
+}
+
+// buildFor 按平台描述符注册表组装 SiteAPI：解封凭据 → 描述符 → 凭据槽
+// 投影 → Build。未注册的平台键按固定文案拒绝。
+func buildFor(baseUrl string, cred *siteCredential, hooks platform.PlatformHooks) (platform.SiteAPI, error) {
+	desc, ok := platform.Descriptor(cred.Kind)
+	if !ok {
+		return nil, verrf("平台类型不在支持范围")
 	}
-	return nil, verrf("平台类型不在支持范围")
+	return desc.Build(baseUrl, projectCreds(cred, desc.Slots), hooks)
+}
+
+// projectCreds 把密封凭据按平台凭据槽 schema 投影成 Build 入参（槽键即
+// 密封 JSON 字段名：token/username/password）。
+func projectCreds(cred *siteCredential, slots []platform.CredentialSlot) map[string]string {
+	m := make(map[string]string, len(slots))
+	for _, s := range slots {
+		switch s.Key {
+		case "token":
+			m[s.Key] = cred.Token
+		case "username":
+			m[s.Key] = cred.Username
+		case "password":
+			m[s.Key] = cred.Password
+		}
+	}
+	return m
 }
 
 // requireMasterBox 取主密钥盒；未配置给固定业务文案（含配置指引）。
@@ -630,7 +823,7 @@ func siteSessionStore(orm *gorm.DB, box *secret.Key, id, version int) newapi.Ses
 
 // adoptSession 把探测期间建立的登录会话密封进刚落库的站点行——Token 复用
 // 从第一次保存生效（会话已在，重启也接续）。
-func (e *Sites) adoptSession(box *secret.Key, row *models.Site, client *newapi.Client) {
+func (e *Sites) adoptSession(box *secret.Key, row *models.Site, client platform.SiteAPI) {
 	s, ok := client.SessionJSON()
 	if !ok {
 		return

@@ -112,17 +112,7 @@ func NewLoginClient(baseURL, username, password string) *Client {
 		http: &http.Client{Timeout: clientTimeout}}
 }
 
-// SessionStore persists the login session outside the process. JSON in, JSON
-// out — the transport stays dumb; the caller seals at rest（站点层密封后存
-// nasub_site.login_session 列）。The site caps concurrent login sessions per
-// user and only expires them after 30 days, so every full login is permanent
-// for a month: a persistent session keeps process restarts — which would
-// otherwise orphan the in-memory cookie and force a fresh login per restart —
-// on the same session via the refresh chain.
-type SessionStore struct {
-	Load func() (string, bool) // the stored session JSON; ok=false = none yet
-	Save func(json string) error
-}
+// SessionStore 的类型定义已迁入 service/platform（见 aliases.go 的别名）。
 
 // SetSessionStore wires persistence and immediately adopts whatever session
 // the store already holds.
@@ -685,17 +675,30 @@ func (c *Client) Ping(ctx context.Context) error {
 	return err
 }
 
-// Groups lists the group names the remote new-api knows——推送规则的上游
-// 分组选项来源（该站点分组倍率表的键名）；渠道的 group 只有命中其中之一
-// 才会被路由。
+// Groups lists the group names the account can attach channels to——推送规
+// 则的上游分组选项来源：**只要「该账号可用的分组」**（2026-12-11 用户口径
+// 统一：不取站点全量）。GET /api/user/self/groups（profile:read scope，
+// 几乎必有；返回「可以访问此渠道的用户组」map 组名 → {ratio,desc}，取键
+// 名）。渠道的 group 只有命中其中之一才会被路由——账号可路由的组正是推
+// 送语义的准确边界。
 func (c *Client) Groups(ctx context.Context) ([]string, error) {
-	env, err := c.do(ctx, http.MethodGet, "/api/group/", nil)
+	return c.groupsUsable(ctx)
+}
+
+// groupsUsable 是账号可用分组：GET /api/user/self/groups（profile:read
+// scope）。
+func (c *Client) groupsUsable(ctx context.Context) ([]string, error) {
+	env, err := c.do(ctx, http.MethodGet, "/api/user/self/groups", nil)
 	if err != nil {
 		return nil, err
 	}
-	var groups []string
-	if err := json.Unmarshal(env.Data, &groups); err != nil || groups == nil {
-		return nil, fmt.Errorf("new-api /api/group/: invalid data")
+	var usable map[string]json.RawMessage
+	if err := json.Unmarshal(env.Data, &usable); err != nil || usable == nil {
+		return nil, fmt.Errorf("new-api /api/user/self/groups: invalid data")
+	}
+	groups := make([]string, 0, len(usable))
+	for name := range usable {
+		groups = append(groups, name)
 	}
 	slices.Sort(groups)
 	return groups, nil

@@ -6,7 +6,7 @@
  */
 import request from '@/utils/request'
 import type { ApiResponse, PageResult } from '@/types/api'
-import type { SupplyKeyItem, SupplyKeyChannelItem, SupplyKeyLogItem, KeyStatusResult } from './keys'
+import type { SupplyKeyItem, SupplyKeyChannelItem, SupplyKeyLogItem, KeyStatusResult, SubmitTestReport } from './keys'
 
 /** 后台一行提交：工作台聚合行的同款（提交人 id/用户名已并入
  * SupplyKeyItem，两面清单同一份行形）。 */
@@ -76,5 +76,20 @@ export function setAdminKeyStatus(id: number, enabled: boolean) {
 export function testAdminKeyChannel(channelRowId: number, model?: string) {
   return request<ApiResponse<{ ok: boolean; msg: string; seconds: number }>>({
     url: '/api/v1/nasub/admin/keys/channel-test', method: 'post', data: { channelRowId, model: model || undefined }
+  })
+}
+
+/** 发起提交级渠道测试（异步两段式）：后台挑该提交已建成渠道中冻结模型
+ * 名单最多的一行测一次（站点自选模型），立即回任务号；测试在后台跑。 */
+export function startAdminSubmitTest(submitId: string) {
+  return request<ApiResponse<SubmitTestReport>>({
+    url: '/api/v1/nasub/admin/keys/channel-test/start', method: 'post', data: { submitId }
+  })
+}
+
+/** 轮询提交级渠道测试结果（2s 一拍；任务不存在/过期会报错）。 */
+export function pollAdminSubmitTest(submitId: string, testId: string) {
+  return request<ApiResponse<SubmitTestReport>>({
+    url: '/api/v1/nasub/admin/keys/channel-test/status', method: 'get', params: { submitId, testId }
   })
 }

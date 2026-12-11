@@ -98,12 +98,12 @@
         </template>
       </el-table-column>
 
-      <!-- 操作：渠道管理（开渠道明细弹窗：推进现状 + 行级启停 + 行级测
-           试）+ 测试连接（按提交拉建成渠道，逐模型跑真实调用） -->
+      <!-- 操作：渠道管理（开渠道明细弹窗：推进现状 + 行级启停）+ 测试连接
+           （探针式弹窗：自动开窗测试、渐进显示结果） -->
       <el-table-column :label="$t('common.actions')" width="170" fixed="right">
         <template #default="{ row }">
           <el-button link type="primary" @click="openChannels(row)">{{ $t('nasub.keysAdmin.manage') }}</el-button>
-          <el-button link type="primary" :disabled="testPending.has(row.submitId)" @click="openTest(row)">
+          <el-button link type="primary" @click="openTest(row)">
             {{ $t('nasub.modelTest.open') }}
           </el-button>
         </template>
@@ -119,37 +119,47 @@
          与渠道管理同款；权限沿用本页的停启按钮位 -->
     <AdminKeysChannelsDialog v-model:visible="channels.visible" :submit-id="channels.submitId" :label="channels.label" />
 
-    <!-- 测试连接：逐模型顺序跑 new-api 渠道测试（真实模型调用），共用组件 -->
-    <ChannelModelTestDialog v-model:visible="testVisible" :title="testTitle" :models="testModels" :run="runTest" />
+    <!-- 测试连接弹窗：点按钮立即开窗，先亮「测试中」，done 直接落结果——
+         正常，或错误信息（站点原话，红字）。关窗即停轮询（任务后台继续，
+         再点复用在途任务号续看，双击不叠加真实调用） -->
+    <el-dialog v-model="test.visible" :title="test.title" width="480px" append-to-body :close-on-click-modal="false" class="ga-dlg ga-dlg--xs">
+      <div class="test-result-body">
+        <el-tag v-if="!test.done" type="primary" effect="plain">{{ $t('nasub.modelTest.running') }}</el-tag>
+        <el-tag v-else-if="test.ok" type="success" size="large">{{ $t('nasub.modelTest.ok') }}</el-tag>
+        <div v-else class="test-fail-msg">{{ test.msg || '—' }}</div>
+      </div>
+      <template #footer>
+        <el-button @click="test.visible = false">{{ $t('nasub.modelTest.close') }}</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 
 import ProTable from '@/components/ProTable/index.vue'
 import DateCell from '@/components/DateCell/index.vue'
 import AdminKeysChannelsDialog from '@/components/nasub/AdminKeysChannelsDialog.vue'
-import ChannelModelTestDialog from '@/components/nasub/ChannelModelTestDialog.vue'
-import type { ModelTestOutcome } from '@/components/nasub/ChannelModelTestDialog.vue'
 import { money } from '@/utils/format'
 import { useTable } from '@/composables'
 import {
-  listChannelTypes, listAdminSupplyKeys, listAdminKeyChannels, setAdminKeyStatus,
-  testAdminKeyChannel, type ChannelTypeItem, type AdminSupplyKeyItem
+  listChannelTypes, listAdminSupplyKeys, setAdminKeyStatus,
+  startAdminSubmitTest, pollAdminSubmitTest, type ChannelTypeItem, type AdminSupplyKeyItem
 } from '@/api/nasub'
 
 /**
  * 后台「密钥管理」页专用（配置与运维目录）：全部供应商的提交——一行一次
  * 提交，供应商/标签/分类/去向（密钥数→渠道数）/推进三计数/渠道消耗/最后
  * 更新时间七列说话；操作列「渠道管理」开渠道明细弹窗（单面渠道清单——
- * 行级启停与行级测试都在弹窗里，不再有请求日志 tab），「测试连接」按提交
- * 拉建成渠道行、弹窗里逐模型跑 new-api 的渠道测试（真实模型调用，与工作
- * 台同款共用弹窗）。可见性由菜单与按钮位（nasub:adminkeys:status）控制。
- * 供应商/子供应商管理弹窗里的同款清单已拆到 SupplierKeysPanel /
- * SubSupplierAdminKeysPanel——本面板是全量视角，无 owner 限定分支。
+ * 行级启停在弹窗里，不再有请求日志 tab），「测试连接」是站点管理页探针
+ * 同款交互：点按钮立即开窗，后台挑该提交已建成渠道里冻结名单最多的一行
+ * 直测（站点自选模型），弹窗里「测试中」渐进落成败与站点理由。可见性由
+ * 菜单与按钮位（nasub:adminkeys:status）控制。供应商/子供应商管理弹窗里
+ * 的同款清单已拆到 SupplierKeysPanel / SubSupplierAdminKeysPanel——本面板
+ * 是全量视角，无 owner 限定分支。
  */
 defineOptions({ name: 'NaSubKeysAdminPanel' })
 
@@ -208,67 +218,57 @@ function openChannels(row: AdminSupplyKeyItem) {
   channels.visible = true
 }
 
-// ---- 测试连接：按提交拉建成渠道行 → 冻结名单并集进弹窗，逐模型跑真实
-// 调用（渠道测试端点按渠道行 × 模型，多渠道提交逐目标顺序测；走后台端
-// 点，全库可见——与工作台同编排、不同数据面） ----
-const testVisible = ref(false)
-const testTitle = ref('')
-const testModels = ref<string[]>([])
-const testTargets = ref<{ id: number; label: string }[]>([])
-const testPending = ref(new Set<string>())
+// ---- 测试连接（站点管理页探针同款交互）：点按钮立即开窗——后台挑该提
+// 交已建成渠道里冻结名单最多的一行直测一次（站点自选模型），目标行先亮
+// 「测试中」骨架，1s 轮询渐进落成败/耗时/站点理由；关窗即停轮询（任务
+// 后台继续，再点复用在途任务号续看，双击不叠加真实调用；单次调用最坏
+// 120s，所以走 start/status 两段式） ----
+const test = reactive({
+  visible: false, title: '', target: '', done: false, ok: false, msg: '', seconds: 0
+})
+let testTimer: ReturnType<typeof setInterval> | null = null
 
-async function openTest(row: AdminSupplyKeyItem) {
-  if (testPending.value.has(row.submitId)) return
-  testPending.value.add(row.submitId)
-  try {
-    const res = await listAdminKeyChannels(row.submitId, { state: 'created', pageIndex: 1, pageSize: 200 })
-    const rows = res.data.list
-    if (!rows.length) {
-      ElMessage.warning(t('nasub.modelTest.noneCreated'))
-      return
-    }
-    // 目标名 = 站点名；同站多行（逐钥渠道）补脱敏钥分辨
-    const seen = new Set<string>()
-    const dupSites = new Set<string>()
-    for (const r of rows) {
-      if (seen.has(r.siteName)) dupSites.add(r.siteName)
-      seen.add(r.siteName)
-    }
-    testTargets.value = rows.map(r => ({
-      id: r.id,
-      label: dupSites.has(r.siteName) && r.keyMasked ? `${r.siteName}（${r.keyMasked}）` : r.siteName
-    }))
-    const models = new Set<string>()
-    for (const r of rows) for (const m of r.modelNames ?? []) models.add(m)
-    if (!models.size) {
-      ElMessage.warning(t('nasub.modelTest.noModels'))
-      return
-    }
-    testModels.value = Array.from(models)
-    testTitle.value = t('nasub.modelTest.title', { label: row.label })
-    testVisible.value = true
-  } catch { /* Request interceptor reports errors. */ } finally {
-    testPending.value.delete(row.submitId)
+function stopTestPolling() {
+  if (testTimer) {
+    clearInterval(testTimer)
+    testTimer = null
   }
 }
+watch(() => test.visible, visible => {
+  if (!visible) stopTestPolling()
+})
+onBeforeUnmount(stopTestPolling)
 
-/** 弹窗的执行回调：一个模型在全部建成渠道上顺序测，逐目标回结果。 */
-async function runTest(model: string): Promise<ModelTestOutcome[]> {
-  const multi = testTargets.value.length > 1
-  const outcomes: ModelTestOutcome[] = []
-  for (const tg of testTargets.value) {
-    try {
-      const r = (await testAdminKeyChannel(tg.id, model)).data
-      outcomes.push({ label: multi ? tg.label : undefined, ok: !!r?.ok, msg: r?.msg || '', seconds: r?.seconds || 0 })
-    } catch(e) {
-      // 拦截器已弹错；行上落一条失败结果（多目标继续测下一站）
-      outcomes.push({
-        label: multi ? tg.label : undefined, ok: false,
-        msg: (e as Error)?.message || t('nasub.modelTest.requestFailed'), seconds: 0
-      })
-    }
-  }
-  return outcomes
+function openTest(row: AdminSupplyKeyItem) {
+  startAdminSubmitTest(row.submitId).then(res => {
+    test.title = t('nasub.modelTest.title', { label: row.label })
+    test.target = res.data.target
+    test.done = false
+    test.ok = false
+    test.msg = ''
+    test.seconds = 0
+    test.visible = true
+    stopTestPolling()
+    testTimer = setInterval(async() => {
+      if (!test.visible || test.done) return stopTestPolling()
+      try {
+        const r = await pollAdminSubmitTest(row.submitId, res.data.testId)
+        test.ok = !!r.data?.ok
+        test.msg = r.data?.msg || ''
+        test.seconds = r.data?.seconds || 0
+        if (r.data?.done) {
+          test.done = true
+          stopTestPolling()
+        }
+      } catch {
+        // 任务过期等业务错：拦截器已报错文案，停轮询留当前快照
+        stopTestPolling()
+        test.done = true
+      }
+    }, 1000)
+  }).catch(() => {
+    // Request interceptor reports errors.
+  })
 }
 </script>
 
@@ -311,5 +311,16 @@ async function runTest(model: string): Promise<ModelTestOutcome[]> {
 }
 
 .usage-cell { font-family: var(--el-font-family-mono, monospace); }
+
+// 测试连接弹窗：结果居中一行，错误信息红显
+.test-result-body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 56px;
+  padding: 12px 0;
+}
+
+.test-fail-msg { color: var(--el-color-danger); line-height: 1.6; }
 
 </style>

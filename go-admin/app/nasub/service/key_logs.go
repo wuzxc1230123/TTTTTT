@@ -17,6 +17,7 @@ import (
 
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service/newapi"
+	"go-admin/app/nasub/service/platform"
 	"go-admin/app/nasub/service/syncinfra"
 )
 
@@ -507,7 +508,7 @@ const backlogNewPages = 2
 // ——「新数据抄到哪」的游标语义归无欠账轮收口，这里抄过的行下一轮重叠窗
 // 重读由幂等主键去重；翻页出错即止（新窗口本轮抄不动就算了，别跟追账抢
 // 预算，缓冲里已抄的新行随错误一并舍弃——下一轮重读捞回）。
-func (e *KeyLogSync) pullNewWhileBacklog(ctx context.Context, client *newapi.Client,
+func (e *KeyLogSync) pullNewWhileBacklog(ctx context.Context, client platform.SiteAPI,
 	from, to int64, ingestRow func(newapi.LogRow) error) error {
 	for page := 1; page <= backlogNewPages; page++ {
 		if !e.renewLease() {
@@ -535,7 +536,7 @@ func (e *KeyLogSync) pullNewWhileBacklog(ctx context.Context, client *newapi.Cli
 // syncByPages 分页清单抄窗口 [start, end]（新在前，KeyLogPagesMax 页到顶
 // 就收口）：欠账追账与新数据的流式回退共用。start 由调用方给：追账轮 =
 // 窗口底（24h 回看），流式回退轮 = 流式中断处。
-func (e *KeyLogSync) syncByPages(ctx context.Context, client *newapi.Client, site *models.Site, now int64,
+func (e *KeyLogSync) syncByPages(ctx context.Context, client platform.SiteAPI, site *models.Site, now int64,
 	cursor models.KeyLogCursor, start, end int64, ingestRow func(newapi.LogRow) error, b *logRowBatch) {
 	backlog := cursor.BacklogFrom
 	fails := b.fails

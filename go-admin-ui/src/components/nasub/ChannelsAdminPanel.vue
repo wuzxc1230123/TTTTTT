@@ -93,34 +93,12 @@
           <el-tag v-else-if="row.cachedStatus === 2" type="warning" size="small">{{ $t('nasub.uploadKeys.siteDisabled') }}</el-tag>
           <el-tag v-else-if="row.cachedStatus === 1" type="success" size="small">{{ $t('nasub.uploadKeys.siteEnabled') }}</el-tag>
           <el-tag v-else :type="stateTagType(row.state)">{{ stateText(row.state) }}</el-tag>
-          <el-tag v-if="row.stateReadStatus !== 'healthy' && !row.remoteDeleted" type="info" size="small">
-            {{ $t(`nasub.uploadKeys.readback.${row.stateReadStatus}`) }}
-          </el-tag>
         </template>
       </el-table-column>
-      <template #actions="{ row }">
-        <el-button
-          v-if="row.newapiChannelId && !row.remoteDeleted"
-          v-permisaction="['nasub:adminchannels:test']"
-          link
-          type="primary"
-          :disabled="rowBusy(row.id) || testLoading"
-          @click="testRow(row)"
-        >
-          {{ $t('nasub.uploadKeys.test') }}
-        </el-button>
-      </template>
-
       <template #empty>
         <div class="muted">{{ $t('nasub.uploadKeys.channelsEmpty') }}</div>
       </template>
     </ProTable>
-    <el-dialog v-model="testVisible" :title="$t('nasub.uploadKeys.test')" width="600px" append-to-body>
-      <p>{{ testName }}</p>
-      <div v-loading="testLoading" style="min-height: 80px">
-        <el-alert v-if="testResult" :type="testResult.ok ? 'success' : 'error'" :closable="false" :title="testResult.ok ? $t('nasub.uploadKeys.testOk', { secs: testResult.seconds.toFixed(2) }) : $t('nasub.uploadKeys.testFail', { msg: testResult.msg || '—' })" />
-      </div>
-    </el-dialog>
   </div>
 </template>
 
@@ -134,7 +112,7 @@ import DateCell from '@/components/DateCell/index.vue'
 import { money } from '@/utils/format'
 import { useTable } from '@/composables'
 import {
-  listChannelTypes, listAdminChannels, testAdminKeyChannel, setAdminChannelStatus,
+  listChannelTypes, listAdminChannels, setAdminChannelStatus,
   type ChannelTypeItem
 } from '@/api/nasub'
 import type { SupplyKeyChannelState } from '@/api/nasub/keys'
@@ -145,11 +123,10 @@ import type { AdminSupplyKeyChannelItem } from '@/api/nasub/adminChannels'
  * ——每行带所属提交（标签/幂等键/提交人）指回密钥管理页。搜索七条件：
  * 标签/渠道名称/站点/供应商模糊、渠道分类精确、状态（启用/禁用/全部，
  * 站点侧现状口径）、时间范围（渠道行 updated_at）；九列清单（供应商/
- * 标签/渠道名称/站点/模型/已用额度/时间/最近错误/状态）。行级启停（状
- * 态列的开关——聚批渠道有同伴走摘钥/接回，独占渠道走渠道级启停，本地
- * 意图先落库、对账轮下发站点）+ 渠道测试（复用后台测试端点，真实模型调
- * 用，失败是结果不是错误）；下线/重推是密钥级操作，留在密钥管理页按提
- * 交下发。可见性由菜单与按钮位（nasub:adminchannels:test/status）控制。
+ * 标签/渠道名称/站点/模型/已用额度/时间/最近错误/状态），无操作列。
+ * 行级启停（状态列的开关——聚批渠道有同伴走摘钥/接回，独占渠道走渠道
+ * 级启停，本地意图先落库、对账轮下发站点）；下线/重推是密钥级操作，
+ * 留在密钥管理页按提交下发，渠道测试在渠道弹窗做。
  */
 defineOptions({ name: 'NaSubChannelsAdminPanel' })
 
@@ -233,26 +210,6 @@ async function onSwitch(row: AdminSupplyKeyChannelItem, value: number) {
   } catch {
     row.wantStatus = previous
   } finally {
-    pendingRows.value.delete(row.id)
-  }
-}
-
-const testVisible = ref(false)
-const testLoading = ref(false)
-const testName = ref('')
-const testResult = ref<{ ok: boolean; msg: string; seconds: number } | null>(null)
-async function testRow(row: AdminSupplyKeyChannelItem) {
-  testName.value = row.channelName || row.label
-  testResult.value = null
-  testVisible.value = true
-  testLoading.value = true
-  pendingRows.value.add(row.id)
-  try {
-    testResult.value = (await testAdminKeyChannel(row.id)).data
-  } catch {
-    testVisible.value = false
-  } finally {
-    testLoading.value = false
     pendingRows.value.delete(row.id)
   }
 }

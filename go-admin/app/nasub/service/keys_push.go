@@ -20,6 +20,7 @@ import (
 
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service/newapi"
+	"go-admin/app/nasub/service/platform"
 	"go-admin/app/nasub/service/secret"
 	"go-admin/app/nasub/service/syncinfra"
 )
@@ -308,7 +309,7 @@ func (e *KeyPush) ProcessGroup(ctx context.Context, siteId, ruleId int) {
 // pushChunk 推一个块：一把（single）或 N 把（multi_to_single + random），
 // 结果推进块内全部行。解密失败的行单独记终态、退出本块——建渠道与后续
 // 收口都只带解密成功的行（valid），坏行不许被整块的 created 掩盖。
-func (e *KeyPush) pushChunk(ctx context.Context, client *newapi.Client, siteId int, typeCode int,
+func (e *KeyPush) pushChunk(ctx context.Context, client platform.SiteAPI, siteId int, typeCode int,
 	chunk []models.SupplyKeyChannel, keyById map[int]models.SupplyKey, box *secret.Key, claimToken string) {
 	if err := e.renewPushClaim(ctx, chunk, claimToken); err != nil {
 		e.errorf("nasub key push renew claim: %s", err)
@@ -772,7 +773,7 @@ func (e *KeyPush) reconcileSite(ctx context.Context, siteId int, rows []models.S
 // remote_deleted；其余（业务拒绝、瞬态错误、5xx、超时）一律保脏标记退避
 // ——本地意图永不丢，权限/校验类问题修复后自动续推。渠道是否真被删由
 // 状态回读轮（ReconcileStates）翻完整清单说了算，不靠失败应答猜。
-func setStatusConfirmed(ctx context.Context, client *newapi.Client, id, status int) error {
+func setStatusConfirmed(ctx context.Context, client platform.SiteAPI, id, status int) error {
 	changed, err := client.SetStatus(ctx, id, status)
 	if err != nil || changed {
 		return err
@@ -787,7 +788,7 @@ func setStatusConfirmed(ctx context.Context, client *newapi.Client, id, status i
 	return nil
 }
 
-func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteId int,
+func (e *KeyPush) reconcileRow(ctx context.Context, client platform.SiteAPI, siteId int,
 	row models.SupplyKeyChannel, keyById map[int]models.SupplyKey, box *secret.Key, now int64, claimToken string) {
 	// ---- 撤下 ----
 	if row.WantDelete {
@@ -912,7 +913,7 @@ func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteI
 // reconcileExcluded 落一把已摘/待摘密钥的启停意图：停用 = 摘出（整串重
 // 写不含本钥），启用 = 接回（重写带上本钥）。渠道状态不动——同伴密钥不
 // 受牵连；摘出后串里再无可写钥（整批都摘了）= 退化为渠道级停用。
-func (e *KeyPush) reconcileExcluded(ctx context.Context, client *newapi.Client, siteId int,
+func (e *KeyPush) reconcileExcluded(ctx context.Context, client platform.SiteAPI, siteId int,
 	row models.SupplyKeyChannel, keyById map[int]models.SupplyKey, box *secret.Key, now int64, claimToken string) {
 	rejoin := row.WantStatus == models.SupplyKeyStatusOn
 	if !rejoin {

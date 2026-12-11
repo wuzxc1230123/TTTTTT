@@ -1,4 +1,3 @@
-import ChannelModelTestDialog from '@/components/nasub/ChannelModelTestDialog.vue'
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
@@ -7,7 +6,8 @@ import SubSupplierAdminKeysPanel from '@/components/nasub/SubSupplierAdminKeysPa
 /**
  * 后台「子供应商管理 · 密钥管理」弹窗面板：只看指定子供应商本人的提交
  * （后台端点 ownerId 精确锁定，无 include-children——子供应商不能再养子），
- * 搜索/重置都不许漂出这个范围。
+ * 搜索/重置都不许漂出这个范围。「测试连接」不弹窗：start 发起后台直测，
+ * 轮询到 done 弹成败通知。
  */
 
 const mocks = vi.hoisted(() => ({
@@ -15,7 +15,8 @@ const mocks = vi.hoisted(() => ({
   listAdminSupplyKeys: vi.fn(),
   listAdminKeyChannels: vi.fn(),
   listAdminKeyLogs: vi.fn(),
-  testAdminKeyChannel: vi.fn(),
+  startAdminSubmitTest: vi.fn(),
+  pollAdminSubmitTest: vi.fn(),
   setAdminChannelStatus: vi.fn(),
   setAdminKeyStatus: vi.fn()
 }))
@@ -92,15 +93,38 @@ describe('SubSupplierAdminKeysPanel', () => {
   })
 
   it('opens model connection tests for the submission', async() => {
-    mocks.listAdminKeyChannels.mockResolvedValue({ data: { list: [{ id: 31, siteName: 'site', modelNames: ['model-a'] }] }})
+    let polls = 0
+    mocks.startAdminSubmitTest.mockResolvedValue({
+      code: 200, data: { testId: 'admin-sub-1-1', submitId: 'sub-1', target: '主站（sk-a****b9c2）', done: false, ok: false, msg: '', seconds: 0 }
+    })
+    mocks.pollAdminSubmitTest.mockImplementation(async() => {
+      polls++
+      if (polls >= 2) {
+        return { code: 200, data: { testId: 'admin-sub-1-1', submitId: 'sub-1', target: '主站（sk-a****b9c2）', done: true, ok: true, msg: '测试通过', seconds: 1.2 }}
+      }
+      return { code: 200, data: { testId: 'admin-sub-1-1', submitId: 'sub-1', target: '主站（sk-a****b9c2）', done: false, ok: false, msg: '', seconds: 0 }}
+    })
     const wrapper = await mountPanel()
     const button = wrapper.findAll('button').find(b => b.text().includes('测试连接'))!
-    await button.trigger('click')
-    await flushPromises()
-    expect(mocks.listAdminKeyChannels).toHaveBeenCalledWith('sub-1', { state: 'created', pageIndex: 1, pageSize: 200 })
-    const dialog = wrapper.findComponent(ChannelModelTestDialog)
-    expect(dialog.props('visible')).toBe(true)
-    expect(dialog.props('models')).toEqual(['model-a'])
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      await button.trigger('click')
+      await flushPromises()
+      // start 直接发起并自动开窗：标题带标签、目标行先亮「测试中」骨架
+      expect(mocks.startAdminSubmitTest).toHaveBeenCalledWith('sub-1')
+      const dlg = wrapper.find('.el-dialog')
+      expect(dlg.exists()).toBe(true)
+      expect(dlg.text()).toContain('测试连接 · auto-20261209-120000-ab12')
+      expect(dlg.text()).toContain('测试中')
+      // 1s 一拍轮询：done 后成败与理由落弹窗
+      await vi.advanceTimersByTimeAsync(2000)
+      await flushPromises()
+      expect(polls).toBe(2)
+      const done = wrapper.find('.el-dialog').text()
+      expect(done).toContain('正常')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('renders the fixed sub-supplier submissions (owner column absent)', async() => {

@@ -294,3 +294,31 @@ export function testKeyChannel(channelRowId: number, model?: string) {
     url: '/api/v1/nasub/keys/channel-test', method: 'post', data: { channelRowId, model: model || undefined }
   })
 }
+
+/** 一轮提交级测试的快照：start 立即回骨架（done=false 无结论，target 随骨
+ * 架即给），status 轮询到 done=true 出成败——ok=false 时 msg 是失败原因
+ * （站点理由或传输错）；seconds 是站点报回的耗时（done 前恒 0）。 */
+export interface SubmitTestReport {
+  testId: string
+  submitId: string
+  target: string
+  done: boolean
+  ok: boolean
+  msg: string
+  seconds: number
+}
+
+/** 发起提交级渠道测试（异步两段式）：后台挑该提交已建成渠道中冻结模型
+ * 名单最多的一行测一次（站点自选模型），立即回任务号；测试在后台跑。 */
+export function startKeySubmitTest(submitId: string) {
+  return request<ApiResponse<SubmitTestReport>>({
+    url: '/api/v1/nasub/keys/channel-test/start', method: 'post', data: { submitId }
+  })
+}
+
+/** 轮询提交级渠道测试结果（2s 一拍；任务不存在/过期会报错）。 */
+export function pollKeySubmitTest(submitId: string, testId: string) {
+  return request<ApiResponse<SubmitTestReport>>({
+    url: '/api/v1/nasub/keys/channel-test/status', method: 'get', params: { submitId, testId }
+  })
+}

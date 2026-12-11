@@ -19,24 +19,7 @@ import (
 // the heaviest read this client makes.
 const dataTimeout = 60 * time.Second
 
-// LogQuery is one log search: Start/End are Unix seconds (End 0 = now),
-// Type is new-api's log type (0 = all, 2 = consume), Page is from 1.
-type LogQuery struct {
-	Type      int
-	Start     int64
-	End       int64
-	ModelName string
-	Page      int
-	PageSize  int
-}
-
-// LogStat is /api/log/stat's answer: the summed consumed quota of the filter
-// (consume logs only, type 2 — failures cost nothing) and the site's rpm/tpm.
-type LogStat struct {
-	Quota int64 `json:"quota"`
-	Rpm   int   `json:"rpm"`
-	Tpm   int   `json:"tpm"`
-}
+// LogQuery/LogStat 的类型定义已迁入 service/platform（见 aliases.go 的别名）。
 
 // logPath builds /api/log/stat's query for one channel filter.
 func logPath(path string, channelID int, q LogQuery) string {
@@ -75,17 +58,7 @@ func (c *Client) SiteStat(ctx context.Context, q LogQuery) (LogStat, error) {
 	return c.LogStat(ctx, 0, q)
 }
 
-// QuotaDataRow is one hour×model row of the site's /api/data/: CreatedAt is
-// the hour bucket's Unix seconds, the rest are that hour's sums.
-type QuotaDataRow struct {
-	CreatedAt           int64  `json:"created_at"`
-	ModelName           string `json:"model_name"`
-	Count               int64  `json:"count"`
-	Quota               int64  `json:"quota"`
-	TokenUsed           int64  `json:"token_used"`
-	CacheReadTokens     int64  `json:"cache_read_tokens"`
-	CacheCreationTokens int64  `json:"cache_creation_tokens"`
-}
+// QuotaDataRow 的类型定义已迁入 service/platform（见 aliases.go 的别名）。
 
 // QuotaData reads the site's hour×model usage rows over a closed window.
 // The board asks for the last 29 days once per round; a site that predates

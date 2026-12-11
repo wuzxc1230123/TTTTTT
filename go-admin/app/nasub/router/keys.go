@@ -28,6 +28,11 @@ func registerSupplyKeysRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMid
 		wb.POST("/status", api.KeyStatus)
 		wb.PUT("/content", api.KeyContent)
 		wb.POST("/channel-test", api.TestRow)
+		// 提交级测试（异步两段式）：start 立即回任务号，status 轮询结论——
+		// 单次渠道测试最坏 120s，请求不等结果。同样 body/查询定位，不占
+		// :submitId 层。
+		wb.POST("/channel-test/start", api.TestStart)
+		wb.GET("/channel-test/status", api.TestStatus)
 	}
 
 	// 上号选项（上传页分类候选）：工作台自己的门——channel-types 是管理面

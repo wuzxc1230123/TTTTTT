@@ -16,25 +16,8 @@ import (
 	"strings"
 )
 
-// LogRow is one log of the site's admin list. ID 会在把日志放 ClickHouse 的
-// 部署上缺席（0）——同步侧用负的 content 哈希顶替。ChannelID 是站点自己
-// 的渠道 id（JSON 键是 "channel"）。查询结构沿用 stats.go 的 LogQuery。
-type LogRow struct {
-	ID               int64  `json:"id"`
-	CreatedAt        int64  `json:"created_at"`
-	Type             int    `json:"type"`
-	Content          string `json:"content"`
-	TokenName        string `json:"token_name"`
-	ModelName        string `json:"model_name"`
-	Quota            int64  `json:"quota"`
-	PromptTokens     int64  `json:"prompt_tokens"`
-	CompletionTokens int64  `json:"completion_tokens"`
-	UseTime          int64  `json:"use_time"`
-	IsStream         bool   `json:"is_stream"`
-	ChannelID        int    `json:"channel"`
-}
-
-// new-api's log types, in its own numbering (它自己注释：勿重编号).
+// LogRow 的类型定义已迁入 service/platform（见 aliases.go 的别名）；
+// LogTypeUnknown/LogTypeConsume 常量留在这里（new-api 自己的编号口径）。
 const (
 	// LogTypeUnknown is new-api's "no type filter" (0): the window query reads
 	// every type and the sync routes consume/error by the row's own Type.
@@ -80,13 +63,7 @@ func (c *Client) LogPage(ctx context.Context, q LogQuery) ([]LogRow, int64, erro
 // signaling the sync to fall back cleanly to LogPage without error spam.
 var ErrExportUnsupported = errors.New("new-api log export unsupported")
 
-// ExportStat is what a finished export says about itself. Lines is how many
-// log lines were read; Reported is the count the final envelope claims, -1
-// when the envelope carried none.
-type ExportStat struct {
-	Lines    int
-	Reported int
-}
+// ExportStat 的类型定义已迁入 service/platform（见 aliases.go 的别名）。
 
 // 流式导出的内存护栏（全量审计 2026-12-11 P1）：单行与整流各有字节上限。
 // 真实日志行几 KB 顶天（Content 512、模型名 128），单行超限的唯一解释是

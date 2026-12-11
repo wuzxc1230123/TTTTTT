@@ -9,7 +9,7 @@ import PortalKeysPanel from '@/components/nasub/PortalKeysPanel.vue'
  * 工作台「密钥管理」面板：家族视角的查看面——看自己及名下子供应商的
  * 提交（family=true 上送；供应商/标签是文本框（家族内模糊）、分类下拉的
  * 候选=全量目录、时间范围，状态筛选退场、行上开关仍在），操作列只有
- * 「测试连接」：按提交拉建成渠道行进模型测试弹窗（ChannelModelTestDialog），
+ * 「测试连接」：不弹窗——start 发起后台直测，轮询到 done 弹成败通知，
  * 无渠道明细弹窗入口。守「进页面只走工作台自己的门」一条主线——分类筛
  * 选候选取 /channel-type-options（全量目录），管理面 /channel-types 与上
  * 号白名单 /upload-options 一次都不许碰。channel-types 那条路由挂着
@@ -25,8 +25,8 @@ const mocks = vi.hoisted(() => ({
   listSupplyKeys: vi.fn(),
   listPortalFamily: vi.fn(),
   setKeyStatus: vi.fn(),
-  listKeyChannels: vi.fn(),
-  testKeyChannel: vi.fn()
+  startKeySubmitTest: vi.fn(),
+  pollKeySubmitTest: vi.fn()
 }))
 
 vi.mock('@/api/nasub', () => ({ ...mocks }))
@@ -184,43 +184,79 @@ describe('PortalKeysPanel', () => {
     expect(wrapper.text()).not.toContain('查看渠道')
   })
 
-  it('测试连接：按提交拉建成渠道行，冻结名单进弹窗；行内测试打渠道测试端点', async() => {
-    mocks.listKeyChannels.mockResolvedValue(pageOf([
-      { id: 33, siteName: '站点A', keyMasked: 'sk-a****1234', modelNames: ['gpt-5.2'] }
-    ]))
-    mocks.testKeyChannel.mockResolvedValue({ code: 200, data: { ok: true, msg: '测试通过', seconds: 1.2 }})
+  it('测试连接：立即开窗——目标先亮「测试中」，轮询 done 落成功与耗时', async() => {
+    let polls = 0
+    mocks.startKeySubmitTest.mockResolvedValue({
+      code: 200, data: { testId: 'portal-s1-1', submitId: 's1', target: '站点A（sk-a****1234）', done: false, ok: false, msg: '', seconds: 0 }
+    })
+    mocks.pollKeySubmitTest.mockImplementation(async() => {
+      polls++
+      if (polls >= 2) {
+        return { code: 200, data: { testId: 'portal-s1-1', submitId: 's1', target: '站点A（sk-a****1234）', done: true, ok: true, msg: '测试通过', seconds: 1.2 }}
+      }
+      return { code: 200, data: { testId: 'portal-s1-1', submitId: 's1', target: '站点A（sk-a****1234）', done: false, ok: false, msg: '', seconds: 0 }}
+    })
     const wrapper = await mountPanel()
 
-    await wrapper.findAll('.el-table__row')[0].findAll('button')[0].trigger('click')
-    await flushPromises()
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      await wrapper.findAll('.el-table__row')[0].findAll('button')[0].trigger('click')
+      await flushPromises()
 
-    expect(mocks.listKeyChannels).toHaveBeenCalledWith('s1', { state: 'created', pageIndex: 1, pageSize: 200 })
-    const dlg = wrapper.find('.el-dialog')
-    expect(dlg.text()).toContain('测试连接 · batch-one')
-    expect(dlg.text()).toContain('测试全部 1 个模型')
-    const rows = dlg.findAll('.el-table__row')
-    expect(rows).toHaveLength(1)
-    expect(rows[0].text()).toContain('gpt-5.2')
-    expect(rows[0].text()).toContain('未测试')
-
-    // 行内测试：指定模型打渠道测试端点，时延上结果列
-    await rows[0].findAll('button').find(b => b.attributes('aria-label') === '测试')!.trigger('click')
-    await flushPromises()
-    expect(mocks.testKeyChannel).toHaveBeenCalledWith(33, 'gpt-5.2')
-    expect(dlg.findAll('.el-table__row')[0].text()).toContain('成功')
-    expect(dlg.findAll('.el-table__row')[0].text()).toContain('1.2s')
+      // start 直接发起并自动开窗：标题带标签、目标行先亮「测试中」骨架
+      expect(mocks.startKeySubmitTest).toHaveBeenCalledWith('s1')
+      const dlg = wrapper.find('.el-dialog')
+      expect(dlg.exists()).toBe(true)
+      expect(dlg.text()).toContain('测试连接 · batch-one')
+      expect(dlg.text()).toContain('测试中')
+      // 1s 一拍轮询：done 前保持骨架；done 后成败与理由落弹窗
+      await vi.advanceTimersByTimeAsync(1000)
+      await flushPromises()
+      expect(polls).toBe(1)
+      expect(wrapper.find('.el-dialog').text()).toContain('测试中')
+      await vi.advanceTimersByTimeAsync(1000)
+      await flushPromises()
+      expect(polls).toBe(2)
+      const done = wrapper.find('.el-dialog').text()
+      expect(done).toContain('正常')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
-  it('没有已建成渠道：弹窗不打开，点名提示', async() => {
-    mocks.listKeyChannels.mockResolvedValue(pageOf([]))
+  it('测试连接失败：弹窗落失败态，站点理由随结果与摘要如实透出', async() => {
+    mocks.startKeySubmitTest.mockResolvedValue({
+      code: 200, data: { testId: 'portal-s1-1', submitId: 's1', target: '站点A', done: false, ok: false, msg: '', seconds: 0 }
+    })
+    mocks.pollKeySubmitTest.mockResolvedValue({
+      code: 200, data: { testId: 'portal-s1-1', submitId: 's1', target: '站点A', done: true, ok: false, msg: '无可用渠道', seconds: 0.3 }
+    })
+    const wrapper = await mountPanel()
+
+    document.body.innerHTML = ''
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      await wrapper.findAll('.el-table__row')[0].findAll('button')[0].trigger('click')
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(1000)
+      await flushPromises()
+      const dlg = wrapper.find('.el-dialog').text()
+      expect(dlg).toContain('无可用渠道')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('没有已建成渠道：start 被拒（错误走拦截器口径），不开弹窗不轮询', async() => {
+    mocks.startKeySubmitTest.mockRejectedValue(new Error('没有已建成的渠道，无法测试'))
     const wrapper = await mountPanel()
 
     await wrapper.findAll('.el-table__row')[0].findAll('button')[0].trigger('click')
     await flushPromises()
 
-    expect(mocks.listKeyChannels).toHaveBeenCalledTimes(1)
+    expect(mocks.startKeySubmitTest).toHaveBeenCalledTimes(1)
+    expect(mocks.pollKeySubmitTest).not.toHaveBeenCalled()
     expect(wrapper.find('.el-dialog').exists()).toBe(false)
-    expect(document.querySelector('.el-message')?.textContent).toContain('没有已建成的渠道')
   })
 
   it('shows masked keys and models and updates status', async() => {

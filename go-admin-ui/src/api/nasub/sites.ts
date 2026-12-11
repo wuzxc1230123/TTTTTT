@@ -48,7 +48,7 @@ export function addSite(data: SiteControl) {
   })
 }
 
-/** 修改站点：凭据留空保持原值；地址变更需同时提交新凭据；平台类型创建后不可修改。 */
+/** 修改站点：凭据留空保持原值；地址或平台类型变更需同时提交新凭据（类型切换按新形态探测，地址不变则站点侧缓存/游标/归属保留）。 */
 export function updateSite(id: number, data: SiteControl) {
   return request<ApiResponse<unknown>>({
     url: `/api/v1/nasub/sites/${id}`, method: 'put', data
@@ -62,10 +62,48 @@ export function setSiteStatus(id: number, enabled: boolean) {
   })
 }
 
-/** 测试连接：走认证链（复用/刷新/登录）后探测读渠道；会话落库复用。 */
-export function testSite(id: number) {
-  return request<ApiResponse<unknown>>({
+/** 一行探测结果：key 是稳定接口键（前端映射文案）；group 是所属降级组；
+ * detail 是后端摘要（成功 = 计数/版本等事实，失败 = 固定文案）。warn =
+ * 缺席可降级或备胎接管的行；skipped = 认证未过或无可探对象未执行；
+ * pending = 异步探测还没轮到（骨架行）。 */
+export interface SiteProbeRow {
+  key:
+    | 'status' | 'auth' | 'channels' | 'channelDetail' | 'channelSearch' | 'groups'
+    | 'models' | 'logs' | 'logExport' | 'logStat' | 'quotaData'
+    | 'pushCreate' | 'pushFind' | 'pushUpdate' | 'pushCleanup'
+  group:
+    | 'status' | 'auth' | 'logRead' | 'catalog' | 'stateRead' | 'board' | 'pushWrite'
+  ok: boolean
+  warn: boolean
+  skipped: boolean
+  pending: boolean
+  detail: string
+  /** 毫秒 */
+  ms: number
+}
+
+/** 降级组裁决：pass 全绿 / degrade 主挂备胎接住 / fail 全组不可用（报错）
+ * / skip 认证未过整组未执行。 */
+export interface SiteProbeGroup {
+  key: 'status' | 'auth' | 'logRead' | 'catalog' | 'stateRead' | 'board' | 'pushWrite'
+  verdict: 'pass' | 'degrade' | 'fail' | 'skip'
+  detail: string
+}
+
+/**
+ * 异步全接口探测两段式（探测动辄十几秒，页面不等）：
+ * start 发起后台探测，立即返回任务号 + 全 pending 骨架报告；
+ * poll 取当前快照（rows 渐进填充），done=true 时 groups 给组裁决。
+ */
+export function startSiteTest(id: number) {
+  return request<ApiResponse<{ probeId: string; list: SiteProbeRow[]; groups: SiteProbeGroup[] }>>({
     url: `/api/v1/nasub/sites/${id}/test`, method: 'post'
+  })
+}
+
+export function pollSiteTest(id: number, probeId: string) {
+  return request<ApiResponse<{ done: boolean; list: SiteProbeRow[]; groups: SiteProbeGroup[] }>>({
+    url: `/api/v1/nasub/sites/${id}/test/status`, method: 'get', params: { probeId }
   })
 }
 

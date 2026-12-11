@@ -33,3 +33,4 @@ node_modules/
 # 部署环境凭据（docker-compose 的 ${VAR} 注入源，含密码/密钥，不入库）
 deploy/.env
 deploy/config/settings.yml
+flowlink-supplier-api/

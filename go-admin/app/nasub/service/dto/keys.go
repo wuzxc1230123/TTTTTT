@@ -411,5 +411,26 @@ type SupplyKeyRowTestReq struct {
 	Model        string `json:"model"`
 }
 
+// SubmitTestStartReq 发起一轮提交级渠道测试（后台异步跑，start/status
+// 两段式——单次调用最坏 120s，请求不等结果）。
+type SubmitTestStartReq struct {
+	SubmitId string `json:"submitId"`
+}
+
+// SubmitTestReport 一轮提交级测试的快照：只报成败——start 立即回骨架
+// （Done=false 无结果），status 轮询到 Done=true 出结论，Ok=false 时 Msg
+// 是失败原因（站点理由或传输错，失败是结果不是错误）。Target 是被挑中的
+// 测试目标（站点名+脱敏钥，后端挑冻结名单最多的建成行），Seconds 是站点
+// 报回的耗时（Done 前恒 0）。
+type SubmitTestReport struct {
+	TestId   string  `json:"testId"`
+	SubmitId string  `json:"submitId"`
+	Target   string  `json:"target"`
+	Done     bool    `json:"done"`
+	Ok       bool    `json:"ok"`
+	Msg      string  `json:"msg"`
+	Seconds  float64 `json:"seconds"`
+}
+
 // SupplyKeyItem 补充：状态与密钥行 id 清单（生命周期操作定位用——一行一
 // 把密钥，批量操作由前端按 ids 逐把下发）。

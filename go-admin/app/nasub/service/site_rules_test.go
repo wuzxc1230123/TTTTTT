@@ -456,7 +456,8 @@ func siteRuleId(t *testing.T, db *gorm.DB, siteId int, channelType string) int {
 }
 
 // newSiteMuxWithGroups 在 sites_test 的 fakeNewAPI 之外给一个只带分组端点
-// 的最小站点：/api/group/ 返回两个分组并计数（Ping 也答成功，供建站探测）。
+// 的最小站点：/api/user/self/groups（账号可用分组，Groups 主路）返回两个
+// 分组并计数（Ping 也答成功，供建站探测）。
 func newSiteMuxWithGroups(t *testing.T, calls *int) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -464,9 +465,12 @@ func newSiteMuxWithGroups(t *testing.T, calls *int) *httptest.Server {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(body)
 	}
-	mux.HandleFunc("/api/group/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/user/self/groups", func(w http.ResponseWriter, r *http.Request) {
 		*calls++
-		write(w, map[string]any{"success": true, "data": []string{"vip", "default"}})
+		write(w, map[string]any{"success": true, "data": map[string]any{
+			"vip":     map[string]any{"ratio": 2, "desc": "vip"},
+			"default": map[string]any{"ratio": 1, "desc": "default"},
+		}})
 	})
 	mux.HandleFunc("/api/channel/", func(w http.ResponseWriter, r *http.Request) {
 		write(w, map[string]any{"success": true, "data": map[string]any{"items": []any{}}})

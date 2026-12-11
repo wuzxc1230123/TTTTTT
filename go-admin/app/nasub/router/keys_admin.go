@@ -27,6 +27,10 @@ func registerAdminKeysRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMidd
 		// 生命周期（body 定位——gin 同层只能有一个通配符，查询面已占 :submitId）
 		admin.POST("/status", api.KeyStatus)
 		admin.POST("/channel-test", api.TestRow)
+		// 提交级测试（异步两段式）：start 立即回任务号，status 轮询结论——
+		// 单次渠道测试最坏 120s，请求不等结果。同样 body/查询定位。
+		admin.POST("/channel-test/start", api.TestStart)
+		admin.GET("/channel-test/status", api.TestStatus)
 	}
 
 	// 渠道管理：跨提交跨站点的全局渠道清单（独立前缀，与密钥管理的

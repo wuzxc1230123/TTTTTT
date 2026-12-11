@@ -12,7 +12,9 @@ import SubSupplierKeysPanel from '@/components/nasub/SubSupplierKeysPanel.vue'
 const mocks = vi.hoisted(() => ({
   listSupplyKeyOptions: vi.fn(),
   listSupplyKeys: vi.fn(),
-  setKeyStatus: vi.fn()
+  setKeyStatus: vi.fn(),
+  startKeySubmitTest: vi.fn(),
+  pollKeySubmitTest: vi.fn()
 }))
 
 vi.mock('@/api/nasub', () => ({ ...mocks }))
@@ -84,5 +86,40 @@ describe('SubSupplierKeysPanel', () => {
     await wrapper.find('.el-switch').trigger('click')
     await flushPromises()
     expect(mocks.setKeyStatus).toHaveBeenCalledWith(11, false)
+  })
+
+  it('测试连接：立即开窗——目标先亮「测试中」，轮询 done 落成功与耗时', async() => {
+    let polls = 0
+    mocks.startKeySubmitTest.mockResolvedValue({
+      code: 200, data: { testId: 'portal-s1-1', submitId: 's1', target: '站点A（sk-a****1234）', done: false, ok: false, msg: '', seconds: 0 }
+    })
+    mocks.pollKeySubmitTest.mockImplementation(async() => {
+      polls++
+      if (polls >= 2) {
+        return { code: 200, data: { testId: 'portal-s1-1', submitId: 's1', target: '站点A（sk-a****1234）', done: true, ok: true, msg: '测试通过', seconds: 1.2 }}
+      }
+      return { code: 200, data: { testId: 'portal-s1-1', submitId: 's1', target: '站点A（sk-a****1234）', done: false, ok: false, msg: '', seconds: 0 }}
+    })
+    const wrapper = await mountPanel()
+    const button = wrapper.findAll('button').find(b => b.text().includes('测试连接'))!
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      await button.trigger('click')
+      await flushPromises()
+      // start 直接发起并自动开窗：标题带标签、目标行先亮「测试中」骨架
+      expect(mocks.startKeySubmitTest).toHaveBeenCalledWith('s1')
+      const dlg = wrapper.find('.el-dialog')
+      expect(dlg.exists()).toBe(true)
+      expect(dlg.text()).toContain('测试连接 · batch-one')
+      expect(dlg.text()).toContain('测试中')
+      // 1s 一拍轮询：done 后成败与理由落弹窗
+      await vi.advanceTimersByTimeAsync(2000)
+      await flushPromises()
+      expect(polls).toBe(2)
+      const done = wrapper.find('.el-dialog').text()
+      expect(done).toContain('正常')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

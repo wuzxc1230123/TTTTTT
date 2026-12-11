@@ -21,7 +21,8 @@ const mocks = vi.hoisted(() => ({
   listAdminKeyLogs: vi.fn(),
   setAdminKeyStatus: vi.fn(),
   setAdminChannelStatus: vi.fn(),
-  testAdminKeyChannel: vi.fn()
+  startAdminSubmitTest: vi.fn(),
+  pollAdminSubmitTest: vi.fn()
 }))
 
 vi.mock('@/api/nasub', () => ({
@@ -31,7 +32,8 @@ vi.mock('@/api/nasub', () => ({
   listAdminKeyLogs: mocks.listAdminKeyLogs,
   setAdminKeyStatus: mocks.setAdminKeyStatus,
   setAdminChannelStatus: mocks.setAdminChannelStatus,
-  testAdminKeyChannel: mocks.testAdminKeyChannel
+  startAdminSubmitTest: mocks.startAdminSubmitTest,
+  pollAdminSubmitTest: mocks.pollAdminSubmitTest
 }))
 
 const keyItem = (over: Record<string, unknown> = {}) => ({
@@ -110,7 +112,12 @@ beforeEach(() => {
     code: 200, data: { list: [logRow()], count: 1 }
   })
   mocks.setAdminChannelStatus.mockResolvedValue({ code: 200, data: { synced: true, message: '' }})
-  mocks.testAdminKeyChannel.mockResolvedValue({ code: 200, data: { ok: true, msg: '', seconds: 1.2 }})
+  mocks.startAdminSubmitTest.mockResolvedValue({
+    code: 200, data: { testId: 'admin-sub-1-1', submitId: 'sub-1', done: false, ok: false, msg: '' }
+  })
+  mocks.pollAdminSubmitTest.mockResolvedValue({
+    code: 200, data: { testId: 'admin-sub-1-1', submitId: 'sub-1', done: true, ok: true, msg: '测试通过' }
+  })
 })
 
 describe('KeysAdminPanel', () => {
@@ -226,24 +233,68 @@ describe('KeysAdminPanel', () => {
     expect(last[1]).toMatchObject({ channelName: 'zz99', siteName: '主站', owner: 'gys', pageIndex: 1 })
   })
 
-  it('操作列测试连接：按提交拉建成渠道（state=created），弹窗逐模型跑真实调用', async() => {
+  it('操作列测试连接：立即开窗——目标先亮「测试中」，轮询 done 落成功与耗时', async() => {
+    let polls = 0
+    mocks.startAdminSubmitTest.mockResolvedValue({
+      code: 200, data: { testId: 'admin-sub-1-1', submitId: 'sub-1', target: '主站（sk-a****b9c2）', done: false, ok: false, msg: '', seconds: 0 }
+    })
+    mocks.pollAdminSubmitTest.mockImplementation(async() => {
+      polls++
+      if (polls >= 2) {
+        return { code: 200, data: { testId: 'admin-sub-1-1', submitId: 'sub-1', target: '主站（sk-a****b9c2）', done: true, ok: true, msg: '测试通过', seconds: 1.2 }}
+      }
+      return { code: 200, data: { testId: 'admin-sub-1-1', submitId: 'sub-1', target: '主站（sk-a****b9c2）', done: false, ok: false, msg: '', seconds: 0 }}
+    })
     const wrapper = await mountPanel()
-    const firstRow = wrapper.findAll('.el-table__row')[0]
-    const testBtn = firstRow.findAll('button').find(b => b.text().includes('测试连接'))
+    const testBtn = wrapper.findAll('.el-table__row')[0].findAll('button')
+      .find(b => b.text().includes('测试连接'))
     expect(testBtn).toBeTruthy()
-    await testBtn!.trigger('click')
-    await flushPromises()
-    // 拉建成渠道行（后台端点），冻结名单并集进测试弹窗
-    expect(mocks.listAdminKeyChannels).toHaveBeenCalledWith('sub-1', { state: 'created', pageIndex: 1, pageSize: 200 })
-    const testDialog = wrapper.findAll('.el-dialog').find(d => d.text().includes('测试连接 ·'))
-    expect(testDialog).toBeTruthy()
-    expect(testDialog!.text()).toContain('claude-opus-4-5')
-    // 逐模型跑真实调用：渠道行 id + 模型名上送，成功回时延
-    const runAllBtn = testDialog!.findAll('button').find(b => b.text().includes('测试全部'))
-    expect(runAllBtn).toBeTruthy()
-    await runAllBtn!.trigger('click')
-    await flushPromises()
-    expect(mocks.testAdminKeyChannel).toHaveBeenCalledWith(1, 'claude-opus-4-5')
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      await testBtn!.trigger('click')
+      await flushPromises()
+      // start 直接发起并自动开窗：标题带标签、目标行先亮「测试中」骨架
+      expect(mocks.startAdminSubmitTest).toHaveBeenCalledWith('sub-1')
+      const dlg = wrapper.find('.el-dialog')
+      expect(dlg.exists()).toBe(true)
+      expect(dlg.text()).toContain('测试连接 · auto-20261209-120000-ab12')
+      expect(dlg.text()).toContain('测试中')
+      // 1s 一拍轮询：done 前保持骨架；done 后成败与理由落弹窗
+      await vi.advanceTimersByTimeAsync(1000)
+      await flushPromises()
+      expect(polls).toBe(1)
+      expect(wrapper.find('.el-dialog').text()).toContain('测试中')
+      await vi.advanceTimersByTimeAsync(1000)
+      await flushPromises()
+      expect(polls).toBe(2)
+      const done = wrapper.find('.el-dialog').text()
+      expect(done).toContain('正常')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('操作列测试连接失败：弹窗落失败态，站点理由随结果与摘要如实透出', async() => {
+    mocks.startAdminSubmitTest.mockResolvedValue({
+      code: 200, data: { testId: 'admin-sub-1-1', submitId: 'sub-1', target: '主站', done: false, ok: false, msg: '', seconds: 0 }
+    })
+    mocks.pollAdminSubmitTest.mockResolvedValue({
+      code: 200, data: { testId: 'admin-sub-1-1', submitId: 'sub-1', target: '主站', done: true, ok: false, msg: '无可用渠道', seconds: 0.3 }
+    })
+    const wrapper = await mountPanel()
+    const testBtn = wrapper.findAll('.el-table__row')[0].findAll('button')
+      .find(b => b.text().includes('测试连接'))
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      await testBtn!.trigger('click')
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(1000)
+      await flushPromises()
+      const dlg = wrapper.find('.el-dialog').text()
+      expect(dlg).toContain('无可用渠道')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('明细弹窗行级启停：建成行给开关，点击下发意图（id + enabled）', async() => {

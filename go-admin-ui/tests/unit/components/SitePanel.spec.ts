@@ -14,7 +14,8 @@ const mocks = vi.hoisted(() => ({
   addSite: vi.fn(),
   updateSite: vi.fn(),
   setSiteStatus: vi.fn(),
-  testSite: vi.fn(),
+  startSiteTest: vi.fn(),
+  pollSiteTest: vi.fn(),
   listSitePushRules: vi.fn(),
   addSitePushRule: vi.fn(),
   updateSitePushRule: vi.fn(),
@@ -30,7 +31,8 @@ vi.mock('@/api/nasub', () => ({
   addSite: mocks.addSite,
   updateSite: mocks.updateSite,
   setSiteStatus: mocks.setSiteStatus,
-  testSite: mocks.testSite,
+  startSiteTest: mocks.startSiteTest,
+  pollSiteTest: mocks.pollSiteTest,
   listSitePushRules: mocks.listSitePushRules,
   addSitePushRule: mocks.addSitePushRule,
   updateSitePushRule: mocks.updateSitePushRule,
@@ -105,7 +107,8 @@ beforeEach(() => {
   mocks.addSite.mockResolvedValue({ code: 200, data: row() })
   mocks.updateSite.mockResolvedValue({ code: 200, data: null })
   mocks.setSiteStatus.mockResolvedValue({ code: 200, data: null })
-  mocks.testSite.mockResolvedValue({ code: 200, data: null })
+  mocks.startSiteTest.mockResolvedValue({ code: 200, data: { probeId: '1-1', list: [], groups: [] }})
+  mocks.pollSiteTest.mockResolvedValue({ code: 200, data: { done: true, list: [], groups: [] }})
   mocks.listSitePushRules.mockResolvedValue({ code: 200, data: { list: [] }})
   mocks.listSiteGroups.mockResolvedValue({ code: 200, data: { groups: ['default'] }})
   mocks.listSiteModels.mockResolvedValue({ code: 200, data: { models: [] }})
@@ -188,13 +191,51 @@ describe('SitePanel', () => {
     expect(mocks.setSiteStatus).toHaveBeenCalledWith(2, true)
   })
 
-  it('测试连接：行级按钮走 test 端点', async() => {
+  it('测试连接：异步探测弹窗——组徽章概览、逐项明细、全挂组报错条、完成补摘要消息', async() => {
+    // 启动：立即回骨架（全部 pending，页面零等待）
+    mocks.startSiteTest.mockResolvedValue({ code: 200, data: {
+      probeId: '1-1',
+      list: [
+        { key: 'status', group: 'status', ok: false, warn: false, skipped: false, pending: true, detail: '', ms: 0 },
+        { key: 'auth', group: 'auth', ok: false, warn: false, skipped: false, pending: true, detail: '', ms: 0 }
+      ],
+      groups: []
+    }})
+    // 轮询 done：一 fail 一 pass → error 摘要带组名
+    mocks.pollSiteTest.mockResolvedValue({ code: 200, data: {
+      done: true,
+      list: [
+        { key: 'status', group: 'status', ok: true, warn: false, skipped: false, pending: false, detail: '版本 v1', ms: 5 },
+        { key: 'auth', group: 'auth', ok: false, warn: false, skipped: false, pending: false, detail: '凭据未通过站点验证', ms: 12 }
+      ],
+      groups: [
+        { key: 'status', verdict: 'pass', detail: '1 个接口全通' },
+        { key: 'auth', verdict: 'fail', detail: '组内 1 个接口全部不可用：auth' }
+      ]
+    }})
     const wrapper = await mountPanel()
 
     await buttonByText(wrapper, '测试连接').trigger('click')
     await flushPromises()
-    expect(mocks.testSite).toHaveBeenCalledWith(1)
-    expect(document.querySelector('.el-message')?.textContent).toContain('连接成功')
+    expect(mocks.startSiteTest).toHaveBeenCalledWith(1)
+    // 轮询是 1s 真实定时器：等它走一拍收到 done
+    await new Promise(r => setTimeout(r, 1200))
+    await flushPromises()
+    const dialogText = wrapper.findAll('.el-dialog').map(d => d.text()).join()
+    expect(dialogText).toContain('接口探测 · 主站')
+    // 渐进填充结果
+    expect(dialogText).toContain('版本 v1')
+    // 组徽章：裁决各一枚
+    const tagTexts = wrapper.findAll('.el-dialog .el-tag').map(t => t.text())
+    expect(tagTexts.join('|')).toContain('全通')
+    expect(tagTexts.join('|')).toContain('不可用')
+    // 全挂组触达报错条
+    const alert = wrapper.findAll('.el-dialog .el-alert').map(d => d.text()).join()
+    expect(alert).toContain('全组不可用')
+    expect(alert).toContain('认证')
+    // 完成时补一条摘要消息
+    const msgText = [...document.querySelectorAll('.el-message')].map(m => m.textContent).join()
+    expect(msgText).toContain('连接失败')
   })
 
   it('编辑 token 型站点：凭据留空不上送（保持原值）', async() => {
@@ -208,9 +249,9 @@ describe('SitePanel', () => {
     await editBtn!.trigger('click')
     await flushPromises()
 
-    // 平台类型锁定：radio 组整组禁用，类型不随编辑切换
+    // 平台类型随时可切（2026-12-11 放开）：radio 组可用
     for (const radio of wrapper.findAll('.el-dialog .el-radio-button')) {
-      expect(radio.find('input').attributes('disabled')).toBeDefined()
+      expect(radio.find('input').attributes('disabled')).toBeUndefined()
     }
 
     await dialogInput(wrapper, 0).setValue('主站-新')
@@ -223,6 +264,31 @@ describe('SitePanel', () => {
     // 上送体里没有 token 键 = 保持原值
     const sent = mocks.updateSite.mock.calls[0][1] as Record<string, unknown>
     expect('token' in sent).toBe(false)
+  })
+
+  it('编辑中切换平台类型：账密两字段随 platform 上送（切型必填由后端兜底校验）', async() => {
+    const wrapper = await mountPanel()
+
+    const editBtn = wrapper.find('.pro-table__actions-row')
+      .findAll('button').find(b => b.text().includes('修改'))
+    await editBtn!.trigger('click')
+    await flushPromises()
+
+    // token → login：凭据区切形态，填上新凭据提交（空表单不发这条在 jsdom
+    // 下受 el-form 校验空过假红家族影响不可靠，必填防线由后端
+    // 「平台类型变更需同时填写新凭据」兜底并有专测）
+    const radios = wrapper.findAll('.el-dialog .el-radio-button')
+    await radios[1].find('input').setValue('newapi_login')
+    await flushPromises()
+    const inputs = wrapper.findAll('.el-dialog .el-input__inner')
+    await inputs[2].setValue('admin')
+    await inputs[3].setValue('p@ss:word')
+    await buttonByText(wrapper, '确 定').trigger('click')
+    await flushPromises()
+    expect(mocks.updateSite).toHaveBeenCalledWith(1, {
+      name: '主站', baseUrl: 'https://a.example.com', platform: 'newapi_login',
+      username: 'admin', password: 'p@ss:word'
+    })
   })
 
   it('添加站点：平台类型可选（未锁定）', async() => {

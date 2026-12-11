@@ -22,40 +22,8 @@ import (
 // one ability row per key line, big batches take the site a while.
 const createTimeout = 60 * time.Second
 
-// Extra is the passthrough channel fields of POST /api/channel/. Tag 是上传
-// 标签（一次提交一枚，站点渠道的索引把手）；本任务只回植 Tag 一项，其余
-// 字段（setting/other/…）随消费方出现再回植。
-type Extra struct {
-	Tag string `json:"tag,omitempty"`
-}
-
-// ChannelInput is the channel object of POST /api/channel/.
-type ChannelInput struct {
-	Setting string `json:"setting,omitempty"`
-	// Other 是渠道的杂项配置：vertex 分类上是部署地区（纯区域字符串或
-	// {"default":...,"模型":...} JSON，站点侧 GetModelRegion 解析）。
-	Other    string `json:"other,omitempty"`
-	Type     int    `json:"type"`
-	Key      string `json:"key"`
-	Name     string `json:"name"`
-	BaseURL  string `json:"base_url"`
-	Models   string `json:"models"`
-	Group    string `json:"group"`
-	Priority int64  `json:"priority"`
-	Weight   int    `json:"weight"`
-	Status   int    `json:"status"`
-	Remark   string `json:"remark"`
-	Extra
-}
-
-// CreateRequest is the body of POST /api/channel/ (AddChannelRequest in
-// new-api). Mode is single (one channel, one key) or multi_to_single (one
-// channel holding every key line, split by MultiKeyMode).
-type CreateRequest struct {
-	Mode         string       `json:"mode"`
-	MultiKeyMode string       `json:"multi_key_mode,omitempty"`
-	Channel      ChannelInput `json:"channel"`
-}
+// Extra/ChannelInput/CreateRequest 的类型定义已迁入 service/platform（见
+// aliases.go 的别名）。
 
 // IsConfirmedRejection reports whether err is the site refusing the request
 // outright — new-api's explicit business failure (*Rejected), whatever
@@ -158,11 +126,7 @@ func (c *Client) searchChannelsByKeyword(ctx context.Context, keyword string) ([
 	return decodeSearch(env.Data)
 }
 
-// ListedChannel is the one row the by-name lookups need: id and name.
-type ListedChannel struct {
-	ID   int    `json:"id"`
-	Name string `json:"name"`
-}
+// ListedChannel 的类型定义已迁入 service/platform（见 aliases.go 的别名）。
 
 func namedAs(rows []ListedChannel, name string) []int {
 	var found []int

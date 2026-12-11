@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service/dto"
+	"go-admin/app/nasub/service/newapi"
 )
 
 // TestMain 先定主密钥：runtime.MasterBox 的 sync.Once 进程级缓存，任何
@@ -85,6 +87,13 @@ func newFakeNewAPI(t *testing.T, loginEnabled bool) *fakeNewAPI {
 			"access_token": "fake-jwt-2", "access_expires_at": timeNowShift(900), "session": map[string]any{"sid": "s2"},
 		}})
 	})
+	// 渠道面：清单（?id_sort=true，计数 = pings）、明细、搜索（含探测渠道
+	// 回声）、建、停用、删除——Probe 的推送写链路回环走全这六个口。
+	probeCh := struct {
+		mu   sync.Mutex
+		id   int
+		name string
+	}{id: 900}
 	mux.HandleFunc("/api/channel/", func(w http.ResponseWriter, r *http.Request) {
 		f.pings++
 		if r.Header.Get("Authorization") == "" {
@@ -92,7 +101,78 @@ func newFakeNewAPI(t *testing.T, loginEnabled bool) *fakeNewAPI {
 			write(w, map[string]any{"success": false, "message": "unauthorized"})
 			return
 		}
-		write(w, map[string]any{"success": true, "data": map[string]any{"items": []any{}}})
+		path := r.URL.Path
+		switch {
+		case path == "/api/channel/" && r.Method == http.MethodPost:
+			var body struct {
+				Channel struct {
+					Name string `json:"name"`
+				} `json:"channel"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			probeCh.mu.Lock()
+			probeCh.id++
+			probeCh.name = body.Channel.Name
+			id := probeCh.id
+			probeCh.mu.Unlock()
+			write(w, map[string]any{"success": true, "data": map[string]any{"ids": []int{id}}})
+		case strings.HasPrefix(path, "/api/channel/search"):
+			keyword := r.URL.Query().Get("keyword")
+			probeCh.mu.Lock()
+			var items []map[string]any
+			if probeCh.name != "" && strings.Contains(probeCh.name, keyword) {
+				items = append(items, map[string]any{"id": probeCh.id, "name": probeCh.name})
+			}
+			probeCh.mu.Unlock()
+			write(w, map[string]any{"success": true, "data": map[string]any{"items": items}})
+		case strings.Contains(r.URL.RawQuery, "id_sort=true"):
+			write(w, map[string]any{"success": true, "data": map[string]any{"items": []any{}, "total": 0}})
+		case strings.HasSuffix(path, "/status"):
+			write(w, map[string]any{"success": true, "data": true})
+		case r.Method == http.MethodDelete:
+			probeCh.mu.Lock()
+			probeCh.name = ""
+			probeCh.mu.Unlock()
+			write(w, map[string]any{"success": true, "data": true})
+		case path == "/api/channel/":
+			// 普通清单（Ping 的 p=1&page_size=1）
+			write(w, map[string]any{"success": true, "data": map[string]any{"items": []any{}, "total": 0}})
+		default:
+			write(w, map[string]any{"success": false, "message": "channel not found"})
+		}
+	})
+	// 全接口探测（Probe）要打的其余读端点：形状对齐 new-api 的信封。
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+		write(w, map[string]any{"success": true, "data": map[string]any{"quota_per_unit": 500000, "version": "v-fake"}})
+	})
+	mux.HandleFunc("/api/group/", func(w http.ResponseWriter, r *http.Request) {
+		write(w, map[string]any{"success": true, "data": []string{"default"}})
+	})
+	mux.HandleFunc("/api/user/self/groups", func(w http.ResponseWriter, r *http.Request) {
+		write(w, map[string]any{"success": true, "data": map[string]any{
+			"default": map[string]any{"ratio": 1, "desc": "default"},
+		}})
+	})
+	mux.HandleFunc("/api/user/models", func(w http.ResponseWriter, r *http.Request) {
+		write(w, map[string]any{"success": true, "data": []string{"gpt-fake"}})
+	})
+	mux.HandleFunc("/api/log/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.RawQuery, "channel=") {
+			write(w, map[string]any{"success": true, "data": map[string]any{"quota": 1000, "rpm": 1, "tpm": 100}})
+			return
+		}
+		write(w, map[string]any{"success": true, "data": map[string]any{
+			"items": []map[string]any{{"id": 1, "created_at": timeNowShift(0), "type": 2, "channel": 1, "quota": 5}},
+			"total": 1,
+		}})
+	})
+	mux.HandleFunc("/api/log/export", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		fmt.Fprintf(w, "{\"id\":1,\"created_at\":%d,\"type\":2,\"quota\":5,\"channel\":1}\n", timeNowShift(0))
+		fmt.Fprintln(w, `{"success":true,"data":{"count":1}}`)
+	})
+	mux.HandleFunc("/api/data/", func(w http.ResponseWriter, r *http.Request) {
+		write(w, map[string]any{"success": true, "data": []any{}})
 	})
 	f.Server = httptest.NewServer(mux)
 	t.Cleanup(f.Close)
@@ -301,16 +381,11 @@ func TestSiteUpdateRules(t *testing.T) {
 	}
 	id := view.Id
 
-	// 改平台类型 → 一律拒绝（带不带凭据都一样：平台落库即定）
+	// 改平台类型不带凭据 → 拒绝（切型必须同时给新凭据）；带凭据的切型由
+	// TestSitePlatformSwitch 专测（成功路径与会话换血）
 	err = s.Update(ctx, id, dto.SiteControl{Name: "原站", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin}, 1, "a")
-	if err == nil || !strings.Contains(err.Error(), "平台类型创建后不可修改") {
+	if err == nil || !strings.Contains(err.Error(), "平台类型变更需同时填写新凭据") {
 		t.Fatalf("platform change without credential: err = %v", err)
-	}
-	err = s.Update(ctx, id, dto.SiteControl{
-		Name: "原站", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin, Username: "u", Password: "p",
-	}, 1, "a")
-	if err == nil || !strings.Contains(err.Error(), "平台类型创建后不可修改") {
-		t.Fatalf("platform change with credential: err = %v", err)
 	}
 
 	// 凭据留空 + 只改名 → 通过，凭据不动
@@ -550,5 +625,176 @@ func TestSiteUpdateCredentialAdoptsProbeSession(t *testing.T) {
 	}
 	if len(row.LoginSession) == 0 {
 		t.Fatalf("re-credential dropped the probe session（会话槽白烧，worker 还要再登录一次）")
+	}
+}
+
+// 全接口探测：Probe 按降级组把每个接口逐个打一遍并逐项回报——全绿十五
+// 行、七组 pass，推送写链路的探测渠道删干净不留残渣；站点不存在显式报错。
+func TestSiteProbeAllInterfaces(t *testing.T) {
+	f := newFakeNewAPI(t, true)
+	db := siteDB(t)
+	s := siteSvc(db)
+	ctx := context.Background()
+
+	view, err := s.Create(ctx, dto.SiteControl{
+		Name: "探测站", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin, Username: "admin", Password: "p",
+	}, 1, "a")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	report, err := s.Probe(ctx, view.Id)
+	if err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if len(report.Rows) != 15 {
+		t.Fatalf("rows=%d, want 15: %+v", len(report.Rows), report.Rows)
+	}
+	for _, r := range report.Rows {
+		// 空站点没有渠道 id：明细行按设计 skip（组裁决不受影响），其余全绿
+		if r.Key == "channelDetail" && r.Skipped {
+			continue
+		}
+		if !r.OK || r.Skipped || r.Warn {
+			t.Fatalf("row %s not clean-ok: %+v", r.Key, r)
+		}
+	}
+	for _, g := range report.Groups {
+		if g.Verdict != "pass" {
+			t.Fatalf("group %s verdict=%s: %+v", g.Key, g.Verdict, g)
+		}
+	}
+	byKey := map[string]string{}
+	for _, r := range report.Rows {
+		byKey[r.Key] = r.Detail
+	}
+	if d := byKey["groups"]; !strings.Contains(d, "1") {
+		t.Fatalf("groups detail %q missing count", d)
+	}
+	if d := byKey["logExport"]; !strings.Contains(d, "1 行") {
+		t.Fatalf("export detail %q missing line count", d)
+	}
+	if d := byKey["pushCleanup"]; !strings.Contains(d, "已清理") {
+		t.Fatalf("push cleanup detail %q", d)
+	}
+	if _, err := s.Probe(ctx, 999); err == nil || !strings.Contains(err.Error(), "站点不存在") {
+		t.Fatalf("probe missing site: err=%v", err)
+	}
+}
+
+// 异步探测：StartProbe 立即回任务号 + 全 pending 骨架（请求不等探测），
+// 后台跑完后 ProbeStatus 渐进给出全结果与组裁决；重复启动复用同一任务号。
+func TestSiteProbeAsyncStartAndPoll(t *testing.T) {
+	f := newFakeNewAPI(t, true)
+	db := siteDB(t)
+	s := siteSvc(db)
+	ctx := context.Background()
+
+	view, err := s.Create(ctx, dto.SiteControl{
+		Name: "异步站", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin, Username: "admin", Password: "p",
+	}, 1, "a")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	probeId, sk, err := s.StartProbe(ctx, view.Id)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if probeId == "" || len(sk.Rows) != 15 {
+		t.Fatalf("start = %q, %d rows", probeId, len(sk.Rows))
+	}
+	for _, r := range sk.Rows {
+		if !r.Pending {
+			t.Fatalf("skeleton row %s not pending: %+v", r.Key, r)
+		}
+	}
+	// 重复启动：同站去重，返回同一任务号
+	if id2, sk2, _ := s.StartProbe(ctx, view.Id); id2 != probeId || len(sk2.Rows) != 15 {
+		t.Fatalf("restart reused probeId=%q rows=%d", id2, len(sk2.Rows))
+	}
+	// 轮询到 done（fake 是本地 httptest，秒级即完）
+	deadline := time.Now().Add(10 * time.Second)
+	var done bool
+	var report *newapi.ProbeReport
+	for time.Now().Before(deadline) {
+		report, done, err = s.ProbeStatus(ctx, view.Id, probeId)
+		if err != nil {
+			t.Fatalf("poll: %v", err)
+		}
+		if done {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !done || report == nil || len(report.Rows) != 15 {
+		t.Fatalf("poll done=%v rows=%d", done, len(report.Rows))
+	}
+	for _, g := range report.Groups {
+		if g.Verdict != "pass" {
+			t.Fatalf("group %s verdict=%s", g.Key, g.Verdict)
+		}
+	}
+	// 他人站点的任务号不可窥探
+	if _, _, err := s.ProbeStatus(ctx, view.Id+999, probeId); err == nil {
+		t.Fatal("cross-site probeId should be rejected")
+	}
+}
+
+// 平台类型切换（2026-12-11 放开）：切型必须同时提交新凭据并现场探测，
+// 地址不变则站点侧事实（分组缓存等）保留；token→login 会话落库，
+// login→token 会话清列。
+func TestSitePlatformSwitch(t *testing.T) {
+	f := newFakeNewAPI(t, true)
+	db := siteDB(t)
+	s := siteSvc(db)
+	ctx := context.Background()
+
+	view, err := s.Create(ctx, dto.SiteControl{
+		Name: "切换站", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken, Token: "sk-1",
+	}, 1, "a")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	// 切型不带凭据：显式拒绝
+	err = s.Update(ctx, view.Id, dto.SiteControl{
+		Name: "切换站", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin,
+	}, 2, "b")
+	if err == nil || !strings.Contains(err.Error(), "平台类型变更需同时填写新凭据") {
+		t.Fatalf("platform switch without credentials: err=%v", err)
+	}
+
+	// token → login：探测走登录链，会话领养落库；分组缓存等站点事实保留
+	if err := s.Update(ctx, view.Id, dto.SiteControl{
+		Name: "切换站", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin,
+		Username: "admin", Password: "p",
+	}, 2, "b"); err != nil {
+		t.Fatalf("switch to login: %v", err)
+	}
+	var row models.Site
+	if err := db.First(&row, "id = ?", view.Id).Error; err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if row.Platform != models.PlatformNewAPILogin || len(row.LoginSession) == 0 {
+		t.Fatalf("after switch: platform=%q loginSession=%d bytes", row.Platform, len(row.LoginSession))
+	}
+
+	// login → token：凭据形态换回令牌，登录会话清列（旧形态会话作废）
+	if err := s.Update(ctx, view.Id, dto.SiteControl{
+		Name: "切换站", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken, Token: "sk-2",
+	}, 3, "c"); err != nil {
+		t.Fatalf("switch back to token: %v", err)
+	}
+	if err := db.First(&row, "id = ?", view.Id).Error; err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if row.Platform != models.PlatformNewAPIToken || len(row.LoginSession) != 0 {
+		t.Fatalf("after switch back: platform=%q loginSession=%d bytes", row.Platform, len(row.LoginSession))
+	}
+
+	// 不带 platform 字段的原路径不受影响：只换凭据，类型保持
+	if err := s.Update(ctx, view.Id, dto.SiteControl{
+		Name: "切换站", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken, Token: "sk-3",
+	}, 4, "d"); err != nil {
+		t.Fatalf("re-credential same type: %v", err)
 	}
 }

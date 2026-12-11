@@ -77,7 +77,7 @@ func (e Sites) Create(c *gin.Context) {
 // Update
 //
 //	@Summary      修改站点
-//	@Description  凭据留空保持原值；地址变更需同时提交新凭据并现场探测；平台类型创建后不可修改
+//	@Description  凭据留空保持原值；地址变更需同时提交新凭据并现场探测；平台类型可切换——变更需同时提交新凭据并现场探测，地址不变则站点侧缓存/游标/渠道归属全保留
 //	@Tags         nasub-sites
 //	@Accept       json
 //	@Param        id    path  int              true  "站点 id"
@@ -177,8 +177,8 @@ func (e Sites) LogBackfill(c *gin.Context) {
 
 // Test
 //
-//	@Summary      测试站点连接
-//	@Description  开已存凭据走认证链（复用/刷新/登录）后探测读渠道；账号密码站点由此建立的会话落库复用
+//	@Summary      站点全接口探测（异步启动）
+//	@Description  立即启动一轮按降级组的全接口探测（读接口七组 + 推送写链路的建删回环），返回任务号与全 pending 骨架报告——探测在后台跑，前端经 GET /test/status 轮询渐进取结果。同站点在途任务直接复用任务号。账号密码站点的会话随探测落库复用
 //	@Tags         nasub-sites
 //	@Param        id  path  int  true  "站点 id"
 //	@Security     Bearer
@@ -195,11 +195,41 @@ func (e Sites) Test(c *gin.Context) {
 		e.Error(400, err, "参数不合法")
 		return
 	}
-	if err := s.Test(c.Request.Context(), id.Id); err != nil {
+	probeId, report, err := s.StartProbe(c.Request.Context(), id.Id)
+	if err != nil {
 		nasubBizErr(&e.Api, err)
 		return
 	}
-	e.OK(nil, "连接成功")
+	e.OK(gin.H{"probeId": probeId, "list": report.Rows, "groups": report.Groups}, "ok")
+}
+
+// TestStatus
+//
+//	@Summary      站点探测任务轮询
+//	@Description  取一轮异步探测的当前快照：rows 渐进填充（pending 行未轮到），done 标记整轮结束（groups 只在结束时给裁决）
+//	@Tags         nasub-sites
+//	@Param        id       path  int    true  "站点 id"
+//	@Param        probeId  query string  true  "探测任务号"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response
+//	@Router       /api/v1/nasub/sites/{id}/test/status [get]
+func (e Sites) TestStatus(c *gin.Context) {
+	s := service.Sites{}
+	id := dto.SiteIdReq{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindUri(&id); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	report, done, err := s.ProbeStatus(c.Request.Context(), id.Id, c.Query("probeId"))
+	if err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(gin.H{"done": done, "list": report.Rows, "groups": report.Groups}, "ok")
 }
 
 // ListRules

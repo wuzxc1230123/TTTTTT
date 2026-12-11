@@ -364,3 +364,56 @@ func (e AdminSupplyKeys) TestRow(c *gin.Context) {
 	}
 	e.OK(gin.H{"ok": ok, "msg": msg, "seconds": secs}, "ok")
 }
+
+// TestStart
+//
+//	@Summary      发起提交级渠道测试（异步，后台运维）
+//	@Description  后台挑该提交已建成渠道中冻结模型名单最多的一行，测一次（站点自选模型），立即回任务号骨架；测试在后台跑，结果经 status 轮询（失败是结果不是错误）。全库定位，无可见域过滤
+//	@Tags         nasub-admin-keys
+//	@Accept       json
+//	@Param        body  body  dto.SubmitTestStartReq  true  "submitId"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response{data=dto.SubmitTestReport}
+//	@Router       /api/v1/nasub/admin/keys/channel-test/start [post]
+func (e AdminSupplyKeys) TestStart(c *gin.Context) {
+	s := service.Keys{}
+	req := dto.SubmitTestStartReq{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		e.Error(400, err, "参数不合法")
+		return
+	}
+	out, err := s.AdminStartSubmitTest(c.Request.Context(), req.SubmitId)
+	if err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(out, "ok")
+}
+
+// TestStatus
+//
+//	@Summary      轮询提交级渠道测试结果（后台运维）
+//	@Description  回一轮测试的当前快照：done 前只有骨架，done=true 出结论（ok + 失败原因）；任务不存在/过期/归属不符同一口径报错
+//	@Tags         nasub-admin-keys
+//	@Param        submitId  query  string  true  "提交幂等键"
+//	@Param        testId    query  string  true  "start 返回的任务号"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response{data=dto.SubmitTestReport}
+//	@Router       /api/v1/nasub/admin/keys/channel-test/status [get]
+func (e AdminSupplyKeys) TestStatus(c *gin.Context) {
+	s := service.Keys{}
+	if err := e.MakeContext(c).MakeOrm().MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	out, err := s.AdminSubmitTestStatus(c.Request.Context(), c.Query("submitId"), c.Query("testId"))
+	if err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.OK(out, "ok")
+}

@@ -4,17 +4,16 @@ import ElementPlus from 'element-plus'
 import ChannelsAdminPanel from '@/components/nasub/ChannelsAdminPanel.vue'
 
 /**
- * 渠道管理面板：守五条主线——首拉口径（空过滤 + 选项缓存：启用站点与
+ * 渠道管理面板：守三条主线——首拉口径（空过滤 + 选项缓存：启用站点与
  * 启用分类）、全局行渲染（提交定位随行：label/submitId/ownerName + 状态
- * 与站点快照）、渠道测试（成功/失败两路）、不建成行不给测试按钮、行级
- * 启停（建成行给开关：下发意图 + 失败回滚 + 自动禁用快照点名）。
+ * 与站点快照）、行级启停（建成行给开关：下发意图 + 失败回滚 + 自动禁用
+ * 快照点名）。
  */
 
 const mocks = vi.hoisted(() => ({
   listChannelTypes: vi.fn(),
   listSites: vi.fn(),
   listAdminChannels: vi.fn(),
-  testAdminKeyChannel: vi.fn(),
   setAdminChannelStatus: vi.fn()
 }))
 
@@ -22,7 +21,6 @@ vi.mock('@/api/nasub', () => ({
   listChannelTypes: mocks.listChannelTypes,
   listSites: mocks.listSites,
   listAdminChannels: mocks.listAdminChannels,
-  testAdminKeyChannel: mocks.testAdminKeyChannel,
   setAdminChannelStatus: mocks.setAdminChannelStatus
 }))
 
@@ -97,7 +95,6 @@ beforeEach(() => {
       siteName: '备用站', state: 'failed', newapiChannelId: null, lastError: '站点拒绝',
       remoteDeleted: true, cachedStatus: 0 })
   ]))
-  mocks.testAdminKeyChannel.mockResolvedValue({ code: 200, data: { ok: true, msg: '', seconds: 1.2 }})
   mocks.setAdminChannelStatus.mockResolvedValue({ code: 200, data: { synced: true, message: '' }})
 })
 
@@ -132,35 +129,6 @@ describe('ChannelsAdminPanel', () => {
     expect(text).toContain('站点拒绝')
 
     // 消耗列（快照口径）：建成行带美元读数，未建成行占位
-  })
-
-  it('行内渠道测试：走测试端点并按结果反馈', async() => {
-    const wrapper = await mountPanel()
-    const testBtn = wrapper.find('.pro-table__actions-row')
-      .findAll('button').find(b => b.text().includes('测试'))
-    expect(testBtn).toBeTruthy()
-    await testBtn!.trigger('click')
-    await flushPromises()
-    expect(mocks.testAdminKeyChannel).toHaveBeenCalledWith(1)
-    expect(wrapper.find('.el-dialog').text()).toContain('测试通过')
-  })
-
-  it('测试失败是结果不是错误：warning 带站点答复', async() => {
-    mocks.testAdminKeyChannel.mockResolvedValueOnce({ code: 200, data: { ok: false, msg: '余额不足', seconds: 0.4 }})
-    const wrapper = await mountPanel()
-    const testBtn = wrapper.find('.pro-table__actions-row')
-      .findAll('button').find(b => b.text().includes('测试'))
-    await testBtn!.trigger('click')
-    await flushPromises()
-    expect(wrapper.find('.el-dialog').text()).toContain('余额不足')
-  })
-
-  it('未建成或站点已删的行不给测试按钮', async() => {
-    const wrapper = await mountPanel()
-    // 两行只有一行有动作按钮（第二行 newapiChannelId=null 且 remoteDeleted）
-    const testBtns = wrapper.find('.pro-table__actions-row').findAll('button')
-      .filter(b => b.text().includes('测试'))
-    expect(testBtns.length).toBe(1)
   })
 
   it('行级启停：只有建成且站点还在的行给开关（未建成/站点已删仍读标签）', async() => {

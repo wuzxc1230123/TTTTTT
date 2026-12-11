@@ -63,7 +63,66 @@
     <!-- 推送规则弹窗：每渠道分类一行（分组/分流/折扣/不推模型/启停） -->
     <SiteRulesDialog v-model:visible="rulesVisible" :site="rulesSite" />
 
-    <!-- 添加/编辑共用弹窗：平台类型只在添加时二选一（编辑锁定），凭据区
+    <!-- 全接口探测结果弹窗：按降级组逐项回报；组全挂报错条置顶 -->
+    <el-dialog
+      v-model="probe.visible"
+      :title="probe.title"
+      width="720px"
+      top="8vh"
+      append-to-body
+      class="ga-dlg"
+    >
+      <el-alert
+        v-if="probe.failedGroups.length"
+        type="error"
+        :closable="false"
+        class="probe-error"
+        :title="$t('nasub.site.probe.errorTitle')"
+      >
+        <template #default>
+          <div v-for="g in probe.failedGroups" :key="g.key">
+            {{ $t('nasub.site.probe.group.' + g.key) }}：{{ g.detail || $t('nasub.site.probe.errorGroupAll') }}
+          </div>
+        </template>
+      </el-alert>
+      <div class="probe-groups">
+        <el-tag
+          v-for="g in probe.groups"
+          :key="g.key"
+          size="small"
+          :type="groupTagType(g.verdict)"
+        >{{ $t('nasub.site.probe.group.' + g.key) }} · {{ $t('nasub.site.probe.verdict.' + g.verdict) }}</el-tag>
+      </div>
+      <el-table :data="probe.rows" size="small" max-height="440">
+        <el-table-column :label="$t('nasub.site.probe.colName')" width="130">
+          <template #default="{ row }">{{ $t('nasub.site.probe.key.' + row.key) }}</template>
+        </el-table-column>
+        <el-table-column :label="$t('nasub.site.probe.colGroup')" width="90">
+          <template #default="{ row }">{{ $t('nasub.site.probe.group.' + row.group) }}</template>
+        </el-table-column>
+        <el-table-column :label="$t('nasub.site.probe.colResult')" width="90" align="center">
+          <template #default="{ row }">
+            <el-tag v-if="row.pending" type="primary" size="small" effect="plain">{{ $t('nasub.site.probe.pending') }}</el-tag>
+            <el-tag v-else-if="row.skipped" type="info" size="small">{{ $t('nasub.site.probe.skip') }}</el-tag>
+            <el-tag v-else-if="row.ok && row.warn" type="warning" size="small">{{ $t('nasub.site.probe.warn') }}</el-tag>
+            <el-tag v-else-if="row.ok" type="success" size="small">{{ $t('nasub.site.probe.ok') }}</el-tag>
+            <el-tag v-else type="danger" size="small">{{ $t('nasub.site.probe.fail') }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column :label="$t('nasub.site.probe.colCost')" width="80" align="right">
+          <template #default="{ row }">{{ row.ms }} ms</template>
+        </el-table-column>
+        <el-table-column :label="$t('nasub.site.probe.colDetail')" min-width="260" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.detail }}</template>
+        </el-table-column>
+      </el-table>
+      <div class="form-hint probe-hint">{{ $t('nasub.site.probe.hint') }}</div>
+      <template #footer>
+        <el-button @click="probe.visible = false">{{ $t('common.dialogCancel') }}</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 添加/编辑共用弹窗：平台类型随时可切（切型必须换凭据），凭据区
          随类型切换；添加时现场探测（失败拒绝保存），编辑时凭据留空保持原值 -->
     <el-dialog
       v-model="form.visible"
@@ -75,13 +134,12 @@
       class="ga-dlg"
     >
       <el-form ref="formRef" v-loading="saving" :model="form" :rules="rules" label-width="auto">
-        <!-- 平台类型只在添加时可选：凭据形态绑定站点，创建后锁定不可改 -->
         <el-form-item :label="$t('nasub.site.formPlatform')" prop="platform">
-          <el-radio-group v-model="form.platform" :disabled="!!form.id">
+          <el-radio-group v-model="form.platform">
             <el-radio-button value="newapi_token">{{ $t('nasub.site.platformToken') }}</el-radio-button>
             <el-radio-button value="newapi_login">{{ $t('nasub.site.platformLogin') }}</el-radio-button>
           </el-radio-group>
-          <div class="form-hint">{{ form.id ? $t('nasub.site.platformLockedHint') : $t('nasub.site.platformHint') }}</div>
+          <div class="form-hint">{{ platformSwitched ? $t('nasub.site.platformSwitchHint') : (form.id ? $t('nasub.site.editPlatformHint') : $t('nasub.site.platformHint')) }}</div>
         </el-form-item>
         <el-form-item :label="$t('nasub.site.formName')" prop="name">
           <el-input v-model="form.name" clearable :maxlength="64" :placeholder="$t('nasub.site.formNamePh')" />
@@ -90,7 +148,7 @@
           <el-input v-model="form.baseUrl" clearable :placeholder="$t('nasub.site.baseUrlPh')" />
         </el-form-item>
 
-        <!-- 凭据区随平台类型切换；编辑留空 = 保持原值 -->
+        <!-- 凭据区随平台类型切换；类型未变的编辑留空 = 保持原值 -->
         <template v-if="form.platform === 'newapi_token'">
           <el-form-item :label="$t('nasub.site.formToken')" prop="token">
             <el-input
@@ -98,7 +156,7 @@
               type="password"
               show-password
               clearable
-              :placeholder="form.id ? $t('nasub.site.tokenKeepPh') : $t('nasub.site.tokenPh')"
+              :placeholder="credOptional ? $t('nasub.site.tokenKeepPh') : $t('nasub.site.tokenPh')"
             />
           </el-form-item>
         </template>
@@ -112,7 +170,7 @@
               type="password"
               show-password
               clearable
-              :placeholder="form.id ? $t('nasub.site.passwordKeepPh') : $t('nasub.site.passwordPh')"
+              :placeholder="credOptional ? $t('nasub.site.passwordKeepPh') : $t('nasub.site.passwordPh')"
             />
           </el-form-item>
         </template>
@@ -129,7 +187,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { FormInstance, FormRules } from 'element-plus'
 import { ElMessage } from 'element-plus'
@@ -138,7 +196,8 @@ import ProTable from '@/components/ProTable/index.vue'
 import SiteRulesDialog from '@/components/nasub/SiteRulesDialog.vue'
 import { useTable } from '@/composables'
 import {
-  listSites, addSite, updateSite, setSiteStatus, testSite, type SiteItem, type SitePlatform
+  listSites, addSite, updateSite, setSiteStatus, startSiteTest, pollSiteTest,
+  type SiteItem, type SitePlatform, type SiteProbeRow, type SiteProbeGroup
 } from '@/api/nasub'
 
 /**
@@ -175,17 +234,22 @@ const rowBusy = (id: number) => pendingRows.value.has(id)
 // ---- 添加 / 编辑（共用弹窗）----
 const formRef = ref<FormInstance>()
 const form = reactive<{
-  visible: boolean; id: number | null; platform: SitePlatform
+  visible: boolean; id: number | null; platform: SitePlatform; originalPlatform: SitePlatform
   name: string; baseUrl: string; token: string; username: string; password: string
 }>({
-  visible: false, id: null, platform: 'newapi_token',
+  visible: false, id: null, platform: 'newapi_token', originalPlatform: 'newapi_token',
   name: '', baseUrl: '', token: '', username: '', password: ''
 })
 
-// 校验随编辑态变化：编辑时凭据可留空（保持原值）；平台类型已锁定，
-// 凭据形态不会在编辑中切换
+// 切换平台类型（编辑中类型与打开时不一致）：旧凭据对新形态无意义，凭据
+// 必填；类型未变的编辑照旧可留空保持原值
+const platformSwitched = computed(() => !!form.id && form.platform !== form.originalPlatform)
+// 凭据可留空 = 编辑且类型未切换（模板 placeholder 与校验共用）
+const credOptional = computed(() => !!form.id && !platformSwitched.value)
+
+// 校验随编辑态与类型切换变化
 const rules = computed<FormRules>(() => {
-  const credOptional = !!form.id
+  const optional = credOptional.value
   const r: FormRules = {
     name: [
       { required: true, message: () => t('nasub.site.rules.nameRequired'), trigger: 'blur' },
@@ -203,14 +267,14 @@ const rules = computed<FormRules>(() => {
     ]
   }
   if (form.platform === 'newapi_token') {
-    r.token = credOptional
+    r.token = optional
       ? []
       : [{ required: true, message: () => t('nasub.site.rules.tokenRequired'), trigger: 'blur' }]
   } else {
-    r.username = credOptional
+    r.username = optional
       ? []
       : [{ required: true, message: () => t('nasub.site.rules.usernameRequired'), trigger: 'blur' }]
-    r.password = credOptional
+    r.password = optional
       ? []
       : [{ required: true, message: () => t('nasub.site.rules.passwordRequired'), trigger: 'blur' }]
   }
@@ -220,6 +284,7 @@ const rules = computed<FormRules>(() => {
 function openAdd() {
   form.id = null
   form.platform = 'newapi_token'
+  form.originalPlatform = 'newapi_token'
   form.name = ''
   form.baseUrl = ''
   form.token = ''
@@ -232,6 +297,7 @@ function openAdd() {
 function openEdit(row: SiteItem) {
   form.id = row.id
   form.platform = row.platform
+  form.originalPlatform = row.platform
   form.name = row.name
   form.baseUrl = row.baseUrl
   form.token = ''
@@ -285,12 +351,81 @@ async function toggleStatus(row: SiteItem) {
   }
 }
 
-// ---- 测试连接：走认证链后探测读渠道；失败由拦截器报后端固定文案 ----
+// ---- 测试连接：异步探测——点按钮立即弹窗（pending 骨架 + 组徽章），
+// 后台边测边填充，轮询到 done 弹一条摘要消息；轮询器随弹窗关闭清理。 ----
+const probe = reactive<{
+  visible: boolean; title: string; rows: SiteProbeRow[]
+  groups: SiteProbeGroup[]; failedGroups: SiteProbeGroup[]; done: boolean
+}>({ visible: false, title: '', rows: [], groups: [], failedGroups: [], done: false })
+let probeTimer: ReturnType<typeof setInterval> | null = null
+
+function stopProbePolling() {
+  if (probeTimer) {
+    clearInterval(probeTimer)
+    probeTimer = null
+  }
+}
+
+watch(() => probe.visible, visible => {
+  if (!visible) stopProbePolling()
+})
+onBeforeUnmount(stopProbePolling)
+
+function groupTagType(verdict: SiteProbeGroup['verdict']) {
+  if (verdict === 'pass') return 'success'
+  if (verdict === 'degrade') return 'warning'
+  if (verdict === 'fail') return 'danger'
+  return 'info'
+}
+
+function applyProbeReport(rows: SiteProbeRow[], groups: SiteProbeGroup[]) {
+  probe.rows = rows ?? []
+  probe.groups = groups ?? []
+  probe.failedGroups = probe.groups.filter(g => g.verdict === 'fail')
+}
+
+function summarizeProbe(groups: SiteProbeGroup[]): { type: 'success' | 'warning' | 'error'; text: string } | null {
+  const failed = groups.filter(g => g.verdict === 'fail')
+  const degraded = groups.filter(g => g.verdict === 'degrade')
+  const passed = groups.filter(g => g.verdict === 'pass')
+  if (!groups.length) return null
+  const names = (list: SiteProbeGroup[]) => list.map(g => t('nasub.site.probe.group.' + g.key)).join('、')
+  if (failed.length) {
+    return { type: 'error', text: t('nasub.site.probe.testFail', { groups: names(failed) }) }
+  }
+  if (degraded.length) {
+    return { type: 'warning', text: t('nasub.site.probe.testDegrade', { groups: names(degraded) }) }
+  }
+  return { type: 'success', text: t('nasub.site.probe.testOk', { count: passed.length }) }
+}
+
 async function testRow(row: SiteItem) {
   pendingRows.value.add(row.id)
   try {
-    await testSite(row.id)
-    ElMessage.success(t('nasub.site.testOk'))
+    const res = await startSiteTest(row.id)
+    probe.title = t('nasub.site.probe.title', { name: row.name })
+    probe.done = false
+    applyProbeReport(res.data.list, res.data.groups)
+    probe.visible = true
+    // 1s 轮询渐进填充，done 后收手并补一条摘要消息（后端同站在途任务去重，双击无害）
+    stopProbePolling()
+    probeTimer = setInterval(async() => {
+      if (!probe.visible || probe.done) return stopProbePolling()
+      try {
+        const r = await pollSiteTest(row.id, res.data.probeId)
+        applyProbeReport(r.data.list, r.data.groups)
+        if (r.data.done) {
+          probe.done = true
+          stopProbePolling()
+          const s = summarizeProbe(r.data.groups ?? [])
+          if (s) ElMessage({ type: s.type, message: s.text })
+        }
+      } catch {
+        // 任务过期等业务错：拦截器已报错文案，停轮询留当前快照
+        stopProbePolling()
+        probe.done = true
+      }
+    }, 1000)
   } finally {
     pendingRows.value.delete(row.id)
   }
@@ -312,4 +447,15 @@ async function testRow(row: SiteItem) {
 }
 
 .cred-hint { margin: -8px 0 0; }
+
+.probe-hint { margin: 8px 0 0; }
+
+.probe-error { margin-bottom: 8px; }
+
+.probe-groups {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
 </style>
