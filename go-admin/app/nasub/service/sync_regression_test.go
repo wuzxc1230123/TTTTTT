@@ -479,6 +479,9 @@ func TestSyncRegressionUnfinishedPageBlocksSettlementAndBackfill(t *testing.T) {
 	if err := db.Create(&models.KeyLogCursor{SiteId: 1, CursorAt: end + 1, NextPage: 6}).Error; err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Model(&models.Site{}).Where("id = ?", 1).Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
 	lag, ok := settlementsSvc(db).laggingSites(context.Background(), end)
 	if !ok || len(lag) != 1 || lag[0] != 1 {
 		t.Fatalf("unfinished page was considered ready: %v %v", lag, ok)

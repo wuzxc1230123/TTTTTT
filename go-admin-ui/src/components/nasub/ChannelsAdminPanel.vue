@@ -93,6 +93,9 @@
           <el-tag v-else-if="row.cachedStatus === 2" type="warning" size="small">{{ $t('nasub.uploadKeys.siteDisabled') }}</el-tag>
           <el-tag v-else-if="row.cachedStatus === 1" type="success" size="small">{{ $t('nasub.uploadKeys.siteEnabled') }}</el-tag>
           <el-tag v-else :type="stateTagType(row.state)">{{ stateText(row.state) }}</el-tag>
+          <el-tag v-if="row.stateReadStatus !== 'healthy' && !row.remoteDeleted" type="info" size="small">
+            {{ $t(`nasub.uploadKeys.readback.${row.stateReadStatus}`) }}
+          </el-tag>
         </template>
       </el-table-column>
       <template #actions="{ row }">

@@ -1,8 +1,11 @@
 package service
 
 import (
+	"errors"
 	"sync"
 	"time"
+
+	"go-admin/app/nasub/service/newapi"
 )
 
 // site_guard.go —— 每站点的调用守门：最小间隔限流 + 连续失败熔断。进程内
@@ -53,15 +56,29 @@ func AllowSite(siteId int, now time.Time) bool { return siteGuard.allow(siteId, 
 // （开放时长指数加倍封顶）。
 func ReportSite(siteId int, ok bool, now time.Time) { siteGuard.report(siteId, ok, now) }
 
+// ReportSiteError keeps 429 throttling outside the failure ladder while
+// holding the site until its advertised retry window.
+func ReportSiteError(siteId int, err error, now time.Time) {
+	if err == nil {
+		ReportSite(siteId, true, now)
+		return
+	}
+	var limited *newapi.RateLimitedError
+	if errors.As(err, &limited) {
+		siteGuard.hold(siteId, now.Add(limited.RetryAfter))
+		return
+	}
+	ReportSite(siteId, false, now)
+}
+
 // AllowLogSite/ReportLogSite 是请求日志同步专用的同款守门（熔断独立）。
 func AllowLogSite(siteId int, now time.Time) bool      { return logGuard.allow(siteId, now) }
 func ReportLogSite(siteId int, ok bool, now time.Time) { logGuard.report(siteId, ok, now) }
 
 // AllowLogSiteWait 阻塞重试直到可调用或超时（低频调用方专用）。结算对账
-// 与日志同步舰队共用 logGuard 的最小间隔，而两支舰队的 ticker 在
-// startWorkers 同一毫秒起跳、周期整除（600s 恰是 60s 的倍数）——每个对账
-// 拍都与同步轮同秒起跑，非阻塞 allow 在这个相位下永远输给先占位的同步
-// 轮，对账 stat 会被 1s 间隔一轮轮拒下去（实测连续数拍 error 的活锁）。
+// 与日志同步舰队共用 logGuard 的最小间隔。两支 ticker 同时启动，但周期
+// 为 600s 和 180s，部分节拍会同秒竞争；非阻塞 allow 在这些相位下可能输
+// 给先占位的同步轮，对账 stat 不能因此长期被最小间隔拒绝。
 // 等待循环让对账在间隔释放的空隙里插进去；熔断真打开时等满超时按不可用
 // 回，错误落痕照旧。轮询用真实时钟（守门间隔本就是真实节奏）。
 func AllowLogSiteWait(siteId int, maxWait time.Duration) bool {
@@ -139,6 +156,19 @@ func (g *SiteGuard) report(siteId int, ok bool, now time.Time) {
 		}
 		st.openUntil = now.Add(st.openFor)
 		st.fails = 0 // 开放期结束重新计数
+	}
+}
+
+func (g *SiteGuard) hold(siteId int, until time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.sites[siteId]
+	if st == nil {
+		st = &siteGuardState{}
+		g.sites[siteId] = st
+	}
+	if until.After(st.openUntil) {
+		st.openUntil = until
 	}
 }
 

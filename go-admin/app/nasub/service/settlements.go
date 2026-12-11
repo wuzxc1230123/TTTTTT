@@ -50,7 +50,7 @@ var errSettlementBillFrozen = errors.New("已结算账单已冻结，不能通�
 // 用者自己（行上带各自的结算字段，页头带最近一张结算单摘要）。
 //
 // 出账节律：账单日锚定 UTC，昨天的账在「日终 + SettlementDelaySec」（UTC
-// 01:00）后的首轮才首出——给日志同步舰队（60s 轮）留出收尾时宽；每天出账
+// 01:00）后的首轮才首出——给日志同步舰队（180s 轮）留出收尾时宽；每天出账
 // 前先验「日志就绪」（laggingSites：启用且有渠道的站点游标推过日终、无
 // 欠账段），没收全的整日让路并落 deferred 读数——宁可晚出，不可缺数据出
 // 账。最终一致的老三样同样成立：幂等重算（值不变不写，updated_at 不抖）、
@@ -201,8 +201,10 @@ func (e *Settlements) laggingSites(ctx context.Context, end int64) (lag []int64,
 	if err := e.Orm.WithContext(ctx).
 		Table("nasub_site AS s").
 		Joins("LEFT JOIN nasub_key_log_cursor AS c ON c.site_id = s.id").
-		Where("s.enabled = ? AND s.id IN (SELECT DISTINCT site_id FROM nasub_supply_key_channel WHERE newapi_channel_id IS NOT NULL)", true).
-		Where("COALESCE(c.cursor_at, 0) < ? OR COALESCE(c.backlog_from, 0) > 0 OR COALESCE(c.next_page, 0) > 0", end).
+		Where("(s.id IN (SELECT DISTINCT site_id FROM nasub_supply_key_channel WHERE newapi_channel_id IS NOT NULL AND abandoned = false AND remote_deleted = false AND state_read_status <> ?) OR "+
+			"(s.id IN (SELECT DISTINCT site_id FROM nasub_supply_key_channel WHERE newapi_channel_id IS NOT NULL) AND COALESCE(c.stopped_at, 0) = 0))",
+			models.StateReadDead).
+		Where("(COALESCE(c.cursor_at, 0) < ? OR COALESCE(c.backlog_from, 0) > 0 OR COALESCE(c.next_page, 0) > 0)", end).
 		Pluck("s.id", &lag).Error; err != nil {
 		e.errorf("nasub settlement logs ready: %s", err)
 		return nil, false
@@ -235,7 +237,7 @@ func (e *Settlements) markDeferred(ctx context.Context, billDate string, lag []i
 func (e *Settlements) reconcileDay(ctx context.Context, billDate string, start, end int64) {
 	var sites []models.Site
 	if err := e.Orm.WithContext(ctx).
-		Where("enabled = ? AND id IN (SELECT DISTINCT site_id FROM nasub_supply_key_channel WHERE newapi_channel_id IS NOT NULL)", true).
+		Where("id IN (SELECT DISTINCT site_id FROM nasub_supply_key_channel WHERE newapi_channel_id IS NOT NULL AND abandoned = false AND remote_deleted = false AND state_read_status <> ?)", models.StateReadDead).
 		Order("id ASC").Find(&sites).Error; err != nil {
 		e.errorf("nasub settlement reconcile sites: %s", err)
 		return
@@ -572,7 +574,7 @@ func (e *Settlements) computeDay(ctx context.Context, start, end int64, override
 		Joins("LEFT JOIN nasub_supply_key AS k ON k.id = l.supply_key_id").
 		Joins("LEFT JOIN nasub_site AS s ON s.id = l.site_id").
 		Select("l.owner_user_id, l.site_id, k.channel_type, l.model_name, SUM(l.quota) AS quota, COUNT(*) AS cnt, COALESCE(s.quota_per_unit, 0) AS quota_per_unit").
-		Where("l.created_at >= ? AND l.created_at < ?", start, end).
+		Where("l.ingested_at >= ? AND l.ingested_at < ?", start, end).
 		Group("l.owner_user_id, l.site_id, k.channel_type, l.model_name, s.quota_per_unit").
 		Scan(&rows).Error; err != nil {
 		e.Log.Errorf("nasub settlement aggregate: %s", err)
@@ -1808,7 +1810,7 @@ func (e *Settlements) loadPortalItems(ctx context.Context, bill *models.Settleme
 		Table("nasub_key_request_log AS l").
 		Joins("JOIN sys_user AS u ON u.user_id = l.owner_user_id").
 		Joins("LEFT JOIN nasub_site AS s ON s.id = l.site_id").
-		Where("l.created_at >= ? AND l.created_at < ? AND l.owner_user_id IN ?", start, end, owners).
+		Where("l.ingested_at >= ? AND l.ingested_at < ? AND l.owner_user_id IN ?", start, end, owners).
 		Select("l.owner_user_id AS owner_user_id, u.username AS username, u.nick_name AS nick_name, " +
 			"l.model_name AS model_name, SUM(l.quota) AS quota, COALESCE(s.quota_per_unit, 0) AS unit").
 		Group("l.owner_user_id, u.username, u.nick_name, l.model_name, s.quota_per_unit").
@@ -1954,7 +1956,7 @@ func (e *Settlements) billUsages(ctx context.Context, bill *models.SettlementBil
 		Table("nasub_key_request_log AS l").
 		Joins("LEFT JOIN nasub_site AS s ON s.id = l.site_id").
 		Joins("LEFT JOIN nasub_supply_key_channel AS c ON c.site_id = l.site_id AND c.newapi_channel_id = l.newapi_channel_id").
-		Where("l.owner_user_id = ? AND l.created_at >= ? AND l.created_at < ?", bill.SupplierUserId, start, end).
+		Where("l.owner_user_id = ? AND l.ingested_at >= ? AND l.ingested_at < ?", bill.SupplierUserId, start, end).
 		Select("COALESCE(s.name, '') AS site_name, COALESCE(MIN(c.channel_name), '') AS channel_name, " +
 			"l.model_name AS model_name, COUNT(DISTINCT l.log_id) AS requests, SUM(l.quota) AS quota_sum, " +
 			"COALESCE(s.quota_per_unit, 0) AS unit").

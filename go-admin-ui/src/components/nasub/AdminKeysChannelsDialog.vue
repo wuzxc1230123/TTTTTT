@@ -98,6 +98,9 @@
           <el-tag v-if="row.excluded" type="info" size="small" class="excluded-tag">
             {{ $t('nasub.uploadKeys.excluded') }}
           </el-tag>
+          <el-tag v-if="row.stateReadStatus !== 'healthy' && !row.remoteDeleted" type="info" size="small">
+            {{ $t(`nasub.uploadKeys.readback.${row.stateReadStatus}`) }}
+          </el-tag>
         </template>
       </el-table-column>
 

@@ -16,6 +16,7 @@ import (
 	plog "github.com/go-admin-team/go-admin-core/v2/logger"
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service/newapi"
@@ -43,8 +44,6 @@ const (
 	sweepGroupsMax = 20
 	// pushParallel 组间并发的上限：多站点并行建渠道，站点内串行。
 	pushParallel = 4
-	// StateEveryTicks 是状态回读的节拍（× SweepEvery = 2 分钟）。
-	StateEveryTicks = 4
 )
 
 // KeyPush 渠道子表的推送执行器；Sweep 由 worker 的 ticker 驱动，
@@ -111,8 +110,11 @@ func (e *KeyPush) round(ctx context.Context, tick int) {
 	if e.lease != nil && !e.lease.Renew(e.now()) {
 		return
 	}
-	if tick%StateEveryTicks == 0 {
-		e.ReconcileStates(ctx)
+	e.ReconcileStates(ctx)
+	// 预警恢复扫描：推送 sweep 分频轮（AnomalyEveryTicks ≈ 5 分钟）——超时
+	// 类候选落台账 + 开放行复评销警，见 key_anomaly.go
+	if tick%AnomalyEveryTicks == 0 {
+		e.SweepAnomalies(ctx)
 	}
 }
 
@@ -391,7 +393,7 @@ func (e *KeyPush) pushChunk(ctx context.Context, client *newapi.Client, siteId i
 	// remotely while its DB rows remain pushing. Check the deterministic name
 	// before every create; if lookup is ambiguous, retry rather than duplicate.
 	ids, err := client.CreateChannel(ctx, creq)
-	ReportSite(siteId, err == nil, time.Unix(e.now(), 0))
+	ReportSiteError(siteId, err, time.Unix(e.now(), 0))
 	switch {
 	case err != nil:
 		if newapi.IsConfirmedRejection(err) {
@@ -418,10 +420,25 @@ func (e *KeyPush) pushChunk(ctx context.Context, client *newapi.Client, siteId i
 // 的预分配名只是占位，不归一的话名字列会谎报站点事实。updates 不含
 // want_delete：撤下先于推送落库的行建成即带着待撤标记，由对账轮删除。
 func (e *KeyPush) created(chunk []models.SupplyKeyChannel, id int, claimToken string) {
+	now := e.now()
 	e.applyChunk(chunk, map[string]interface{}{
 		"state": models.SupplyKeyChannelCreated, "newapi_channel_id": id,
 		"channel_name": chunk[0].ChannelName, "last_error": "", "push_lease_token": "",
+		"state_read_status": models.StateReadHealthy, "state_read_changed_at": now,
+		"state_snapshot_changed_at": now, "state_read_error_since": 0,
 	}, "created", claimToken)
+	if len(chunk) > 0 {
+		siteId := chunk[0].SiteId
+		if err := e.Orm.Model(&models.Site{}).Where("id = ?", siteId).
+			Updates(map[string]interface{}{"state_read_next_at": 0, "state_scan_page": 0,
+				"state_scan_token": "", "state_scan_started_at": 0}).Error; err != nil {
+			e.errorf("nasub key state reset after create site=%d: %s", siteId, err)
+		}
+		if err := e.Orm.Model(&models.KeyLogCursor{}).Where("site_id = ?", siteId).
+			Updates(map[string]interface{}{"stop_after": 0, "stopped_at": 0}).Error; err != nil {
+			e.errorf("nasub key log resume after create site=%d: %s", siteId, err)
+		}
+	}
 }
 
 // failChunk 块终态失败：确认被拒或不可恢复——不重试。块内已挂待撤标记的
@@ -715,9 +732,6 @@ func (e *KeyPush) reconcileSite(ctx context.Context, siteId int, rows []models.S
 		e.errorf("nasub key update site=%d: %s", siteId, err)
 		return
 	}
-	if !site.Enabled {
-		return // 停用站点：让路，重新启用后继续
-	}
 	if !AllowSite(siteId, time.Unix(now, 0)) {
 		return
 	}
@@ -798,7 +812,7 @@ func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteI
 			}
 			kr := keyById[row.SupplyKeyId]
 			serr := client.SetKey(ctx, *row.NewapiChannelId, key, row.ChannelName, frozenModelsCSV(row.Models), kr.Label)
-			ReportSite(siteId, serr == nil, time.Unix(now, 0))
+			ReportSiteError(siteId, serr, time.Unix(now, 0))
 			if serr != nil {
 				// 渠道若已被站点删掉，状态回读轮会确认并就地收口本行
 				e.deferUpdate(ctx, row, MaskClientErr(serr), now, claimToken)
@@ -813,7 +827,7 @@ func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteI
 			return
 		}
 		err := client.DeleteChannel(ctx, *row.NewapiChannelId)
-		ReportSite(siteId, err == nil, time.Unix(now, 0))
+		ReportSiteError(siteId, err, time.Unix(now, 0))
 		if err == nil {
 			// 删成功（站点对缺失渠道幂等应答成功）：整渠道收口
 			e.updateClaim(ctx, claimToken).
@@ -834,7 +848,7 @@ func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteI
 			e.reconcileExcluded(ctx, client, siteId, row, keyById, box, now, claimToken)
 		} else {
 			err := setStatusConfirmed(ctx, client, *row.NewapiChannelId, row.WantStatus)
-			ReportSite(siteId, err == nil, time.Unix(now, 0))
+			ReportSiteError(siteId, err, time.Unix(now, 0))
 			switch {
 			case err == nil:
 				// 状态快照按行落（同伴行由状态回读轮刷新）；意图列归各行。
@@ -862,7 +876,7 @@ func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteI
 		}
 		kr := keyById[row.SupplyKeyId]
 		serr := client.SetKey(ctx, *row.NewapiChannelId, key, row.ChannelName, frozenModelsCSV(row.Models), kr.Label)
-		ReportSite(siteId, serr == nil, time.Unix(now, 0))
+		ReportSiteError(siteId, serr, time.Unix(now, 0))
 		switch {
 		case serr == nil:
 			// 清脏带主表版本 CAS：rebuild 读钥之后 SetKey 往返期间，换钥可
@@ -879,7 +893,7 @@ func (e *KeyPush) reconcileRow(ctx context.Context, client *newapi.Client, siteI
 	// ---- 配置 ----
 	if row.ConfigDirty {
 		err := client.UpdateChannel(ctx, *row.NewapiChannelId, row.ChannelName, frozenModelsCSV(row.Models), row.Priority)
-		ReportSite(siteId, err == nil, time.Unix(now, 0))
+		ReportSiteError(siteId, err, time.Unix(now, 0))
 		switch {
 		case err == nil:
 			e.updateClaim(ctx, claimToken).
@@ -916,7 +930,7 @@ func (e *KeyPush) reconcileExcluded(ctx context.Context, client *newapi.Client, 
 		}
 		if active == 0 {
 			err := setStatusConfirmed(ctx, client, *row.NewapiChannelId, models.SiteChannelStatusDisabled)
-			ReportSite(siteId, err == nil, time.Unix(now, 0))
+			ReportSiteError(siteId, err, time.Unix(now, 0))
 			switch {
 			case err == nil:
 				e.updateClaim(ctx, claimToken).Where("id = ?", row.Id).
@@ -945,7 +959,7 @@ func (e *KeyPush) reconcileExcluded(ctx context.Context, client *newapi.Client, 
 	}
 	kr := keyById[row.SupplyKeyId]
 	serr := client.SetKey(ctx, *row.NewapiChannelId, key, row.ChannelName, frozenModelsCSV(row.Models), kr.Label)
-	ReportSite(siteId, serr == nil, time.Unix(now, 0))
+	ReportSiteError(siteId, serr, time.Unix(now, 0))
 	switch {
 	case serr == nil:
 		// 摘除标与状态脏标一起收口（重建用的就是这次落的目标态）。清脏带
@@ -1084,8 +1098,16 @@ func frozenModelsCSV(raw string) string {
 
 // ---- 状态回读：站点渠道现状对账（停用/自动禁用/删除感知 + 用量快照）----
 const (
-	statePagesMax      = 10
-	StateReadBackEvery = 120 * time.Second
+	statePagesMax          = 10
+	StateReadBackEvery     = 120 * time.Second
+	stateReadIdleEvery     = 30 * time.Minute
+	stateReadSlowEvery     = 6 * time.Hour
+	stateReadProblemEvery  = 3 * time.Minute
+	stateReadIdleAfter     = 30 * time.Minute
+	stateReadDeepIdleAfter = 24 * time.Hour
+	stateReadProblemAfter  = 15 * time.Minute
+	stateReadMoribundAfter = time.Hour
+	stateReadDeadAfter     = 24 * time.Hour
 )
 
 // ReconcileStates 每站翻渠道清单对账本系统的建成行：状态/用量落快照列；
@@ -1093,16 +1115,20 @@ const (
 // 常检测——页面上点名。
 func (e *KeyPush) ReconcileStates(ctx context.Context) {
 	now := e.now()
-	box, err := requireMasterBox()
-	if err != nil {
-		return
-	}
 	var sites []models.Site
 	if err := e.Orm.WithContext(ctx).
-		Where("enabled = ? AND id IN (SELECT DISTINCT site_id FROM nasub_supply_key_channel WHERE state = ? AND abandoned = false)",
-			true, models.SupplyKeyChannelCreated).
+		Where("id IN (SELECT DISTINCT site_id FROM nasub_supply_key_channel WHERE state = ? AND abandoned = false AND remote_deleted = false AND state_read_status <> ?)",
+			models.SupplyKeyChannelCreated, models.StateReadDead).
+		Where("state_read_next_at <= ?", now).
 		Order("id ASC").Find(&sites).Error; err != nil {
 		e.errorf("nasub key state sites: %s", err)
+		return
+	}
+	if len(sites) == 0 {
+		return
+	}
+	box, err := requireMasterBox()
+	if err != nil {
 		return
 	}
 	sem := make(chan struct{}, pushParallel)
@@ -1142,20 +1168,24 @@ func (e *KeyPush) rollupKeyStatuses(ctx context.Context) {
 func (e *KeyPush) reconcileSiteStates(ctx context.Context, box *secret.Key, site *models.Site, now int64) {
 	var rows []models.SupplyKeyChannel
 	if err := e.Orm.WithContext(ctx).
-		Where("site_id = ? AND state = ? AND abandoned = false", site.Id, models.SupplyKeyChannelCreated).
+		Where("site_id = ? AND state = ? AND abandoned = false AND remote_deleted = false AND state_read_status <> ?",
+			site.Id, models.SupplyKeyChannelCreated, models.StateReadDead).
 		Find(&rows).Error; err != nil || len(rows) == 0 {
 		return
 	}
 	if !AllowSite(site.Id, time.Unix(now, 0)) {
+		_ = e.setStateReadNextAt(ctx, site.Id, now+int64(stateReadProblemEvery/time.Second))
 		return
 	}
 	client, err := SiteClient(e.Orm, box, *site)
 	if err != nil {
-		ReportSite(site.Id, false, time.Unix(now, 0))
+		ReportSiteError(site.Id, err, time.Unix(now, 0))
+		e.recordStateReadFailure(ctx, rows, now)
 		return
 	}
 	if err := client.SetProxy(site.Proxy); err != nil {
-		ReportSite(site.Id, false, time.Unix(now, 0))
+		ReportSiteError(site.Id, err, time.Unix(now, 0))
+		e.recordStateReadFailure(ctx, rows, now)
 		return
 	}
 	remote := make(map[int]newapi.ListedChannelRow)
@@ -1184,8 +1214,13 @@ func (e *KeyPush) reconcileSiteStates(ctx context.Context, box *secret.Key, site
 			return
 		}
 		items, t, err := client.ChannelPage(ctx, page, 100)
-		ReportSite(site.Id, err == nil, time.Unix(now, 0))
+		ReportSiteError(site.Id, err, time.Unix(now, 0))
 		if err != nil {
+			if rateLimitedErr(err) {
+				_ = e.setStateReadNextAt(ctx, site.Id, stateReadRetryAt(err, now))
+			} else {
+				e.recordStateReadFailure(ctx, rows, now)
+			}
 			return // Keep the checkpoint; replay this chunk on the next round.
 		}
 		total = t
@@ -1193,9 +1228,25 @@ func (e *KeyPush) reconcileSiteStates(ctx context.Context, box *secret.Key, site
 		for i := range items {
 			remote[items[i].ID] = items[i]
 		}
+		if err := e.recordStateScanSeen(ctx, site.Id, token, items, now); err != nil {
+			e.errorf("nasub key state scan seen site=%d: %s", site.Id, err)
+			_ = e.setStateReadNextAt(ctx, site.Id, now+int64(stateReadProblemEvery/time.Second))
+			return
+		}
 		if int64(page*100) >= total || len(items) == 0 {
 			complete = true
 			break
+		}
+	}
+	seenIDs := make(map[int]bool, len(remote))
+	if complete {
+		var seen []models.ChannelStateScanSeen
+		if err := e.Orm.WithContext(ctx).Where("site_id = ? AND scan_token = ?", site.Id, token).Find(&seen).Error; err != nil {
+			e.errorf("nasub key state scan read seen site=%d: %s", site.Id, err)
+			return
+		}
+		for i := range seen {
+			seenIDs[seen[i].ChannelId] = true
 		}
 	}
 	for i := range rows {
@@ -1204,39 +1255,328 @@ func (e *KeyPush) reconcileSiteStates(ctx context.Context, box *secret.Key, site
 			continue
 		}
 		seen, ok := remote[*r.NewapiChannelId]
-		updates := map[string]interface{}{"cached_updated_at": now}
-		switch {
-		case ok:
-			updates["cached_status"] = seen.Status
-			updates["cached_used_quota"] = seen.UsedQuota
-			updates["remote_deleted"] = false
-			updates["state_scan_token"] = token
-		case complete && r.StateScanToken != token && r.CreatedAt.Unix() <= scanStarted:
-			// 清单完整翻完仍不见 = 站点侧已删除；挂着待撤意图的行就地了结
-			// （渠道已不存在，撤下无对象可下发——行转 removed 保留日志归属）
-			updates["remote_deleted"] = true
-			updates["cached_status"] = 0
-			if r.WantDelete {
-				updates["state"] = models.SupplyKeyChannelRemoved
-				updates["abandoned"] = true
-				updates["want_delete"] = false
+		if ok {
+			if err := e.recordChannelSnapshot(ctx, r, seen, now); err != nil {
+				e.errorf("nasub key state write row=%d: %s", r.Id, err)
+				return
 			}
-		default:
-			continue // 清单没翻全：不知道，不动快照
+			continue
 		}
-		q := e.fenceWorker(e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).Where("id = ? AND state = ?", r.Id, models.SupplyKeyChannelCreated))
-		if err := q.Updates(updates).Error; err != nil {
-			e.errorf("nasub key state write row=%d: %s", r.Id, err)
-			return
+		if complete && !seenIDs[*r.NewapiChannelId] && r.CreatedAt.Unix() <= scanStarted {
+			if err := e.markRemoteDeleted(ctx, r, now); err != nil {
+				e.errorf("nasub key state deleted row=%d: %s", r.Id, err)
+				return
+			}
 		}
 	}
-	progress := map[string]interface{}{"state_scan_page": nextPage}
+	progress := map[string]interface{}{"state_scan_page": nextPage,
+		"state_read_next_at": now + int64(StateReadBackEvery/time.Second)}
 	if complete {
-		progress = map[string]interface{}{"state_scan_page": 0, "state_scan_token": "", "state_scan_started_at": 0}
+		updatedRows, err := e.stateRows(ctx, site.Id)
+		if err != nil {
+			e.errorf("nasub key state schedule rows site=%d: %s", site.Id, err)
+			return
+		}
+		nextAt := nextStateReadAt(updatedRows, now)
+		progress = map[string]interface{}{"state_scan_page": 0, "state_scan_token": "",
+			"state_scan_started_at": 0, "state_read_next_at": nextAt}
 	}
 	if err := e.fenceWorker(e.Orm.WithContext(ctx).Model(&models.Site{}).Where("id = ? AND state_scan_token = ?", site.Id, token)).Updates(progress).Error; err != nil {
 		e.errorf("nasub key state checkpoint site=%d: %s", site.Id, err)
 	}
+}
+
+func (e *KeyPush) recordStateScanSeen(ctx context.Context, siteId int, token string, rows []newapi.ListedChannelRow, now int64) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	seen := make([]models.ChannelStateScanSeen, 0, len(rows))
+	for i := range rows {
+		seen = append(seen, models.ChannelStateScanSeen{SiteId: int64(siteId), ChannelId: rows[i].ID, ScanToken: token, SeenAt: now})
+	}
+	return e.Orm.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "site_id"}, {Name: "channel_id"}},
+		DoUpdates: clause.Assignments(map[string]interface{}{"scan_token": token, "seen_at": now}),
+	}).Create(&seen).Error
+}
+
+func (e *KeyPush) recordChannelSnapshot(ctx context.Context, row models.SupplyKeyChannel, seen newapi.ListedChannelRow, now int64) error {
+	changed := row.CachedStatus != seen.Status || row.CachedUsedQuota != seen.UsedQuota || row.RemoteDeleted
+	updated := row
+	updates := map[string]interface{}{}
+	if changed {
+		updated.CachedStatus, updated.CachedUsedQuota = seen.Status, seen.UsedQuota
+		updated.RemoteDeleted = false
+		updated.StateSnapshotChangedAt = now
+		updated.CachedUpdatedAt = now
+		updates["cached_status"] = seen.Status
+		updates["cached_used_quota"] = seen.UsedQuota
+		updates["remote_deleted"] = false
+		updates["state_snapshot_changed_at"] = now
+		updates["cached_updated_at"] = now
+	}
+	if row.StateReadErrorSince != 0 {
+		updated.StateReadErrorSince = 0
+		updates["state_read_error_since"] = 0
+	}
+	if updated.StateSnapshotChangedAt == 0 {
+		updated.StateSnapshotChangedAt = now
+		updates["state_snapshot_changed_at"] = now
+	}
+	state := deriveStateReadStatus(updated, now)
+	if state != row.StateReadStatus {
+		updated.StateReadStatus = state
+		updated.StateReadChangedAt = now
+		updates["state_read_status"] = state
+		updates["state_read_changed_at"] = now
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	if err := e.fenceWorker(e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
+		Where("id = ? AND state = ?", row.Id, models.SupplyKeyChannelCreated)).Updates(updates).Error; err != nil {
+		return err
+	}
+	// 预警检测点（best-effort，台账失败不影响回读主链路）：站点回读恢复即
+	// 销站点级回读异常；快照变化后按最新现状落/销行级预警（自动禁用/停用
+	// 未生效的落点，其余档位的销警镜像见 anomalyStillOpen）
+	if row.StateReadErrorSince != 0 {
+		if err := resolveKeyAnomaliesForSite(ctx, e.Orm, row.SiteId, models.KeyAnomalySiteReadError); err != nil {
+			e.errorf("nasub anomaly resolve read error site=%d: %s", row.SiteId, err)
+		}
+	}
+	if changed {
+		e.recordAnomalyObservations(ctx, updated)
+	}
+	return nil
+}
+
+// recordAnomalyObservations 是状态回读的预警检测点：快照落库后按最新现状
+// 落行级预警（站点自动禁用 / 停用未生效——want 与现状相悖的两种）并销掉
+// 不再成立的档位。落与销的尺子分别在 anomalyStillOpen 与它的镜像注释里。
+func (e *KeyPush) recordAnomalyObservations(ctx context.Context, row models.SupplyKeyChannel) {
+	switch {
+	case row.CachedStatus == models.SiteChannelStatusAuto && row.WantStatus == models.SupplyKeyStatusOn && !row.Excluded:
+		if _, err := fileKeyAnomaly(ctx, e.Orm, models.KeyAnomalyAutoDisabled,
+			anomalySnapshot{Row: row}, anomalyRowDetail(row)); err != nil {
+			e.errorf("nasub anomaly file auto_disabled row=%d: %s", row.Id, err)
+		}
+	case row.CachedStatus == models.SiteChannelStatusEnabled && row.WantStatus == models.SupplyKeyStatusOff && !row.Excluded &&
+		!row.StatusDirty && !row.KeysDirty && !row.ConfigDirty && !row.WantDelete:
+		// 干净行快照仍启用 = 停用没生效（带外重开或假确认）——钱还在漏
+		if _, err := fileKeyAnomaly(ctx, e.Orm, models.KeyAnomalyStillEnabled,
+			anomalySnapshot{Row: row}, anomalyRowDetail(row)); err != nil {
+			e.errorf("nasub anomaly file still_enabled row=%d: %s", row.Id, err)
+		}
+	}
+	for _, kind := range []string{
+		models.KeyAnomalyAutoDisabled, models.KeyAnomalyStillEnabled, models.KeyAnomalyRemoteDeleted,
+	} {
+		if !anomalyStillOpen(kind, row) {
+			if err := resolveKeyAnomaliesForRow(ctx, e.Orm, row.Id, kind); err != nil {
+				e.errorf("nasub anomaly resolve %s row=%d: %s", kind, row.Id, err)
+			}
+		}
+	}
+}
+
+func (e *KeyPush) recordStateReadFailure(ctx context.Context, rows []models.SupplyKeyChannel, now int64) {
+	updated := make([]models.SupplyKeyChannel, 0, len(rows))
+	for i := range rows {
+		row := rows[i]
+		updates := map[string]interface{}{}
+		if row.StateReadErrorSince == 0 {
+			row.StateReadErrorSince = now
+			updates["state_read_error_since"] = now
+		}
+		state := deriveStateReadStatus(row, now)
+		if state != row.StateReadStatus {
+			row.StateReadStatus = state
+			row.StateReadChangedAt = now
+			updates["state_read_status"] = state
+			updates["state_read_changed_at"] = now
+		}
+		if len(updates) > 0 {
+			if err := e.fenceWorker(e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
+				Where("id = ? AND state = ?", row.Id, models.SupplyKeyChannelCreated)).Updates(updates).Error; err != nil {
+				e.errorf("nasub key state error row=%d: %s", row.Id, err)
+			}
+		}
+		updated = append(updated, row)
+	}
+	_ = e.setStateReadNextAt(ctx, rows[0].SiteId, nextStateReadAt(updated, now))
+	// 预警检测点（best-effort）：连续回读失败超过 problem 阈值 = 站点级回读
+	// 异常，按站点落一行台账（指纹并档，复现只涨次数）
+	for i := range updated {
+		if updated[i].StateReadErrorSince != 0 && now-updated[i].StateReadErrorSince >= int64(AnomalyReadErrorAfter/time.Second) {
+			if _, err := fileKeyAnomaly(ctx, e.Orm, models.KeyAnomalySiteReadError,
+				anomalySnapshot{Row: models.SupplyKeyChannel{SiteId: rows[0].SiteId},
+					ExtraKind: anomalySiteFingerprint(rows[0].SiteId)},
+				map[string]interface{}{"since": updated[i].StateReadErrorSince, "rows": len(updated)}); err != nil {
+				e.errorf("nasub anomaly file site_read_error site=%d: %s", rows[0].SiteId, err)
+			}
+			break // 一站点一行，首轮命中即止
+		}
+	}
+}
+
+func (e *KeyPush) markRemoteDeleted(ctx context.Context, row models.SupplyKeyChannel, now int64) error {
+	updates := map[string]interface{}{
+		"remote_deleted": true, "cached_status": 0, "cached_updated_at": now,
+		"state_read_status": models.StateReadDead, "state_read_changed_at": now,
+		"state_snapshot_changed_at": now, "state_read_error_since": 0,
+	}
+	if row.WantDelete {
+		updates["state"] = models.SupplyKeyChannelRemoved
+		updates["abandoned"] = true
+		updates["want_delete"] = false
+	}
+	if err := e.fenceWorker(e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
+		Where("id = ? AND state = ?", row.Id, models.SupplyKeyChannelCreated)).Updates(updates).Error; err != nil {
+		return err
+	}
+	// 预警检测点（best-effort）：want_delete 的删除是我方撤下收口——不是异
+	// 常，销掉该行全部开放预警；否则是站点带外删除（回读完整翻完清单确认
+	// 的事实），落 remote_deleted 台账
+	if row.WantDelete {
+		if err := resolveKeyAnomaliesForRow(ctx, e.Orm, row.Id); err != nil {
+			e.errorf("nasub anomaly resolve row=%d: %s", row.Id, err)
+		}
+		return nil
+	}
+	if _, err := fileKeyAnomaly(ctx, e.Orm, models.KeyAnomalyRemoteDeleted,
+		anomalySnapshot{Row: row}, anomalyRowDetail(row)); err != nil {
+		e.errorf("nasub anomaly file remote_deleted row=%d: %s", row.Id, err)
+	}
+	return nil
+}
+
+func (e *KeyPush) stateRows(ctx context.Context, siteId int) ([]models.SupplyKeyChannel, error) {
+	var rows []models.SupplyKeyChannel
+	err := e.Orm.WithContext(ctx).Where("site_id = ? AND state = ? AND abandoned = false AND remote_deleted = false",
+		siteId, models.SupplyKeyChannelCreated).Find(&rows).Error
+	return rows, err
+}
+
+func (e *KeyPush) setStateReadNextAt(ctx context.Context, siteId int, nextAt int64) error {
+	return e.fenceWorker(e.Orm.WithContext(ctx).Model(&models.Site{}).Where("id = ?", siteId)).
+		Update("state_read_next_at", nextAt).Error
+}
+
+func deriveStateReadStatus(row models.SupplyKeyChannel, now int64) string {
+	if row.RemoteDeleted {
+		return models.StateReadDead
+	}
+	unchangedSince := row.StateSnapshotChangedAt
+	if unchangedSince <= 0 {
+		unchangedSince = row.CreatedAt.Unix()
+	}
+	if unchangedSince <= 0 {
+		unchangedSince = now
+	}
+	confirmedEnabled := row.WantStatus == models.SupplyKeyStatusOn && row.CachedStatus == models.SiteChannelStatusEnabled
+	confirmedDisabled := row.WantStatus == models.SupplyKeyStatusOff && row.CachedStatus == models.SiteChannelStatusDisabled
+	if row.StateReadErrorSince > 0 || (!confirmedEnabled && !confirmedDisabled) {
+		base := row.StateReadErrorSince
+		if base == 0 {
+			base = unchangedSince
+		}
+		if now-base < int64(stateReadProblemAfter/time.Second) {
+			return models.StateReadHealthy
+		}
+		if row.StateReadStatus == models.StateReadMoribund {
+			return models.StateReadMoribund
+		}
+		if row.StateReadStatus == models.StateReadProblem && now-row.StateReadChangedAt >= int64(stateReadMoribundAfter/time.Second) {
+			return models.StateReadMoribund
+		}
+		return models.StateReadProblem
+	}
+	unchanged := now - unchangedSince
+	if confirmedEnabled {
+		switch {
+		case unchanged >= int64(stateReadDeepIdleAfter/time.Second):
+			return models.StateReadDeepIdle
+		case unchanged >= int64(stateReadIdleAfter/time.Second):
+			return models.StateReadIdle
+		default:
+			return models.StateReadHealthy
+		}
+	}
+	if unchanged >= int64(stateReadDeadAfter/time.Second) {
+		return models.StateReadDead
+	}
+	if unchanged < int64(stateReadProblemAfter/time.Second) {
+		return models.StateReadHealthy
+	}
+	if row.StateReadStatus == models.StateReadMoribund {
+		return models.StateReadMoribund
+	}
+	if row.StateReadStatus == models.StateReadProblem && now-row.StateReadChangedAt >= int64(stateReadMoribundAfter/time.Second) {
+		return models.StateReadMoribund
+	}
+	return models.StateReadProblem
+}
+
+func nextStateReadAt(rows []models.SupplyKeyChannel, now int64) int64 {
+	next := int64(0)
+	for i := range rows {
+		row := rows[i]
+		state := deriveStateReadStatus(row, now)
+		base := row.StateSnapshotChangedAt
+		if base <= 0 {
+			base = row.CreatedAt.Unix()
+		}
+		if base <= 0 {
+			base = now
+		}
+		var due int64
+		switch state {
+		case models.StateReadDead:
+			continue
+		case models.StateReadHealthy:
+			if row.WantStatus == models.SupplyKeyStatusOff || row.CachedStatus != models.SiteChannelStatusEnabled || row.StateReadErrorSince > 0 {
+				due = minTime(now+int64(stateReadProblemEvery/time.Second), base+int64(stateReadProblemAfter/time.Second))
+			} else {
+				due = minTime(now+int64(StateReadBackEvery/time.Second), base+int64(stateReadIdleAfter/time.Second))
+			}
+		case models.StateReadIdle:
+			due = minTime(now+int64(stateReadIdleEvery/time.Second), base+int64(stateReadDeepIdleAfter/time.Second))
+		case models.StateReadProblem:
+			due = minTime(now+int64(stateReadProblemEvery/time.Second), row.StateReadChangedAt+int64(stateReadMoribundAfter/time.Second))
+			if row.WantStatus == models.SupplyKeyStatusOff && row.StateReadErrorSince == 0 {
+				due = minTime(due, base+int64(stateReadDeadAfter/time.Second))
+			}
+		case models.StateReadDeepIdle, models.StateReadMoribund:
+			due = now + int64(stateReadSlowEvery/time.Second)
+			if state == models.StateReadMoribund && row.WantStatus == models.SupplyKeyStatusOff && row.StateReadErrorSince == 0 {
+				due = minTime(due, base+int64(stateReadDeadAfter/time.Second))
+			}
+		}
+		if due <= now {
+			due = now + int64(stateReadProblemEvery/time.Second)
+		}
+		if next == 0 || due < next {
+			next = due
+		}
+	}
+	return next
+}
+
+func minTime(a, b int64) int64 {
+	if b > 0 && b < a {
+		return b
+	}
+	return a
+}
+
+func stateReadRetryAt(err error, now int64) int64 {
+	delay := int64(stateReadProblemEvery / time.Second)
+	var limited *newapi.RateLimitedError
+	if errors.As(err, &limited) && int64(limited.RetryAfter/time.Second) > delay {
+		delay = int64(limited.RetryAfter / time.Second)
+	}
+	return now + delay
 }
 
 func (e *KeyPush) fenceWorker(query *gorm.DB) *gorm.DB {

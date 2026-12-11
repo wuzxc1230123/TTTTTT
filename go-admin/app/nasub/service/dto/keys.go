@@ -136,7 +136,7 @@ type SupplyKeyItem struct {
 	UsedCompletionTokens int64 `json:"usedCompletionTokens"`
 	UsedQuota            int64 `json:"usedQuota"` // 站点原始配额合计
 	// ChannelUsedUsd 是名下渠道消耗的汇总（日志口径，与结算账单同源：
-	// 请求日志按站点折美元后合计，60 秒同步一轮）。聚批渠道的用量在日志
+	// 请求日志按站点折美元后合计，180 秒同步一轮）。聚批渠道的用量在日志
 	// 里按渠道归属，不会按行重复累计；日志保留 30 天，口径即近 30 天累计
 	ChannelUsedUsd float64 `json:"channelUsedUsd"`
 
@@ -200,15 +200,16 @@ type SupplyKeyChannelItem struct {
 	ReqFailed   int64   `json:"reqFailed"`
 	SuccessRate float64 `json:"successRate"`
 
-	WantStatus      int   `json:"wantStatus"`
-	StatusDirty     bool  `json:"statusDirty"`
-	Excluded        bool  `json:"excluded"` // 已摘出站点钥串（聚批渠道的逐钥停用）
-	KeysDirty       bool  `json:"keysDirty"`
-	ConfigDirty     bool  `json:"configDirty"`
-	CachedStatus    int   `json:"cachedStatus"`
-	CachedUsedQuota int64 `json:"cachedUsedQuota"`
+	WantStatus      int    `json:"wantStatus"`
+	StatusDirty     bool   `json:"statusDirty"`
+	Excluded        bool   `json:"excluded"` // 已摘出站点钥串（聚批渠道的逐钥停用）
+	KeysDirty       bool   `json:"keysDirty"`
+	ConfigDirty     bool   `json:"configDirty"`
+	CachedStatus    int    `json:"cachedStatus"`
+	CachedUsedQuota int64  `json:"cachedUsedQuota"`
+	StateReadStatus string `json:"stateReadStatus"`
 	// UsedUsd 是该站点渠道的消耗折美元（日志口径：请求日志按 (站点, 渠道)
-	// 聚合折算——日志同步每 60 秒一轮、与结算账单同源，本地账与站点日志
+	// 聚合折算——日志同步每 180 秒一轮、与结算账单同源，本地账与站点日志
 	// 逐行一致，消耗列因此永远对得上账单；站点自报的 channels.used_quota
 	// 不被所有 new-api 版本维护，不作口径）。聚批渠道共享同一站点渠道，
 	// 行上的数是整渠道的消耗（与同伴行同值）；日志保留 30 天，口径即近
@@ -244,6 +245,37 @@ type AdminSupplyKeyChannelItem struct {
 	SubmitId  string `json:"submitId"`
 	Label     string `json:"label"`     // 提交标签（批次名）
 	OwnerName string `json:"ownerName"` // 提交人用户名（用户已删给 u<id>）
+}
+
+// AdminLostChannelGetReq 后台「失联渠道」的清单请求：筛选面与渠道管理
+// 同族（供应商/标签/渠道名/站点名模糊、分类精确、时间范围落在渠道行
+// updated_at），「状态」位由失联来源取代——页面上全部行都是异常行，
+// 来源才是有意义的分面（空 = 全部来源）。
+type AdminLostChannelGetReq struct {
+	Source      string `form:"source"`
+	SiteName    string `form:"siteName"`
+	ChannelType string `form:"channelType"`
+	Label       string `form:"label"`
+	ChannelName string `form:"channelName"`
+	Owner       string `form:"owner"`
+	Start       int64  `form:"start"`
+	End         int64  `form:"end"`
+	Pagination  `search:"-"`
+}
+
+// AdminLostChannelItem 失联渠道行：渠道管理行形态 + 失联来源与快照
+// 时间（站点现状列的判读依据——下发成功即时写快照，快照滞后只发生在
+// 站点侧带外改动场景，正是本页要抓的东西）。
+type AdminLostChannelItem struct {
+	AdminSupplyKeyChannelItem
+	// ChannelType 渠道分类冻结值（渠道管理页不展示，失联页分面用）
+	ChannelType string `json:"channelType"`
+	// LostSource 失联来源（六类，service 侧 LostSourceExpr 的归类）：
+	// push_failed / push_retrying / remote_deleted / delivery_pending /
+	// site_disabled / still_enabled
+	LostSource string `json:"lostSource"`
+	// CachedUpdatedAt 站点侧快照时间（unix 秒；0 = 从未回读到）
+	CachedUpdatedAt int64 `json:"cachedUpdatedAt"`
 }
 
 // SupplyKeyLogGetReq 一次提交的请求日志搜索（服务端分页）：submitId 定位

@@ -18,9 +18,9 @@ import (
 	"go-admin/app/nasub/service/dto"
 )
 
-// 欠账追账期间新数据照抄：1200 行立欠账后冒出 5 行新数据——追账轮（第 2
+// 欠账追账期间新数据照抄：3200 行立欠账后冒出 5 行新数据——追账轮（第 2
 // 轮）里新行先入库（pullNewWhileBacklog，最多 2 页），欠账还没清完它们已
-// 在账上；再一轮追完，总行数精确 = 1200 + 5（不丢不重）。
+// 在账上；多轮追完，总行数精确 = 3200 + 5（不丢不重）。
 func TestKeyLogSyncBacklogAlsoIngestsNewRows(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
@@ -36,9 +36,9 @@ func TestKeyLogSyncBacklogAlsoIngestsNewRows(t *testing.T) {
 	markCreated(t, db)
 
 	const NOW = int64(1_800_000_000)
-	// 1200 行有归属（新在前，跨 [NOW-2199, NOW-1000]）
+	// 3200 行有归属（新在前，跨 [NOW-4199, NOW-1000]）
 	f.mu.Lock()
-	for i := 0; i < 1200; i++ {
+	for i := 0; i < 3200; i++ {
 		f.logs = append(f.logs, keyLogShape{ID: int64(i + 1), CreatedAt: NOW - 1000 - int64(i),
 			Type: models.KeyLogConsume, ChannelID: 101, ModelName: "claude-opus-4-5",
 			PromptTokens: 10, CompletionTokens: 5, Quota: 15, UseTime: 1})
@@ -47,13 +47,13 @@ func TestKeyLogSyncBacklogAlsoIngestsNewRows(t *testing.T) {
 
 	sync := &KeyLogSync{Service: logSvc(db), nowf: func() int64 { return NOW }}
 
-	// 第 1 轮：无导出流回退分页，5 页 × 100 = 500 行（最新），立欠账
+	// 第 1 轮：无导出流回退分页，15 页 × 100 = 1500 行（最新），立欠账
 	resetSiteGuard()
 	sync.Round(context.Background())
 	var rows int64
 	db.Model(&models.KeyRequestLog{}).Count(&rows)
-	if rows != 500 {
-		t.Fatalf("round1 rows = %d, want 500", rows)
+	if rows != 1500 {
+		t.Fatalf("round1 rows = %d, want 1500", rows)
 	}
 	var cur models.KeyLogCursor
 	db.First(&cur, "site_id = ?", 1)
@@ -64,7 +64,7 @@ func TestKeyLogSyncBacklogAlsoIngestsNewRows(t *testing.T) {
 	// 欠账期间冒新数据：5 行（比第 1 轮最新还新）
 	f.mu.Lock()
 	for i := 0; i < 5; i++ {
-		f.logs = append(f.logs, keyLogShape{ID: int64(2001 + i), CreatedAt: NOW - 50 - int64(i),
+		f.logs = append(f.logs, keyLogShape{ID: int64(5001 + i), CreatedAt: NOW - 50 - int64(i),
 			Type: models.KeyLogConsume, ChannelID: 101, ModelName: "claude-opus-4-5",
 			PromptTokens: 1, CompletionTokens: 1, Quota: 2, UseTime: 1})
 	}
@@ -75,28 +75,27 @@ func TestKeyLogSyncBacklogAlsoIngestsNewRows(t *testing.T) {
 	sync.Round(context.Background())
 	db.Model(&models.KeyRequestLog{}).Count(&rows)
 	var fresh int64
-	db.Model(&models.KeyRequestLog{}).Where("log_id >= 2001").Count(&fresh)
+	db.Model(&models.KeyRequestLog{}).Where("log_id >= 5001").Count(&fresh)
 	if fresh != 5 {
 		t.Fatalf("fresh rows during backlog = %d, want 5（追账期间新数据断档=丢数）", fresh)
 	}
-	// 欠账未清完（1200 - 500 - 495 = 205 旧行还在追）。第 2 轮优先续翻第 1
-	// 轮留下的页检查点（NextPage=6，同一窗口第 6~10 页 = i 495..994：5 行重
-	// 叠去重 + 495 新行）；已入库 = 500 旧 + 5 新 + 495 追账
-	if rows != 1000 {
-		t.Fatalf("round2 rows = %d, want 1000（500 旧 + 5 新 + 495 续翻）", rows)
+	// 第 2 轮优先续翻第 1 轮留下的页检查点（NextPage=16）。新窗口中的 5
+	// 行把远端页边界向后推，续翻时 5 行重叠去重，净新增 1495 行旧日志。
+	if rows != 3000 {
+		t.Fatalf("round2 rows = %d, want 3000（1500 旧 + 5 新 + 1495 续翻）", rows)
 	}
 	db.First(&cur, "site_id = ?", 1)
 	if cur.BacklogFrom == 0 {
 		t.Fatalf("round2 backlog cleared early: %+v", cur)
 	}
 
-	// 第 3 轮：追完欠账——总量精确 1205，不丢不重
+	// 第 3 轮：追完欠账——总量精确 3205，不丢不重
 	resetSiteGuard()
 	sync.Round(context.Background())
 	db.Model(&models.KeyRequestLog{}).Count(&rows)
 	db.First(&cur, "site_id = ?", 1)
-	if rows != 1205 || cur.BacklogFrom != 0 || cur.CursorAt != NOW {
-		t.Fatalf("round3 rows = %d cursor = %+v, want 1205 / backlog 0 / at NOW（不丢不重）", rows, cur)
+	if rows != 3205 || cur.BacklogFrom != 0 || cur.CursorAt != NOW {
+		t.Fatalf("round3 rows = %d cursor = %+v, want 3205 / backlog 0 / at NOW（不丢不重）", rows, cur)
 	}
 }
 

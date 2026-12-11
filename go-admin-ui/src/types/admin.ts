@@ -111,3 +111,33 @@ export interface SysApiQuery {
   /** 'SYS' for infrastructure routes, 'BUS' for the grantable ones. */
   type?: string
 }
+
+/** 一条操作日志（sys_opera_log）：框架字段 title/method 运行时未填，不必出现在页面。 */
+export interface SysOperaLog {
+  id?: number
+  operName?: string
+  requestMethod?: string
+  operUrl?: string
+  operIp?: string
+  /** '1' 成功 / '2' 失败（业务状态，非 HTTP 码） */
+  status?: string
+  operTime?: string
+  /** 请求体前 32KB，敏感字段写入侧已打码 */
+  operParam?: string
+  /** 响应体，落库截断 100 字符 */
+  jsonResult?: string
+  /** time.Duration 文本，如 "12.5ms" */
+  latencyTime?: string
+  userAgent?: string
+  createdAt?: string
+}
+
+export interface SysOperaLogGetPageReq {
+  operName?: string
+  operUrl?: string
+  /** '' 全部 / '1' 成功 / '2' 失败 */
+  status?: string
+  /** 操作时间窗（unix 秒，左闭右开，均可省） */
+  start?: number
+  end?: number
+}

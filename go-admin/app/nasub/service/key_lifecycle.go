@@ -179,6 +179,9 @@ func (e *Keys) AdminSetChannelStatus(ctx context.Context, rowId int, enabled boo
 		e.Log.Errorf("nasub admin channel status write: %s", err)
 		return false, "", err
 	}
+	if err := resetReadbackForRows(e.Orm.WithContext(ctx), []int{rowId}, time.Now().Unix()); err != nil {
+		return false, "", err
+	}
 	synced, note = e.deliverStatusNow(ctx, rowId)
 	// 密钥状态回卷：行级开关是密钥意图的局部投影——全行熄灯即密钥停
 	// 用、重新点亮任一行即密钥启用（与密钥级开关整批扇出互为逆操作），
@@ -213,6 +216,47 @@ func (e *Keys) rollupKeyStatus(ctx context.Context, keyId int) {
 	).Error; err != nil {
 		e.Log.Errorf("nasub key status rollup on: %s", err)
 	}
+}
+
+func resetReadbackForKey(tx *gorm.DB, keyId int, now int64) error {
+	var ids []int
+	if err := tx.Model(&models.SupplyKeyChannel{}).
+		Where("supply_key_id = ? AND state = ? AND newapi_channel_id IS NOT NULL AND abandoned = false", keyId, models.SupplyKeyChannelCreated).
+		Pluck("id", &ids).Error; err != nil {
+		return err
+	}
+	return resetReadbackForRows(tx, ids, now)
+}
+
+func resetReadbackForRows(tx *gorm.DB, rowIds []int, now int64) error {
+	if len(rowIds) == 0 {
+		return nil
+	}
+	var siteIds []int
+	if err := tx.Model(&models.SupplyKeyChannel{}).Where("id IN ?", rowIds).
+		Distinct().Pluck("site_id", &siteIds).Error; err != nil {
+		return err
+	}
+	if err := tx.Model(&models.SupplyKeyChannel{}).Where("id IN ?", rowIds).
+		Updates(map[string]interface{}{
+			"remote_deleted":            false,
+			"state_read_status":         models.StateReadHealthy,
+			"state_read_changed_at":     now,
+			"state_snapshot_changed_at": now,
+			"state_read_error_since":    0,
+		}).Error; err != nil {
+		return err
+	}
+	if len(siteIds) == 0 {
+		return nil
+	}
+	if err := tx.Model(&models.Site{}).Where("id IN ?", siteIds).
+		Updates(map[string]interface{}{"state_read_next_at": 0, "state_scan_page": 0,
+			"state_scan_token": "", "state_scan_started_at": 0}).Error; err != nil {
+		return err
+	}
+	return tx.Model(&models.KeyLogCursor{}).Where("site_id IN ?", siteIds).
+		Updates(map[string]interface{}{"stop_after": 0, "stopped_at": 0}).Error
 }
 
 // deliverStatusNow 当场把一行的启停意图下发站点：认领对账租约（拦住
@@ -258,9 +302,6 @@ func (e *Keys) deliverStatusNow(ctx context.Context, rowId int) (synced bool, no
 	var site models.Site
 	if err := e.Orm.WithContext(ctx).First(&site, "id = ?", row.SiteId).Error; err != nil {
 		return giveUp("站点不存在或已删除")
-	}
-	if !site.Enabled {
-		return giveUp("站点已停用，重新启用后自动同步")
 	}
 	client, err := SiteClient(e.Orm, box, site)
 	if err != nil {
@@ -398,10 +439,6 @@ func (e *Keys) deliverKeyStatusNow(ctx context.Context, keyId int) (synced bool,
 			notes = append(notes, deferSite(siteRows, "站点不存在或已删除"))
 			continue
 		}
-		if !site.Enabled {
-			notes = append(notes, deferSite(siteRows, "站点已停用"))
-			continue
-		}
 		client, err := SiteClient(e.Orm, box, site)
 		if err != nil {
 			notes = append(notes, deferSite(siteRows, MaskClientErr(err)))
@@ -528,7 +565,7 @@ func (e *Keys) setKeyStatusCore(ctx context.Context, keyId int, enabled bool) (b
 				return err
 			}
 		}
-		return nil
+		return resetReadbackForKey(tx, keyId, now)
 	}); err != nil {
 		return false, "", err
 	}
@@ -572,15 +609,18 @@ func (e *Keys) ChangeKey(ctx context.Context, callerId, keyId int, newKey string
 			return err
 		}
 		if len(ids) == 0 {
-			return nil
+			return resetReadbackForKey(tx, row.Id, time.Now().Unix())
 		}
 		// 受影响站点渠道：本密钥的建成行所指向的站点渠道 id 全集；已摘出
 		// 的行不打标（钥不在站点串里，换钥经接回时按当前密文带上）
-		return tx.Model(&models.SupplyKeyChannel{}).
+		if err := tx.Model(&models.SupplyKeyChannel{}).
 			Where("newapi_channel_id IN ? AND state = ? AND abandoned = false AND excluded = ?", ids, models.SupplyKeyChannelCreated, false).
 			Updates(map[string]interface{}{
 				"keys_dirty": true, "update_next_at": time.Now().Unix(), "update_lease_token": "",
-			}).Error
+			}).Error; err != nil {
+			return err
+		}
+		return resetReadbackForKey(tx, row.Id, time.Now().Unix())
 	})
 }
 
@@ -678,12 +718,15 @@ func (e *Keys) repushConfigCore(ctx context.Context, keyId int) error {
 		// 补推：终态 failed 的行拨回 pending 重走建渠道（显式人工动作；重
 		// 复建渠道的残余风险由推送时按名找回兜底；split 就地改 1——补推是
 		// 恢复不是攒批，与启用接回同口径）
-		return tx.Model(&models.SupplyKeyChannel{}).
+		if err := tx.Model(&models.SupplyKeyChannel{}).
 			Where("supply_key_id = ? AND state = ? AND abandoned = false", keyId, models.SupplyKeyChannelFailed).
 			Updates(map[string]interface{}{
 				"state": models.SupplyKeyChannelPending, "attempts": 0,
 				"split": 1, "next_attempt_at": now, "last_error": "",
-			}).Error
+			}).Error; err != nil {
+			return err
+		}
+		return resetReadbackForKey(tx, keyId, now)
 	})
 	if err != nil {
 		return err
@@ -748,6 +791,9 @@ func (e *Keys) AdminTestRow(ctx context.Context, rowId int, model string) (bool,
 func (e *Keys) testRowCore(ctx context.Context, sub *models.SupplyKeyChannel, model string) (bool, string, float64, error) {
 	if sub.State != models.SupplyKeyChannelCreated || sub.NewapiChannelId == nil {
 		return false, "", 0, verrf("渠道尚未建成，无法测试")
+	}
+	if err := resetReadbackForRows(e.Orm.WithContext(ctx), []int{sub.Id}, time.Now().Unix()); err != nil {
+		return false, "", 0, err
 	}
 	box, err := requireMasterBox()
 	if err != nil {

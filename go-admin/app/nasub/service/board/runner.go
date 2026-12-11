@@ -184,7 +184,7 @@ func (r *Runner) targets(ctx context.Context) ([]Target, error) {
 			continue
 		}
 		unit, _, err := client.SiteStatus(ctx)
-		service.ReportSite(row.Id, err == nil, time.Now())
+		service.ReportSiteError(row.Id, err, time.Now())
 		if err != nil || unit <= 0 {
 			if err != nil {
 				log.Printf("board pass: site status of %d: %v", row.Id, err)

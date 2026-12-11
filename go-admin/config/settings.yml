@@ -25,8 +25,10 @@ settings:
     # 出厂默认 info:trace 会把 gorm 的每条 SQL 也打进日志(库日志级别随它),
     # 只该在排查问题时临时调上去。
     level: info
-    # 数据库日志开关
-    enableddb: false
+    # 数据库日志开关：操作日志页（系统管理→操作日志）的数据源。开启后每个
+    # 请求体前 32KB 会读一份入队落 sys_opera_log，敏感字段（密码/密钥等）
+    # 在入队前打码（common/middleware/opera_log_mask.go）。
+    enableddb: true
   jwt:
     # token 签名密钥：须 >=32 字节随机值（openssl rand -hex 32）。留此默认值
     # 或过短时非 dev 模式拒绝启动；环境变量 GOADMIN_JWT_SECRET 优先于本值，

@@ -6,7 +6,9 @@
  * ./discountGroups.ts，渠道分类（channelTypes）在 ./channelTypes.ts，
  * 上传密钥（keys）在 ./keys.ts，后台密钥管理（adminKeys）在
  * ./adminKeys.ts，后台渠道管理（adminChannels）在 ./adminChannels.ts，
- * 后台请求日志（adminLogs）在 ./adminLogs.ts，结算记录（settlements）
+ * 后台请求日志（adminLogs）在 ./adminLogs.ts，后台失联渠道
+ * （adminLostChannels）在 ./adminLostChannels.ts，后台渠道预警
+ * （adminAnomalies）在 ./adminAnomalies.ts，结算记录（settlements）
  * 在 ./settlements.ts；本文件只做再导出，`from '@/api/nasub'` 的既有导入
  * 点保持不变。新增接口放进对应域文件。
  */
@@ -21,5 +23,7 @@ export * from './channelTypes'
 export * from './keys'
 export * from './adminKeys'
 export * from './adminChannels'
+export * from './adminLostChannels'
+export * from './adminAnomalies'
 export * from './adminLogs'
 export * from './settlements'

@@ -695,7 +695,7 @@ func (e *Keys) listSubmits(ctx context.Context, ownerIds []int, page dto.Paginat
 			}
 		}
 		// 渠道消耗汇总（日志口径，与结算账单同源）：名下请求日志按站点聚合
-		// 折美元合计——日志同步每 60 秒一轮；聚批渠道的用量在日志里按渠道
+		// 折美元合计——日志同步每 180 秒一轮；聚批渠道的用量在日志里按渠道
 		// 归属，天然不按行重复累计（快照口径的 channels.used_quota 站点侧
 		// 不一定维护，已弃用）
 		var siteSums []struct {
@@ -878,13 +878,14 @@ func (e *Keys) keyChannelsCore(ctx context.Context, req dto.SupplyKeyChannelGetR
 		ConfigDirty     bool
 		CachedStatus    int
 		CachedUsedQuota int64
+		StateReadStatus string
 		RemoteDeleted   bool
 	}
 	if err := dbx.PageScope(q.Select("c.id, c.supply_key_id, c.state, c.group_name, c.models, "+
 		"c.split, c.newapi_channel_id, c.channel_name, c.attempts, c.last_error, c.updated_at, c.site_id, "+
 		"k.key_sealed, "+
 		"c.want_status, c.status_dirty, c.excluded, c.keys_dirty, c.config_dirty, "+
-		"c.cached_status, c.cached_used_quota, c.remote_deleted, s.name AS site_name").
+		"c.cached_status, c.cached_used_quota, c.state_read_status, c.remote_deleted, s.name AS site_name").
 		Order("c.id ASC"), req.GetPageIndex(), req.GetPageSize()).
 		Scan(&rows).Error; err != nil {
 		e.Log.Errorf("nasub key channels: %s", err)
@@ -932,8 +933,9 @@ func (e *Keys) keyChannelsCore(ctx context.Context, req dto.SupplyKeyChannelGetR
 			Excluded: rows[i].Excluded, KeysDirty: rows[i].KeysDirty,
 			ConfigDirty:  rows[i].ConfigDirty,
 			CachedStatus: rows[i].CachedStatus, CachedUsedQuota: rows[i].CachedUsedQuota,
-			UsedUsd:       used,
-			RemoteDeleted: rows[i].RemoteDeleted,
+			StateReadStatus: rows[i].StateReadStatus,
+			UsedUsd:         used,
+			RemoteDeleted:   rows[i].RemoteDeleted,
 		})
 	}
 	*list = out
@@ -1117,12 +1119,13 @@ func (e *Keys) AdminChannels(ctx context.Context, req dto.AdminSupplyKeyChannelG
 		ConfigDirty     bool
 		CachedStatus    int
 		CachedUsedQuota int64
+		StateReadStatus string
 		RemoteDeleted   bool
 	}
 	if err := dbx.PageScope(q.Select("c.id, c.supply_key_id, k.submit_id, k.label, k.owner_user_id, "+
 		"c.state, c.group_name, c.models, c.split, c.newapi_channel_id, c.channel_name, c.attempts, "+
 		"c.last_error, c.updated_at, c.site_id, c.want_status, c.status_dirty, c.excluded, "+
-		"c.keys_dirty, c.config_dirty, c.cached_status, c.cached_used_quota, c.remote_deleted, "+
+		"c.keys_dirty, c.config_dirty, c.cached_status, c.cached_used_quota, c.state_read_status, c.remote_deleted, "+
 		"s.name AS site_name").
 		Order("c.id DESC"), req.GetPageIndex(), req.GetPageSize()).
 		Scan(&rows).Error; err != nil {
@@ -1190,8 +1193,9 @@ func (e *Keys) AdminChannels(ctx context.Context, req dto.AdminSupplyKeyChannelG
 				Excluded: rows[i].Excluded, KeysDirty: rows[i].KeysDirty,
 				ConfigDirty:  rows[i].ConfigDirty,
 				CachedStatus: rows[i].CachedStatus, CachedUsedQuota: rows[i].CachedUsedQuota,
-				UsedUsd:       used,
-				RemoteDeleted: rows[i].RemoteDeleted,
+				StateReadStatus: rows[i].StateReadStatus,
+				UsedUsd:         used,
+				RemoteDeleted:   rows[i].RemoteDeleted,
 			},
 			SubmitId: rows[i].SubmitId, Label: rows[i].Label, OwnerName: name,
 		})
@@ -1201,7 +1205,7 @@ func (e *Keys) AdminChannels(ctx context.Context, req dto.AdminSupplyKeyChannelG
 }
 
 // channelUsedOf 渠道消耗查表（日志口径）：(站点, 渠道) → 该站点渠道的
-// 请求日志配额合计折美元——日志同步每 60 秒一轮且与结算账单同源，消耗列
+// 请求日志配额合计折美元——日志同步每 180 秒一轮且与结算账单同源，消耗列
 // 因此永远对得上账单（站点自报的 channels.used_quota 不被所有 new-api
 // 版本维护，不作口径）。一把抓涉及的站点号与渠道号（跨方言写不出元组
 // IN），多聚合几组无关 (站点, 渠道) 的行无伤——行数是渠道数级别，Go 里
@@ -1705,7 +1709,9 @@ func randHex(n int) string {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
 		plog.Errorf("nasub randHex crypto rand: %s", err)
-		_, _ = mrand.Read(b)
+		// math/rand 的包级 Read（全局源）自 Go 1.20 弃用；退化兜底要的只是
+		// 非零可变字节，按时间播种的私有源足够。
+		_, _ = mrand.New(mrand.NewSource(time.Now().UnixNano())).Read(b)
 	}
 	return hex.EncodeToString(b)
 }

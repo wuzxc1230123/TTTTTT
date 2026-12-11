@@ -47,14 +47,20 @@ import (
 type KeyLogSync struct {
 	service.Service
 	// nowf 让测试把时钟拨快拨慢（nil = 真实时间）。
-	nowf  func() int64
-	lease *syncinfra.Lease
+	nowf          func() int64
+	lease         *syncinfra.Lease
+	lastPruneHour int64
 }
+
+// KeyLogFinalDrainSec leaves the settlement closeout window after the last
+// channel is confirmed dead, so the final request-log tail is imported before
+// the site leaves the sync fleet.
+const KeyLogFinalDrainSec = models.SettlementDelaySec
 
 // keyLogStreamBudget 是单站点单轮花在流式导出上的时间预算：预算用完余段
 // 下轮接着抄（进度已在游标里），密集站点的一段拖不死整轮 tick。段段过闸
 // 后每段至少隔 1s（守门最小间隔），预算要盖得住一轮回看窗的段数
-// （24h 回看 = 25 段 ≈ 25s）再留点余量——30s 仍小于 60s 的轮拍。
+// （24h 回看 = 25 段 ≈ 25s）再留点余量——30s 仍小于 180s 的轮拍。
 const keyLogStreamBudget = 30 * time.Second
 
 // keyLogBatchRows 攒批落库的行数上限：行级 insert 每行一次 DB 往返是日志
@@ -139,25 +145,55 @@ func (e *KeyLogSync) Round(ctx context.Context) (n int) {
 		e.SyncSite(ctx, &sites[i], now)
 		n++
 	}
-	// 保留期清理：每整点节拍跑一次（60s 轮 × 60），不单独起计时器。
-	if now/models.KeyLogRoundEverySec%60 == 0 {
+	// Retention cleanup runs once per process-observed hour. Restarting during
+	// the hour may repeat the bounded cleanup safely.
+	pruneHour := now / 3600
+	if e.lastPruneHour != pruneHour {
 		e.prune(ctx, now)
+		e.lastPruneHour = pruneHour
 	}
 	return n
 }
 
-// sitesWithChannels 有建成渠道的启用站点清单——没有站点渠道 id 的站点
-// 没有归属可谈，连日志接口都不必调。
+// sitesWithChannels includes disabled sites while any owned channel can still
+// produce usage. Once every channel is terminal, the site remains in the fleet
+// through its persisted final-drain checkpoint.
 func (e *KeyLogSync) sitesWithChannels(ctx context.Context) []models.Site {
 	var sites []models.Site
 	if err := e.Orm.WithContext(ctx).
-		Where("enabled = ? AND id IN (SELECT DISTINCT site_id FROM nasub_supply_key_channel WHERE newapi_channel_id IS NOT NULL)",
-			true).
+		Where("id IN (SELECT DISTINCT site_id FROM nasub_supply_key_channel WHERE newapi_channel_id IS NOT NULL)").
 		Order("id ASC").Find(&sites).Error; err != nil {
 		e.errorf("nasub key log sites: %s", err)
 		return nil
 	}
-	return sites
+	active := make([]models.Site, 0, len(sites))
+	for i := range sites {
+		var live int64
+		if err := e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
+			Where("site_id = ? AND newapi_channel_id IS NOT NULL AND abandoned = false AND remote_deleted = false AND state_read_status <> ?",
+				sites[i].Id, models.StateReadDead).Count(&live).Error; err != nil {
+			e.errorf("nasub key log live channels site=%d: %s", sites[i].Id, err)
+			continue
+		}
+		if live > 0 {
+			active = append(active, sites[i])
+			continue
+		}
+		var cursor models.KeyLogCursor
+		findErr := e.Orm.WithContext(ctx).First(&cursor, "site_id = ?", sites[i].Id).Error
+		if errors.Is(findErr, gorm.ErrRecordNotFound) {
+			active = append(active, sites[i])
+			continue
+		}
+		if findErr != nil {
+			e.errorf("nasub key log cursor site=%d: %s", sites[i].Id, findErr)
+			continue
+		}
+		if cursor.StopAfter == 0 || cursor.CursorAt < cursor.StopAfter || cursor.BacklogFrom > 0 || cursor.NextPage > 0 || cursor.StoppedAt == 0 {
+			active = append(active, sites[i])
+		}
+	}
+	return active
 }
 
 // SyncSite 抄一个站点的增量窗口：无欠账读新段（[CursorAt−重叠, 本轮时钟]，
@@ -183,6 +219,37 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 	if err != nil {
 		e.errorf("nasub key log cursor read site=%d: %s", site.Id, err)
 		return
+	}
+	activeChannels, terminalAt, err := e.logChannelWatermark(ctx, site.Id)
+	if err != nil {
+		e.recordCursor(ctx, site.Id, cursor.CursorAt, cursor.BacklogFrom, 0, "读渠道状态失败: "+err.Error(), now)
+		return
+	}
+	if activeChannels > 0 {
+		if cursor.StopAfter != 0 || cursor.StoppedAt != 0 {
+			cursor.StopAfter, cursor.StoppedAt = 0, 0
+			_ = e.Orm.WithContext(ctx).Model(&models.KeyLogCursor{}).Where("site_id = ?", site.Id).
+				Updates(map[string]interface{}{"stop_after": 0, "stopped_at": 0}).Error
+		}
+	} else {
+		if cursor.StopAfter == 0 {
+			if terminalAt <= 0 {
+				terminalAt = now
+			}
+			cursor.StopAfter = terminalAt + KeyLogFinalDrainSec
+			if err := e.Orm.WithContext(ctx).Model(&models.KeyLogCursor{}).Where("site_id = ?", site.Id).
+				Update("stop_after", cursor.StopAfter).Error; err != nil {
+				e.errorf("nasub key log stop checkpoint site=%d: %s", site.Id, err)
+				return
+			}
+		}
+		if now >= cursor.StopAfter && cursor.CursorAt >= cursor.StopAfter && cursor.BacklogFrom == 0 && cursor.NextPage == 0 {
+			if cursor.StoppedAt == 0 {
+				_ = e.Orm.WithContext(ctx).Model(&models.KeyLogCursor{}).Where("site_id = ?", site.Id).
+					Update("stopped_at", now).Error
+			}
+			return
+		}
 	}
 	// 限流/熔断让路也要落心跳：LastRunAt 停摆会被当成同步死亡（没有归属
 	// 渠道的分支同款约定）——让路是「活着但歇着」，错误落痕让 UI 分得清。
@@ -248,6 +315,9 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 	// 24h 回看），无欠账读新段（[CursorAt−重叠, 本轮时钟]）——新数据不断
 	// 档，旧欠账按轮消化。
 	end := now
+	if cursor.StopAfter > 0 && end > cursor.StopAfter {
+		end = cursor.StopAfter
+	}
 	backlog := cursor.BacklogFrom
 	if backlog > 0 {
 		end = backlog
@@ -392,7 +462,7 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 		// 其他失败（超时/5xx/断流）：已抄段不白抄——游标推到已完成段边
 		// 界，段内已缓冲的行也先落盘（下一轮重叠重读幂等去重），落盘失败
 		// 并入错误落痕。限流（429，带 RetryAfter）不算故障：不烧熔断信誉
-		// （report true 复位计数），本轮收口，下一轮 60s 拍再试——限流是
+		// （report true 复位计数），本轮收口，下一轮 180s 拍再试——限流是
 		// 「太快了」，不是「站点坏了」。
 		ReportLogSite(site.Id, rateLimitedErr(serr), time.Unix(now, 0))
 		base := MaskClientErr(serr)
@@ -607,6 +677,7 @@ func (e *KeyLogSync) insertConsumeRows(ctx context.Context, b *logRowBatch) (int
 			SiteId:           int64(b.siteId),
 			LogId:            r.ID,
 			CreatedAt:        r.CreatedAt,
+			IngestedAt:       e.now(),
 			SupplyKeyId:      o.supplyKeyId,
 			ChannelRowId:     o.channelRowId,
 			NewapiChannelId:  r.ChannelID,
@@ -639,6 +710,7 @@ func (e *KeyLogSync) insertErrorRows(ctx context.Context, b *logRowBatch) (int64
 			SiteId:          int64(b.siteId),
 			LogId:           r.ID,
 			CreatedAt:       r.CreatedAt,
+			IngestedAt:      e.now(),
 			SupplyKeyId:     o.supplyKeyId,
 			ChannelRowId:    o.channelRowId,
 			NewapiChannelId: r.ChannelID,
@@ -760,12 +832,12 @@ func (e *KeyLogSync) prune(ctx context.Context, now int64) {
 	cutoff := now - models.KeyLogRetentionSec
 	if e.Orm.Dialector.Name() != "mysql" {
 		if err := e.Orm.WithContext(ctx).
-			Where("created_at < ?", cutoff).
+			Where("ingested_at < ?", cutoff).
 			Delete(&models.KeyRequestLog{}).Error; err != nil {
 			e.errorf("nasub key log prune: %s", err)
 		}
 		if err := e.Orm.WithContext(ctx).
-			Where("created_at < ?", cutoff).
+			Where("ingested_at < ?", cutoff).
 			Delete(&models.KeyErrorLog{}).Error; err != nil {
 			e.errorf("nasub key error log prune: %s", err)
 		}
@@ -774,7 +846,7 @@ func (e *KeyLogSync) prune(ctx context.Context, now int64) {
 	for _, model := range []interface{}{&models.KeyRequestLog{}, &models.KeyErrorLog{}} {
 		for {
 			res := e.Orm.WithContext(ctx).
-				Where("created_at < ?", cutoff).
+				Where("ingested_at < ?", cutoff).
 				Limit(models.KeyLogPruneBatch).
 				Delete(model)
 			if res.Error != nil {
@@ -786,6 +858,34 @@ func (e *KeyLogSync) prune(ctx context.Context, now int64) {
 			}
 		}
 	}
+}
+
+// logChannelWatermark reports whether any channel can still produce logs and
+// the latest terminal transition timestamp used to bound the final drain.
+func (e *KeyLogSync) logChannelWatermark(ctx context.Context, siteId int) (int64, int64, error) {
+	var rows []models.SupplyKeyChannel
+	if err := e.Orm.WithContext(ctx).
+		Where("site_id = ? AND newapi_channel_id IS NOT NULL", siteId).
+		Find(&rows).Error; err != nil {
+		return 0, 0, err
+	}
+	var live int64
+	var terminalAt int64
+	for i := range rows {
+		row := rows[i]
+		if !row.Abandoned && !row.RemoteDeleted && row.StateReadStatus != models.StateReadDead {
+			live++
+			continue
+		}
+		at := row.StateReadChangedAt
+		if row.UpdatedAt.Unix() > at {
+			at = row.UpdatedAt.Unix()
+		}
+		if at > terminalAt {
+			terminalAt = at
+		}
+	}
+	return live, terminalAt, nil
 }
 
 func (e *KeyLogSync) now() int64 {
@@ -814,7 +914,7 @@ func max64(a, b int64) int64 {
 }
 
 // rateLimited 限流无害化判定：站点 429（带 RetryAfter）是「太快了」不是
-// 「坏了」——report 按成功计（不烧熔断信誉），重试节奏交给 60s 轮拍与守
+// 「坏了」——report 按成功计（不烧熔断信誉），重试节奏交给 180s 轮拍与守
 // 门最小间隔兜底。
 func rateLimitedErr(err error) bool {
 	var rle *newapi.RateLimitedError

@@ -32,7 +32,7 @@ const row = (over: Record<string, unknown> = {}) => ({
   models: 3, modelNames: ['claude-opus-4-5'], split: 1, newapiChannelId: 101, channelName: 'c1',
   attempts: 0, lastError: '', updatedAt: 1765300000, wantStatus: 1, statusDirty: false,
   excluded: false, keysDirty: false, configDirty: false,
-  cachedStatus: 1, cachedUsedQuota: 0, usedUsd: 0.01, remoteDeleted: false, ...over
+  cachedStatus: 1, cachedUsedQuota: 0, stateReadStatus: 'healthy', usedUsd: 0.01, remoteDeleted: false, ...over
 })
 
 /** count 可以超过 list 长度：让分页器相信还有下一页（翻页用例需要）。 */

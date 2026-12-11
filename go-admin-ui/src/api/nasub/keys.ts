@@ -216,7 +216,8 @@ export interface SupplyKeyChannelItem {
   configDirty: boolean
   cachedStatus: number
   cachedUsedQuota: number
-  /** 该站点渠道的消耗折美元（日志口径：请求日志按 (站点, 渠道) 聚合，60
+  stateReadStatus: 'healthy' | 'idle' | 'deep_idle' | 'problem' | 'moribund' | 'dead'
+  /** 该站点渠道的消耗折美元（日志口径：请求日志按 (站点, 渠道) 聚合，180
    * 秒同步一轮、与结算账单同源）；聚批渠道共享同一站点渠道，行上的数是
    * 整渠道的消耗；日志保留 30 天，口径即近 30 天 */
   usedUsd: number

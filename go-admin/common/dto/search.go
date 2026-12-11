@@ -6,13 +6,6 @@ import (
 	contractdto "github.com/go-admin-team/go-admin-core/v2/sdk/contract/dto"
 )
 
-// GeneralDelDto and GeneralGetDto are thin aliases of go-admin-core's
-// sdk/contract/dto (PRD 006 F2/F5).
-type (
-	GeneralDelDto = contractdto.GeneralDelDto
-	GeneralGetDto = contractdto.GeneralGetDto
-)
-
 // MakeCondition and Paginate forward to go-admin-core's sdk/contract/dto
 // (PRD 006 F2/F5). This file used to read go-admin/common/global.Driver to
 // pick the SQL dialect MakeCondition resolves search tags against; the

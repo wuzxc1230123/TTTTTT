@@ -3,6 +3,7 @@ import sysRole from './sys-role'
 import sysMenu from './sys-menu'
 import sysConfig from './sys-config'
 import sysApi from './sys-api'
+import operLog from './oper-log'
 
 /**
  * The admin section, one module per page under src/views/admin.
@@ -16,5 +17,6 @@ export default {
   sysRole,
   sysMenu,
   sysConfig,
-  sysApi
+  sysApi,
+  operLog
 }

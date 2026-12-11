@@ -68,11 +68,13 @@ func TestMountedRoutesAreTheKnownOnes(t *testing.T) {
 	got := mountedRoutes(mountRouters(t))
 	want := []string{
 		"DELETE /api/v1/nasub/broadcasts/:id",
+		"GET /api/v1/nasub/admin/anomalies",
 		"GET /api/v1/nasub/admin/channels",
 		"GET /api/v1/nasub/admin/keys",
 		"GET /api/v1/nasub/admin/keys/:submitId/channels",
 		"GET /api/v1/nasub/admin/keys/:submitId/logs",
 		"GET /api/v1/nasub/admin/logs",
+		"GET /api/v1/nasub/admin/lost-channels",
 		"GET /api/v1/nasub/board",
 		"GET /api/v1/nasub/broadcasts",
 		"GET /api/v1/nasub/broadcasts/active",

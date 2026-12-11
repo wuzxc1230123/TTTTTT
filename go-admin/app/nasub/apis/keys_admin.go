@@ -140,6 +140,74 @@ func (e AdminSupplyKeys) AllChannels(c *gin.Context) {
 	e.PageOK(list, int(count), req.GetPageIndex(), req.GetPageSize(), "ok")
 }
 
+// Lost
+//
+//	@Summary      失联渠道清单
+//	@Description  失联渠道页：本地意图与站点现状未收敛的渠道行（推送收敛管道的对账页——一切正常时应为空）。六类来源：push_failed 推送失败终态 / push_retrying 推送重试中 / remote_deleted 站点已删 / delivery_pending 变更未送达 / site_disabled 站点把它关了（手动或自动禁用，快照列区分）/ still_enabled 停用未生效。source 精确（白名单外忽略），供应商/标签/渠道名/站点名模糊，分类精确，start/end 时间范围（unix 秒，落在渠道行 updated_at）
+//	@Tags         nasub-admin-lost-channels
+//	@Param        source       query  string  false  "失联来源：push_failed / push_retrying / remote_deleted / delivery_pending / site_disabled / still_enabled；空 = 全部"
+//	@Param        channelType  query  string  false  "渠道分类精确匹配"
+//	@Param        label        query  string  false  "提交标签模糊匹配"
+//	@Param        channelName  query  string  false  "渠道名称模糊匹配"
+//	@Param        siteName     query  string  false  "站点名称模糊匹配"
+//	@Param        owner        query  string  false  "供应商用户名模糊匹配"
+//	@Param        start        query  int     false  "起始时间（unix 秒，含）"
+//	@Param        end          query  int     false  "截止时间（unix 秒，不含）"
+//	@Param        pageIndex    query  int     false  "页码，从 1 起"
+//	@Param        pageSize     query  int     false  "每页条数"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response{data=response.List{list=[]dto.AdminLostChannelItem}}
+//	@Router       /api/v1/nasub/admin/lost-channels [get]
+func (e AdminSupplyKeys) Lost(c *gin.Context) {
+	s := service.Keys{}
+	req := dto.AdminLostChannelGetReq{}
+	list := make([]dto.AdminLostChannelItem, 0)
+	var count int64
+	if err := e.MakeContext(c).MakeOrm().Bind(&req, binding.Query).MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := s.AdminLostChannels(c.Request.Context(), req, &list, &count); err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.PageOK(list, int(count), req.GetPageIndex(), req.GetPageSize(), "ok")
+}
+
+// Anomalies
+//
+//	@Summary      渠道预警台账清单
+//	@Description  渠道预警页：推送/回读/生命周期轮写入的预警台账（一行 = 一个问题实例，指纹去重，复现只涨次数与最近时间；快照列在发现时刻定格）。六档：remote_deleted 站点已删 / auto_disabled 站点自动禁用 / still_enabled 停用未生效 / push_stuck 推送未收口 / delivery_stuck 变更未送达 / site_read_error 站点回读异常；类别 lifecycle/push/site 由 kind 派生随行下发。status 三态 open（缺省活跃）/resolved/all，category/kind 精确，owner/label/channelName 走快照列模糊，start/end 时间范围（unix 秒，落在 last_seen_at）
+//	@Tags         nasub-admin-anomalies
+//	@Param        status       query  string  false  "open（缺省，活跃）/ resolved（已平息）/ all"
+//	@Param        category     query  string  false  "类别：lifecycle / push / site"
+//	@Param        kind         query  string  false  "预警档位精确匹配"
+//	@Param        owner        query  string  false  "归属人用户名快照模糊匹配"
+//	@Param        label        query  string  false  "提交标签快照模糊匹配"
+//	@Param        channelName  query  string  false  "推送名快照模糊匹配"
+//	@Param        start        query  int     false  "起始时间（unix 秒，含，最近复现）"
+//	@Param        end          query  int     false  "截止时间（unix 秒，不含，最近复现）"
+//	@Param        pageIndex    query  int     false  "页码，从 1 起"
+//	@Param        pageSize     query  int     false  "每页条数"
+//	@Security     Bearer
+//	@Success      200  {object} response.Response{data=response.List{list=[]dto.AdminKeyAnomalyItem}}
+//	@Router       /api/v1/nasub/admin/anomalies [get]
+func (e AdminSupplyKeys) Anomalies(c *gin.Context) {
+	s := service.Keys{}
+	req := dto.AdminKeyAnomalyGetReq{}
+	list := make([]dto.AdminKeyAnomalyItem, 0)
+	var count int64
+	if err := e.MakeContext(c).MakeOrm().Bind(&req, binding.Query).MakeService(&s.Service).Errors; err != nil {
+		e.Errors = err
+		return
+	}
+	if err := s.AdminAnomalies(c.Request.Context(), req, &list, &count); err != nil {
+		nasubBizErr(&e.Api, err)
+		return
+	}
+	e.PageOK(list, int(count), req.GetPageIndex(), req.GetPageSize(), "ok")
+}
+
 // ChannelStatus
 //
 //	@Summary      渠道行级停用/启用（渠道管理，同步下发站点）

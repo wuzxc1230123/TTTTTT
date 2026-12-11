@@ -38,7 +38,7 @@ func siteDB(t *testing.T) *gorm.DB {
 	// 渠道子表/日志游标/对账读数：地址变更的联动重置会触这三张表（生
 	// 产里模块启动即建，测试库补齐空表让改址路径可走）
 	if err := db.AutoMigrate(&models.Site{}, &models.SitePushRule{},
-		&models.SupplyKeyChannel{}, &models.KeyLogCursor{}, &models.SettlementReconcile{}); err != nil {
+		&models.SupplyKeyChannel{}, &models.ChannelStateScanSeen{}, &models.KeyLogCursor{}, &models.SettlementReconcile{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	// 规则面以启用目录为准：测试库装上分类目录并播种既有 8 类

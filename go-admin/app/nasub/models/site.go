@@ -55,6 +55,7 @@ type Site struct {
 	StateScanPage      int     `gorm:"not null;default:0;comment:渠道状态跨轮扫描下一页"`
 	StateScanToken     string  `gorm:"size:64;not null;default:'';comment:渠道状态扫描代际"`
 	StateScanStartedAt int64   `gorm:"not null;default:0;comment:渠道状态扫描开始时间"`
+	StateReadNextAt    int64   `gorm:"not null;default:0;index;comment:下次渠道状态回读时间"`
 	models.ControlBy
 	models.ModelTime
 }

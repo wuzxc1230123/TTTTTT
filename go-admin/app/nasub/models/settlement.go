@@ -26,7 +26,7 @@ const (
 	SettlementRoundEverySec = 600
 	// SettlementDelaySec 是账单日的首出延迟：日终（UTC 00:00）之后等这一
 	// 段时间才出账，3600 = 昨天的账在 UTC 01:00 后的首轮生成。窗口内日志
-	// 同步一轮 60s（重叠 600s、积压分轮消化），一小时的宽限足够常规迟滞
+	// 同步一轮 180s（重叠 600s、积压分轮消化），一小时的宽限足够常规迟滞
 	// 收尾；之后两天仍在重算窗内，更晚的迟到靠重算改写。
 	SettlementDelaySec = 3600
 )
@@ -81,7 +81,7 @@ type SettlementBillItem struct {
 	models.Model
 	BillId int `gorm:"index;comment:账单ID"`
 	// ModelName 与请求日志同宽（128），聚合键。
-	ModelName string `gorm:"size:128;comment:模型名"`
+	ModelName string  `gorm:"size:128;comment:模型名"`
 	UsageUsd  float64 `gorm:"type:decimal(18,6);comment:用量(美元)"`
 	Rate      float64 `gorm:"type:decimal(18,6);comment:加权有效折扣"`
 	AmountUsd float64 `gorm:"type:decimal(18,6);comment:折后金额(美元)"`

@@ -1,5 +1,7 @@
 package models
 
+import "gorm.io/gorm"
+
 // Key 请求日志的边界：只落「有归属的消费日志」（new-api type=2，一次成功
 // 请求的用量；错误不是用量、退款是记账、其余更不是），无归属（站点上不
 // 属于本系统渠道）的行入库前丢弃。日志只插不改、幂等键去重、过期整段删
@@ -16,10 +18,10 @@ const (
 	// KeyLogRetentionSec 是明细的保留期（30 天）：每轮顺带删过期段。
 	KeyLogRetentionSec = 30 * 24 * 3600
 	// KeyLogRoundEverySec 是同步节拍（worker ticker 与这里一致）。
-	KeyLogRoundEverySec = 60
+	KeyLogRoundEverySec = 180
 	// KeyLogPagesMax 是单站点单轮最多翻的页数（每页 100 行）：积压再大也
 	// 分轮抄，一轮拖不死 worker；游标停在最早读到的时间，下一轮接着来。
-	KeyLogPagesMax = 5
+	KeyLogPagesMax = 15
 	// KeyLogPageSize 是每页行数（站点日志列表的 page_size）。
 	KeyLogPageSize = 100
 	// KeyLogStreamChunkSec 是流式导出的段长（1h 一段）：单连接本有超时封
@@ -46,9 +48,10 @@ const (
 // 整批记在批次首行上——这是站点日志形态的边界，不是本表的缺陷。归属不
 // 转移，渠道之后停用/删除，历史仍留在原密钥名下。
 type KeyRequestLog struct {
-	SiteId    int64 `gorm:"primaryKey;autoIncrement:false;type:int"`
-	LogId     int64 `gorm:"primaryKey;autoIncrement:false;type:bigint;index:idx_nasub_key_log_time,priority:2"`
-	CreatedAt int64 `gorm:"primaryKey;autoIncrement:false;type:int;index:idx_nasub_key_log_time,priority:1;index:idx_nasub_key_log_supply_time,priority:2;comment:站点请求时间(unix秒)"`
+	SiteId     int64 `gorm:"primaryKey;autoIncrement:false;type:int"`
+	LogId      int64 `gorm:"primaryKey;autoIncrement:false;type:bigint;index:idx_nasub_key_log_time,priority:2"`
+	CreatedAt  int64 `gorm:"primaryKey;autoIncrement:false;type:int;index:idx_nasub_key_log_time,priority:1;index:idx_nasub_key_log_supply_time,priority:2;comment:站点请求时间(unix秒)"`
+	IngestedAt int64 `gorm:"not null;default:0;index:idx_nasub_key_log_ingested,priority:1;comment:平台实际入库时间(unix秒)"`
 
 	SupplyKeyId      int    `gorm:"index:idx_nasub_key_log_supply_time,priority:1;comment:密钥主表行"`
 	ChannelRowId     int    `gorm:"comment:渠道子表行"`
@@ -63,6 +66,13 @@ type KeyRequestLog struct {
 
 func (*KeyRequestLog) TableName() string    { return "nasub_key_request_log" }
 func (e *KeyRequestLog) GetId() interface{} { return e.LogId }
+
+func (e *KeyRequestLog) BeforeCreate(*gorm.DB) error {
+	if e.IngestedAt == 0 {
+		e.IngestedAt = e.CreatedAt
+	}
+	return nil
+}
 
 // KeyLogCursor 是一个站点日志同步的游标（nasub_key_log_cursor）：已抄到
 // 哪一刻（unix 秒）。与日志同库落盘——崩溃重读一小段重叠，永不跳段；
@@ -82,6 +92,8 @@ type KeyLogCursor struct {
 	LastRunAt int64  // 上一轮时间（心跳）
 	LastRows  int64  // 上一轮入库行数
 	LastError string `gorm:"size:512"`
+	StopAfter int64  `gorm:"not null;default:0;comment:渠道全部死亡后的日志最终追赶截止时间"`
+	StoppedAt int64  `gorm:"not null;default:0;comment:最终追赶完成时间，0=仍同步"`
 }
 
 func (*KeyLogCursor) TableName() string { return "nasub_key_log_cursor" }

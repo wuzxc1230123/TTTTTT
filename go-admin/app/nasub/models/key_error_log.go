@@ -1,5 +1,7 @@
 package models
 
+import "gorm.io/gorm"
+
 // Key 错误日志的边界：只落「有归因的请求错误」（new-api type=5，站点记下
 // 的一次失败请求；渠道未选中（channel=0）或无归因的行入库前丢弃）。与消
 // 费日志（nasub_key_request_log）同一趟窗口抄回——同步按类型分Route，游
@@ -25,9 +27,10 @@ const (
 // 与用量一样记批次首行。归属不转移，渠道之后停用/删除，历史留在原密钥名
 // 下。Content 是站点侧错误文案（密钥打码后收列宽）。
 type KeyErrorLog struct {
-	SiteId    int64 `gorm:"primaryKey;autoIncrement:false;type:int"`
-	LogId     int64 `gorm:"primaryKey;autoIncrement:false;type:bigint"`
-	CreatedAt int64 `gorm:"primaryKey;autoIncrement:false;type:int;index:idx_nasub_key_err_time,priority:1;comment:站点请求时间(unix秒)"`
+	SiteId     int64 `gorm:"primaryKey;autoIncrement:false;type:int"`
+	LogId      int64 `gorm:"primaryKey;autoIncrement:false;type:bigint"`
+	CreatedAt  int64 `gorm:"primaryKey;autoIncrement:false;type:int;index:idx_nasub_key_err_time,priority:1;comment:站点请求时间(unix秒)"`
+	IngestedAt int64 `gorm:"not null;default:0;index:idx_nasub_key_err_ingested;comment:平台实际入库时间(unix秒)"`
 
 	SupplyKeyId     int    `gorm:"comment:密钥主表行"`
 	ChannelRowId    int    `gorm:"comment:渠道子表行"`
@@ -40,3 +43,10 @@ type KeyErrorLog struct {
 
 func (*KeyErrorLog) TableName() string    { return "nasub_key_error_log" }
 func (e *KeyErrorLog) GetId() interface{} { return e.LogId }
+
+func (e *KeyErrorLog) BeforeCreate(*gorm.DB) error {
+	if e.IngestedAt == 0 {
+		e.IngestedAt = e.CreatedAt
+	}
+	return nil
+}

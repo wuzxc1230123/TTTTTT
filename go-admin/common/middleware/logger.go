@@ -39,8 +39,11 @@ func LoggerToFile() gin.HandlerFunc {
 
 		c.Next()
 		url := c.Request.RequestURI
-		if strings.Index(url, "logout") > -1 ||
-			strings.Index(url, "login") > -1 {
+		if strings.Contains(url, "logout") ||
+			strings.Contains(url, "login") ||
+			// 健康检查探针不是用户操作：enableddb 开着时它每 15s 一条
+			// （healthcheck interval），一天五千多行垃圾会把操作日志刷屏
+			strings.Contains(url, "health") {
 			return
 		}
 		// 结束时间
@@ -150,9 +153,9 @@ func operaLogFields(c *gin.Context, clientIP string, statusCode int, reqUri stri
 	l["operLocation"] = "" // pkg.GetLocation(clientIP, gaConfig.ExtConfig.AMap.Key)
 	l["operName"] = user.GetUserName(c)
 	l["requestMethod"] = reqMethod
-	l["operParam"] = body
+	l["operParam"] = sanitizeOperParam(c, body)
 	l["operTime"] = time.Now()
-	l["jsonResult"] = result
+	l["jsonResult"] = sanitizeSensitive(result)
 	l["latencyTime"] = latencyTime.String()
 	l["statusCode"] = statusCode
 	l["userAgent"] = c.Request.UserAgent()
@@ -164,6 +167,17 @@ func operaLogFields(c *gin.Context, clientIP string, statusCode int, reqUri stri
 		l["status"] = global.OperaStatusDisabled
 	}
 	return l
+}
+
+// sanitizeOperParam prepares a request body for the operation log. Upload
+// bodies hold the uploaded bytes - no audit value, and keys pasted as files
+// would land in the log whole - so they are dropped outright; everything else
+// goes through the sensitive-field mask before it can reach the table.
+func sanitizeOperParam(c *gin.Context, body string) string {
+	if strings.HasPrefix(c.ContentType(), "multipart/form-data") {
+		return ""
+	}
+	return sanitizeSensitive(body)
 }
 
 // SetDBOperLog 写入操作日志表 fixme 该方法后续即将弃用

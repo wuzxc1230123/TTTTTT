@@ -178,10 +178,10 @@ func TestKeyLogSyncBacklog(t *testing.T) {
 	markCreated(t, db)
 
 	const NOW = int64(1_800_000_000)
-	// 700 行有归属（channel 101，新在前）+ 100 行无归属噪音（更旧，第一轮
-	// 的 5 页够不到）：第一轮 5 页 × 100 只抄到最新 500 行，立欠账
+	// 2200 行有归属（channel 101，新在前）+ 100 行无归属噪音（更旧）：第
+	// 一轮 15 页 × 100 只抄到最新 1500 行，立欠账
 	f.mu.Lock()
-	for i := 0; i < 700; i++ {
+	for i := 0; i < 2200; i++ {
 		f.logs = append(f.logs, keyLogShape{ID: int64(i + 1), CreatedAt: NOW - int64(1000+i), Type: models.KeyLogConsume,
 			ChannelID: 101, ModelName: "claude-opus-4-5", PromptTokens: 10, CompletionTokens: 5, Quota: 15, UseTime: 1})
 	}
@@ -199,24 +199,56 @@ func TestKeyLogSyncBacklog(t *testing.T) {
 	db.First(&cur, "site_id = ?", 1)
 	var rows int64
 	db.Model(&models.KeyRequestLog{}).Count(&rows)
-	// 第一轮：最新 500 行入库；新数据上界照常推进（新数据不断档），旧段
-	// 立欠账（低水位 = 第 5 页最早行 = NOW-1499）
-	if rows != 500 {
-		t.Fatalf("first round rows = %d, want 500", rows)
+	// 第一轮：最新 1500 行入库；新数据上界照常推进（新数据不断档），旧段
+	// 立欠账（低水位 = 第 15 页最早行 = NOW-2499）
+	if rows != 1500 {
+		t.Fatalf("first round rows = %d, want 1500", rows)
 	}
-	if cur.CursorAt != NOW || cur.BacklogFrom != NOW-1499 {
-		t.Fatalf("first round cursor = at %d backlog %d, want NOW / NOW-1499", cur.CursorAt, cur.BacklogFrom)
+	if cur.CursorAt != NOW || cur.BacklogFrom != NOW-2499 {
+		t.Fatalf("first round cursor = at %d backlog %d, want NOW / NOW-2499", cur.CursorAt, cur.BacklogFrom)
 	}
 
-	// 第二轮追账：窗口 [欠账−重叠, 欠账]——余下 200 行入库（含 1 行重叠去
-	// 重），追完欠账清零；全程 700 行齐
+	// 第二轮追账：固定页窗续翻 15 页，写入另 700 行，欠账仍在；下一轮读
+	// 完尾页并清零。噪音行只占分页空间，不进入归属表。
 	resetSiteGuard()
 	sync.Round(context.Background())
 	db.Model(&models.KeyRequestLog{}).Count(&rows)
 	db.First(&cur, "site_id = ?", 1)
-	if rows != 700 || cur.BacklogFrom != 0 || cur.CursorAt != NOW {
-		t.Fatalf("after catch-up rows = %d backlog = %d cursor = %d, want 700 / 0 / NOW",
+	if rows != 2200 || cur.BacklogFrom != 0 || cur.CursorAt != NOW {
+		t.Fatalf("after catch-up rows = %d backlog = %d cursor = %d, want 2200 / 0 / NOW",
 			rows, cur.BacklogFrom, cur.CursorAt)
+	}
+}
+
+func TestKeyLogSyncKeepsDisabledSiteChannelsRunning(t *testing.T) {
+	f := newFakeChannelSite(t)
+	db := keysDB(t)
+	typeCode(t, db, "anthropic", 14)
+	seedModelList(t, db, "anthropic", "claude-opus-4-5")
+	siteId := enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
+	if _, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle,
+		Key: "sk-a", RequestID: "req-disabled-site-log",
+	}); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	markCreated(t, db)
+	if err := db.Model(&models.Site{}).Where("id = ?", siteId).Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	const now = int64(1_800_000_000)
+	f.mu.Lock()
+	f.logs = append(f.logs, keyLogShape{ID: 77, CreatedAt: now - 30, Type: models.KeyLogConsume,
+		ChannelID: 101, ModelName: "claude-opus-4-5", Quota: 9})
+	f.mu.Unlock()
+	resetSiteGuard()
+	(&KeyLogSync{Service: logSvc(db), nowf: func() int64 { return now }}).Round(context.Background())
+	var count int64
+	if err := db.Model(&models.KeyRequestLog{}).Where("site_id = ? AND log_id = ?", siteId, 77).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("disabled-site request logs = %d, want 1", count)
 	}
 }
 

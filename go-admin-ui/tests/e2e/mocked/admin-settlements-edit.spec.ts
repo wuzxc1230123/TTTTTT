@@ -50,9 +50,9 @@ const billRows = [
 
 const itemsOf = (billId: number) => (billId === 11
   ? [
-      { modelName: 'gpt-4o', usageUsd: 1.5, rate: 0.5, ownerUserId: 0, ownerName: '' },
-      { modelName: 'claude-3', usageUsd: 1.0, rate: 0.8, ownerUserId: 0, ownerName: '' }
-    ]
+    { modelName: 'gpt-4o', usageUsd: 1.5, rate: 0.5, ownerUserId: 0, ownerName: '' },
+    { modelName: 'claude-3', usageUsd: 1.0, rate: 0.8, ownerUserId: 0, ownerName: '' }
+  ]
   : [{ modelName: 'gpt-4o', usageUsd: 1.0, rate: 0.5, ownerUserId: 0, ownerName: '' }])
 
 test.describe('后台结算记录页：修改按钮 + 明细结算摘要', () => {
@@ -64,7 +64,7 @@ test.describe('后台结算记录页：修改按钮 + 明细结算摘要', () =>
     let listCalls = 0
     await page.route('**/api/v1/nasub/settlements?*', async route => {
       listCalls++
-      await route.fulfill(json({ code: 200, msg: 'ok', data: { list: billRows, count: billRows.length, usageTotal: 4.7, amountTotal: 3.8, lastOrder: null } }))
+      await route.fulfill(json({ code: 200, msg: 'ok', data: { list: billRows, count: billRows.length, usageTotal: 4.7, amountTotal: 3.8, lastOrder: null }}))
     })
     await page.route('**/api/v1/nasub/settlements/*/items', async route => {
       const id = Number(route.request().url().match(/settlements\/(\d+)\/items/)?.[1])
@@ -80,7 +80,7 @@ test.describe('后台结算记录页：修改按钮 + 明细结算摘要', () =>
         await route.fulfill(json({ code: 200, msg: 'ok', data: null }))
         return
       }
-      await route.fulfill(json({ code: 200, msg: 'ok', data: {} }))
+      await route.fulfill(json({ code: 200, msg: 'ok', data: {}}))
     })
 
     await page.goto('/#/nasub/admin/settlements')

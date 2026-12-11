@@ -35,6 +35,13 @@ const (
 	SiteChannelStatusEnabled  = 1
 	SiteChannelStatusDisabled = 2
 	SiteChannelStatusAuto     = 3
+
+	StateReadHealthy  = "healthy"
+	StateReadIdle     = "idle"
+	StateReadDeepIdle = "deep_idle"
+	StateReadProblem  = "problem"
+	StateReadMoribund = "moribund"
+	StateReadDead     = "dead"
 )
 
 // SupplyKeyChannel 是一把密钥在一个站点规则上的渠道任务（nasub_supply_key_
@@ -92,15 +99,32 @@ type SupplyKeyChannel struct {
 	WantDelete  bool `gorm:"index;comment:待撤下"`
 	// UpdateNextAt 是生命周期对账的认领租约/退避（与推送的 NextAttemptAt
 	// 分列——两条流水线互不挤占）
-	UpdateNextAt     int64  `gorm:"index;comment:生命周期对账租约/退避"`
-	UpdateLeaseToken string `gorm:"size:64;comment:生命周期对账认领令牌"`
-	CachedStatus     int    `gorm:"default:0;comment:站点侧状态快照0未知/1/2/3"`
-	CachedUsedQuota  int64  `gorm:"comment:站点侧用量快照"`
-	CachedUpdatedAt  int64  `gorm:"comment:站点侧快照时间"`
-	RemoteDeleted    bool   `gorm:"comment:站点侧已删除"`
-	Abandoned        bool   `gorm:"comment:已撤下(行保留供日志归属)"`
+	UpdateNextAt           int64  `gorm:"index;comment:生命周期对账租约/退避"`
+	UpdateLeaseToken       string `gorm:"size:64;comment:生命周期对账认领令牌"`
+	CachedStatus           int    `gorm:"default:0;comment:站点侧状态快照0未知/1/2/3"`
+	CachedUsedQuota        int64  `gorm:"comment:站点侧用量快照"`
+	CachedUpdatedAt        int64  `gorm:"comment:站点侧快照时间"`
+	RemoteDeleted          bool   `gorm:"comment:站点侧已删除"`
+	StateReadStatus        string `gorm:"size:16;not null;default:healthy;index;comment:渠道状态回读阶梯状态"`
+	StateReadChangedAt     int64  `gorm:"not null;default:0;comment:回读阶梯状态进入时间"`
+	StateSnapshotChangedAt int64  `gorm:"not null;default:0;comment:最近一次远端快照变化时间"`
+	StateReadErrorSince    int64  `gorm:"not null;default:0;comment:连续回读错误开始时间"`
+	Abandoned              bool   `gorm:"comment:已撤下(行保留供日志归属)"`
 	models.ModelTime
 }
 
 func (*SupplyKeyChannel) TableName() string    { return "nasub_supply_key_channel" }
 func (e *SupplyKeyChannel) GetId() interface{} { return e.Id }
+
+// ChannelStateScanSeen is the durable per-site channel-ID set observed in the
+// current full readback generation. Keeping scan membership outside channel
+// rows lets unchanged snapshots avoid database writes while still allowing a
+// completed scan to prove remote deletion.
+type ChannelStateScanSeen struct {
+	SiteId    int64  `gorm:"primaryKey;autoIncrement:false;type:int"`
+	ChannelId int    `gorm:"primaryKey;autoIncrement:false;type:int"`
+	ScanToken string `gorm:"size:64;not null;index"`
+	SeenAt    int64  `gorm:"not null"`
+}
+
+func (*ChannelStateScanSeen) TableName() string { return "nasub_channel_state_scan_seen" }

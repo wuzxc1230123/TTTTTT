@@ -45,4 +45,21 @@ func registerAdminKeysRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMidd
 	{
 		logs.GET("", api.AdminLogs)
 	}
+
+	// 失联渠道：本地意图与站点现状未收敛的渠道行（推送收敛管道的对账页
+	// ——一切正常时应为空）。只读：处置手段在渠道管理页（行级启停）与
+	// 密钥管理页（撤下/重推），本页不设写接口，GET 不进审计（与上一组
+	// 同口径）。
+	lost := newGroup(v1, authMiddleware, "/nasub/admin/lost-channels", nasubmw.SupplierGuard())
+	{
+		lost.GET("", api.Lost)
+	}
+
+	// 渠道预警：worker 轮次写入的预警台账（一行 = 一个问题实例，指纹去重
+	// + 销警）——失联页答「现在有什么不一致」，这里答「什么时候开始、
+	// 复现多少次、是否平息」。只读，GET 不进审计。
+	anomalies := newGroup(v1, authMiddleware, "/nasub/admin/anomalies", nasubmw.SupplierGuard())
+	{
+		anomalies.GET("", api.Anomalies)
+	}
 }

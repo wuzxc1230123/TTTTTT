@@ -23,7 +23,6 @@ func AuthCheckRole() gin.HandlerFunc {
 		var err error
 		//检查权限
 		if v["rolekey"] == "admin" {
-			res = true
 			c.Next()
 			return
 		}

@@ -30,6 +30,7 @@ export default {
   SysRoleManage: 'Roles', // 角色管理
   SysMenuManage: 'Menu Management', // 菜单管理
   SysApiManage: 'API Management', // 接口管理
+  SysOperaLogManage: 'Operation Logs', // 操作日志
   SysConfigSet: 'Settings', // 参数设置
 
   // ── 配置与运维 ─────────────────────────────────────────────
@@ -40,6 +41,8 @@ export default {
   NaSubAdminChannelTypes: 'Channel Types', // 渠道分类
   NaSubAdminKeys: 'Supply Keys', // 密钥管理
   NaSubAdminChannels: 'Channels', // 渠道管理
+  NaSubAdminLostChannels: 'Lost Channels', // 失联渠道
+  NaSubAdminAnomalies: 'Channel Alerts', // 渠道预警
   NaSubAdminLogs: 'Request Logs', // 请求日志
   NaSubPortalRequestLogs: 'My Request Logs', // 请求日志
   NaSubPortalKeys: 'My Keys', // 密钥管理

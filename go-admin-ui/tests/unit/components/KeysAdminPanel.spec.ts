@@ -49,7 +49,7 @@ const channelRow = (over: Record<string, unknown> = {}) => ({
   attempts: 0, lastError: '', updatedAt: 1765262400,
   keyMasked: 'sk-a****b9c2', reqSuccess: 17, reqFailed: 3, successRate: 85,
   excluded: false, wantStatus: 1, statusDirty: false, keysDirty: false, configDirty: false,
-  cachedStatus: 1, cachedUsedQuota: 0, usedUsd: 0.01, remoteDeleted: false, ...over
+  cachedStatus: 1, cachedUsedQuota: 0, stateReadStatus: 'healthy', usedUsd: 0.01, remoteDeleted: false, ...over
 })
 
 const logRow = (over: Record<string, unknown> = {}) => ({

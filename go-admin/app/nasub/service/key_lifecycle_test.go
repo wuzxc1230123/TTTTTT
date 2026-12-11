@@ -278,28 +278,20 @@ func TestAdminChannelStatus(t *testing.T) {
 		t.Fatalf("site calls = setKeys %d sets %d, want 2/2（接回重写 + 渠道拨回启用）", setKeys, sets)
 	}
 
-	// 站点停用：同步下发让路（synced=false 带原因），意图保留——重新启用
-	// 站点后对账轮续推收口；意图行还亮着，密钥状态不被异步回卷误伤
+	// 站点停用只停止新密钥投递；已有密钥的状态操作仍同步下发。
 	resetSiteGuard()
 	db.Model(&models.Site{}).Where("id = ?", 1).Update("enabled", false)
 	synced, note, err := s.AdminSetChannelStatus(ctx, subs[2].Id, true)
-	if err != nil || synced || !strings.Contains(note, "站点已停用") {
+	if err != nil || !synced || note != "" {
 		t.Fatalf("site-down sync = synced %v note %q err %v", synced, note, err)
 	}
-	if row := rowOf(subs[2].Id); !row.StatusDirty || row.WantStatus != models.SupplyKeyStatusOn {
-		t.Fatalf("site-down row = dirty %v want %d, want dirty/1", row.StatusDirty, row.WantStatus)
+	if row := rowOf(subs[2].Id); row.StatusDirty || row.WantStatus != models.SupplyKeyStatusOn {
+		t.Fatalf("site-down row = dirty %v want %d, want clean/1", row.StatusDirty, row.WantStatus)
 	}
 	if ks := keyStatusOf(3); ks != models.SupplyKeyStatusOn {
 		t.Fatalf("key 3 status = %d, want 1（意图行还亮着，异步未达不误伤回卷）", ks)
 	}
 	db.Model(&models.Site{}).Where("id = ?", 1).Update("enabled", true)
-	resetSiteGuard()
-	clock := int64(1_800_000_000)
-	push := &KeyPush{Service: logSvc(db), nowf: func() int64 { return clock }}
-	push.ReconcileUpdates(ctx)
-	if row := rowOf(subs[2].Id); row.StatusDirty || row.CachedStatus != models.SupplyKeyStatusOn {
-		t.Fatalf("after async retry: dirty %v cached %d, want clean/1", row.StatusDirty, row.CachedStatus)
-	}
 
 	// 拒绝面：未建成（pending）、站点侧已删、不存在
 	if _, err := s.Create(ctx, 7, dto.SupplyKeyCreateReq{
@@ -503,13 +495,11 @@ func TestKeyStatusSyncPush(t *testing.T) {
 		t.Fatalf("site SetStatus calls = %d/%d, want 1/1（两站各一次）", n1, n2)
 	}
 
-	// 某站停用时的启用：好站当场交付、停用站退回异步（synced=false 带原
-	// 因），意图保留——站点恢复后对账轮续推收口。resetSiteGuard：两次拨
-	// 动毫秒间隔，守门限流（同站 ≥1s）会先拦在站点停用前面
+	// 某站停用时的启用：新密钥不再推送该站，但已有密钥的状态意图仍下发。
 	resetSiteGuard()
 	db.Model(&models.Site{}).Where("id = ?", subs[1].SiteId).Update("enabled", false)
 	synced, note, err = s.AdminSetStatus(ctx, 1, true)
-	if err != nil || synced || !strings.Contains(note, "站点已停用") {
+	if err != nil || !synced || note != "" {
 		t.Fatalf("site-down enable: synced %v note %q err %v", synced, note, err)
 	}
 	var r1, r2 models.SupplyKeyChannel
@@ -519,17 +509,10 @@ func TestKeyStatusSyncPush(t *testing.T) {
 		t.Fatalf("good-site row = dirty %v want %d, want clean/1", r1.StatusDirty, r1.WantStatus)
 	}
 	db.First(&r2, "id = ?", subs[1].Id)
-	if !r2.StatusDirty || r2.WantStatus != models.SupplyKeyStatusOn {
-		t.Fatalf("down-site row = dirty %v want %d, want dirty/1（意图保留）", r2.StatusDirty, r2.WantStatus)
+	if r2.StatusDirty || r2.WantStatus != models.SupplyKeyStatusOn {
+		t.Fatalf("down-site row = dirty %v want %d, want clean/1", r2.StatusDirty, r2.WantStatus)
 	}
 	db.Model(&models.Site{}).Where("id = ?", subs[1].SiteId).Update("enabled", true)
-	resetSiteGuard()
-	clock := int64(1_800_000_000)
-	(&KeyPush{Service: logSvc(db), nowf: func() int64 { return clock }}).ReconcileUpdates(ctx)
-	db.First(&r2, "id = ?", subs[1].Id)
-	if r2.StatusDirty || r2.CachedStatus != models.SupplyKeyStatusOn {
-		t.Fatalf("after retry: dirty %v cached %d, want clean/1", r2.StatusDirty, r2.CachedStatus)
-	}
 }
 
 // 清脏 CAS（高并发意图不丢）：对账轮下发在途时行上落了新意图——旧值
@@ -734,6 +717,7 @@ func TestKeyStateReconcile(t *testing.T) {
 		t.Fatalf("upload: %v", err)
 	}
 	markCreated(t, db)
+	db.Model(&models.Site{}).Where("id = ?", 1).Update("enabled", false)
 
 	// 站点现状：101 被自动禁用（3），102 干脆不在清单里（总数小 = 完整翻
 	// 完 → 站点侧已删除）
@@ -744,7 +728,8 @@ func TestKeyStateReconcile(t *testing.T) {
 	f.mu.Unlock()
 
 	resetSiteGuard()
-	push := &KeyPush{Service: logSvc(db), nowf: func() int64 { return 1_800_000_000 }}
+	now := int64(1_800_000_000)
+	push := &KeyPush{Service: logSvc(db), nowf: func() int64 { return now }}
 	push.ReconcileStates(context.Background())
 
 	var subs []models.SupplyKeyChannel
@@ -757,6 +742,19 @@ func TestKeyStateReconcile(t *testing.T) {
 	}
 	if !subs[1].RemoteDeleted || subs[1].CachedStatus != 0 {
 		t.Fatalf("row 1 deleted=%v cached=%d, want true/0", subs[1].RemoteDeleted, subs[1].CachedStatus)
+	}
+	firstSnapshotAt := subs[0].CachedUpdatedAt
+	now += int64(2 * time.Minute / time.Second)
+	if err := db.Model(&models.Site{}).Where("id = ?", 1).
+		Update("state_read_next_at", now).Error; err != nil {
+		t.Fatal(err)
+	}
+	push.ReconcileStates(context.Background())
+	if err := db.First(&subs[0], subs[0].Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if subs[0].CachedUpdatedAt != firstSnapshotAt {
+		t.Fatalf("unchanged remote snapshot was rewritten at %d, want original %d", subs[0].CachedUpdatedAt, firstSnapshotAt)
 	}
 }
 

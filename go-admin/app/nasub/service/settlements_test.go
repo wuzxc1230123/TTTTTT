@@ -29,7 +29,7 @@ func settlementsDB(t *testing.T) *gorm.DB {
 		&adminmodels.SysUser{}, &adminmodels.SysRole{},
 		&models.PortalProfile{}, &models.Site{}, &models.SitePushRule{},
 		&models.SupplyKey{}, &models.KeyRequestLog{},
-		&models.SupplyKeyChannel{}, &models.KeyLogCursor{},
+		&models.SupplyKeyChannel{}, &models.ChannelStateScanSeen{}, &models.KeyLogCursor{},
 		&models.SettlementBill{}, &models.SettlementBillItem{},
 		&models.SettlementOrder{}, &models.SettlementOrderItem{},
 		&models.SettlementReconcile{},
@@ -278,6 +278,51 @@ func TestSettlementIdempotentAndLateData(t *testing.T) {
 	db.Where("supplier_user_id = ?", 101).First(&after)
 	if after.UsageUsd != 4.5 || after.AmountUsd != 2.4 || after.LogRows != 5 {
 		t.Fatalf("bill after late log = %+v, want usage 4.5 amount 2.4 rows 5", after)
+	}
+}
+
+func TestSettlementLateLogUsesIngestedUtcDay(t *testing.T) {
+	db := settlementsDB(t)
+	seedSettlementWorld(t, db, "2026-12-08")
+	s := settlementsSvc(db)
+	ctx := context.Background()
+	if _, err := s.RunDaily(ctx, "2026-12-08", "定时", false); err != nil {
+		t.Fatalf("initial run: %v", err)
+	}
+	var before models.SettlementBill
+	if err := db.Where("supplier_user_id = ? AND bill_date = ?", 101, "2026-12-08").First(&before).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	requestStart, _ := billDay(t, "2026-12-08")
+	ingestStart, _ := billDay(t, "2026-12-09")
+	if err := db.Create(&models.KeyRequestLog{
+		SiteId: 1, LogId: 999, CreatedAt: requestStart + 50_000,
+		IngestedAt:  ingestStart + 100,
+		SupplyKeyId: 1, ChannelRowId: 1, NewapiChannelId: 1,
+		OwnerUserId: 101, ModelName: "gpt-4o", Quota: 500000,
+	}).Error; err != nil {
+		t.Fatalf("seed delayed log: %v", err)
+	}
+	if n, err := s.RunDaily(ctx, "2026-12-08", "定时", false); err != nil || n != 0 {
+		t.Fatalf("previous ingestion day changed: writes=%d err=%v", n, err)
+	}
+	var after models.SettlementBill
+	if err := db.Where("supplier_user_id = ? AND bill_date = ?", 101, "2026-12-08").First(&after).Error; err != nil {
+		t.Fatal(err)
+	}
+	if after.UsageUsd != before.UsageUsd || after.AmountUsd != before.AmountUsd || after.LogRows != before.LogRows {
+		t.Fatalf("prior-day bill changed: before=%+v after=%+v", before, after)
+	}
+	if n, err := s.RunDaily(ctx, "2026-12-09", "定时", false); err != nil || n != 1 {
+		t.Fatalf("late log ingestion-day bill: writes=%d err=%v, want one bill", n, err)
+	}
+	var nextDay models.SettlementBill
+	if err := db.Where("supplier_user_id = ? AND bill_date = ?", 101, "2026-12-09").First(&nextDay).Error; err != nil {
+		t.Fatal(err)
+	}
+	if nextDay.UsageUsd != 1 || nextDay.AmountUsd != 0.5 || nextDay.LogRows != 1 {
+		t.Fatalf("next-day late-log bill = %+v, want usage=1 amount=0.5 rows=1", nextDay)
 	}
 }
 

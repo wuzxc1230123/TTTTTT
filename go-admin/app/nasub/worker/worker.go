@@ -89,7 +89,7 @@ func startWorkers() {
 	})
 	keyPushOnce.Do(func() {
 		startKeyPush(workerCtx)
-		// 请求日志同步：每分钟一轮，从启用站点增量抄有归属的消费日志——
+		// 请求日志同步：每三分钟一轮，从有存活渠道的站点增量抄有归属的消费日志——
 		// 密钥页「请求日志」明细与结算出账共同的数据源（结算等它的游标
 		// 收全了才出账，见 Settlements.logsReady）。
 		logs := &service.KeyLogSync{Service: workerService()}
