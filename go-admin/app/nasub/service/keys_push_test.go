@@ -10,6 +10,8 @@ import (
 
 	"gorm.io/gorm"
 
+	commonmodels "go-admin/common/models"
+
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service/dto"
@@ -621,5 +623,27 @@ func TestClearKeysDirtyCAS(t *testing.T) {
 	}
 	if row.KeysDirty {
 		t.Fatal("matching version must clear keys_dirty")
+	}
+}
+
+// 站点消失的收口（P2，全量审计 2026-12-11）：站点行确认不存在时，
+// pending 行就地收口（removed+abandoned，日志归属保留）——旧口径是无
+// 限 pause：行每轮被认领再让路，永远空转且 last_error 停在「站点不存
+// 在」污染排查视图。停用站点仍是 pause（配置态可逆）。
+func TestKeyPushWithdrawsWhenSiteGone(t *testing.T) {
+	db := keysDB(t)
+	if err := db.Create(&models.SupplyKeyChannel{
+		Model: commonmodels.Model{Id: 1}, SupplyKeyId: 1, SiteId: 999, RuleId: 1,
+		State: models.SupplyKeyChannelPending, ChannelType: "anthropic", ChannelName: "gone-n",
+	}).Error; err != nil {
+		t.Fatalf("seed row: %v", err)
+	}
+	keyPushSvc(db).ProcessGroup(context.Background(), 999, 1)
+	var row models.SupplyKeyChannel
+	if err := db.First(&row, "id = ?", 1).Error; err != nil {
+		t.Fatalf("load row: %v", err)
+	}
+	if row.State != models.SupplyKeyChannelRemoved || !row.Abandoned || row.LastError == "" {
+		t.Fatalf("row = %s/%v err %q, want removed/abandoned/带原因（收口不是无限 pause）", row.State, row.Abandoned, row.LastError)
 	}
 }

@@ -705,7 +705,7 @@ defineExpose({
   height: 56px;
   color: #fff;
   cursor: pointer;
-  background: var(--ga-brand, #1668dc);
+  background: var(--ga-brand, #3ea4ec);
   border: none;
   border-radius: 50%;
   box-shadow: 0 4px 12px rgb(0 0 0 / 18%);

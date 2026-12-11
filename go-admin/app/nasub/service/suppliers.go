@@ -76,15 +76,20 @@ func (e *Suppliers) List(ctx context.Context, req dto.SupplierGetPageReq, caller
 		Where("sys_user.create_by = ? AND sys_role.role_key = ?", callerId, models.RoleKeyPortal)
 	if kw := strings.TrimSpace(req.Keyword); kw != "" {
 		like := "%" + dbx.EscapeLike(kw) + "%"
-		q = q.Where("sys_user.username LIKE ? ESCAPE '\\' OR sys_user.nick_name LIKE ? ESCAPE '\\'", like, like)
+		q = q.Where("sys_user.username LIKE ?"+dbx.LikeEscape(e.Orm)+
+			" OR sys_user.nick_name LIKE ?"+dbx.LikeEscape(e.Orm), like, like)
 	}
 	if req.Status != "" {
 		q = q.Where("sys_user.status = ?", req.Status)
 	}
 	// createdFrom/createdTo 是精确到秒的闭区间（前端 datetimerange，默认止于
 	// 23:59:59）；created_at 是 datetime(3)，to 端 +1s 补足该秒内的毫秒。
-	if req.CreatedFrom > 0 { q = q.Where("sys_user.created_at >= FROM_UNIXTIME(?)", req.CreatedFrom) }
-	if req.CreatedTo > 0 { q = q.Where("sys_user.created_at < FROM_UNIXTIME(?)", req.CreatedTo+1) }
+	if req.CreatedFrom > 0 {
+		q = q.Where("sys_user.created_at >= FROM_UNIXTIME(?)", req.CreatedFrom)
+	}
+	if req.CreatedTo > 0 {
+		q = q.Where("sys_user.created_at < FROM_UNIXTIME(?)", req.CreatedTo+1)
+	}
 	if err := q.Count(count).Error; err != nil {
 		e.Log.Errorf("nasub supplier count: %s", err)
 		return err
@@ -232,6 +237,11 @@ func (e *Suppliers) SetStatus(ctx context.Context, id int, enabled bool, callerI
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
+		// 复核带归属条件：行在且属于调用者 = 同值启停；行在不属于 = 权限
+		// 边界仍按「不存在」回（不泄露他人行的存在性）
+		if rowsExist(ctx, e.Orm, &adminmodels.SysUser{}, "user_id = ? AND create_by = ?", id, callerId) {
+			return nil
+		}
 		return verrf("供应商不存在")
 	}
 	return nil

@@ -109,7 +109,10 @@ func (g *SiteGuard) allow(siteId int, now time.Time) bool {
 	return true
 }
 
-// report 记一次站点调用的结果（见包级 ReportSite 注释）。
+// report 记一次站点调用的结果（见包级 ReportSite 注释）。成功除复位计数
+// 外还归零退避棘轮（openFor）：历史抖动把它推到 10min 封顶后，无论站点
+// 健康多久都回不去——此后每次跳闸都从顶格起步，偶发抖动的站点长期忍受
+// 超长停抄（出账跟着让路）。成功即回到基础 30s 冷启动。
 func (g *SiteGuard) report(siteId int, ok bool, now time.Time) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -121,6 +124,7 @@ func (g *SiteGuard) report(siteId int, ok bool, now time.Time) {
 	if ok {
 		st.fails = 0
 		st.openUntil = time.Time{}
+		st.openFor = 0
 		return
 	}
 	st.fails++

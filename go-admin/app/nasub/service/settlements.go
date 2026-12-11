@@ -174,7 +174,10 @@ func (e *Settlements) Round(ctx context.Context) (n int) {
 	// 轮改写（「为什么这天没账」的活落痕），过了补账窗才一起清。
 	reFloor := latest.AddDate(0, 0, -(models.SettlementRecomputeDays - 1)).Format("2006-01-02")
 	bfFloor := latest.AddDate(0, 0, -(models.SettlementBackfillDays - 1)).Format("2006-01-02")
-	if err := e.Orm.WithContext(ctx).
+	// Unscoped 硬删：对账读数表是 (site, bill_date) 唯一键上的替换式 upsert，
+	// 软删的读数行不释放键位、upsert 命中 DO UPDATE 也不复活——写入「成
+	// 功」而行永不可见（读数静默丢失）。清场即删净。
+	if err := e.Orm.WithContext(ctx).Unscoped().
 		Where("bill_date < ? OR (bill_date < ? AND status <> ?)",
 			bfFloor, reFloor, models.SettleReconcileDeferred).
 		Delete(&models.SettlementReconcile{}).Error; err != nil {
@@ -325,7 +328,9 @@ const settleStatGateWait = 3 * time.Second
 // statQuotaViaSite 真实实现：走站点客户端的 /api/log/stat（type=2 由客户
 // 端钉死），过守门（限流/熔断与日志同步共用计数；等待见 AllowLogSiteWait
 // ——非阻塞 allow 在同秒相位下永远输给同步轮，对账会活锁成常态 error）
-// 与主密钥配置。
+// 与主密钥配置；出口代理与同步舰队同口径——代理配置坏按「问不到」落
+// error，不静默直连（仅代理可达的站点对账才能翻正，绕代理直连也违背
+// 「宁可不抄也不绕代理」的既有纪律）。
 func (e *Settlements) statQuotaViaSite(ctx context.Context, site *models.Site, channelID int, start, end int64) (int64, error) {
 	if !AllowLogSiteWait(site.Id, settleStatGateWait) {
 		return 0, verrf("站点日志接口限流/熔断中")
@@ -336,6 +341,9 @@ func (e *Settlements) statQuotaViaSite(ctx context.Context, site *models.Site, c
 	}
 	client, err := SiteClient(e.Orm, box, *site)
 	if err != nil {
+		return 0, err
+	}
+	if err := client.SetProxy(site.Proxy); err != nil {
 		return 0, err
 	}
 	stat, err := client.LogStat(ctx, channelID, newapi.LogQuery{Start: start, End: end})
@@ -456,7 +464,11 @@ func (e *Settlements) pruneSubBills(ctx context.Context, billDate string, merged
 		if err := tx.Unscoped().Where("bill_id IN ?", deletable).Delete(&models.SettlementBillItem{}).Error; err != nil {
 			return err
 		}
-		res := tx.Where("id IN ? AND (settlement_id = 0 OR settlement_id IS NULL)", deletable).
+		// 账单硬删（与明细同口径）：软删的幽灵行会占着 (供应商, 账单日) 的
+		// 唯一索引位——归并链中途恢复时缺单补账撞键出不了账；全库清单与合
+		// 计的 Table() 裸查询不走软删过滤，幽灵行照常进合计（多算）。行本就
+		// 是旧口径遗物、从未是财务事实，硬删干净。
+		res := tx.Unscoped().Where("id IN ? AND (settlement_id = 0 OR settlement_id IS NULL)", deletable).
 			Delete(&models.SettlementBill{})
 		if res.Error != nil {
 			return res.Error
@@ -607,6 +619,11 @@ func (e *Settlements) computeDay(ctx context.Context, start, end int64, override
 	createBy := make(map[int]int, len(ownerIds))
 	roles := make(map[int]string, len(ownerIds))
 	metas := append([]int(nil), ownerIds...)
+	// 口径注（全量审计 2026-12-11）：这里与下面的出账主体判定**有意**不过
+	// 滤 sys_user/sys_role 的软删（裸 JOIN 本来也不走 gorm 过滤）——软删账
+	// 号的历史用量照常出账，账是事实、宁多算不丢账。三面口径：出账面不
+	// 过滤（这里）；结算面拒软删（Settle 的存在性检查带 deleted_at=0）；
+	// 清单面走 Model() 自动过滤。改任何一面先读这条再动。
 	for hop := 0; hop < 2 && len(metas) > 0; hop++ { // 两跳装载：真实子链只有一层
 		var us []struct {
 			UserId   int
@@ -633,6 +650,32 @@ func (e *Settlements) computeDay(ctx context.Context, start, end int64, override
 			}
 		}
 		metas = next
+	}
+	// 归并链中间档的 level 补装：billable 的判定要读创建者的档案层级——中
+	// 间档自己没有日志时不在 ownerIds 里，缺装载会把 LevelSub 误判成可出
+	// 账主体；归并把账挂上去又被 supplierSet 过滤掉，就是静默丢账（宁多
+	// 算不丢账的护栏补在这里）。折扣分组仍只按消耗者装载，链上补的只有
+	// level。
+	chainIds := make([]int, 0, len(roles))
+	for id := range roles {
+		if _, ok := profLevels[id]; !ok {
+			chainIds = append(chainIds, id)
+		}
+	}
+	if len(chainIds) > 0 {
+		var chainProfs []struct {
+			UserId int
+			Level  int
+		}
+		if err := e.Orm.WithContext(ctx).Table("nasub_portal_profile").
+			Where("user_id IN ?", chainIds).
+			Select("user_id, level").Scan(&chainProfs).Error; err != nil {
+			e.Log.Errorf("nasub settlement chain profiles: %s", err)
+			return nil, nil, err
+		}
+		for i := range chainProfs {
+			profLevels[chainProfs[i].UserId] = chainProfs[i].Level
+		}
 	}
 	billable := func(id int) bool {
 		return (roles[id] == models.RoleKeyPortal || roles[id] == models.RoleKeyPortalMaster) &&
@@ -835,7 +878,10 @@ func (e *Settlements) computeDay(ctx context.Context, start, end int64, override
 			modelsOf[r.ModelName] = agg
 		}
 		agg.usage += usage
-		agg.amount += usage * rate
+		// 金额按组量化（与用量同法）：浮点积先落六位再累加，累加序（SQL
+		// GROUP BY 的行序无保证）不再影响终值——重算同数据同结果的数值前
+		// 提对金额也成立，billUnchanged 的精确等值比较才有根基。
+		agg.amount += quantize6(usage * rate)
 		logRows[owner] += r.Cnt
 	}
 
@@ -1092,12 +1138,16 @@ func (e *Settlements) List(ctx context.Context, req dto.SettlementGetPageReq, ou
 			Table("nasub_settlement_bill AS b").
 			Joins("JOIN sys_user AS u ON u.user_id = b.supplier_user_id").
 			Joins("LEFT JOIN nasub_settlement_order AS o ON o.id = b.settlement_id")
+		// Table() 裸查询不走 gorm 的软删过滤——幽灵行不得进清单与合计
+		// （pruneSubBills 已改硬删，这里兜存量与将来）。
+		q = q.Where("b.deleted_at = 0")
 		if req.Start != "" {
 			q = q.Where("b.bill_date >= ? AND b.bill_date <= ?", req.Start, req.End)
 		}
 		if kw := strings.TrimSpace(req.Keyword); kw != "" {
 			like := "%" + dbx.EscapeLike(kw) + "%"
-			q = q.Where("u.username LIKE ? ESCAPE '\\' OR u.nick_name LIKE ? ESCAPE '\\'", like, like)
+			q = q.Where("u.username LIKE ?"+dbx.LikeEscape(e.Orm)+
+				" OR u.nick_name LIKE ?"+dbx.LikeEscape(e.Orm), like, like)
 		}
 		// 结算状态：账单挂没挂结算单（settlement_id = 0 即未结）
 		if req.Settled != nil {
@@ -1269,6 +1319,9 @@ func (e *Settlements) ListForSupplier(ctx context.Context, supplierId int, req d
 	page := e.Orm.WithContext(ctx).Table("nasub_settlement_bill AS b").
 		Joins("LEFT JOIN nasub_settlement_order AS o ON o.id = b.settlement_id").
 		Joins("JOIN sys_user AS u ON u.user_id = b.supplier_user_id")
+	// 与 base()（Model 形态，软删自动过滤）对齐：分页行同样排除幽灵账单，
+	// 行数与合计一个口径。
+	page = page.Where("b.deleted_at = 0")
 	if withFamily {
 		page = page.Where("b.supplier_user_id IN ?", scope)
 	} else {
@@ -1345,7 +1398,8 @@ func (e *Settlements) ListOrders(ctx context.Context, req dto.SettlementOrderGet
 		}
 		if kw := strings.TrimSpace(req.Keyword); kw != "" {
 			like := "%" + dbx.EscapeLike(kw) + "%"
-			q = q.Where("su.username LIKE ? ESCAPE '\\' OR su.nick_name LIKE ? ESCAPE '\\'", like, like)
+			q = q.Where("su.username LIKE ?"+dbx.LikeEscape(e.Orm)+
+				" OR su.nick_name LIKE ?"+dbx.LikeEscape(e.Orm), like, like)
 		}
 		return q
 	}
@@ -1422,8 +1476,12 @@ func (e *Settlements) Settle(ctx context.Context, supplierId int, billIds []int,
 		return err
 	}
 	var user int64
+	// 软删的供应商拒绝结算（全量审计 2026-12-11 P2 口径统一）：Table() 裸
+	// 查询不走 gorm 软删过滤，旧口径软删账号的账单照常可结——账单面仍可
+	// 查看（账是事实），要结先恢复账号（显式动作）；出账面（computeDay）
+	// 有意不过滤——软删账号的历史用量照常出账，宁多算不丢账。
 	if err := e.Orm.WithContext(ctx).Table("sys_user").
-		Where("user_id = ?", supplierId).Count(&user).Error; err != nil {
+		Where("user_id = ? AND deleted_at = 0", supplierId).Count(&user).Error; err != nil {
 		e.Log.Errorf("nasub settlement settle supplier: %s", err)
 		return err
 	}
@@ -1565,6 +1623,14 @@ func (e *Settlements) UpdateOrder(ctx context.Context, orderId int, exchangeRate
 	}
 	rate := quantize6(exchangeRate)
 	err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 行锁串行化并发改单（与 Settle 同款）：两个管理员同时改汇率时，
+		// 子表金额按锁后的单一汇率整批重算，不会留下新旧汇率交错的中间
+		// 态提交（sqlite 忽略 FOR UPDATE，MySQL 生效）。
+		var locked models.SettlementOrder
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			First(&locked, "id = ?", orderId).Error; err != nil {
+			return err
+		}
 		if err := tx.Model(&models.SettlementOrder{}).Where("id = ?", orderId).
 			Updates(map[string]interface{}{
 				"exchange_rate": rate, "amount": quantize6(amount), "remark": remark,

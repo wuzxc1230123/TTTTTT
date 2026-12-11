@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	mrand "math/rand"
 	"regexp"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	plog "github.com/go-admin-team/go-admin-core/v2/logger"
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
 	"gorm.io/gorm"
 
@@ -374,7 +376,7 @@ func (e *Keys) List(ctx context.Context, callerId int, req dto.SupplyKeyGetPageR
 	}
 	if name := strings.TrimSpace(req.OwnerName); name != "" {
 		var matched []int
-		if err := e.Orm.WithContext(ctx).Table("sys_user").Where("user_id IN ? AND username LIKE ? AND deleted_at = 0", scope, "%"+dbx.EscapeLike(name)+"%").Pluck("user_id", &matched).Error; err != nil {
+		if err := e.Orm.WithContext(ctx).Table("sys_user").Where("user_id IN ? AND username LIKE ?"+dbx.LikeEscape(e.Orm)+" AND deleted_at = 0", scope, "%"+dbx.EscapeLike(name)+"%").Pluck("user_id", &matched).Error; err != nil {
 			return err
 		}
 		if len(matched) == 0 {
@@ -400,7 +402,7 @@ func (e *Keys) AdminList(ctx context.Context, req dto.AdminSupplyKeyGetPageReq,
 	var ownerIds []int
 	if owner := strings.TrimSpace(req.Owner); owner != "" {
 		if err := e.Orm.WithContext(ctx).Table("sys_user").
-			Where("username LIKE ? AND deleted_at = 0", "%"+dbx.EscapeLike(owner)+"%").
+			Where("username LIKE ?"+dbx.LikeEscape(e.Orm)+" AND deleted_at = 0", "%"+dbx.EscapeLike(owner)+"%").
 			Pluck("user_id", &ownerIds).Error; err != nil {
 			e.Log.Errorf("nasub admin keys owners: %s", err)
 			return err
@@ -1680,18 +1682,30 @@ func PushName(label string) string {
 }
 
 // randName 取 n 位 nameAlphabet 随机串（推送名随机段与空标签随机前缀共用）。
+// crypto/rand 故障（熵源耗尽等）极罕见，但 rand.Int 的 nil 返回落在上传主
+// 路径上是 panic 整个请求事务回退——退化到 math/rand 兜底并记日志：推送
+// 名本就带秒级时间戳段，随机段退化的碰撞代价远小于 panic 的代价。
 func randName(n int) string {
 	out := make([]byte, n)
 	for i := range out {
-		c, _ := rand.Int(rand.Reader, big.NewInt(int64(len(nameAlphabet))))
+		c, err := rand.Int(rand.Reader, big.NewInt(int64(len(nameAlphabet))))
+		if err != nil {
+			plog.Errorf("nasub randName crypto rand: %s", err)
+			c = big.NewInt(mrand.Int63n(int64(len(nameAlphabet))))
+		}
 		out[i] = nameAlphabet[c.Int64()]
 	}
 	return string(out)
 }
 
-// randHex 取 n 字节的十六进制随机串（幂等键补充、站点侧备注 nonce）。
+// randHex 取 n 字节的十六进制随机串（幂等键补充、站点侧备注 nonce）。同
+// randName 的退化口径：crypto/rand 失败记日志后 math/rand 兜底——全零串
+// 是可预测的 nonce，比弱随机更糟。
 func randHex(n int) string {
 	b := make([]byte, n)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		plog.Errorf("nasub randHex crypto rand: %s", err)
+		_, _ = mrand.Read(b)
+	}
 	return hex.EncodeToString(b)
 }

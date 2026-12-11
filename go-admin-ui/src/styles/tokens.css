@@ -23,21 +23,26 @@
   /* ── Brand ────────────────────────────────────────────────────────
    * Change this one value to retheme the application.
    *
-   * 科技蓝 #1668DC: a deeper, more saturated primary than the antd blue it
-   * replaces. It sits against the navy anchor (--ga-navy) the way a signal
-   * colour sits on instrument panels -- the chrome is dark and quiet, the
-   * interactive colour carries the page. Keep element-variables.scss in sync.
+   * NewAPI 蓝 #3EA4EC: lifted from the upstream's default theme
+   * (new-api-main/web/src/styles/theme.css, oklch(0.692 0.141 243.716))
+   * so this console wears the same primary the managed sites do; the
+   * accent is NewAPI's chart cyan, keeping their blue/cyan pair. It
+   * still sits against the navy anchor (--ga-navy) the way a signal
+   * colour sits on instrument panels: the chrome is dark and quiet, the
+   * interactive colour carries the page. Keep element-variables.scss
+   * in sync.
    */
-  --ga-brand: #1668dc;
+  --ga-brand: #3ea4ec;
 
   /* ── Brand anchor ─────────────────────────────────────────────────
    * The fixed chrome layer: sidebar rail, login backdrop, hero banners.
-   * These never participate in theme-colour switching; the accent is the
-   * cyan end of the brand gradient (logo mark, glows, loading ring).
+   * These never participate in theme-colour switching; the accent is
+   * NewAPI's chart cyan (oklch 0.65 0.15 200) -- the cyan end of the
+   * brand gradient (logo mark, glows, loading ring).
    */
   --ga-navy:      #0b1f3a;
   --ga-navy-deep: #071629;
-  --ga-accent:    #13c2c2;
+  --ga-accent:    #00a9b3;
 
   /* Direction tints are mixed toward. Flipped under .dark so the single set of
    * derivation rules below works for both themes. */
@@ -160,9 +165,11 @@
 
   /* ── Data-viz palette ────────────────────────────────────────────
    * Eight series hues that agree with the brand family; charts read these
-   * at render time so light/dark can hand over different ramps. */
-  --ga-chart-1: #1668dc;
-  --ga-chart-2: #13c2c2;
+   * at render time so light/dark can hand over different ramps.
+   * Chart-1/chart-2 are NewAPI's own chart blue and cyan (theme.css),
+   * one step brighter than the brand pair; 3-8 stay the local family. */
+  --ga-chart-1: #35a9ff;
+  --ga-chart-2: #00a9b3;
   --ga-chart-3: #722ed1;
   --ga-chart-4: #52c41a;
   --ga-chart-5: #fa8c16;
@@ -178,9 +185,12 @@
 }
 
 .dark {
-  /* The same hue lifted so it does not sink into the dark ground; the tech
-   * layer glows a step brighter here, which is the dark theme's privilege. */
-  --ga-brand: #4096ff;
+  /* NewAPI's dark primary (oklch 0.54 0.142 248.516) is deliberately the
+   * DEEPER blue of the pair -- saturated colour carries on the dark ground
+   * there, and the tints still derive correctly via --ga-mix-toward. The
+   * accent lifts the way NewAPI lifts its dark chart cyan. */
+  --ga-brand: #0e72bc;
+  --ga-accent: #00c9d1;
   --ga-mix-toward: #000000;
 
   --ga-success: #49aa19;
@@ -241,8 +251,8 @@
 
   --ga-shadow-brand: 0 2px 6px color-mix(in oklab, var(--ga-brand) 35%, transparent);
 
-  --ga-chart-1: #4096ff;
-  --ga-chart-2: #36c2ce;
+  --ga-chart-1: #66b6ff;
+  --ga-chart-2: #00c9d1;
   --ga-chart-3: #9254de;
   --ga-chart-4: #6abe39;
   --ga-chart-5: #ffa940;
@@ -287,9 +297,10 @@
   --rail-text:        var(--ga-text-2);
   --rail-text-active: var(--ga-text-1);
   --rail-title:       var(--ga-sidebar-light-title);
-  /* Ant Design's controlItemBgActive: the selected row is a tint of the accent,
-   * not a fill of it, so the label stays readable and the rail stays quiet. */
-  --rail-active-bg:   color-mix(in oklab, var(--ga-brand), var(--ga-bg-container) 90%);
+  /* Ant Design's controlItemBgActive shape, one notch more saturated since
+   * the light rail became the default (全局去深色): the selected row reads
+   * clearly as brand-tinted while the label stays readable. */
+  --rail-active-bg:   color-mix(in oklab, var(--ga-brand), var(--ga-bg-container) 88%);
   --rail-active-text: var(--ga-brand);
   --rail-border:      var(--ga-border-light);
   /* A hairline does the separating; a drop shadow under a white rail on a

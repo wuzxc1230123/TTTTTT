@@ -46,14 +46,13 @@ export default {
   /**
    * Sidebar surface: 'light' or 'dark', switched from the settings drawer.
    *
-   * Dark is the default: the navy rail (--ga-navy) is the brand anchor -- it
-   * reads as chrome, so the content cards stay the brightest plane and the
-   * tech-blue accent lands on the few interactive things rather than being
-   * spread over the biggest block of screen. The light rail is one switch
-   * away in the drawer, and both are covered by
-   * tests/e2e/mocked/sidebar-rail.spec.ts.
+   * Light is the default (2026-12-11 全局去深色改版): the whole shell now
+   * speaks the vibrant light palette -- the rail is a white surface with a
+   * brand-tinted active item, matching the light login and dashboard hero.
+   * The dark rail remains one switch away in the drawer for anyone who
+   * wants the old navy chrome back.
    */
-  themeStyle: 'dark'
+  themeStyle: 'light'
 
   /**
    * Light and dark are NOT set here.

@@ -16,6 +16,8 @@ import (
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
 	"gorm.io/gorm"
 
+	commonmodels "go-admin/common/models"
+
 	"go-admin/app/nasub/models"
 	"go-admin/app/nasub/service/dto"
 )
@@ -33,7 +35,10 @@ func siteDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	if err := db.AutoMigrate(&models.Site{}, &models.SitePushRule{}); err != nil {
+	// 渠道子表/日志游标/对账读数：地址变更的联动重置会触这三张表（生
+	// 产里模块启动即建，测试库补齐空表让改址路径可走）
+	if err := db.AutoMigrate(&models.Site{}, &models.SitePushRule{},
+		&models.SupplyKeyChannel{}, &models.KeyLogCursor{}, &models.SettlementReconcile{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	// 规则面以启用目录为准：测试库装上分类目录并播种既有 8 类
@@ -358,5 +363,192 @@ func TestSiteDecryptFailureText(t *testing.T) {
 	err := s.Test(ctx, row.Id)
 	if err == nil || !strings.Contains(err.Error(), "配置无法解密") {
 		t.Fatalf("test on corrupt credential: err = %v", err)
+	}
+}
+
+// 改址联动重置（全量审计 2026-12-11 P1）：地址变更 = 旧站的一切事实对新
+// 站无效。① 旧站渠道尽力撤下（旧凭据此刻仍可用）；② 建成/在途行拨回
+// pending 换新推送名（旧名指向旧站渠道，按名找回会假复活）、清渠道 id/
+// 批次名/快照，撤下与摘出意图保留；③ 游标整行删除（bootstrap 重建）；
+// ④ 对账读数硬删（旧站对比值对新站是误导）；⑤ 站点行状态回读检查点与
+// 换算单位作废。改址后推送舰队在新站重建、待撤行就地收口、摘出行重建后
+// 由生命周期侧按意图停用。
+func TestSiteUpdateBaseUrlResetsOwnership(t *testing.T) {
+	fOld := newFakeChannelSite(t)
+	fNew := newFakeChannelSite(t)
+	db := keysDB(t)
+	if err := db.AutoMigrate(&models.SettlementReconcile{}); err != nil {
+		t.Fatalf("migrate reconcile: %v", err)
+	}
+	typeCode(t, db, "anthropic", 14)
+	seedModelList(t, db, "anthropic", "claude-opus-4-5")
+	siteId := enabledSiteWithRule(t, db, fOld.URL, "vip", 1, nil)
+
+	// 主行：上传一把钥并在旧站推成建成渠道
+	if _, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-a", RequestID: "req-url",
+	}); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	subs := loadSubs(t, db)
+	ruleId := subs[0].RuleId
+	resetSiteGuard()
+	keyPushSvc(db).ProcessGroup(context.Background(), siteId, ruleId)
+	creates, _ := fOld.snapshot()
+	if len(creates) != 1 || creates[0].Channel.Key != "sk-a" {
+		t.Fatalf("initial create = %+v, want one channel with sk-a on the old site", creates)
+	}
+	oldName := creates[0].Channel.Name
+
+	// 意图边角行：摘出行（excluded + 停用意图）与待撤行（want_delete），挂
+	// 同一站点/规则/同一把已密封的钥（行级意图列是 per-row 的，共用主表钥
+	// 让重置后的重建走真实解密封路径）
+	chEx, chWd := 700, 701
+	for _, row := range []models.SupplyKeyChannel{
+		{Model: commonmodels.Model{Id: 2}, SupplyKeyId: 1, SiteId: siteId, RuleId: ruleId,
+			NewapiChannelId: &chEx, State: models.SupplyKeyChannelCreated, ChannelName: "ex-n",
+			ChannelType: "anthropic", Models: `["claude-opus-4-5"]`, GroupName: "vip",
+			Excluded: true, WantStatus: models.SupplyKeyStatusOff},
+		{Model: commonmodels.Model{Id: 3}, SupplyKeyId: 1, SiteId: siteId, RuleId: ruleId,
+			NewapiChannelId: &chWd, State: models.SupplyKeyChannelCreated, ChannelName: "wd-n", WantDelete: true},
+	} {
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatalf("seed corner row: %v", err)
+		}
+	}
+
+	// 旧站事实：游标（带欠账与在途页）、对账读数、状态回读检查点、换算单位
+	if err := db.Create(&models.KeyLogCursor{SiteId: int64(siteId), CursorAt: 12345, BacklogFrom: 999, NextPage: 3}).Error; err != nil {
+		t.Fatalf("seed cursor: %v", err)
+	}
+	if err := db.Create(&models.SettlementReconcile{SiteId: int64(siteId), BillDate: "2026-12-10", Status: models.SettleReconcileDiff}).Error; err != nil {
+		t.Fatalf("seed reconcile: %v", err)
+	}
+	if err := db.Model(&models.Site{}).Where("id = ?", siteId).Updates(map[string]interface{}{
+		"state_scan_token": "tok", "state_scan_page": 3, "state_scan_started_at": 111, "quota_per_unit": 499999,
+	}).Error; err != nil {
+		t.Fatalf("seed scan checkpoint: %v", err)
+	}
+
+	// 改址（带新凭据，UI 口径：地址变更必须同时换凭据）
+	if err := siteSvc(db).Update(context.Background(), siteId, dto.SiteControl{
+		Name: "改址站", BaseUrl: fNew.URL, Platform: models.PlatformNewAPIToken, Token: "sk-1",
+	}, 1, "a"); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+
+	// ① 旧站三个渠道（主行/摘出行/待撤行）被尽力撤下
+	if fOld.deletes != 3 {
+		t.Fatalf("old-site channel deletes = %d, want 3（改址前清场）", fOld.deletes)
+	}
+	// ② 行重置：主行 pending、无渠道 id、无批次名、换新名、无快照
+	var rows []models.SupplyKeyChannel
+	db.Where("site_id = ?", siteId).Order("id ASC").Find(&rows)
+	byId := map[int]models.SupplyKeyChannel{}
+	for _, r := range rows {
+		byId[r.Id] = r
+	}
+	if m := byId[1]; m.State != models.SupplyKeyChannelPending || m.NewapiChannelId != nil ||
+		m.PushBatchName != "" || m.ChannelName == oldName || m.CachedStatus != 0 {
+		t.Fatalf("main row after reset = state %s id %v batch %q name %q cached %d, want pending/nil/\"\"/新名/0", m.State, m.NewapiChannelId, m.PushBatchName, m.ChannelName, m.CachedStatus)
+	}
+	// 摘出与撤下意图保留：摘出行带脏标等生命周期续收，待撤行留给推送侧收口
+	if ex := byId[2]; !ex.Excluded || ex.WantStatus != models.SupplyKeyStatusOff || !ex.StatusDirty {
+		t.Fatalf("excluded intent lost: %+v", ex)
+	}
+	if wd := byId[3]; !wd.WantDelete {
+		t.Fatalf("want_delete intent lost: %+v", wd)
+	}
+	// ③④ 游标与对账读数清空
+	var curs, recs int64
+	db.Model(&models.KeyLogCursor{}).Where("site_id = ?", siteId).Count(&curs)
+	db.Model(&models.SettlementReconcile{}).Where("site_id = ?", siteId).Count(&recs)
+	if curs != 0 || recs != 0 {
+		t.Fatalf("cursor/reconcile rows = %d/%d, want 0/0（旧站事实全作废）", curs, recs)
+	}
+	// ⑤ 站点行检查点与换算单位作废
+	var site models.Site
+	if err := db.First(&site, "id = ?", siteId).Error; err != nil {
+		t.Fatalf("load site: %v", err)
+	}
+	if site.BaseUrl != fNew.URL || site.StateScanToken != "" || site.StateScanPage != 0 || site.QuotaPerUnit != 0 {
+		t.Fatalf("site after reset = url %s token %q page %d unit %v, want new url/\"\"/0/0", site.BaseUrl, site.StateScanToken, site.StateScanPage, site.QuotaPerUnit)
+	}
+
+	// 新站重建：主行与摘出行建成（新站的渠道 id=101 起），待撤行就地收口不建
+	resetSiteGuard()
+	keyPushSvc(db).ProcessGroup(context.Background(), siteId, ruleId)
+	createsNew, _ := fNew.snapshot()
+	if len(createsNew) != 2 {
+		t.Fatalf("new-site creates = %d, want 2（主行 + 摘出行重建；待撤行不建）", len(createsNew))
+	}
+	db.Where("site_id = ?", siteId).Order("id ASC").Find(&rows)
+	byId = map[int]models.SupplyKeyChannel{}
+	for _, r := range rows {
+		byId[r.Id] = r
+	}
+	if m := byId[1]; m.State != models.SupplyKeyChannelCreated || m.NewapiChannelId == nil || *m.NewapiChannelId != 101 {
+		t.Fatalf("main row rebuilt = %+v, want created with new-site channel 101", m)
+	}
+	if wd := byId[3]; wd.State != models.SupplyKeyChannelRemoved || !wd.Abandoned {
+		t.Fatalf("want_delete row = %s/%v, want removed/abandoned（撤下意图续收）", wd.State, wd.Abandoned)
+	}
+
+	// 摘出行重建后由生命周期侧停用（意图续收），脏标随收口清掉
+	resetSiteGuard()
+	push := &KeyPush{Service: logSvc(db)}
+	push.ReconcileUpdates(context.Background())
+	if fNew.sets < 1 {
+		t.Fatalf("excluded channel not disabled on the new site (sets = %d)", fNew.sets)
+	}
+	db.Where("site_id = ?", siteId).Order("id ASC").Find(&rows)
+	for _, r := range rows {
+		byId[r.Id] = r
+	}
+	if ex := byId[2]; ex.StatusDirty || ex.State != models.SupplyKeyChannelCreated {
+		t.Fatalf("excluded row after lifecycle = dirty %v state %s, want false/created（摘出意图落实）", ex.StatusDirty, ex.State)
+	}
+}
+
+// 换凭据领养探测会话（P2，全量审计 2026-12-11）：登录型站点换凭据的探
+// 测（Ping 即登录）会建立新会话——旧口径把它丢弃，站点侧白烧一个会话
+// 槽（AUTH_SESSION_LIMIT 30 天才释放）、下一轮 worker 还要再全量登录一
+// 个，频繁换凭据会把会话槽烧穿。新口径把探测会话密封进同一次落库。
+func TestSiteUpdateCredentialAdoptsProbeSession(t *testing.T) {
+	f := newFakeNewAPI(t, true)
+	db := siteDB(t)
+	s := siteSvc(db)
+	ctx := context.Background()
+	view, err := s.Create(ctx, dto.SiteControl{
+		Name: "login-site", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin, Username: "u", Password: "p",
+	}, 1, "a")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	var row models.Site
+	if err := db.First(&row, "id = ?", view.Id).Error; err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(row.LoginSession) == 0 || f.logins != 1 {
+		t.Fatalf("create adopt: session %d bytes, logins %d", len(row.LoginSession), f.logins)
+	}
+
+	// 换凭据（地址不变）：探测登录的新会话随同一次落库领养
+	if err := s.Update(ctx, view.Id, dto.SiteControl{
+		Name: "login-site", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin, Username: "u2", Password: "p2",
+	}, 2, "b"); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if f.logins != 2 {
+		t.Fatalf("logins = %d, want 2（Create 一次 + 探测一次，不多登录）", f.logins)
+	}
+	if err := db.First(&row, "id = ?", view.Id).Error; err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if row.Version != 2 {
+		t.Fatalf("version = %d, want 2", row.Version)
+	}
+	if len(row.LoginSession) == 0 {
+		t.Fatalf("re-credential dropped the probe session（会话槽白烧，worker 还要再登录一次）")
 	}
 }

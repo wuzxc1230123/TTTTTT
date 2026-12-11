@@ -38,6 +38,12 @@ import (
 // 切段逐段抄，单连接 60s 封顶、一轮带时间预算，段间进度实时落游标，窗
 // 口再大也逐段收敛），部署不支持回退分页清单（KeyLogPagesMax 页到顶就
 // 立/压欠账水位，下一轮接着追）。
+//
+// 落库走攒批：行先按类型分桶进缓冲，缓冲满或段/轮收尾整批
+// CreateInBatches 一次往返写完——行级 insert 的逐行 DB 往返是这条链路
+// 唯一的吞吐上限，攒批把它抬掉；防丢口径不变且更强：先落盘再推进度
+// （游标只推过已落库的行），崩溃丢的只是未落盘缓冲，下一轮从游标−重
+// 叠重读，幂等主键去重——防丢的代价全部转嫁为可控的落盘延迟。
 type KeyLogSync struct {
 	service.Service
 	// nowf 让测试把时钟拨快拨慢（nil = 真实时间）。
@@ -51,10 +57,33 @@ type KeyLogSync struct {
 // （24h 回看 = 25 段 ≈ 25s）再留点余量——30s 仍小于 60s 的轮拍。
 const keyLogStreamBudget = 30 * time.Second
 
+// keyLogBatchRows 攒批落库的行数上限：行级 insert 每行一次 DB 往返是日志
+// 同步的吞吐上限，攒到数整批 CreateInBatches 一次往返写完——防丢语义不
+// 变（先落盘再推游标，见 batchFlush），吞吐上限转成可控制的落盘延迟。
+const keyLogBatchRows = 500
+
 // keyLogOwner 是站点渠道 id 到渠道子表行的归属：入库时抄给日志行的快照。
 type keyLogOwner struct {
 	supplyKeyId  int
 	channelRowId int
+}
+
+// logRowBatch 一轮的行缓冲：流抄/翻页的行按类型分桶（消费与错误两张
+// 表），归属在入桶时解析、密钥提交者在落库时查。缓冲满就地整批落库，
+// 段/轮收尾由各收口先 flush 再推游标。
+type logRowBatch struct {
+	siteId   int
+	keyOwner map[int]int
+	consume  []ownedLogRow
+	errors   []ownedLogRow
+	inserted int64
+	fails    *rowFailures
+}
+
+// ownedLogRow 一行待落库的站点日志与它的归属。
+type ownedLogRow struct {
+	row   newapi.LogRow
+	owner keyLogOwner
 }
 
 // Start runs sync rounds on the ticker; the first round answers immediately
@@ -231,21 +260,24 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 	if cursor.NextPage > 0 {
 		start, end = cursor.PageStart, cursor.PageEnd
 	}
-	inserted := int64(0)
-
-	// 行级入库失败的落痕载体：丢行跟着游标走（见 rowFailures）。
+	// 入库失败的落痕载体：丢行跟着游标走（见 rowFailures，批粒度计数）。
 	fails := &rowFailures{}
 
-	// ingestRow 把一行抄进明细（类型分Route + 归属/时间复核 + 无 id 哈希
-	// 顶替），返回实际入库行数。消费（type=2）落用量明细，错误（type=5）
-	// 落错误表——成功率的分母；其余类型（充值/管理/系统/退款）既不是用量
-	// 也不是请求失败，丢弃。流式分段与分页两条路共用。
-	ingestRow := func(r newapi.LogRow) (int64, error) {
+	// 攒批入库器：行先按类型分桶进缓冲（见 logRowBatch），缓冲满就地整批
+	// 落库，段/轮收尾由各收口先 flush 再推游标——先落盘再推进度。
+	b := &logRowBatch{siteId: site.Id, keyOwner: keyOwner, fails: fails}
+
+	// ingestRow 把一行路由进缓冲（类型分Route + 归属/时间复核 + 无 id 哈
+	// 希顶替），返回落库错误（缓冲满的就地 flush）。消费（type=2）落用量
+	// 明细，错误（type=5）落错误表——成功率的分母；其余类型（充值/管理/
+	// 系统/退款）既不是用量也不是请求失败，丢弃。流式分段与分页两条路共
+	// 用；实际入库行数记在 b.inserted，各收口收账。
+	ingestRow := func(r newapi.LogRow) error {
 		// 类型分Route：窗口查询带了 type=0（全类型），不复核的话，充值/
 		// 管理行会冒充用量入库
 		o, ok := owned[r.ChannelID]
 		if !ok || r.CreatedAt <= 0 {
-			return 0, nil // 无归因或时间损坏的行：不入库
+			return nil // 无归因或时间损坏的行：不入库
 		}
 		if r.ID <= 0 {
 			// 无 id 的部署：content 哈希顶替幂等键（负数，与站点的正 id
@@ -254,29 +286,31 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 		}
 		switch r.Type {
 		case models.KeyLogConsume:
-			n, err := e.insertRow(ctx, site.Id, &r, o, keyOwner)
-			fails.add(err)
-			return n, err
+			b.consume = append(b.consume, ownedLogRow{row: r, owner: o})
 		case models.KeyLogError:
-			n, err := e.insertErrorRow(ctx, site.Id, &r, o, keyOwner)
-			fails.add(err)
-			return n, err
+			b.errors = append(b.errors, ownedLogRow{row: r, owner: o})
+		default:
+			return nil
 		}
-		return 0, nil
+		if len(b.consume) >= keyLogBatchRows || len(b.errors) >= keyLogBatchRows {
+			return e.batchFlush(ctx, b)
+		}
+		return nil
 	}
 
 	// ---- 欠账轮：直接分页清单（低水位追账见 syncByPages 收口）。 ----
 	if backlog > 0 || cursor.NextPage > 0 {
 		// 追账轮顺带抄新：旧段在追，新段整轮不碰会让密钥页明细滞后整个追
 		// 账期——给新窗口也吃至多两页（只 ingest 不动游标：新窗口的正常收
-		// 口仍归无欠账轮，重叠重读靠幂等主键去重）。
+		// 口仍归无欠账轮，重叠重读靠幂等主键去重）。翻页出错时缓冲里已抄
+		// 的新行一并舍弃——游标没动，下一轮重读捞回，防丢代价=一轮延迟。
 		if cursor.CursorAt > 0 {
 			if err := e.pullNewWhileBacklog(ctx, client, cursor.CursorAt-models.KeyLogOverlapSec, now, ingestRow); err != nil {
-				e.recordCursor(ctx, site.Id, cursor.CursorAt, cursor.BacklogFrom, inserted, composeCursorErr(fails, MaskClientErr(err)), now)
+				e.recordCursor(ctx, site.Id, cursor.CursorAt, cursor.BacklogFrom, b.inserted, composeCursorErr(fails, MaskClientErr(err)), now)
 				return
 			}
 		}
-		e.syncByPages(ctx, client, site, now, cursor, start, end, ingestRow, &inserted, fails)
+		e.syncByPages(ctx, client, site, now, cursor, start, end, ingestRow, b)
 		return
 	}
 
@@ -322,20 +356,30 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 		}
 		callCtx, callCancel := context.WithTimeout(ctx, time.Until(budget))
 		stat, serr := client.StreamLogs(callCtx, chunkFrom, chunkTo, func(r newapi.LogRow) error {
-			n, err := ingestRow(r)
-			inserted += n
-			return err
+			return ingestRow(r) // 行进缓冲，缓冲满就地整批落库
 		})
 		callCancel()
 		chunks++
 		lastChunkAt = time.Now()
 		if serr == nil && stat.Reported >= 0 && stat.Reported != stat.Lines {
 			// 站点自称 N 行、实收 M 行：流被截/行被丢——本段不算数，回退
-			// 分页清单把窗口重抄一遍（幂等键兜住已入库的行）
+			// 分页清单把窗口重抄一遍（幂等键兜住已入库的行）。段内已抄到
+			// 的行是真的，先落盘再回退。
+			if err := e.batchFlush(ctx, b); err != nil {
+				e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, b.inserted, composeCursorErr(fails, MaskClientErr(err)), now)
+				return
+			}
 			fallToPage = true
 			break
 		}
 		if serr == nil {
+			// 先落批再推段界（先落盘再推进度）：没落成的段不算完成——崩溃
+			// 丢的只是未落盘缓冲，下一轮从游标−重叠重读幂等去重
+			if err := e.batchFlush(ctx, b); err != nil {
+				ReportLogSite(site.Id, false, time.Unix(now, 0))
+				e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, b.inserted, composeCursorErr(fails, MaskClientErr(err)), now)
+				return
+			}
 			ReportLogSite(site.Id, true, time.Unix(now, 0)) // 段段 report：熔断看到真实节奏
 			doneTo = chunkTo
 			chunkFrom = chunkTo // 下一段从同一秒起：边界行两段各见一次，幂等去重
@@ -346,28 +390,43 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 			break
 		}
 		// 其他失败（超时/5xx/断流）：已抄段不白抄——游标推到已完成段边
-		// 界，余段下一轮从游标−重叠接着来。限流（429，带 RetryAfter）不算
-		// 故障：不烧熔断信誉（report true 复位计数），本轮收口，下一轮
-		// 60s 拍再试——限流是「太快了」，不是「站点坏了」。
+		// 界，段内已缓冲的行也先落盘（下一轮重叠重读幂等去重），落盘失败
+		// 并入错误落痕。限流（429，带 RetryAfter）不算故障：不烧熔断信誉
+		// （report true 复位计数），本轮收口，下一轮 60s 拍再试——限流是
+		// 「太快了」，不是「站点坏了」。
 		ReportLogSite(site.Id, rateLimitedErr(serr), time.Unix(now, 0))
-		e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, inserted, composeCursorErr(fails, MaskClientErr(serr)), now)
+		base := MaskClientErr(serr)
+		if err := e.batchFlush(ctx, b); err != nil {
+			if base == "" {
+				base = MaskClientErr(err)
+			} else {
+				base += "; " + MaskClientErr(err)
+			}
+		}
+		e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, b.inserted, composeCursorErr(fails, base), now)
 		return
 	}
 	if !fallToPage {
 		ReportLogSite(site.Id, true, time.Unix(now, 0))
+		// 轮收尾先落批再推游标（先落盘再推进度）：正常走完的段在段界已
+		// 落过，这里是预算/跳闸收口的兜底——游标只推过已落库的行
+		if err := e.batchFlush(ctx, b); err != nil {
+			e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, b.inserted, composeCursorErr(fails, MaskClientErr(err)), now)
+			return
+		}
 		if chunkFrom >= end {
 			// 全窗口抄完：游标推到窗口顶、欠账清零
-			e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, end), 0, inserted, composeCursorErr(fails, ""), now)
+			e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, end), 0, b.inserted, composeCursorErr(fails, ""), now)
 			return
 		}
 		// 预算内没抄完：游标推到已完成段边界，余段下一轮接着抄
-		e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, inserted, composeCursorErr(fails, ""), now)
+		e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, b.inserted, composeCursorErr(fails, ""), now)
 		return
 	}
 
 	// ---- 回退分页清单：窗口从流式中断处起（doneTo 以上已抄完，不重复
-	// 造出一段左右各有边界的欠账）。 ----
-	e.syncByPages(ctx, client, site, now, cursor, chunkFrom, end, ingestRow, &inserted, fails)
+	// 造出一段左右各有边界的欠账；截流段已缓冲的行在上面已落盘）。 ----
+	e.syncByPages(ctx, client, site, now, cursor, chunkFrom, end, ingestRow, b)
 }
 
 // backlogNewPages 是欠账轮顺带抄新的页数上限（每页 KeyLogPageSize 行）：
@@ -377,9 +436,9 @@ const backlogNewPages = 2
 // pullNewWhileBacklog 欠账轮的新窗口顺带抄：[from, to] 只 ingest 不动游标
 // ——「新数据抄到哪」的游标语义归无欠账轮收口，这里抄过的行下一轮重叠窗
 // 重读由幂等主键去重；翻页出错即止（新窗口本轮抄不动就算了，别跟追账抢
-// 预算）。
+// 预算，缓冲里已抄的新行随错误一并舍弃——下一轮重读捞回）。
 func (e *KeyLogSync) pullNewWhileBacklog(ctx context.Context, client *newapi.Client,
-	from, to int64, ingestRow func(newapi.LogRow) (int64, error)) error {
+	from, to int64, ingestRow func(newapi.LogRow) error) error {
 	for page := 1; page <= backlogNewPages; page++ {
 		if !e.renewLease() {
 			return syncinfra.ErrLeaseLost
@@ -392,7 +451,7 @@ func (e *KeyLogSync) pullNewWhileBacklog(ctx context.Context, client *newapi.Cli
 			return err
 		}
 		for i := range rows {
-			if _, err := ingestRow(rows[i]); err != nil {
+			if err := ingestRow(rows[i]); err != nil {
 				return err
 			}
 		}
@@ -407,8 +466,9 @@ func (e *KeyLogSync) pullNewWhileBacklog(ctx context.Context, client *newapi.Cli
 // 就收口）：欠账追账与新数据的流式回退共用。start 由调用方给：追账轮 =
 // 窗口底（24h 回看），流式回退轮 = 流式中断处。
 func (e *KeyLogSync) syncByPages(ctx context.Context, client *newapi.Client, site *models.Site, now int64,
-	cursor models.KeyLogCursor, start, end int64, ingestRow func(newapi.LogRow) (int64, error), inserted *int64, fails *rowFailures) {
+	cursor models.KeyLogCursor, start, end int64, ingestRow func(newapi.LogRow) error, b *logRowBatch) {
 	backlog := cursor.BacklogFrom
+	fails := b.fails
 	// 流式已完成的段边界：追账轮没有流式进度记 0；回退轮的调用方把窗口
 	// 起点设在流式中断处（已抄段 [窗口底, start) 全部入库），折进游标取
 	// 大——分页中途报错时流式已抄的段不白抄。
@@ -422,7 +482,7 @@ func (e *KeyLogSync) syncByPages(ctx context.Context, client *newapi.Client, sit
 	nextPage := firstPage
 	for page := firstPage; page < firstPage+models.KeyLogPagesMax; page++ {
 		if !e.renewLease() {
-			e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, *inserted,
+			e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, b.inserted,
 				composeCursorErr(fails, syncinfra.ErrLeaseLost.Error()), now)
 			return
 		}
@@ -432,7 +492,7 @@ func (e *KeyLogSync) syncByPages(ctx context.Context, client *newapi.Client, sit
 		})
 		ReportLogSite(site.Id, err == nil || rateLimitedErr(err), time.Unix(now, 0))
 		if err != nil {
-			e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, *inserted, composeCursorErr(fails, MaskClientErr(err)), now)
+			e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, b.inserted, composeCursorErr(fails, MaskClientErr(err)), now)
 			return
 		}
 		if len(rows) == 0 {
@@ -443,10 +503,8 @@ func (e *KeyLogSync) syncByPages(ctx context.Context, client *newapi.Client, sit
 			if rows[i].CreatedAt > 0 && (pageOldest == 0 || rows[i].CreatedAt < pageOldest) {
 				pageOldest = rows[i].CreatedAt
 			}
-			n, ingestErr := ingestRow(rows[i])
-			*inserted += n
-			if ingestErr != nil {
-				e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, *inserted,
+			if ingestErr := ingestRow(rows[i]); ingestErr != nil {
+				e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, b.inserted,
 					composeCursorErr(fails, MaskClientErr(ingestErr)), now)
 				return
 			}
@@ -461,6 +519,13 @@ func (e *KeyLogSync) syncByPages(ctx context.Context, client *newapi.Client, sit
 		}
 		more = true
 		nextPage = page + 1
+	}
+	// 页窗收尾先落批再收口（先落盘再推进度）：落库失败按错误收口——游标
+	// 停在本轮已确认的边界，已读未落库的行下一轮从游标−重叠重读。
+	if err := e.batchFlush(ctx, b); err != nil {
+		e.recordCursor(ctx, site.Id, max64(cursor.CursorAt, doneTo), cursor.BacklogFrom, b.inserted,
+			composeCursorErr(fails, MaskClientErr(err)), now)
+		return
 	}
 	// 状态收口：无欠账 = CursorAt 推进到本轮时钟；有欠账 = BacklogFrom 压
 	// 到最早读到的时刻（无欠账的轮先立欠账——旧段留给后续轮追）。
@@ -481,95 +546,135 @@ func (e *KeyLogSync) syncByPages(ctx context.Context, client *newapi.Client, sit
 	if more {
 		progress.PageStart, progress.PageEnd, progress.NextPage = start, end, nextPage
 	}
-	e.recordCursor(ctx, site.Id, max64(newCursor, doneTo), newBacklog, *inserted, composeCursorErr(fails, ""), now, progress)
+	e.recordCursor(ctx, site.Id, max64(newCursor, doneTo), newBacklog, b.inserted, composeCursorErr(fails, ""), now, progress)
 }
 
-// insertRow 入一行；幂等主键撞上即静默跳过（overlap 重读的必然）。返回
-// 实际入库行数（0/1）与错误——错误与「重复跳过（0 行、nil）」是两回事：
-// 前者由调用方累计进游标落痕，后者是去重的常态。
-func (e *KeyLogSync) insertRow(ctx context.Context, siteId int, r *newapi.LogRow,
-	o keyLogOwner, keyOwner map[int]int) (int64, error) {
-	row := models.KeyRequestLog{
-		SiteId:           int64(siteId),
-		LogId:            r.ID,
-		CreatedAt:        r.CreatedAt,
-		SupplyKeyId:      o.supplyKeyId,
-		ChannelRowId:     o.channelRowId,
-		NewapiChannelId:  r.ChannelID,
-		OwnerUserId:      keyOwner[o.supplyKeyId],
-		ModelName:        clipModelName(r.ModelName),
-		PromptTokens:     r.PromptTokens,
-		CompletionTokens: r.CompletionTokens,
-		Quota:            r.Quota,
-		UseTime:          r.UseTime,
+// batchFlush 把缓冲整批落库：两张表各自一次 CreateInBatches（一次 DB 往
+// 返写整批），失败计入 rowFailures（批粒度落痕）、错误上抛由调用方按窗
+// 口错误收口——游标停在没落成这批之前的边界，行下一轮从游标−重叠重读。
+// 落库成功的行数累计进 b.inserted（各收口收账）；失败后缓冲清空，重读
+// 时幂等主键兜住已入库的行。
+func (e *KeyLogSync) batchFlush(ctx context.Context, b *logRowBatch) error {
+	var firstErr error
+	if len(b.consume) > 0 {
+		n, err := e.insertConsumeRows(ctx, b)
+		if err != nil {
+			b.fails.addBatch(int64(len(b.consume)), err)
+			firstErr = err
+		}
+		b.inserted += n
+		b.consume = b.consume[:0]
 	}
-	// MySQL 的 OnConflict DoNothing 渲染成 INSERT IGNORE——把截断等一切
-	// 错误吞成警告静默丢行；换成原值自写的 ON DUPLICATE KEY UPDATE：重复
-	// 照旧静默（影响行数 0），其余错误照常上抛。其余方言（测试 sqlite）
-	// 的 DoNothing 本就是 ON CONFLICT DO NOTHING，无此问题。
-	onConflict := clause.OnConflict{DoNothing: true}
-	if e.Orm.Dialector.Name() == "mysql" {
-		onConflict = clause.OnConflict{
+	if len(b.errors) > 0 {
+		n, err := e.insertErrorRows(ctx, b)
+		if err != nil {
+			b.fails.addBatch(int64(len(b.errors)), err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+		b.inserted += n
+		b.errors = b.errors[:0]
+	}
+	return firstErr
+}
+
+// keyLogOnConflict 幂等冲突子句：MySQL 的 OnConflict DoNothing 渲染成
+// INSERT IGNORE——把截断等一切错误吞成警告静默丢行；换成原值自写的
+// ON DUPLICATE KEY UPDATE：重复照旧静默（影响行数 0），其余错误照常上
+// 抛。其余方言（测试 sqlite）的 DoNothing 本就是 ON CONFLICT DO
+// NOTHING，无此问题。逐行版与整批版共用同一份口径。
+func keyLogOnConflict(orm *gorm.DB) clause.OnConflict {
+	if orm.Dialector.Name() == "mysql" {
+		return clause.OnConflict{
 			Columns:   []clause.Column{{Name: "site_id"}, {Name: "log_id"}, {Name: "created_at"}},
 			DoUpdates: clause.Assignments(map[string]interface{}{"log_id": gorm.Expr("log_id")}),
 		}
 	}
-	res := e.Orm.WithContext(ctx).Clauses(onConflict).Create(&row)
+	return clause.OnConflict{DoNothing: true}
+}
+
+// insertConsumeRows 消费明细整批入库：行内字段与逐行版完全一致（幂等键
+// site_id+log_id+created_at）。返回实际入库行数（重复跳过不计）与错误
+// ——错误与「重复跳过」是两回事：前者由调用方累计进游标落痕，后者是去
+// 重的常态。
+func (e *KeyLogSync) insertConsumeRows(ctx context.Context, b *logRowBatch) (int64, error) {
+	rows := make([]models.KeyRequestLog, len(b.consume))
+	for i := range b.consume {
+		r := &b.consume[i].row
+		o := b.consume[i].owner
+		rows[i] = models.KeyRequestLog{
+			SiteId:           int64(b.siteId),
+			LogId:            r.ID,
+			CreatedAt:        r.CreatedAt,
+			SupplyKeyId:      o.supplyKeyId,
+			ChannelRowId:     o.channelRowId,
+			NewapiChannelId:  r.ChannelID,
+			OwnerUserId:      b.keyOwner[o.supplyKeyId],
+			ModelName:        clipModelName(r.ModelName),
+			PromptTokens:     r.PromptTokens,
+			CompletionTokens: r.CompletionTokens,
+			Quota:            r.Quota,
+			UseTime:          r.UseTime,
+		}
+	}
+	res := e.Orm.WithContext(ctx).Clauses(keyLogOnConflict(e.Orm)).
+		CreateInBatches(&rows, keyLogBatchRows)
 	if res.Error != nil {
-		e.errorf("nasub key log insert site=%d log=%d: %s", siteId, r.ID, res.Error)
+		e.errorf("nasub key log batch insert site=%d rows=%d: %s", b.siteId, len(rows), res.Error)
 		return 0, res.Error
 	}
 	return res.RowsAffected, nil
 }
 
-// insertErrorRow 入一行请求错误（与消费日志同一份幂等键与去重口径）：
+// insertErrorRows 请求错误整批入库（与消费日志同一份幂等键与去重口径）：
 // Content 先打码再收列宽——站点文案可能引用密钥，落库前过 MaskKeys。
-// 返回实际入库行数（0/1）与错误。
-func (e *KeyLogSync) insertErrorRow(ctx context.Context, siteId int, r *newapi.LogRow,
-	o keyLogOwner, keyOwner map[int]int) (int64, error) {
-	row := models.KeyErrorLog{
-		SiteId:          int64(siteId),
-		LogId:           r.ID,
-		CreatedAt:       r.CreatedAt,
-		SupplyKeyId:     o.supplyKeyId,
-		ChannelRowId:    o.channelRowId,
-		NewapiChannelId: r.ChannelID,
-		OwnerUserId:     keyOwner[o.supplyKeyId],
-		ModelName:       clipModelName(r.ModelName),
-		Content:         clipErr(newapi.MaskKeys(r.Content)),
-		UseTime:         r.UseTime,
-	}
-	onConflict := clause.OnConflict{DoNothing: true}
-	if e.Orm.Dialector.Name() == "mysql" {
-		onConflict = clause.OnConflict{
-			Columns:   []clause.Column{{Name: "site_id"}, {Name: "log_id"}, {Name: "created_at"}},
-			DoUpdates: clause.Assignments(map[string]interface{}{"log_id": gorm.Expr("log_id")}),
+// 返回实际入库行数（重复跳过不计）与错误。
+func (e *KeyLogSync) insertErrorRows(ctx context.Context, b *logRowBatch) (int64, error) {
+	rows := make([]models.KeyErrorLog, len(b.errors))
+	for i := range b.errors {
+		r := &b.errors[i].row
+		o := b.errors[i].owner
+		rows[i] = models.KeyErrorLog{
+			SiteId:          int64(b.siteId),
+			LogId:           r.ID,
+			CreatedAt:       r.CreatedAt,
+			SupplyKeyId:     o.supplyKeyId,
+			ChannelRowId:    o.channelRowId,
+			NewapiChannelId: r.ChannelID,
+			OwnerUserId:     b.keyOwner[o.supplyKeyId],
+			ModelName:       clipModelName(r.ModelName),
+			Content:         clipErr(newapi.MaskKeys(r.Content)),
+			UseTime:         r.UseTime,
 		}
 	}
-	res := e.Orm.WithContext(ctx).Clauses(onConflict).Create(&row)
+	res := e.Orm.WithContext(ctx).Clauses(keyLogOnConflict(e.Orm)).
+		CreateInBatches(&rows, keyLogBatchRows)
 	if res.Error != nil {
-		e.errorf("nasub key error log insert site=%d log=%d: %s", siteId, r.ID, res.Error)
+		e.errorf("nasub key error log batch insert site=%d rows=%d: %s", b.siteId, len(rows), res.Error)
 		return 0, res.Error
 	}
 	return res.RowsAffected, nil
 }
 
-// rowFailures 累计一轮里的行级入库失败。insert 的错误（DB 抖动/死锁/约
-// 束）曾只进进程日志——游标无痕越过丢失行，账面永久短一块（对账窗外连
-// diff 都不会有）。计数与首错跟着游标落 last_error，丢行从无痕变成看得
-// 见；捞回用站点日志回补（从失败行的时刻压水位重读，幂等键兜住已入库
-// 的行）。游标照常推进：失败行大多是瞬时的 DB 故障，靠重读与回补收口，
-// 而不是让一行坏数据把整支舰队卡死。
+// rowFailures 累计一轮里的入库失败（攒批后按批粒度计数——一整批一起
+// 落库，失败也是一整批一起失败）。insert 的错误（DB 抖动/死锁/约束）曾
+// 只进进程日志——游标无痕越过丢失行，账面永久短一块（对账窗外连 diff
+// 都不会有）。计数与首错跟着游标落 last_error，丢行从无痕变成看得见；
+// 捞回用站点日志回补（从失败批的时刻压水位重读，幂等键兜住已入库的
+// 行）。游标照常推进：失败批大多是瞬时的 DB 故障，靠重读与回补收口，
+// 而不是让一批坏数据把整支舰队卡死。
 type rowFailures struct {
 	count int64
 	first error
 }
 
-func (f *rowFailures) add(err error) {
-	if f == nil || err == nil {
+// addBatch 批粒度落痕：整批落库失败时按批行数计数（首错同记）。
+func (f *rowFailures) addBatch(rows int64, err error) {
+	if f == nil || err == nil || rows <= 0 {
 		return
 	}
-	f.count++
+	f.count += rows
 	if f.first == nil {
 		f.first = err
 	}
@@ -580,7 +685,7 @@ func (f *rowFailures) note() string {
 	if f == nil || f.count == 0 {
 		return ""
 	}
-	return fmt.Sprintf("行级入库失败 %d 行（首错: %v），可用站点日志回补重捞", f.count, f.first)
+	return fmt.Sprintf("入库失败 %d 行（首错: %v），可用站点日志回补重捞", f.count, f.first)
 }
 
 // composeCursorErr 把失败落痕拼进游标的 last_error（base 是本轮既有的窗

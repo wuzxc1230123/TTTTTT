@@ -10,6 +10,7 @@ import (
 	"github.com/go-admin-team/go-admin-core/v2/logger"
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
 	adminmodels "go-admin/app/admin/models"
+	commonmodels "go-admin/common/models"
 	"gorm.io/gorm"
 
 	"go-admin/app/nasub/models"
@@ -1558,5 +1559,167 @@ func TestKeyListScope(t *testing.T) {
 		if count != tc.count {
 			t.Fatalf("caller=%d family=%v owner=%d name=%q count=%d want=%d", tc.caller, tc.family, tc.owner, tc.name, count, tc.count)
 		}
+	}
+}
+
+// 撤下→再启用的假复活防线（全量审计 2026-12-11 P0）：聚批渠道里部分撤下
+// 的一把钥，行转 removed 时批次名原样保留；再启用后行拨回 pending——若沿
+// 用旧推送名，pushChunk 的按名找回会命中仍存活的旧批次渠道（钥串在部分
+// 撤下时已把本钥剔除），把行直接标成 created：页面全绿、本钥零服务。复
+// 活必须换新推送名独立建渠道。
+func TestReviveAfterPartialWithdrawRebuildsUnderFreshName(t *testing.T) {
+	f := newFakeChannelSite(t)
+	db := keysDB(t)
+	typeCode(t, db, "anthropic", 14)
+	seedModelList(t, db, "anthropic", "claude-opus-4-5")
+	siteId := enabledSiteWithRule(t, db, f.URL, "vip", 3, nil)
+	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
+		Key: "sk-a\nsk-b\nsk-c", RequestID: "req-revive",
+	}); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	// 3 把钥一块聚批：一条 multi 渠道装下全部三钥
+	resetSiteGuard()
+	keyPushSvc(db).ProcessGroup(context.Background(), siteId, loadSubs(t, db)[0].RuleId)
+	creates, _ := f.snapshot()
+	if len(creates) != 1 || creates[0].Channel.Key != "sk-a\nsk-b\nsk-c" {
+		t.Fatalf("initial create = %+v, want one batch channel with all three keys", creates)
+	}
+	oldName := creates[0].Channel.Name
+	oldId := 101 // fake 的首个渠道 id（nextID 从 100 自增）
+	subs := loadSubs(t, db)
+	for _, s := range subs {
+		if s.State != models.SupplyKeyChannelCreated || s.PushBatchName != oldName || *s.NewapiChannelId != oldId {
+			t.Fatalf("batch row = state %s batch %q id %v, want created/%q/%d", s.State, s.PushBatchName, *s.NewapiChannelId, oldName, oldId)
+		}
+	}
+	// 旧渠道按名可找回（部分撤下后渠道与同伴仍活着——假复活的前提）
+	f.mu.Lock()
+	f.search = []listedChannelShape{{ID: oldId, Name: oldName}}
+	f.mu.Unlock()
+
+	// 部分撤下 sk-a：同伴 sk-b/sk-c 保留，渠道整串重写不含本钥
+	svc := keySvcOf(db)
+	if err := svc.Offline(context.Background(), 7, 1); err != nil {
+		t.Fatalf("offline key 1: %v", err)
+	}
+	resetSiteGuard()
+	push := &KeyPush{Service: logSvc(db), nowf: func() int64 { return 1_800_000_000 }}
+	push.ReconcileUpdates(context.Background())
+	puts := f.snapshotPuts()
+	if len(puts) == 0 || puts[len(puts)-1].Key != "sk-b\nsk-c" {
+		t.Fatalf("partial withdraw rewrite = %+v, want key string without sk-a", puts)
+	}
+	subs = loadSubs(t, db)
+	if subs[0].State != models.SupplyKeyChannelRemoved {
+		t.Fatalf("withdrawn row state = %s, want removed", subs[0].State)
+	}
+
+	// 再启用：行拨回 pending，且换新推送名、清批次名、清旧渠道 id
+	if _, _, err := svc.SetStatus(context.Background(), 7, 1, true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	subs = loadSubs(t, db)
+	revived := subs[0]
+	if revived.State != models.SupplyKeyChannelPending || revived.NewapiChannelId != nil {
+		t.Fatalf("revived row = state %s id %v, want pending/nil", revived.State, revived.NewapiChannelId)
+	}
+	if revived.PushBatchName != "" {
+		t.Fatalf("revived row keeps old batch name %q（假复活的门之一）", revived.PushBatchName)
+	}
+	if revived.ChannelName == oldName {
+		t.Fatalf("revived row keeps old channel name %q（假复活的门之二：fresh 路径会重新冻结成批次名）", oldName)
+	}
+
+	// 重推：按名找回只能命中自己的新名（找不不到旧渠道），独立建渠道装回本钥
+	resetSiteGuard()
+	keyPushSvc(db).ProcessGroup(context.Background(), siteId, revived.RuleId)
+	creates, _ = f.snapshot()
+	if len(creates) != 2 {
+		t.Fatalf("creates after revive = %d, want 2（旧批次渠道之外独立重建；旧名找回不得吞掉重建）", len(creates))
+	}
+	rebuilt := creates[1]
+	if rebuilt.Mode != "single" || rebuilt.Channel.Key != "sk-a" || rebuilt.Channel.Name == oldName {
+		t.Fatalf("rebuilt channel = mode %s key %q name %q, want single/sk-a/new name", rebuilt.Mode, rebuilt.Channel.Key, rebuilt.Channel.Name)
+	}
+	subs = loadSubs(t, db)
+	if subs[0].State != models.SupplyKeyChannelCreated || subs[0].PushBatchName != rebuilt.Channel.Name ||
+		*subs[0].NewapiChannelId == oldId {
+		t.Fatalf("revived row after re-push = %+v, want created under fresh name/id", subs[0])
+	}
+}
+
+// Offline 收口不变量：撤下后不存在「还在待建/在途且没挂着待撤标记」的行
+// ——六种起态（pending 无批次/pending 带批次/pushing 无批次/pushing 带批
+// 次/created/failed）全部被两条 UPDATE 覆盖。两条 UPDATE 的顺序是正确性
+// 的一部分（先收口再打标：认领夹在两条之间时，先收口让 CAS 落空、后收
+// 口则两不沾边——见 offlineKeyCore 注释），这里把终态性质钉死，谁改谓词
+// 或顺序改出逃逸窗口当场红。
+func TestOfflineLeavesNoUnmarkedLiveRows(t *testing.T) {
+	db := keysDB(t)
+	if err := db.Create(&models.SupplyKey{
+		Model: commonmodels.Model{Id: 1}, OwnerUserId: 7, ChannelType: "anthropic", Label: "l", SubmitId: "req-off-inv",
+	}).Error; err != nil {
+		t.Fatalf("seed key: %v", err)
+	}
+	chanId := 900
+	states := []struct {
+		state string
+		batch string
+	}{
+		{models.SupplyKeyChannelPending, ""},
+		{models.SupplyKeyChannelPending, "b-x"},
+		{models.SupplyKeyChannelPushing, ""},
+		{models.SupplyKeyChannelPushing, "b-x"},
+		{models.SupplyKeyChannelCreated, "b-x"},
+		{models.SupplyKeyChannelFailed, ""},
+	}
+	for i, s := range states {
+		row := models.SupplyKeyChannel{
+			Model: commonmodels.Model{Id: i + 1}, SupplyKeyId: 1, SiteId: 1, RuleId: 1,
+			State: s.state, PushBatchName: s.batch, ChannelName: "n-" + s.state,
+		}
+		if s.state == models.SupplyKeyChannelCreated {
+			id := chanId + i
+			row.NewapiChannelId = &id
+		}
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatalf("seed row %d: %v", i, err)
+		}
+	}
+
+	if err := keySvcOf(db).offlineKeyCore(context.Background(), 1); err != nil {
+		t.Fatalf("offline: %v", err)
+	}
+	// 不变量：没有任何行处于「pending/pushing 且未挂待撤标记且未废弃」
+	var escaped int64
+	if err := db.Model(&models.SupplyKeyChannel{}).
+		Where("supply_key_id = ? AND state IN ? AND want_delete = ? AND abandoned = false", 1,
+			[]string{models.SupplyKeyChannelPending, models.SupplyKeyChannelPushing}, false).
+		Count(&escaped).Error; err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if escaped != 0 {
+		t.Fatalf("escaped live rows = %d, want 0（撤下后不许有无标记的待建/在途行）", escaped)
+	}
+	// 逐态断言终局：pending 无批次 → removed；带批次 → want_delete；
+	// pushing 两种 → want_delete；created → want_delete；failed → 废弃
+	var rows []models.SupplyKeyChannel
+	db.Where("supply_key_id = ?", 1).Order("id ASC").Find(&rows)
+	byId := map[int]models.SupplyKeyChannel{}
+	for _, r := range rows {
+		byId[r.Id] = r
+	}
+	if r := byId[1]; r.State != models.SupplyKeyChannelRemoved || !r.Abandoned {
+		t.Fatalf("pending-no-batch row = %s/%v, want removed/abandoned", r.State, r.Abandoned)
+	}
+	for _, id := range []int{2, 3, 4, 5} {
+		if r := byId[id]; !r.WantDelete {
+			t.Fatalf("row %d want_delete = false, want true（打标覆盖）", id)
+		}
+	}
+	if r := byId[6]; !r.Abandoned {
+		t.Fatalf("failed row abandoned = false, want true")
 	}
 }

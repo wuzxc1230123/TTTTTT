@@ -36,7 +36,8 @@ func (e *Broadcasts) List(ctx context.Context, c dto.BroadcastGetPageReq, list *
 	q := e.Orm.WithContext(ctx).Model(&models.Broadcast{})
 	if kw := strings.TrimSpace(c.Keyword); kw != "" {
 		like := "%" + dbx.EscapeLike(kw) + "%"
-		q = q.Where("title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\'", like, like)
+		q = q.Where("title LIKE ?"+dbx.LikeEscape(e.Orm)+
+			" OR content LIKE ?"+dbx.LikeEscape(e.Orm), like, like)
 	}
 	q = dbx.ToggleScope(q, "enabled", c.Status)
 	if err := q.Count(count).Error; err != nil {
@@ -96,6 +97,9 @@ func (e *Broadcasts) Update(ctx context.Context, id int, req dto.BroadcastContro
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
+		if rowsExist(ctx, e.Orm, &models.Broadcast{}, "id = ?", id) {
+			return nil // 同值更新：MySQL 按变更行数计 0，行其实在
+		}
 		return verrf("播报不存在或已删除")
 	}
 	return nil
@@ -111,6 +115,9 @@ func (e *Broadcasts) SetStatus(ctx context.Context, id int, enabled bool, by int
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
+		if rowsExist(ctx, e.Orm, &models.Broadcast{}, "id = ?", id) {
+			return nil // 同值启停：幂等重放按成功回
+		}
 		return verrf("播报不存在或已删除")
 	}
 	return nil

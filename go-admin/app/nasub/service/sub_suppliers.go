@@ -73,7 +73,8 @@ func (e *SubSuppliers) list(ctx context.Context, req dto.SubSupplierGetPageReq, 
 	}
 	if kw := strings.TrimSpace(req.Keyword); kw != "" {
 		like := "%" + dbx.EscapeLike(kw) + "%"
-		q = q.Where("sys_user.username LIKE ? ESCAPE '\\' OR sys_user.nick_name LIKE ? ESCAPE '\\'", like, like)
+		q = q.Where("sys_user.username LIKE ?"+dbx.LikeEscape(e.Orm)+
+			" OR sys_user.nick_name LIKE ?"+dbx.LikeEscape(e.Orm), like, like)
 	}
 	if req.Status != "" {
 		q = q.Where("sys_user.status = ?", req.Status)

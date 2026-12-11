@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
 	"gorm.io/gorm"
@@ -51,7 +52,7 @@ func (e *Sites) List(ctx context.Context, c dto.SiteGetPageReq, list *[]dto.Site
 	q := e.Orm.WithContext(ctx).Model(&models.Site{})
 	if kw := strings.TrimSpace(c.Name); kw != "" {
 		like := "%" + dbx.EscapeLike(kw) + "%"
-		q = q.Where("name LIKE ? ESCAPE '\\'", like)
+		q = q.Where("name LIKE ?"+dbx.LikeEscape(e.Orm), like)
 	}
 	q = dbx.ToggleScope(q, "enabled", c.Status)
 	if err := q.Count(count).Error; err != nil {
@@ -177,17 +178,37 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 			return err
 		}
 		// 换凭据 = 旧登录会话作废：清列 + 版本栅栏 +1，让在飞的旧 client
-		// 的会话回存落不进来。
+		// 的会话回存落不进来。探测期间（登录型站点 Ping 时）新建立的会话
+		// 直接领养密封进同一次落库——旧口径把它丢弃，站点侧白烧一个会话
+		// 槽（AUTH_SESSION_LIMIT 30 天才释放），下一轮 worker 还要再全量
+		// 登录一个，频繁换凭据会把会话槽烧穿、该站同步/推送停摆。
+		sessionCol := interface{}(nil)
+		if s, ok := client.SessionJSON(); ok {
+			field := fmt.Sprintf("site:%d:login_session", id)
+			sessionCol = box.Seal(field, []byte(s))
+		}
 		updates := map[string]interface{}{
 			"name": name, "base_url": baseUrl,
 			"credential":    sealed,
-			"login_session": nil, "version": row.Version + 1,
+			"login_session": sessionCol, "version": row.Version + 1,
 			"update_by": by, "updated_name": byName,
 		}
 		if baseUrl != row.BaseUrl {
-			// 分组属于旧地址：地址变了缓存作废，下次拉取重新现场取
+			// 地址变更 = 旧站的一切事实对新站无效（全量审计 2026-12-11
+			// P1）：新地址上没有旧渠道 id，日志行匹配不上归属映射会被静默
+			// 丢弃（不落痕、游标照常推进、出账照常但金额缩水）；游标/欠
+			// 账水位/状态回读检查点/对账读数也全是旧站时间轴的事实。旧站
+			// 渠道先尽力撤下（旧凭据此刻仍可用——改写发生在其后），同实
+			// 例换别名时旧渠道会带着密钥继续跑而新地址的同步再也抄不到它
+			// 的用量（静默漏账）；站点行上的分组缓存/换算单位一并作废。
+			e.retireSiteChannels(ctx, &row)
 			updates["groups_json"] = ""
 			updates["groups_fetched_at"] = 0
+			updates["state_scan_token"] = ""
+			updates["state_scan_page"] = 0
+			updates["state_scan_started_at"] = 0
+			updates["quota_per_unit"] = 0
+			return e.applyUpdateWithOwnershipReset(ctx, id, updates)
 		}
 		return e.applyUpdate(ctx, id, updates)
 	}
@@ -215,6 +236,114 @@ func (e *Sites) applyUpdate(ctx context.Context, id int, updates map[string]inte
 	return nil
 }
 
+// applyUpdateWithOwnershipReset 落地址变更：站点行重置之外，渠道归属联动
+// 重收（单事务）：建成/在途行拨回 pending 换新推送名——旧名与旧批次名指
+// 向旧站上可能仍存在的渠道（retire 尽力删过，删不掉的同实例残留仍在），
+// 按名找回会把行直接标回 created 而新站上没有任何渠道装着本钥（假复活，
+// 与撤下再启用同款）；站点渠道 id/批次名/租约/状态快照一并清掉。撤下
+// （want_delete）与摘出（excluded/want_status）的意图列保留——重建后由
+// 推送侧的撤下先行与生命周期侧的摘出收口续收。游标删除（bootstrap 的
+// OnConflict 下一轮重建，从 24h 回看窗起）；对账读数硬删（旧站的
+// local/remote 对比值对新站是误导）。
+func (e *Sites) applyUpdateWithOwnershipReset(ctx context.Context, id int, updates map[string]interface{}) error {
+	now := time.Now().Unix()
+	err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&models.Site{}).Where("id = ?", id).Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return verrf("站点不存在或已删除")
+		}
+		var rows []models.SupplyKeyChannel
+		if err := tx.Where("site_id = ? AND state IN ? AND abandoned = false", id,
+			[]string{models.SupplyKeyChannelCreated, models.SupplyKeyChannelPushing}).
+			Find(&rows).Error; err != nil {
+			return err
+		}
+		keyLabel := make(map[int]string, len(rows))
+		for i := range rows {
+			label, ok := keyLabel[rows[i].SupplyKeyId]
+			if !ok {
+				var k models.SupplyKey
+				if err := tx.First(&k, "id = ?", rows[i].SupplyKeyId).Error; err != nil {
+					return err
+				}
+				label = k.Label
+				keyLabel[rows[i].SupplyKeyId] = label
+			}
+			rowUpdates := map[string]interface{}{
+				"state": models.SupplyKeyChannelPending, "abandoned": false,
+				"newapi_channel_id": nil, "push_batch_name": "",
+				// 换新推送名：fresh 路径独立重建，按名找回只可能命中自己
+				"channel_name": PushName(label),
+				"split":        1, "attempts": 0, "next_attempt_at": now,
+				"push_lease_token": "", "update_lease_token": "", "update_next_at": 0,
+				"cached_status": 0, "last_error": "",
+				"keys_dirty": false, "config_dirty": false,
+			}
+			// 摘出/停用意图在重建后由生命周期侧重新落实（status_dirty 置位
+			// 让对账轮接手：摘出重写钥串、停用走渠道级）
+			if rows[i].Excluded || rows[i].WantStatus == models.SupplyKeyStatusOff {
+				rowUpdates["status_dirty"] = true
+			} else {
+				rowUpdates["status_dirty"] = false
+			}
+			if err := tx.Model(&models.SupplyKeyChannel{}).Where("id = ?", rows[i].Id).
+				Updates(rowUpdates).Error; err != nil {
+				return err
+			}
+		}
+		// 日志游标：旧站的时间轴/日志 id 序列对新站无效，整行删掉由同步
+		// 舰队重建（OnConflict bootstrap）
+		if err := tx.Where("site_id = ?", id).Delete(&models.KeyLogCursor{}).Error; err != nil {
+			return err
+		}
+		// 对账读数：旧站的对比值对新站是误导（diff 永远假红），硬删
+		return tx.Unscoped().Where("site_id = ?", id).Delete(&models.SettlementReconcile{}).Error
+	})
+	if err != nil {
+		e.Log.Errorf("nasub site update reset: %s", err)
+	}
+	return err
+}
+
+// retireSiteChannels 换址前的旧站渠道清场（尽力而为）：用旧地址 + 旧凭据
+// 逐个删除本系统在该站建成的渠道。改址本身常因旧站失联——删除失败只记
+// 日志不拦改址；但同实例换别名（域名/协议变而后端同一台）时旧渠道会带
+// 着全部密钥继续服务，新地址的同步却再也抄不回它的用量（静默漏账），所
+// 以能删尽删。调用点必须在新凭据落库之前（此刻行上还是旧的地址与凭据）。
+func (e *Sites) retireSiteChannels(ctx context.Context, row *models.Site) {
+	var ids []int
+	if err := e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
+		Where("site_id = ? AND state = ? AND abandoned = false AND newapi_channel_id IS NOT NULL",
+			row.Id, models.SupplyKeyChannelCreated).
+		Distinct().Pluck("newapi_channel_id", &ids).Error; err != nil || len(ids) == 0 {
+		return
+	}
+	box, err := requireMasterBox()
+	if err != nil {
+		e.Log.Errorf("nasub site retire %d: master box: %s", row.Id, err)
+		return
+	}
+	client, err := SiteClient(e.Orm, box, *row)
+	if err != nil {
+		e.Log.Errorf("nasub site retire %d: client: %s", row.Id, err)
+		return
+	}
+	if err := client.SetProxy(row.Proxy); err != nil {
+		e.Log.Errorf("nasub site retire %d: proxy: %s", row.Id, err)
+		return
+	}
+	for _, channelId := range ids {
+		if err := client.DeleteChannel(ctx, channelId); err != nil {
+			// 旧渠道删不掉：记日志继续——旧站失联是改址的常见原因，改址
+			// 本身就是逃生动作
+			e.Log.Errorf("nasub site retire %d channel %d: %s", row.Id, channelId, MaskClientErr(err))
+		}
+	}
+}
+
 // SetStatus 启停：停用立即退出推送目标清单（推送方按 enabled = 1 取目标）。
 // 只动开关，不探测、不动凭据与会话。
 func (e *Sites) SetStatus(ctx context.Context, id int, enabled bool, by int, byName string) error {
@@ -225,6 +354,9 @@ func (e *Sites) SetStatus(ctx context.Context, id int, enabled bool, by int, byN
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
+		if rowsExist(ctx, e.Orm, &models.Site{}, "id = ?", id) {
+			return nil // 同值启停：MySQL 按变更行数计 0，行其实在
+		}
 		return verrf("站点不存在或已删除")
 	}
 	return nil

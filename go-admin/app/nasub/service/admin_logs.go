@@ -110,17 +110,17 @@ func (e *Keys) logsPage(ctx context.Context, owners []int, req dto.AdminLogGetRe
 		q = q.Where("l.owner_user_id IN ?", owners)
 	}
 	if name := strings.TrimSpace(req.Supplier); name != "" {
-		q = q.Where("l.owner_user_id IN (SELECT user_id FROM sys_user WHERE username LIKE ?)", "%"+dbx.EscapeLike(name)+"%")
+		q = q.Where("l.owner_user_id IN (SELECT user_id FROM sys_user WHERE username LIKE ?"+dbx.LikeEscape(e.Orm)+")", "%"+dbx.EscapeLike(name)+"%")
 	}
 	if category := strings.TrimSpace(req.ChannelType); category != "" {
 		pattern := "%" + dbx.EscapeLike(category) + "%"
-		q = q.Where("(k.channel_type LIKE ? OR ct.name LIKE ?)", pattern, pattern)
+		q = q.Where("(k.channel_type LIKE ?"+dbx.LikeEscape(e.Orm)+" OR ct.name LIKE ?"+dbx.LikeEscape(e.Orm)+")", pattern, pattern)
 	}
 	if name := dbx.EscapeLike(strings.TrimSpace(req.ChannelName)); name != "" {
-		q = q.Where("ch.channel_name LIKE ?", "%"+name+"%")
+		q = q.Where("ch.channel_name LIKE ?"+dbx.LikeEscape(e.Orm), "%"+name+"%")
 	}
 	if name := dbx.EscapeLike(strings.TrimSpace(req.SiteName)); name != "" {
-		q = q.Where("s.name LIKE ?", "%"+name+"%")
+		q = q.Where("s.name LIKE ?"+dbx.LikeEscape(e.Orm), "%"+name+"%")
 	}
 	if req.Owner > 0 {
 		// 提交人收窄：与可见域 AND（工作台面 = 家族内挑一个；后台面 =

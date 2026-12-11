@@ -172,6 +172,9 @@ func (e *Sites) SetRuleStatus(ctx context.Context, siteId int, channelType strin
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
+		if rowsExist(ctx, e.Orm, &models.SitePushRule{}, "site_id = ? AND channel_type = ?", siteId, channelType) {
+			return nil // 同值启停：MySQL 按变更行数计 0，行其实在
+		}
 		return verrf("推送规则不存在")
 	}
 	return nil

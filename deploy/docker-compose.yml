@@ -1,13 +1,13 @@
 # nasub 云服务器部署（MySQL/Redis 用宝塔面板宿主机服务，不起容器）
 # 拉起：docker compose up -d
-# 镜像事先在本地构建并 docker save 上传（goadmin/ui/newapi），本文件无 build 段。
+# 镜像事先在本地构建并 docker save 上传（goadmin/ui），本文件无 build 段。
 #
 # 宝塔侧一次性前提（详见 server-deploy.sh 头注释）：
 #   1. MySQL 已建库 goadmin + 用户 goadmin（docker 网段 172.% 可连）
 #   2. Redis bind 含 172.17.0.1（docker 网桥网关），密码同 settings.yml
-#   3. MySQL default-time-zone='+08:00'（对齐容器 Asia/Shanghai，
+#   3. MySQL default-time-zone='+08:00'（对齐容器的 Asia/Shanghai，
 #      否则 FROM_UNIXTIME 时间筛选偏 8 小时）
-#   4. 宿主机 80 端口腾给 ui 容器（停宝塔 Nginx 服务）
+#   4. 宿主机 80 端口腾给 ui 容器（停掉宝塔 Nginx 服务）
 name: nasub
 
 services:
@@ -46,39 +46,9 @@ services:
       goadmin:
         condition: service_started
     ports:
-      - "80:80"
+      - "8080:80"
     networks:
       - nasub-net
-
-  # new-api 站点：nasub_site 里「真实站-令牌」的 base_url 是
-  # http://nasub-newapi-site:3000 —— 网络别名随服务声明。
-  # SQLite 落 /data 卷，容器重启数据延续。
-  newapi:
-    image: calciumion/new-api:latest
-    container_name: nasub-newapi
-    restart: always
-    command: ["--log-dir", "/app/logs"]
-    environment:
-      TZ: Asia/Shanghai
-    ports:
-      - "3000:3000"
-    volumes:
-      - newapi-data:/data
-      - newapi-logs:/app/logs
-    healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://localhost:3000/api/status || exit 1"]
-      interval: 15s
-      timeout: 5s
-      retries: 10
-      start_period: 20s
-    networks:
-      nasub-net:
-        aliases:
-          - nasub-newapi-site
-
-volumes:
-  newapi-data:
-  newapi-logs:
 
 networks:
   nasub-net:

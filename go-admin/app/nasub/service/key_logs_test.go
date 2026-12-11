@@ -518,8 +518,9 @@ func TestKeyLogSyncStreamTruncatedFallsBack(t *testing.T) {
 	}
 }
 
-// 行级入库失败时不能越过失败行推进游标；修复存储后重跑必须能从同一窗口
-// 自动补齐，避免只记录 last_error 却把缺口永久留给人工发现。
+// 整批落库失败时不能越过失败批推进游标；修复存储后重跑必须能从同一窗口
+// 自动补齐，避免只记录 last_error 却把缺口永久留给人工发现。攒批后一
+// 段一批：本段两行一批同落，失败按批粒度计数（2 行）。
 func TestKeyLogSyncInsertFailureMarkedOnCursor(t *testing.T) {
 	f := newFakeChannelSite(t)
 	f.exportStream = true
@@ -540,7 +541,7 @@ func TestKeyLogSyncInsertFailureMarkedOnCursor(t *testing.T) {
 	}
 	f.mu.Unlock()
 
-	// 弄坏明细表：行级 insert 全数失败（窗口级读取一切正常）
+	// 弄坏明细表：整批 insert 全数失败（窗口级读取一切正常）
 	if err := db.Migrator().DropTable(&models.KeyRequestLog{}); err != nil {
 		t.Fatalf("drop table: %v", err)
 	}
@@ -557,8 +558,8 @@ func TestKeyLogSyncInsertFailureMarkedOnCursor(t *testing.T) {
 	if cur.CursorAt != NOW-models.KeyLogOverlapSec || cur.CursorAt >= NOW-60 || cur.BacklogFrom != 0 {
 		t.Fatalf("cursor = %+v, want previous chunk boundary before failed rows near %d", cur, NOW-60)
 	}
-	if !strings.Contains(cur.LastError, "行级入库失败 1 行") {
-		t.Fatalf("last_error = %q, want first failed row to stop this segment", cur.LastError)
+	if !strings.Contains(cur.LastError, "入库失败 2 行") {
+		t.Fatalf("last_error = %q, want failed batch (2 rows) to stop this segment", cur.LastError)
 	}
 	if err := db.AutoMigrate(&models.KeyRequestLog{}); err != nil {
 		t.Fatalf("restore log table: %v", err)

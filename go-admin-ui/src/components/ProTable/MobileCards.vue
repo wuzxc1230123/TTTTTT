@@ -437,7 +437,7 @@ function toggleRow(row: Record<string, unknown>, index: number) {
   padding: 0;
   font-family: inherit;
   font-size: 13px;
-  color: var(--ga-brand, #1668dc);
+  color: var(--ga-brand, #3ea4ec);
   cursor: pointer;
   background: none;
   border: none;

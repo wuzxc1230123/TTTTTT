@@ -70,3 +70,18 @@ func ToggleScope(q *gorm.DB, col, v string) *gorm.DB {
 func EscapeLike(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.TrimSpace(s))
 }
+
+// LikeEscape 按方言给 LIKE ? 谓词补的 ESCAPE 子句（带前导空格，直接拼进
+// Where 的谓词串；MySQL 上返回空串）。方言坑（2026-12-11 全量审计实锤）：
+// Go 源码 "ESCAPE '\\'" 落到 SQL 文本是 ESCAPE '\'——MySQL 默认 sql_mode
+// 下反斜杠转义收尾引号，成了未闭合的字符串字面量（Error 1064 语法错
+// 误），全部关键字搜索接口线上直接红，而测试跑 sqlite（单反斜杠合法）一
+// 直绿；MySQL 的 LIKE 默认转义符本就是反斜杠，省略子句语义不变。sqlite
+// 没有默认转义符，必须显式 ESCAPE '\'。EscapeLike 的产物（\% \_ \\）在
+// 两种形态下语义一致——全模块统一经本助手拼子句。
+func LikeEscape(orm *gorm.DB) string {
+	if orm.Dialector.Name() == "mysql" {
+		return ""
+	}
+	return ` ESCAPE '\'`
+}

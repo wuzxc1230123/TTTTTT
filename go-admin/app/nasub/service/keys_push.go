@@ -205,12 +205,15 @@ func (e *KeyPush) ProcessGroup(ctx context.Context, siteId, ruleId int) {
 		return
 	}
 
-	// 站点：不存在或停用 = 配置变了，不是行的错——只顺延不罚次数，站点
-	// 重新启用后 sweep 自动续上。
+	// 站点不存在 = 行永久没有可推的目标：收口（removed+abandoned，日志归
+	// 属保留）——与生命周期侧同场景对齐（reconcileSite 的站点消失分支）；
+	// 旧口径是无限 pause，行每轮被认领再让路，永远空转且 last_error 停在
+	// 「站点不存在」污染排查视图。站点停用仍是 pause（配置态，重新启用
+	// sweep 自动续上）。
 	var site models.Site
 	if err := e.Orm.WithContext(ctx).First(&site, "id = ?", siteId).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			e.pause(owned, "站点不存在或已删除", claimToken)
+			e.withdrawn(owned, "站点不存在或已删除", claimToken)
 			return
 		}
 		e.errorf("nasub key push site=%d: %s", siteId, err)

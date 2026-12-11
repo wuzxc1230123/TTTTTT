@@ -9,6 +9,11 @@ go-admin/main
 
 # 页面截图等本地调试产物（验证/复现用完即弃，不入库）
 go-admin-ui/artifacts/
+go-admin-ui/.mock-tools/
+
+# 部署传输产物（docker 镜像导出与云端发布打包件，体积大且可重建，不入库）
+deploy/*.tar.gz
+release-pkg/
 
 # 参考用的第三方源码树（new-api / sub2api），只读参考不修改、不随本仓库分发
 new-api-main/

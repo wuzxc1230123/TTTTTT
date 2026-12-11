@@ -26,17 +26,25 @@ import (
 
 // ownerScope 调用者的可见/可管理范围：自己 +（供应商身份时）自己创建的
 // 账号。工作台账号必有档案（WorkbenchGuard），Level 决定是否带家族。
+// Pluck 失败降级为「只有自己」但必须记日志：DB 抖动期间家族提交会从管理
+// 面**静默**消失，运营以为丢数据而重复上传（真实的数据重复入口）——留
+// 痕让人分得清「没提交过」与「查不到」。
 func (e *Keys) ownerScope(ctx context.Context, callerId int) []int {
 	ids := []int{callerId}
 	var level int
 	if err := e.Orm.WithContext(ctx).Model(&models.PortalProfile{}).
-		Where("user_id = ?", callerId).Pluck("level", &level).Error; err != nil || level != models.LevelSupplier {
+		Where("user_id = ?", callerId).Pluck("level", &level).Error; err != nil {
+		e.Log.Errorf("nasub owner scope level of %d: %s", callerId, err)
+		return ids
+	}
+	if level != models.LevelSupplier {
 		return ids
 	}
 	var childIds []int
 	if err := e.Orm.WithContext(ctx).Table("sys_user").
 		Where("create_by = ? AND deleted_at = 0", callerId).
 		Pluck("user_id", &childIds).Error; err != nil {
+		e.Log.Errorf("nasub owner scope children of %d: %s", callerId, err)
 		return ids
 	}
 	return append(ids, childIds...)
@@ -442,23 +450,44 @@ func (e *Keys) setKeyStatusCore(ctx context.Context, keyId int, enabled bool) (b
 			return err
 		}
 		if enabled {
-			// 建成行已全部撤下/失败的启用：行拨回 pending 重走建渠道（开关的
-			// 含义是「恢复服务」，失败行也是熄灯——只复活撤下行会让全失败
-			// 的密钥开了开关什么都不发生，再与状态回卷互相拉锯；撤下留下
-			// 的历史行保留 ChannelName 与冻结配置；渠道在站点上已不在——
-			// 旧渠道 id 一并清掉，重推建成即落新 id。split 就地改 1：重建是
-			// 恢复不是攒批，启用一把钥不能等一个可能永不到来的伙伴凑数）
-			if err := tx.Model(&models.SupplyKeyChannel{}).
-				Where("supply_key_id = ? AND state IN ?", keyId,
-					[]string{models.SupplyKeyChannelRemoved, models.SupplyKeyChannelFailed}).
-				Updates(map[string]interface{}{
-					"state": models.SupplyKeyChannelPending, "abandoned": false,
-					"newapi_channel_id": nil, "want_delete": false, "excluded": false,
-					"status_dirty": false, "keys_dirty": false, "config_dirty": false,
-					"want_status": models.SupplyKeyStatusOn, "attempts": 0,
-					"split": 1, "next_attempt_at": now, "last_error": "",
-				}).Error; err != nil {
+			// 建成行已全部撤下/失败/站点侧已删的启用：行拨回 pending 重走建渠道
+			// （开关的含义是「恢复服务」，失败行也是熄灯——只复活撤下行会让全
+			// 失败的密钥开了开关什么都不发生，再与状态回卷互相拉锯；渠道在站
+			// 点上已不在——旧渠道 id 一并清掉，重推建成即落新 id。split 就地
+			// 改 1：重建是恢复不是攒批，启用一把钥不能等一个可能永不到来的伙
+			// 伴凑数。remote_deleted 的建成行一并复活：站点侧渠道已被外部删
+			// 掉时行没有任何自动重建路径，留着就是「显示启用、实际无渠道」的
+			// 死态——启用就是显式的重建意图）。
+			//
+			// **换新推送名**：撤下行遗留的旧名（channel_name 与 push_batch_name
+			// 同值）指向可能仍存活的批次渠道——部分撤下时整串重写已把本钥剔
+			// 除，按名找回会把行直接标成 created，本钥却不在站点钥串里（静默
+			// 不服务、零流量零收入零告警，全量审计 2026-12-11 的 P0）。复活行
+			// 以全新身份走 fresh 路径独立建渠道：新名带随机段全局唯一，按名找
+			// 回只会命中自己这把钥的新渠道。
+			var key models.SupplyKey
+			if err := tx.First(&key, "id = ?", keyId).Error; err != nil {
 				return err
+			}
+			var revive []models.SupplyKeyChannel
+			if err := tx.Where("supply_key_id = ? AND (state IN ? OR (state = ? AND remote_deleted = ?))",
+				keyId, []string{models.SupplyKeyChannelRemoved, models.SupplyKeyChannelFailed},
+				models.SupplyKeyChannelCreated, true).Find(&revive).Error; err != nil {
+				return err
+			}
+			for i := range revive {
+				if err := tx.Model(&models.SupplyKeyChannel{}).Where("id = ?", revive[i].Id).
+					Updates(map[string]interface{}{
+						"state": models.SupplyKeyChannelPending, "abandoned": false,
+						"newapi_channel_id": nil, "want_delete": false, "excluded": false,
+						"status_dirty": false, "keys_dirty": false, "config_dirty": false,
+						"want_status": models.SupplyKeyStatusOn, "attempts": 0,
+						"split": 1, "next_attempt_at": now, "last_error": "",
+						"channel_name": PushName(key.Label), "push_batch_name": "",
+						"remote_deleted": false, "cached_status": 0,
+					}).Error; err != nil {
+					return err
+				}
 			}
 		}
 		// 未建成行（待推/在途）也落意图：不然停用密钥后 pending 行带着
@@ -576,7 +605,13 @@ func (e *Keys) AdminOffline(ctx context.Context, keyId int) error {
 	return e.offlineKeyCore(ctx, keyId)
 }
 
-// offlineKeyCore 撤下核心（行由调用方定位）。
+// offlineKeyCore 撤下核心（行由调用方定位）。两条 UPDATE 的**顺序是正确
+// 性的一部分**：先收口（pending 无批次行转 removed）再打标（want_delete）。
+// 若反过来，认领恰好在「打标已执行、收口未执行」之间把 pending 无批次行
+// CAS 成 pushing，两条谓词都够不着它（打标只认 created/pushing/带批次名
+// 的 pending，收口只认 pending）——行逃逸：照常建渠道、继续服务出账，撤
+// 下意图静默丢失。先收口后打标则任何交错都闭合：收口前被认领 → 行已是
+// pushing → 打标命中；收口后才被认领 → CAS 落在 removed 行上直接落空。
 func (e *Keys) offlineKeyCore(ctx context.Context, keyId int) error {
 	now := time.Now().Unix()
 	return e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -584,21 +619,24 @@ func (e *Keys) offlineKeyCore(ctx context.Context, keyId int) error {
 			Update("status", models.SupplyKeyStatusOff).Error; err != nil {
 			return err
 		}
-		// 建成与在途：同一枚 want_delete——成与不成都有人负责收尾（建成行
-		// 必有渠道 id，对账轮只认 state=created；在途行先走推送侧的收口）
-		if err := tx.Model(&models.SupplyKeyChannel{}).
-			Where("supply_key_id = ? AND abandoned = false AND (state IN ? OR (state = ? AND push_batch_name <> ''))", keyId,
-				[]string{models.SupplyKeyChannelCreated, models.SupplyKeyChannelPushing}, models.SupplyKeyChannelPending).
-			Updates(map[string]interface{}{
-				"want_delete": true, "update_next_at": now, "update_lease_token": "",
-			}).Error; err != nil {
-			return err
-		}
+		// 未建成的行先收口：pending 无批次名转 removed（认领链从此看不见
+		// 它）；此后的认领 CAS 落在 removed 行上直接失败，不存在逃逸窗口
 		if err := tx.Model(&models.SupplyKeyChannel{}).
 			Where("supply_key_id = ? AND state = ? AND abandoned = false AND push_batch_name = ''", keyId,
 				models.SupplyKeyChannelPending).
 			Updates(map[string]interface{}{
 				"state": models.SupplyKeyChannelRemoved, "abandoned": true,
+			}).Error; err != nil {
+			return err
+		}
+		// 建成与在途：同一枚 want_delete——成与不成都有人负责收尾（建成行
+		// 必有渠道 id，对账轮只认 state=created；在途行先走推送侧的收口；
+		// 收口与打标之间被认领的行此刻已是 pushing，同样被这里打上标记）
+		if err := tx.Model(&models.SupplyKeyChannel{}).
+			Where("supply_key_id = ? AND abandoned = false AND (state IN ? OR (state = ? AND push_batch_name <> ''))", keyId,
+				[]string{models.SupplyKeyChannelCreated, models.SupplyKeyChannelPushing}, models.SupplyKeyChannelPending).
+			Updates(map[string]interface{}{
+				"want_delete": true, "update_next_at": now, "update_lease_token": "",
 			}).Error; err != nil {
 			return err
 		}

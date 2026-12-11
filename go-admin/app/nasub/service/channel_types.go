@@ -113,6 +113,9 @@ func (e *ChannelTypes) Update(ctx context.Context, id int, c dto.ChannelTypeCont
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
+		if rowsExist(ctx, e.Orm, &models.ChannelType{}, "id = ?", id) {
+			return nil // 同值更新：MySQL 按变更行数计 0，行其实在
+		}
 		return verrf("渠道分类不存在或已删除")
 	}
 	return nil
@@ -129,6 +132,9 @@ func (e *ChannelTypes) SetStatus(ctx context.Context, id int, enabled bool, by i
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
+		if rowsExist(ctx, e.Orm, &models.ChannelType{}, "id = ?", id) {
+			return nil // 同值启停：幂等重放按成功回
+		}
 		return verrf("渠道分类不存在或已删除")
 	}
 	return nil

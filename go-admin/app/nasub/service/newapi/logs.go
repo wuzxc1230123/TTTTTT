@@ -88,6 +88,16 @@ type ExportStat struct {
 	Reported int
 }
 
+// 流式导出的内存护栏（全量审计 2026-12-11 P1）：单行与整流各有字节上限。
+// 真实日志行几 KB 顶天（Content 512、模型名 128），单行超限的唯一解释是
+// 上游异常或恶意——无上限地累积一行无换行的 GB 级数据会把整个进程 OOM
+// （三支 worker 舰队同进程陪葬）；整流上限与信封路径的响应体上限同量
+// 级，是 60s 超时之外的内存边界。包级 var 让测试可以调小演练。
+var (
+	exportLineMax   = 4 << 20  // 单行 NDJSON 4MB
+	exportStreamMax = 32 << 20 // 一条导出流累计 32MB
+)
+
 // StreamLogs streams the site's log rows (all types — the sync routes consume
 // from error by the row's own Type) in [start, end] via GET /api/log/export —
 // one NDJSON line per log, a single call with no 100-row pagination. fn's
@@ -142,6 +152,7 @@ func (c *Client) streamOnce(ctx context.Context, start, end int64, fn func(LogRo
 	// NDJSON 逐行。最后一行是信封 {"success":true,"data":{"count":N}}。
 	br := bufio.NewReaderSize(resp.Body, 64*1024)
 	finished := false
+	total := 0
 	for {
 		line, rerr := readExportLine(br)
 		if errors.Is(rerr, io.EOF) {
@@ -153,6 +164,10 @@ func (c *Client) streamOnce(ctx context.Context, start, end int64, fn func(LogRo
 		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
 			continue
+		}
+		// 整流预算：单连接 60s 封顶之外的内存边界，防异常站点无限喂流
+		if total += len(line); total > exportStreamMax {
+			return stat, fmt.Errorf("new-api export: stream exceeded %d bytes", exportStreamMax)
 		}
 		var item struct {
 			Success *bool  `json:"success"`
@@ -199,13 +214,17 @@ func (c *Client) streamOnce(ctx context.Context, start, end int64, fn func(LogRo
 
 // readExportLine reads one NDJSON line without its newline; a line that
 // outgrows the buffer is scanned to its end and returned whole (the reader
-// would otherwise stall forever on one oversized row).
+// would otherwise stall forever on one oversized row)——但累积有单行上限
+// exportLineMax：超限即报错，不让一行无换行的异常数据把内存吃穿。
 func readExportLine(br *bufio.Reader) ([]byte, error) {
 	var out []byte
 	for {
 		chunk, err := br.ReadSlice('\n')
 		if err == bufio.ErrBufferFull {
 			out = append(out, chunk...)
+			if len(out) > exportLineMax {
+				return nil, fmt.Errorf("new-api export: oversized row (>%d bytes)", exportLineMax)
+			}
 			continue
 		}
 		if err != nil {

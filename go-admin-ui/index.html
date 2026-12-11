@@ -14,13 +14,14 @@
   <!-- ============ 配色方案 ============
        在解析任何 CSS 之前决定明暗，否则存了 dark 偏好的用户会先看到一帧亮色。
        只能写在这里：模块脚本一律是 defer 的，跑起来时首屏已经画完了。
-       规则与 src/utils/color-scheme.ts 一致，两处读同一个键，改一处要改两处。 -->
+       规则与 src/utils/color-scheme.ts 一致，两处读同一个键，改一处要改两处。
+       未存储时默认亮色（全局去深色改版）；遗留的 'system' 值仍跟随系统。 -->
   <script>
     (function () {
       try {
         var stored = localStorage.getItem('color-scheme')
         var dark = stored === 'dark' ||
-          ((stored === 'system' || !stored) &&
+          (stored === 'system' &&
             window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches)
         if (dark) document.documentElement.classList.add('dark')
       } catch (e) { /* 隐私模式下 localStorage 会抛，主题不值得为此让页面挂掉 */ }
@@ -49,7 +50,7 @@
     }
 
     /* ============ 首屏加载 ============
-       与侧边栏、登录页统一的深蓝品牌色；
+       与登录页同语言的浅色活力底：品牌双色光斑铺在冷白画布上；
        以字标 + 细进度条替代旋转圆环，减少视觉噪声。 */
     #loader-wrapper {
       position: fixed;
@@ -59,10 +60,11 @@
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      background: #0b1f3a;
+      background: #f2f8fd;
       background-image:
-        radial-gradient(ellipse at 50% 35%, rgba(19, 194, 194, 0.22) 0%, transparent 60%),
-        linear-gradient(160deg, #0b1f3a 0%, #10294d 55%, #0b1f3a 100%);
+        radial-gradient(ellipse at 50% 35%, rgba(0, 169, 179, 0.16) 0%, transparent 60%),
+        radial-gradient(ellipse at 80% 90%, rgba(62, 164, 236, 0.14) 0%, transparent 65%),
+        linear-gradient(160deg, #f2f8fd 0%, #eef8f8 55%, #f2f8fd 100%);
       transition: opacity 0.45s ease, visibility 0.45s ease;
     }
 
@@ -73,14 +75,14 @@
       font-size: 26px;
       font-weight: 600;
       letter-spacing: 3px;
-      color: #fff;
+      color: #1f2d3d;
       opacity: 0;
       animation: brandIn 0.6s ease forwards;
     }
 
     #loader-wrapper .brand em {
       font-style: normal;
-      color: #13c2c2;
+      color: #00a9b3;
     }
 
     /* 细进度条：不确定进度，使用往复滑块 */
@@ -91,7 +93,7 @@
       margin-top: 22px;
       border-radius: 2px;
       overflow: hidden;
-      background: rgba(255, 255, 255, 0.14);
+      background: rgba(15, 30, 55, 0.1);
       opacity: 0;
       animation: brandIn 0.6s ease 0.1s forwards;
     }
@@ -104,7 +106,7 @@
       width: 40%;
       height: 100%;
       border-radius: 2px;
-      background: linear-gradient(90deg, transparent, #13c2c2 35%, #4096ff 65%, transparent);
+      background: linear-gradient(90deg, transparent, #00a9b3 35%, #3ea4ec 65%, transparent);
       animation: slide 1.15s cubic-bezier(0.45, 0, 0.55, 1) infinite;
     }
 
@@ -114,7 +116,7 @@
         "Hiragino Sans GB", "Microsoft YaHei", Arial, sans-serif;
       font-size: 12px;
       letter-spacing: 1px;
-      color: rgba(255, 255, 255, 0.45);
+      color: rgba(15, 30, 55, 0.45);
       opacity: 0;
       animation: brandIn 0.6s ease 0.2s forwards;
     }

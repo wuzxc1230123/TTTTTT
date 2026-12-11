@@ -30,7 +30,7 @@ func (e *DiscountGroup) List(ctx context.Context, c dto.DiscountGroupGetPageReq,
 	q := e.Orm.WithContext(ctx).Model(&models.DiscountGroup{})
 	if kw := strings.TrimSpace(c.Name); kw != "" {
 		like := "%" + dbx.EscapeLike(kw) + "%"
-		q = q.Where("name LIKE ? ESCAPE '\\'", like)
+		q = q.Where("name LIKE ?"+dbx.LikeEscape(e.Orm), like)
 	}
 	q = dbx.ToggleScope(q, "enabled", c.Status)
 	if err := q.Count(count).Error; err != nil {
@@ -103,6 +103,9 @@ func (e *DiscountGroup) Update(ctx context.Context, id int, c dto.DiscountGroupC
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
+		if rowsExist(ctx, e.Orm, &models.DiscountGroup{}, "id = ?", id) {
+			return nil // 同值更新：MySQL 按变更行数计 0，行其实在
+		}
 		return verrf("折扣分组不存在或已删除")
 	}
 	return nil
@@ -118,6 +121,9 @@ func (e *DiscountGroup) SetStatus(ctx context.Context, id int, enabled bool, by 
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
+		if rowsExist(ctx, e.Orm, &models.DiscountGroup{}, "id = ?", id) {
+			return nil // 同值启停：幂等重放按成功回
+		}
 		return verrf("折扣分组不存在或已删除")
 	}
 	return nil

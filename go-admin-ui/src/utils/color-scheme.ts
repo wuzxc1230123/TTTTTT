@@ -26,15 +26,22 @@ const DARK_CLASS = 'dark'
 const isScheme = (value: unknown): value is ColorScheme =>
   value === 'system' || value === 'light' || value === 'dark'
 
-/** What was stored, or `system` for anything unset or unrecognised. */
+/**
+ * What was stored, or `light` for anything unset or unrecognised.
+ *
+ * `light` is the default since the 全局去深色 rework (2026-12-11): a
+ * visitor who never picked a side gets the vibrant light palette rather
+ * than whatever the OS happens to be. A legacy stored `system` value is
+ * still honoured -- only the unset case changed.
+ */
 export const storedScheme = (): ColorScheme => {
   try {
     const stored = localStorage.getItem(STORAGE_KEY)
-    return isScheme(stored) ? stored : 'system'
+    return isScheme(stored) ? stored : 'light'
   } catch {
     // Safari in private mode throws on localStorage; a theme is not worth a
     // crash on boot.
-    return 'system'
+    return 'light'
   }
 }
 

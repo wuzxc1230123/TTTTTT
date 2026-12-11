@@ -162,13 +162,29 @@ func (r *Runner) targets(ctx context.Context) ([]Target, error) {
 	targets := make([]Target, 0, len(rows))
 	for _, row := range rows {
 		t := Target{Id: int64(row.Id), Name: row.Name}
+		// 守门（全量审计 2026-12-11 P2）：过 AllowSite/ReportSite——旧口径
+		// 既不熔断也不限速，坏站点每个看板轮被硬敲一次、失败不累计熔断
+		// （永不熔断永远硬敲），也不受 1s 最小间隔约束、可与同秒的同步轮
+		// 叠加打站点。让路按 stale 携带（与打开失败同款）。
+		if !service.AllowSite(row.Id, time.Now()) {
+			targets = append(targets, t) // nil Client → 本轮 stale 携带
+			continue
+		}
 		client, err := service.SiteClient(r.orm, box, row)
 		if err != nil {
 			log.Printf("board pass: open site %d: %v", row.Id, err)
 			targets = append(targets, t) // nil Client → 本轮 stale 携带
 			continue
 		}
+		// 出口代理与同步/推送/对账同口径：代理配置坏按本轮不可用携带
+		// （stale），不静默直连——仅代理可达的站点看板才能翻正。
+		if err := client.SetProxy(row.Proxy); err != nil {
+			log.Printf("board pass: proxy site %d: %v", row.Id, err)
+			targets = append(targets, t) // nil Client → 本轮 stale 携带
+			continue
+		}
 		unit, _, err := client.SiteStatus(ctx)
+		service.ReportSite(row.Id, err == nil, time.Now())
 		if err != nil || unit <= 0 {
 			if err != nil {
 				log.Printf("board pass: site status of %d: %v", row.Id, err)

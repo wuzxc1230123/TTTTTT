@@ -67,7 +67,7 @@ function chartSkin() {
   const css = getComputedStyle(document.documentElement)
   const v = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback
   return {
-    palette: [1, 2, 3, 4, 5, 6, 7, 8].map(i => v(`--ga-chart-${i}`, '#1668dc')),
+    palette: [1, 2, 3, 4, 5, 6, 7, 8].map(i => v(`--ga-chart-${i}`, '#35a9ff')),
     hairline: v('--ga-border-light', '#e8edf3'),
     text: v('--ga-text-3', 'rgba(15, 30, 55, 0.45)'),
     textStrong: v('--ga-text-1', 'rgba(15, 30, 55, 0.88)'),

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
+	"gorm.io/gorm"
 
 	"go-admin/app/nasub/dbx"
 	"go-admin/app/nasub/models"
@@ -38,7 +39,7 @@ func (e *ModelConfigs) List(ctx context.Context, c dto.ModelConfigGetPageReq, li
 	}
 	if kw := strings.TrimSpace(c.Keyword); kw != "" {
 		like := "%" + dbx.EscapeLike(kw) + "%"
-		q = q.Where("model LIKE ? ESCAPE '\\'", like)
+		q = q.Where("model LIKE ?"+dbx.LikeEscape(e.Orm), like)
 	}
 	q = dbx.ToggleScope(q, "enabled", c.Status)
 	if err := q.Count(count).Error; err != nil {
@@ -99,13 +100,21 @@ func (e *ModelConfigs) BatchAdd(ctx context.Context, req dto.ModelConfigBatchAdd
 			fresh = append(fresh, n)
 		}
 	}
-	for _, n := range fresh {
-		row := &models.ModelConfig{ChannelType: ct, Name: n, Enabled: true}
-		row.CreateBy = by
-		if err := e.Orm.WithContext(ctx).Create(row).Error; err != nil {
-			e.Log.Errorf("nasub model config create: %s", err)
-			return nil, err
+	// 插入包一个事务（全量审计 2026-12-11 P2）：与并发添加撞
+	// idx_type_model 唯一键时整批回滚，不留「插了一半、回执丢失」的
+	// 部分成功
+	if err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, n := range fresh {
+			row := &models.ModelConfig{ChannelType: ct, Name: n, Enabled: true}
+			row.CreateBy = by
+			if err := tx.Create(row).Error; err != nil {
+				return err
+			}
 		}
+		return nil
+	}); err != nil {
+		e.Log.Errorf("nasub model config create: %s", err)
+		return nil, err
 	}
 	return &dto.ModelConfigBatchAddView{Added: len(fresh), Skipped: len(names) - len(fresh)}, nil
 }
@@ -124,6 +133,9 @@ func (e *ModelConfigs) SetStatus(ctx context.Context, ids []int, enabled bool, b
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
+		if rowsExist(ctx, e.Orm, &models.ModelConfig{}, "id IN ?", ids) {
+			return nil // 同值启停：MySQL 按变更行数计 0，行其实在
+		}
 		return verrf("模型不存在或已删除")
 	}
 	return nil
