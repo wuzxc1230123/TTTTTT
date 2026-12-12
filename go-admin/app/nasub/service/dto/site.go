@@ -20,6 +20,13 @@ type SiteControl struct {
 	Token    string `json:"token"`
 	Username string `json:"username"`
 	Password string `json:"password"`
+	// Modules 是可选模块 API 的启用键集（models.SiteModule* 白名单）：探针
+	// 只测启用组、运行时只调启用模块；空 = 全开。结算方式有硬约束——
+	// log 必含 logRead、quota_daily 必含 stateRead（保存时复核）。
+	Modules []string `json:"modules"`
+	// SettleMode 结算方式（models.SettleMode*）：建站选定，修改带不同值
+	// 会被拒绝——换方式须删站重加，基线才能落在添加时刻。
+	SettleMode string `json:"settleMode"`
 }
 
 // SiteIdReq 定位一个站点（修改/启停/测试）。
@@ -44,14 +51,16 @@ type SiteLogBackfillReq struct {
 // SiteView 一行站点。凭据只报「已设置」，永不回显；updatedAt 是 unix 秒
 // （前端 DateCell 渲染），updatedName 是写路径冗余的最近修改人。
 type SiteView struct {
-	Id            int    `json:"id"`
-	Name          string `json:"name"`
-	BaseUrl       string `json:"baseUrl"`
-	Platform      string `json:"platform"`
-	Enabled       bool   `json:"enabled"`
-	CredentialSet bool   `json:"credentialSet"`
-	UpdatedAt     int64  `json:"updatedAt"` // unix 秒
-	UpdatedName   string `json:"updatedName"`
+	Id            int      `json:"id"`
+	Name          string   `json:"name"`
+	BaseUrl       string   `json:"baseUrl"`
+	Platform      string   `json:"platform"`
+	Enabled       bool     `json:"enabled"`
+	CredentialSet bool     `json:"credentialSet"`
+	SettleMode    string   `json:"settleMode"`
+	Modules       []string `json:"modules"` // 启用的可选模块键（展示用）
+	UpdatedAt     int64    `json:"updatedAt"` // unix 秒
+	UpdatedName   string   `json:"updatedName"`
 }
 
 // ---- 推送规则（每站点按渠道分类至多一条；表格按需添加，没添加的不显示）----

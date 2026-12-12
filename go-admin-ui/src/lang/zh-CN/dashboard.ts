@@ -1,45 +1,26 @@
 /**
- * 控制台：平台数据看板。数据由后台 worker 定时汇总（缓存数据包），页面
- * 轮询读取；文案只覆盖看板本身的标题、指标卡与图表切换。
+ * 控制台：本地数据统计。2026-12 改版后数据全部来自本地库（密钥主表 +
+ * 日志同步落库的请求日志），不再同步远方站点；文案覆盖标题与三张指标卡。
  */
 export default {
   board: {
-    title: '平台数据看板',
-    desc: '这里汇总全部已启用站点的调用量与消耗：卡片看近 24 小时，图表按小时/天/周回看；数据由后台定时同步，已停用的站点不再计入。',
-    allSites: '所有站点',
-    offline: '离线',
-    syncedAt: '数据更新于',
-    syncedQuiet: '数据无变化 · 最后变动',
-    syncStale: '同步已暂停（写入侧心跳超时），数据可能过期',
+    title: '本地数据总览',
+    desc: '统计平台本地的密钥与消耗：密钥数量实时计数，消耗来自日志同步落库的请求明细（保留约 30 天），卡片看近 24 小时与累计。',
+    updatedAt: '数据更新于',
     refresh: '手动刷新（每 3 分钟自动检查）',
-    requests: '请求数',
-    spend: '消耗',
-    tokens: 'Token 数',
-    rpm: '平均 RPM',
-    tpm: '平均 TPM',
+    keys: '密钥数量',
+    keysSub: '启用 {on} · 停用 {off}',
+    tokens24: '消耗 Token 数',
+    tokensTotal: '累计消耗 Token',
+    tokensTotalSub: '保留期内累计 · 约 30 天',
+    requestsUnit: '次请求',
     last24: '近 24 小时',
-    rpmDesc: '每分钟请求数',
-    tpmDesc: '每分钟 Token 数',
-    modelSpend: '模型消耗分布',
-    total: '总计',
-    byModel: '按模型',
-    byVendor: '按厂商',
-    bar: '柱状图',
-    area: '面积图',
-    empty: '暂无数据，等待首次同步',
-    chartEmpty: '所选范围内暂无消耗',
+    empty: '暂无数据',
     unavailable: '看板暂不可用',
-    backendUnreachable: '连接后端失败，正在重试',
-    granularityHour: '小时',
-    granularityDay: '天',
-    granularityWeek: '周',
-    rangeDays: '近 {d} 天',
-    rangeHours: '近 {h} 小时',
     unitYi: '亿',
     unitWan: '万',
     unitB: 'B',
     unitM: 'M',
-    unitK: 'K',
-    otherVendor: '其他'
+    unitK: 'K'
   }
 }

@@ -1155,6 +1155,12 @@ func (e *KeyPush) ReconcileStates(ctx context.Context) {
 	sem := make(chan struct{}, pushParallel)
 	var wg sync.WaitGroup
 	for i := range sites {
+		// 模块门控（2026-12-12）：未勾「渠道读取」的站点不做状态回读——
+		// 清单/详情接口不在该站点的启用范围。state_read_next_at 不推进：
+		// 重新勾选后下一拍即跑。方式2结算的收盘快照是独立强制读，不走这里。
+		if !models.ParseSiteModules(sites[i].Modules)[models.SiteModuleStateRead] {
+			continue
+		}
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(site models.Site) {

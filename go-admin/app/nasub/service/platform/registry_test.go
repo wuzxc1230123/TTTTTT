@@ -14,7 +14,8 @@ type fakePlatformClient struct {
 	token     string
 }
 
-func (f *fakePlatformClient) Ping(ctx context.Context) error { return nil }
+func (f *fakePlatformClient) Ping(ctx context.Context) error       { return nil }
+func (f *fakePlatformClient) PingAuth(ctx context.Context) error   { return nil }
 
 func (f *fakePlatformClient) SetProxy(raw string) error { return nil }
 
@@ -30,7 +31,7 @@ func (f *fakePlatformClient) UserModels(ctx context.Context) ([]string, error) {
 	return []string{"m"}, nil
 }
 
-func (f *fakePlatformClient) StreamProbe(ctx context.Context, emit func(ProbeResult)) *ProbeReport {
+func (f *fakePlatformClient) StreamProbe(ctx context.Context, modules []string, emit func(ProbeResult)) *ProbeReport {
 	rows := []ProbeResult{
 		{Key: "status", Group: ProbeGroupStatus, OK: true, Detail: "fake ok"},
 	}
@@ -85,7 +86,7 @@ func (f *fakePlatformClient) QuotaData(ctx context.Context, start, end int64) ([
 func (f *fakePlatformClient) SiteStatus(ctx context.Context) (float64, string, error) {
 	return 1, "fake", nil
 }
-func (f *fakePlatformClient) ProbeSkeleton() *ProbeReport { return &ProbeReport{} }
+func (f *fakePlatformClient) ProbeSkeleton(modules []string) *ProbeReport { return &ProbeReport{} }
 
 // 编译期断言：fake 平台 adapter 满足 SiteAPI。
 var _ SiteAPI = (*fakePlatformClient)(nil)
@@ -113,7 +114,7 @@ func TestNewPlatformJoinsViaDescriptorOnly(t *testing.T) {
 		t.Fatalf("build: %v", err)
 	}
 	// 4) 当作 SiteAPI 用：探针跑通且裁决正确
-	rep := api.StreamProbe(context.Background(), func(ProbeResult) {})
+	rep := api.StreamProbe(context.Background(), nil, func(ProbeResult) {})
 	if len(rep.Rows) != 1 || !rep.Rows[0].OK {
 		t.Fatalf("probe rows = %+v", rep.Rows)
 	}

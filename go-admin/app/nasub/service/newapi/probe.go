@@ -84,12 +84,45 @@ var probePlan = []struct{ Group, Key string }{
 	{ProbeGroupPushWrite, ProbePushCleanup},
 }
 
-// ProbeSkeleton 是异步探测的初始报告：全部行 pending，UI 立即有完整列表
-// 可渲染，随轮询渐进替换成真结果。（SiteAPI 接口方法——每平台提供自己
-// 的骨架行定义。）
-func (c *Client) ProbeSkeleton() *ProbeReport {
-	rows := make([]ProbeResult, 0, len(probePlan))
+// probeGroupsOptional 是「可选模块」对应的能力组（与 models.SiteModule*
+// 同字面）：站点可勾选启停，探针只测启用组、运行时只调启用模块。其余组
+// （status/auth/pushWrite）必要，不在勾选范围、始终探测。
+var probeGroupsOptional = map[string]bool{
+	ProbeGroupLogRead:   true,
+	ProbeGroupStateRead: true,
+	ProbeGroupBoard:     true,
+	ProbeGroupCatalog:   true,
+}
+
+// probeGroupEnabled 判一组是否在本轮探测范围：必要组恒在；可选组按站点
+// 模块勾选——勾了就一定调用，没勾就不进计划不调接口。modules=nil = 全开
+// （存量路径与测试的缺省口径）。
+func probeGroupEnabled(modules []string, group string) bool {
+	if !probeGroupsOptional[group] {
+		return true
+	}
+	return modules == nil || slices.Contains(modules, group)
+}
+
+// probePlanFor 按 modules 过滤探测计划（骨架与执行共用一份顺序）。
+func probePlanFor(modules []string) []struct{ Group, Key string } {
+	plan := make([]struct{ Group, Key string }, 0, len(probePlan))
 	for _, p := range probePlan {
+		if probeGroupEnabled(modules, p.Group) {
+			plan = append(plan, p)
+		}
+	}
+	return plan
+}
+
+// ProbeSkeleton 是异步探测的初始报告：全部行 pending，UI 立即有完整列表
+// 可渲染，随轮询渐进替换成真结果。modules 过滤同 StreamProbe——未勾选组
+// 不进骨架，前端列表即站点启用面。（SiteAPI 接口方法——每平台提供自己
+// 的骨架行定义。）
+func (c *Client) ProbeSkeleton(modules []string) *ProbeReport {
+	plan := probePlanFor(modules)
+	rows := make([]ProbeResult, 0, len(plan))
+	for _, p := range plan {
 		rows = append(rows, ProbeResult{Key: p.Key, Group: p.Group, Pending: true})
 	}
 	return &ProbeReport{Rows: rows}
@@ -98,20 +131,23 @@ func (c *Client) ProbeSkeleton() *ProbeReport {
 // ProbeAll runs every interface the integration uses and answers the whole
 // report in one go（同步入口，测试与内部用）。
 func (c *Client) ProbeAll(ctx context.Context) *ProbeReport {
-	return c.StreamProbe(ctx, func(ProbeResult) {})
+	return c.StreamProbe(ctx, nil, func(ProbeResult) {})
 }
 
 // StreamProbe 同步执行整轮探测，但每完成一行就经 emit 交出（异步任务的
 // 数据源：服务层把 emit 接到任务快照上，轮询端看到的是渐进填充的报告）。
+// modules 是站点勾选的可选模块键集：勾了的组逐行必测（勾了就一定调用），
+// 未勾的组不进计划、不产生行、不调接口；nil = 全开。必要组恒测。
 // 认证先行：认证没过就不打后续接口——每个失败的认证调用都是一次完整登录
 // 尝试，逐个撞会把站点的登录限流（20 次/20 分钟）烧穿，一行 skipped 比十
 // 行同样的错更诚实。探测窗口取「最近」小窗（日志 10 分钟、统计/聚合 24
 // 小时）：探测只验证接口可用与形状，不做全量搬运。
-func (c *Client) StreamProbe(ctx context.Context, emit func(ProbeResult)) *ProbeReport {
+func (c *Client) StreamProbe(ctx context.Context, modules []string, emit func(ProbeResult)) *ProbeReport {
 	total, cancel := context.WithTimeout(ctx, probeTotalTimeout)
 	defer cancel()
 
-	rows := make([]ProbeResult, 0, len(probePlan))
+	plan := probePlanFor(modules)
+	rows := make([]ProbeResult, 0, len(plan))
 	// keep 落行 + 通知订阅者（异步任务用它推进轮询快照）。
 	keep := func(row ProbeResult) ProbeResult {
 		rows = append(rows, row)
@@ -163,123 +199,136 @@ func (c *Client) StreamProbe(ctx context.Context, emit func(ProbeResult)) *Probe
 		authOK = false
 	}
 
-	// 认证未过：后续组全部标 skipped（带同一原因），不再逐个撞登录。
+	// 认证未过：后续组全部标 skipped（带同一原因），不再逐个撞登录——
+	// 只对启用组落行，未勾选组不进报告。
 	if !authOK {
 		reason := authRow.Detail
-		for _, g := range []string{ProbeGroupLogRead, ProbeGroupCatalog, ProbeGroupStateRead,
-			ProbeGroupBoard, ProbeGroupPushWrite} {
-			for _, sk := range skippedRows(g, reason) {
+		emitted := make(map[string]bool, len(plan))
+		for _, p := range plan {
+			if p.Group == ProbeGroupStatus || p.Group == ProbeGroupAuth || emitted[p.Group] {
+				continue
+			}
+			emitted[p.Group] = true
+			for _, sk := range skippedRows(p.Group, reason) {
 				keep(sk)
 			}
 		}
-		return &ProbeReport{Rows: rows, Groups: verdicts(rows)}
+		return &ProbeReport{Rows: rows, Groups: verdictsFor(modules, rows)}
 	}
 
 	// 3) 日志读取组：导出流（主）→ 分页清单（备）。运行时同步就是这条
 	// 链（key_logs StreamLogs → ErrExportUnsupported → syncByPages），
 	// 备胎缺席在运行时是常态，探针先把备胎真测通。
 	now := time.Now().Unix()
-	keep(step(ProbeGroupLogRead, ProbeLogExport, func(ctx context.Context) (string, bool, error) {
-		stat, err := c.StreamLogs(ctx, now-600, now, func(LogRow) error { return nil })
-		if errors.Is(err, ErrExportUnsupported) {
-			return "站点未提供导出接口，由日志清单接棒", true, nil
-		}
-		if err != nil {
-			return "", false, err
-		}
-		return fmt.Sprintf("导出通道可用，窗口内 %d 行", stat.Lines), false, nil
-	}))
-	keep(step(ProbeGroupLogRead, ProbeLogs, func(ctx context.Context) (string, bool, error) {
-		rws, n, err := c.LogPage(ctx, LogQuery{Start: now - 600, End: now, Page: 1, PageSize: 10})
-		if err != nil {
-			return "", false, err
-		}
-		if n < 0 {
-			return fmt.Sprintf("清单可读，窗口内 %d 行（站点未报总数）", len(rws)), false, nil
-		}
-		return fmt.Sprintf("窗口内 %d 行（共 %d）", len(rws), n), false, nil
-	}))
+	if probeGroupEnabled(modules, ProbeGroupLogRead) {
+		keep(step(ProbeGroupLogRead, ProbeLogExport, func(ctx context.Context) (string, bool, error) {
+			stat, err := c.StreamLogs(ctx, now-600, now, func(LogRow) error { return nil })
+			if errors.Is(err, ErrExportUnsupported) {
+				return "站点未提供导出接口，由日志清单接棒", true, nil
+			}
+			if err != nil {
+				return "", false, err
+			}
+			return fmt.Sprintf("导出通道可用，窗口内 %d 行", stat.Lines), false, nil
+		}))
+		keep(step(ProbeGroupLogRead, ProbeLogs, func(ctx context.Context) (string, bool, error) {
+			rws, n, err := c.LogPage(ctx, LogQuery{Start: now - 600, End: now, Page: 1, PageSize: 10})
+			if err != nil {
+				return "", false, err
+			}
+			if n < 0 {
+				return fmt.Sprintf("清单可读，窗口内 %d 行（站点未报总数）", len(rws)), false, nil
+			}
+			return fmt.Sprintf("窗口内 %d 行（共 %d）", len(rws), n), false, nil
+		}))
+	}
 
 	// 4) 渠道管理面组：清单（主，同步回读翻站）→ 明细（备，状态对账按 id
 	// 读回）→ 搜索（备，推送无 id 响应的按名找回）。清单顺手给出首条渠道
 	// id 供明细探。
 	channelID := 0
-	keep(step(ProbeGroupStateRead, ProbeChannels, func(ctx context.Context) (string, bool, error) {
-		rws, n, err := c.ChannelPage(ctx, 1, 10)
-		if err != nil {
-			return "", false, err
+	if probeGroupEnabled(modules, ProbeGroupStateRead) {
+		keep(step(ProbeGroupStateRead, ProbeChannels, func(ctx context.Context) (string, bool, error) {
+			rws, n, err := c.ChannelPage(ctx, 1, 10)
+			if err != nil {
+				return "", false, err
+			}
+			if len(rws) > 0 {
+				channelID = rws[0].ID
+			}
+			if n < 0 {
+				return fmt.Sprintf("清单可读（站点未报总数，本页 %d 行）", len(rws)), false, nil
+			}
+			return fmt.Sprintf("共 %d 条渠道", n), false, nil
+		}))
+		if channelID == 0 {
+			keep(ProbeResult{Key: ProbeChannelDetail, Group: ProbeGroupStateRead,
+				Skipped: true, Detail: "站点暂无渠道，无 id 可探（回读时按需使用）"})
+		} else {
+			keep(step(ProbeGroupStateRead, ProbeChannelDetail,
+				func(ctx context.Context) (string, bool, error) {
+					ch, err := c.Channel(ctx, channelID)
+					if err != nil {
+						return "", false, err
+					}
+					return fmt.Sprintf("渠道 %d（%s）可读，status=%d", ch.ID, ch.Name, ch.Status), false, nil
+				}))
 		}
-		if len(rws) > 0 {
-			channelID = rws[0].ID
-		}
-		if n < 0 {
-			return fmt.Sprintf("清单可读（站点未报总数，本页 %d 行）", len(rws)), false, nil
-		}
-		return fmt.Sprintf("共 %d 条渠道", n), false, nil
-	}))
-	if channelID == 0 {
-		keep(ProbeResult{Key: ProbeChannelDetail, Group: ProbeGroupStateRead,
-			Skipped: true, Detail: "站点暂无渠道，无 id 可探（回读时按需使用）"})
-	} else {
-		keep(step(ProbeGroupStateRead, ProbeChannelDetail,
-			func(ctx context.Context) (string, bool, error) {
-				ch, err := c.Channel(ctx, channelID)
-				if err != nil {
-					return "", false, err
-				}
-				return fmt.Sprintf("渠道 %d（%s）可读，status=%d", ch.ID, ch.Name, ch.Status), false, nil
-			}))
+		keep(step(ProbeGroupStateRead, ProbeChannelSearch, func(ctx context.Context) (string, bool, error) {
+			_, hit, err := c.FindChannelByName(ctx, fmt.Sprintf("%s-%d", probeChannelMark, time.Now().UnixNano()))
+			if err != nil {
+				return "", false, err
+			}
+			if hit {
+				return "接口可达（意外命中同名词，请检查）", true, nil
+			}
+			return "接口可达（0 命中）", false, nil
+		}))
 	}
-	keep(step(ProbeGroupStateRead, ProbeChannelSearch, func(ctx context.Context) (string, bool, error) {
-		_, hit, err := c.FindChannelByName(ctx, fmt.Sprintf("%s-%d", probeChannelMark, time.Now().UnixNano()))
-		if err != nil {
-			return "", false, err
-		}
-		if hit {
-			return "接口可达（意外命中同名词，请检查）", true, nil
-		}
-		return "接口可达（0 命中）", false, nil
-	}))
 
 	// 5) 推送目录组：分组（主，API；运行时备胎是站点行缓存 groups_json）
 	// 与可用模型（主，API；运行时备胎是本地模型目录）。
 	groups := []string(nil)
-	keep(step(ProbeGroupCatalog, ProbeGroups, func(ctx context.Context) (string, bool, error) {
-		gs, err := c.groupsUsable(ctx)
-		if err != nil {
-			return "", false, err
-		}
-		groups = gs
-		return fmt.Sprintf("%d 个分组（账号可用）", len(gs)), false, nil
-	}))
-	keep(step(ProbeGroupCatalog, ProbeModels, func(ctx context.Context) (string, bool, error) {
-		ms, err := c.UserModels(ctx)
-		if err != nil {
-			return "", false, err
-		}
-		return fmt.Sprintf("%d 个模型", len(ms)), false, nil
-	}))
+	if probeGroupEnabled(modules, ProbeGroupCatalog) {
+		keep(step(ProbeGroupCatalog, ProbeGroups, func(ctx context.Context) (string, bool, error) {
+			gs, err := c.groupsUsable(ctx)
+			if err != nil {
+				return "", false, err
+			}
+			groups = gs
+			return fmt.Sprintf("%d 个分组（账号可用）", len(gs)), false, nil
+		}))
+		keep(step(ProbeGroupCatalog, ProbeModels, func(ctx context.Context) (string, bool, error) {
+			ms, err := c.UserModels(ctx)
+			if err != nil {
+				return "", false, err
+			}
+			return fmt.Sprintf("%d 个模型", len(ms)), false, nil
+		}))
+	}
 
 	// 6) 看板统计组（互补成员，不是备胎关系）：log/stat 的每站 quota/rpm/tpm
 	// 与 /api/data/ 的 29 天序列；任一缺席看板缺一块，全挂看板没数据。
-	keep(step(ProbeGroupBoard, ProbeLogStat, func(ctx context.Context) (string, bool, error) {
-		s, err := c.SiteStat(ctx, LogQuery{Start: now - 86400, End: now})
-		if err != nil {
-			return "", false, err
-		}
-		if quotaPerUnit > 0 {
-			return fmt.Sprintf("24h 消耗 $%.4f，rpm %d，tpm %d",
-				float64(s.Quota)/quotaPerUnit, s.Rpm, s.Tpm), false, nil
-		}
-		return fmt.Sprintf("rpm %d，tpm %d，quota %d", s.Rpm, s.Tpm, s.Quota), false, nil
-	}))
-	keep(step(ProbeGroupBoard, ProbeQuotaData, func(ctx context.Context) (string, bool, error) {
-		rws, err := c.QuotaData(ctx, now-86400, now)
-		if err != nil {
-			return "", false, err
-		}
-		return fmt.Sprintf("%d 行聚合", len(rws)), false, nil
-	}))
+	if probeGroupEnabled(modules, ProbeGroupBoard) {
+		keep(step(ProbeGroupBoard, ProbeLogStat, func(ctx context.Context) (string, bool, error) {
+			s, err := c.SiteStat(ctx, LogQuery{Start: now - 86400, End: now})
+			if err != nil {
+				return "", false, err
+			}
+			if quotaPerUnit > 0 {
+				return fmt.Sprintf("24h 消耗 $%.4f，rpm %d，tpm %d",
+					float64(s.Quota)/quotaPerUnit, s.Rpm, s.Tpm), false, nil
+			}
+			return fmt.Sprintf("rpm %d，tpm %d，quota %d", s.Rpm, s.Tpm, s.Quota), false, nil
+		}))
+		keep(step(ProbeGroupBoard, ProbeQuotaData, func(ctx context.Context) (string, bool, error) {
+			rws, err := c.QuotaData(ctx, now-86400, now)
+			if err != nil {
+				return "", false, err
+			}
+			return fmt.Sprintf("%d 行聚合", len(rws)), false, nil
+		}))
+	}
 
 	// 7) 推送写链路组：删除权限预检 → 建探测专用渠道 → 按名找回 → 停用 →
 	// 删除并复核，全程用 probeChannelMark 标记段，删不掉带清理指引。这是
@@ -288,7 +337,7 @@ func (c *Client) StreamProbe(ctx context.Context, emit func(ProbeResult)) *Probe
 		keep(row)
 	}
 
-	return &ProbeReport{Rows: rows, Groups: verdicts(rows)}
+	return &ProbeReport{Rows: rows, Groups: verdictsFor(modules, rows)}
 }
 
 // probePushWrite 跑一遍推送写闭环。createdID 在任何后续步骤失败时都尽力
@@ -451,10 +500,17 @@ func skippedRows(group, reason string) []ProbeResult {
 	return rows
 }
 
-// verdicts 逐组裁决：平台无关框架在 platform.Verdicts，这里传入 newapi
-// 平台声明的能力组顺序。
-func verdicts(rows []ProbeResult) []ProbeGroup {
-	return Verdicts(probeGroupKeys, rows)
+// verdictsFor 逐组裁决（只裁启用组——未勾选组不进计划也不进裁决，前端
+// 组徽章即站点启用面）：平台无关框架在 platform.Verdicts，这里传入 newapi
+// 平台声明的能力组顺序经 modules 过滤后的子集。
+func verdictsFor(modules []string, rows []ProbeResult) []ProbeGroup {
+	keys := make([]string, 0, len(probeGroupKeys))
+	for _, g := range probeGroupKeys {
+		if probeGroupEnabled(modules, g) {
+			keys = append(keys, g)
+		}
+	}
+	return Verdicts(keys, rows)
 }
 
 // joinKeys 已随裁决框架迁入 service/platform（platform 内部使用）。

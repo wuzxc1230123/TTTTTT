@@ -22,8 +22,13 @@ type SiteAPI interface {
 	// ---- 认证 / 会话 / 传输 ----
 
 	// Ping verifies the credential can read channels — the minimal live
-	// check used when saving/updating a site.
+	// check used when saving/updating a site. 站点勾选了渠道读取模块时的
+	// 保存探测；未勾选走 PingAuth（读渠道不在启用范围）。
 	Ping(ctx context.Context) error
+	// PingAuth verifies the credential authenticates via the lightest authed
+	// profile read — the save-time live check for sites whose optional
+	// modules exclude channel reads.
+	PingAuth(ctx context.Context) error
 	// SetProxy routes this client's calls through an egress proxy
 	// (http/https CONNECT or socks5(h)).
 	SetProxy(raw string) error
@@ -97,9 +102,14 @@ type SiteAPI interface {
 
 	// StreamProbe runs the platform's full probe, emitting each interface's
 	// result row as it completes (async polling reads the progressive view)
-	// and answering the whole report with per-group verdicts.
-	StreamProbe(ctx context.Context, emit func(ProbeResult)) *ProbeReport
+	// and answering the whole report with per-group verdicts. modules 是站点
+	// 勾选的可选模块键集（与探针能力组同字面）：勾了的组一定逐行探测（勾
+	// 了就一定调用），未勾的组不进计划、不产生行、不调接口；nil = 全开
+	// （存量路径与测试的缺省口径）。必要组（status/auth/pushWrite）不受
+	// 影响，始终探测。
+	StreamProbe(ctx context.Context, modules []string, emit func(ProbeResult)) *ProbeReport
 	// ProbeSkeleton is the all-pending initial report the async start
-	// answers immediately (rows in execution order).
-	ProbeSkeleton() *ProbeReport
+	// answers immediately (rows in execution order), filtered by the same
+	// module set as StreamProbe.
+	ProbeSkeleton(modules []string) *ProbeReport
 }

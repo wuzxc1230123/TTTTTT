@@ -8,6 +8,15 @@ import type { ApiResponse } from '@/types/api'
 /** 平台类型：两者都是标准 New API，差别只在凭据形态。 */
 export type SitePlatform = 'newapi_token' | 'newapi_login'
 
+/** 可选模块 API 的稳定键（与探测能力组同字面）：勾了的模块一定探测、运行时才调用；
+ * 必要模块（status/auth/pushWrite）不在此列，始终可用不进勾选框。 */
+export type SiteModule = 'logRead' | 'stateRead' | 'board' | 'catalog'
+
+/** 结算方式：log = 按同步日志明细 × 折扣链逐模型出账（现行）；
+ * quota_daily = 每日额度差值——结算消耗 = 今天收盘 − 昨天收盘，折扣按
+ * 规则模型解析后的最大值，明细一行 = 最大折扣的模型。建站选定后不可改。 */
+export type SiteSettleMode = 'log' | 'quota_daily'
+
 /** 一行站点：updatedAt 是 unix 秒；updatedName 是最近修改人（写路径冗余）。 */
 export interface SiteItem {
   id: number
@@ -16,12 +25,16 @@ export interface SiteItem {
   platform: SitePlatform
   enabled: boolean
   credentialSet: boolean
+  settleMode: SiteSettleMode
+  /** 启用的可选模块键（展示用；空数组 = 后端视为全开） */
+  modules: SiteModule[]
   /** unix 秒 */
   updatedAt: number
   updatedName: string
 }
 
-/** 新建/修改表单：凭据按 platform 收敛——token 收 token，login 收 username+password；修改时留空 = 保持原凭据。 */
+/** 新建/修改表单：凭据按 platform 收敛——token 收 token，login 收 username+password；修改时留空 = 保持原凭据。
+ * settleMode 建站选定后不可改（修改带不同值后端拒绝）；modules 不传（undefined）= 保持原值，传空数组 = 全开。 */
 export interface SiteControl {
   name: string
   baseUrl: string
@@ -29,6 +42,8 @@ export interface SiteControl {
   token?: string
   username?: string
   password?: string
+  settleMode?: SiteSettleMode
+  modules?: SiteModule[]
 }
 
 /** 站点列表（服务端分页）；name 对站点名称模糊匹配，status 取 enabled / disabled（空 = 全部）。 */

@@ -45,8 +45,17 @@ vi.mock('@/api/nasub', () => ({
 
 const row = (over: Partial<{ id: number; name: string; platform: string; enabled: boolean }> = {}) => ({
   id: 1, name: '主站', baseUrl: 'https://a.example.com', platform: 'newapi_token',
-  enabled: true, credentialSet: true, updatedAt: 1765300000, updatedName: '张三', ...over
+  enabled: true, credentialSet: true, settleMode: 'log',
+  modules: ['logRead', 'stateRead', 'board', 'catalog'],
+  updatedAt: 1765300000, updatedName: '张三', ...over
 })
+
+// 表单默认勾选面（提交体里的 modules 恒带上）
+const defaultModules = ['logRead', 'stateRead', 'board', 'catalog']
+
+/** 弹窗里第 index 个 radio 组的全部按钮（0 = 结算方式，1 = 平台类型）。 */
+const radioGroup = (wrapper: ReturnType<typeof mount>, index: number) =>
+  wrapper.findAll('.el-dialog .el-radio-group')[index].findAll('.el-radio-button')
 
 /** count 可以超过 list 长度：让分页器相信还有下一页（翻页用例需要）。 */
 const pageOf = (rows: unknown[], count = rows.length) => ({ code: 200, data: { list: rows, count }})
@@ -138,6 +147,7 @@ describe('SitePanel', () => {
 
     expect(mocks.addSite).toHaveBeenCalledWith({
       name: '新站', baseUrl: 'https://b.example.com', platform: 'newapi_token',
+      settleMode: 'log', modules: defaultModules,
       token: 'sk-token-1'
     })
     expect(document.querySelector('.el-message')?.textContent).toContain('已保存')
@@ -149,8 +159,8 @@ describe('SitePanel', () => {
     await buttonByText(wrapper, '添加站点').trigger('click')
     await dialogInput(wrapper, 0).setValue('登录站')
     await dialogInput(wrapper, 1).setValue('https://c.example.com')
-    // 平台类型切到账号密码：点第二个 radio button
-    const radios = wrapper.findAll('.el-dialog .el-radio-button')
+    // 平台类型切到账号密码：radio 组 1（组 0 是结算方式）的第二枚
+    const radios = radioGroup(wrapper, 0)
     await radios[1].find('input').setValue('newapi_login')
     await flushPromises()
     const inputs = wrapper.findAll('.el-dialog .el-input__inner')
@@ -161,6 +171,7 @@ describe('SitePanel', () => {
 
     expect(mocks.addSite).toHaveBeenCalledWith({
       name: '登录站', baseUrl: 'https://c.example.com', platform: 'newapi_login',
+      settleMode: 'log', modules: defaultModules,
       username: 'admin', password: 'p@ss:word'
     })
   })
@@ -249,8 +260,8 @@ describe('SitePanel', () => {
     await editBtn!.trigger('click')
     await flushPromises()
 
-    // 平台类型随时可切（2026-12-11 放开）：radio 组可用
-    for (const radio of wrapper.findAll('.el-dialog .el-radio-button')) {
+    // 平台类型随时可切（2026-12-11 放开）：radio 组（结算方式组在编辑态锁定）
+    for (const radio of radioGroup(wrapper, 0)) {
       expect(radio.find('input').attributes('disabled')).toBeUndefined()
     }
 
@@ -259,7 +270,8 @@ describe('SitePanel', () => {
     await flushPromises()
 
     expect(mocks.updateSite).toHaveBeenCalledWith(1, {
-      name: '主站-新', baseUrl: 'https://a.example.com', platform: 'newapi_token'
+      name: '主站-新', baseUrl: 'https://a.example.com', platform: 'newapi_token',
+      modules: defaultModules
     })
     // 上送体里没有 token 键 = 保持原值
     const sent = mocks.updateSite.mock.calls[0][1] as Record<string, unknown>
@@ -277,7 +289,7 @@ describe('SitePanel', () => {
     // token → login：凭据区切形态，填上新凭据提交（空表单不发这条在 jsdom
     // 下受 el-form 校验空过假红家族影响不可靠，必填防线由后端
     // 「平台类型变更需同时填写新凭据」兜底并有专测）
-    const radios = wrapper.findAll('.el-dialog .el-radio-button')
+    const radios = radioGroup(wrapper, 0)
     await radios[1].find('input').setValue('newapi_login')
     await flushPromises()
     const inputs = wrapper.findAll('.el-dialog .el-input__inner')
@@ -287,6 +299,7 @@ describe('SitePanel', () => {
     await flushPromises()
     expect(mocks.updateSite).toHaveBeenCalledWith(1, {
       name: '主站', baseUrl: 'https://a.example.com', platform: 'newapi_login',
+      modules: defaultModules,
       username: 'admin', password: 'p@ss:word'
     })
   })
@@ -298,6 +311,43 @@ describe('SitePanel', () => {
     await flushPromises()
     for (const radio of wrapper.findAll('.el-dialog .el-radio-button')) {
       expect(radio.find('input').attributes('disabled')).toBeUndefined()
+    }
+  })
+
+  it('结算方式联动模块勾选：方式1锁日志读取、方式2锁渠道读取、编辑态锁结算方式', async() => {
+    const wrapper = await mountPanel()
+
+    await buttonByText(wrapper, '添加站点').trigger('click')
+    await flushPromises()
+    // 可选模块勾选框按顺序：日志读取 / 渠道读取 / 用量统计 / 模型目录（必要
+    // 能力标注行在 checkbox-group 外，不计数）；组 1 是结算方式（组 0 是平台）
+    const checkboxes = () => wrapper.findAll('.el-dialog .el-checkbox-group .el-checkbox')
+    expect(checkboxes().length).toBe(4)
+    // 必要能力标注行：三枚禁用勾选框常显（站点状态/认证/推送写入）
+    const required = wrapper.findAll('.el-dialog .required-modules .el-checkbox')
+    expect(required.length).toBe(3)
+    for (const r of required) expect(r.find('input').attributes('disabled')).not.toBeUndefined()
+
+    // 默认（日志结算）：日志读取锁定（方式1硬约束），渠道读取可勾可去
+    expect(checkboxes()[0].find('input').attributes('disabled')).not.toBeUndefined()
+    expect(checkboxes()[1].find('input').attributes('disabled')).toBeUndefined()
+
+    // 分组在两种结算方式下都锁定（最低接口组合的共同硬约束）
+    expect(checkboxes()[3].find('input').attributes('disabled')).not.toBeUndefined()
+
+    // 切到每日额度结算：渠道读取锁定，日志读取解锁
+    await radioGroup(wrapper, 1)[1].find('input').setValue('quota_daily')
+    await flushPromises()
+    expect(checkboxes()[1].find('input').attributes('disabled')).not.toBeUndefined()
+    expect(checkboxes()[0].find('input').attributes('disabled')).toBeUndefined()
+
+    // 编辑态：结算方式 radio 组整体锁定（建站选定不可改，换方式须重新添加）
+    const editBtn = wrapper.find('.pro-table__actions-row')
+      .findAll('button').find(b => b.text().includes('修改'))
+    await editBtn!.trigger('click')
+    await flushPromises()
+    for (const radio of radioGroup(wrapper, 1)) {
+      expect(radio.find('input').attributes('disabled')).not.toBeUndefined()
     }
   })
 

@@ -3,6 +3,7 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { defineComponent, h } from 'vue'
 import ElementPlus from 'element-plus'
 import SiteRulesDialog from '@/components/nasub/SiteRulesDialog.vue'
+import type { SiteModule } from '@/api/nasub'
 
 /**
  * 站点推送规则弹窗（表格按需添加）：守五条主线——打开并行拉规则/分组/
@@ -32,8 +33,9 @@ vi.mock('@/api/nasub', () => ({
   listModelConfigs: mocks.listModelConfigs
 }))
 
-const site = { id: 1, name: '主站', baseUrl: 'https://a.example.com', platform: 'newapi_token', enabled: true, credentialSet: true,
-  proxy: '', updatedAt: 1765300000, updatedName: '张三' } as const
+const site = { id: 1, name: '主站', baseUrl: 'https://a.example.com', platform: 'newapi_token' as const, enabled: true, credentialSet: true,
+  settleMode: 'log' as const, modules: ['logRead', 'stateRead', 'board', 'catalog'] as SiteModule[],
+  proxy: '', updatedAt: 1765300000, updatedName: '张三' }
 
 const ruleOf = (over: Partial<{ id: number; channelType: string; groupName: string; split: number; models: Array<{ model: string; rate: number; enabled: boolean }>; enabled: boolean }> = {}) => ({
   id: 11, channelType: 'anthropic', groupName: 'default', split: 1,

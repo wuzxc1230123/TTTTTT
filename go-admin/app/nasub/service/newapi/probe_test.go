@@ -488,7 +488,7 @@ func TestProbeAllDeleteDeniedLeavesCleanupHint(t *testing.T) {
 // 立即有完整列表可渲染。
 func TestProbeSkeletonAllPending(t *testing.T) {
 	cl := &Client{base: "http://test"}
-	sk := cl.ProbeSkeleton()
+	sk := cl.ProbeSkeleton(nil)
 	if len(sk.Rows) != 15 {
 		t.Fatalf("skeleton rows=%d, want 15", len(sk.Rows))
 	}
@@ -511,7 +511,7 @@ func TestStreamProbeEmitsEveryRow(t *testing.T) {
 	srv := newProbeFake(t, true, false, false)
 	c := NewTokenClient(srv.URL, "sk-token")
 	var emitted []ProbeResult
-	rep := c.StreamProbe(context.Background(), func(r ProbeResult) { emitted = append(emitted, r) })
+	rep := c.StreamProbe(context.Background(), nil, func(r ProbeResult) { emitted = append(emitted, r) })
 
 	if len(emitted) != 15 {
 		t.Fatalf("emitted=%d, want 15", len(emitted))
@@ -526,6 +526,40 @@ func TestStreamProbeEmitsEveryRow(t *testing.T) {
 	}
 	if len(rep.Groups) != 7 {
 		t.Fatalf("groups=%d, want 7", len(rep.Groups))
+	}
+}
+
+// 模块过滤（站点勾选联动）：modules 只勾 stateRead 时，探针只出
+// status/auth/stateRead/pushWrite 四组的行——logRead/catalog/board 不进
+// 计划、不调接口（日志/统计端点未被请求）、裁决也只裁启用组。
+func TestStreamProbeFiltersByModules(t *testing.T) {
+	srv := newProbeFake(t, true, false, false)
+	c := NewTokenClient(srv.URL, "sk-token")
+	rep := c.StreamProbe(context.Background(), []string{"stateRead"}, func(ProbeResult) {})
+
+	allowed := map[string]bool{ProbeGroupStatus: true, ProbeGroupAuth: true,
+		ProbeGroupStateRead: true, ProbeGroupPushWrite: true}
+	for _, r := range rep.Rows {
+		if !allowed[r.Group] {
+			t.Fatalf("row %s/%s should be filtered out by modules", r.Group, r.Key)
+		}
+	}
+	if len(rep.Groups) != 4 {
+		t.Fatalf("groups=%d, want 4（只裁启用组）: %+v", len(rep.Groups), rep.Groups)
+	}
+	// 行数 = 全计划的启用子集：status 1 + auth 1 + stateRead 3 + pushWrite 4
+	if len(rep.Rows) != 9 {
+		t.Fatalf("rows=%d, want 9", len(rep.Rows))
+	}
+	// 骨架同源过滤：pending 行只覆盖启用组。
+	sk := c.ProbeSkeleton([]string{"stateRead"})
+	if len(sk.Rows) != 9 {
+		t.Fatalf("skeleton rows=%d, want 9", len(sk.Rows))
+	}
+	for _, r := range sk.Rows {
+		if !allowed[r.Group] {
+			t.Fatalf("skeleton row %s/%s should be filtered out", r.Group, r.Key)
+		}
 	}
 }
 

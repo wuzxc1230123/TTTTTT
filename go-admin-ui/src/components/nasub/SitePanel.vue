@@ -116,6 +116,7 @@
           <template #default="{ row }">{{ row.detail }}</template>
         </el-table-column>
       </el-table>
+      <div class="form-hint probe-hint">{{ $t('nasub.site.probe.modulesHint') }}</div>
       <div class="form-hint probe-hint">{{ $t('nasub.site.probe.hint') }}</div>
       <template #footer>
         <el-button @click="probe.visible = false">{{ $t('common.dialogCancel') }}</el-button>
@@ -140,6 +141,38 @@
             <el-radio-button value="newapi_login">{{ $t('nasub.site.platformLogin') }}</el-radio-button>
           </el-radio-group>
           <div class="form-hint">{{ platformSwitched ? $t('nasub.site.platformSwitchHint') : (form.id ? $t('nasub.site.editPlatformHint') : $t('nasub.site.platformHint')) }}</div>
+        </el-form-item>
+        <!-- 结算方式：建站选定后不可改（换方式须删站重加，基线才能干净落位） -->
+        <el-form-item :label="$t('nasub.site.formSettleMode')" prop="settleMode">
+          <el-radio-group v-model="form.settleMode" :disabled="!!form.id">
+            <el-radio-button value="log">{{ $t('nasub.site.settleLog') }}</el-radio-button>
+            <el-radio-button value="quota_daily">{{ $t('nasub.site.settleQuotaDaily') }}</el-radio-button>
+          </el-radio-group>
+          <div class="form-hint">{{ form.id ? $t('nasub.site.settleEditHint') : $t('nasub.site.settleHint') }}</div>
+        </el-form-item>
+        <!-- 模块 API 勾选：勾了的模块才探测与调用；结算方式依赖的模块锁定
+             不可取消；必要模块以禁用勾选框常显标注（始终启用，不进提交） -->
+        <el-form-item :label="$t('nasub.site.formModules')">
+          <el-checkbox-group v-model="form.modules">
+            <el-checkbox
+              v-for="m in moduleOptions"
+              :key="m.value"
+              :value="m.value"
+              :disabled="requiredModules.includes(m.value)"
+            >{{ $t('nasub.site.module.' + m.value) }}</el-checkbox>
+          </el-checkbox-group>
+          <div class="required-modules">
+            <span class="required-label">{{ $t('nasub.site.requiredModulesLabel') }}</span>
+            <el-checkbox
+              v-for="m in requiredModuleOptions"
+              :key="m.value"
+              :value="m.value"
+              :model-value="true"
+              disabled
+            >{{ $t('nasub.site.module.' + m.value) }}</el-checkbox>
+          </div>
+          <div class="form-hint min-modules-hint">{{ $t(form.settleMode === 'quota_daily' ? 'nasub.site.modulesMinQuota' : 'nasub.site.modulesMinLog') }}</div>
+          <div class="form-hint">{{ $t('nasub.site.modulesHint') }}</div>
         </el-form-item>
         <el-form-item :label="$t('nasub.site.formName')" prop="name">
           <el-input v-model="form.name" clearable :maxlength="64" :placeholder="$t('nasub.site.formNamePh')" />
@@ -197,7 +230,8 @@ import SiteRulesDialog from '@/components/nasub/SiteRulesDialog.vue'
 import { useTable } from '@/composables'
 import {
   listSites, addSite, updateSite, setSiteStatus, startSiteTest, pollSiteTest,
-  type SiteItem, type SitePlatform, type SiteProbeRow, type SiteProbeGroup
+  type SiteItem, type SitePlatform, type SiteProbeRow, type SiteProbeGroup,
+  type SiteModule, type SiteSettleMode
 } from '@/api/nasub'
 
 /**
@@ -235,10 +269,31 @@ const rowBusy = (id: number) => pendingRows.value.has(id)
 const formRef = ref<FormInstance>()
 const form = reactive<{
   visible: boolean; id: number | null; platform: SitePlatform; originalPlatform: SitePlatform
+  settleMode: SiteSettleMode; modules: SiteModule[]
   name: string; baseUrl: string; token: string; username: string; password: string
 }>({
   visible: false, id: null, platform: 'newapi_token', originalPlatform: 'newapi_token',
+  settleMode: 'log', modules: ['logRead', 'stateRead', 'board', 'catalog'],
   name: '', baseUrl: '', token: '', username: '', password: ''
+})
+
+// ---- 模块勾选与结算方式联动 ----
+const moduleOptions: { value: SiteModule }[] = [
+  { value: 'logRead' }, { value: 'stateRead' }, { value: 'board' }, { value: 'catalog' }
+]
+// 必要模块标注（站点最低要求）：始终启用、始终探测，不进勾选提交
+const requiredModuleOptions: { value: 'status' | 'auth' | 'pushWrite' }[] = [
+  { value: 'status' }, { value: 'auth' }, { value: 'pushWrite' }
+]
+// 结算方式的硬约束模块（最低接口组合，用户口径）：两种方式都必含分组；
+// 方式1（log）靠日志读取，方式2（quota_daily）靠渠道读取——勾选框锁定为必勾。
+const requiredModules = computed<SiteModule[]>(() =>
+  form.settleMode === 'quota_daily' ? ['stateRead', 'catalog'] : ['logRead', 'catalog']
+)
+watch(requiredModules, ms => {
+  for (const m of ms) {
+    if (!form.modules.includes(m)) form.modules.push(m)
+  }
 })
 
 // 切换平台类型（编辑中类型与打开时不一致）：旧凭据对新形态无意义，凭据
@@ -285,6 +340,8 @@ function openAdd() {
   form.id = null
   form.platform = 'newapi_token'
   form.originalPlatform = 'newapi_token'
+  form.settleMode = 'log'
+  form.modules = ['logRead', 'stateRead', 'board', 'catalog']
   form.name = ''
   form.baseUrl = ''
   form.token = ''
@@ -298,6 +355,9 @@ function openEdit(row: SiteItem) {
   form.id = row.id
   form.platform = row.platform
   form.originalPlatform = row.platform
+  form.settleMode = row.settleMode || 'log'
+  // 后端空清单 = 全开：编辑态展开成全选，避免保存时把存量「全开」缩成勾选子集
+  form.modules = row.modules?.length ? [...row.modules] : ['logRead', 'stateRead', 'board', 'catalog']
   form.name = row.name
   form.baseUrl = row.baseUrl
   form.token = ''
@@ -312,11 +372,15 @@ async function submit() {
   if (!valid) return
   saving.value = true
   try {
-    // 凭据留空不上送 = 保持原值（编辑态）；地址修剪尾斜杠与空白
+    // 凭据留空不上送 = 保持原值（编辑态）；地址修剪尾斜杠与空白；结算方式
+    // 建站后不可改（编辑态不上送）；模块勾选始终上送（未提交 = 后端保持原值，
+    // 这里总是让用户看到并保存当前勾选面）
     const data = {
       name: form.name.trim(),
       baseUrl: form.baseUrl.trim().replace(/\/+$/, ''),
       platform: form.platform,
+      modules: [...form.modules],
+      ...(form.id ? {} : { settleMode: form.settleMode }),
       ...(form.platform === 'newapi_token'
         ? (form.token.trim() ? { token: form.token.trim() } : {})
         : {
@@ -447,6 +511,28 @@ async function testRow(row: SiteItem) {
 }
 
 .cred-hint { margin: -8px 0 0; }
+
+// 必要模块标注行：与可选勾选框同排观感，淡色标签区隔
+.required-modules {
+  width: 100%;
+  margin-top: 2px;
+
+  .required-label {
+    font-size: 12px;
+    color: var(--el-text-color-secondary);
+    margin-right: 8px;
+  }
+
+  :deep(.el-checkbox) {
+    height: auto;
+    margin-right: 14px;
+  }
+}
+
+.min-modules-hint {
+  color: var(--el-color-warning);
+  margin-top: 2px;
+}
 
 .probe-hint { margin: 8px 0 0; }
 

@@ -140,6 +140,8 @@ func (e *Settlements) Round(ctx context.Context) (n int) {
 		latest = latest.AddDate(0, 0, -1)
 	}
 	deferred := make([]string, 0, 2)
+	// 方式2收盘快照先于出账闸门：闸门的「该日收盘读数齐备」判据就是它。
+	e.snapshotQuotaSites(ctx, now)
 	for i := models.SettlementBackfillDays - 1; i >= 0; i-- {
 		// 按日续租：一轮再长也在 TTL 内续着，别让一轮跑过 TTL 被别的实例
 		// 截胡成双写者。
@@ -152,13 +154,16 @@ func (e *Settlements) Round(ctx context.Context) (n int) {
 			e.errorf("nasub settlement day range %s: %s", billDate, err)
 			continue
 		}
-		// 日志就绪闸门：游标没收全的日子整日让路（含重算日——用残缺的
-		// 日志重算会把写对的账单改小，等收全再动）。让路落痕：滞后站点各
-		// 落一行 deferred 读数——「为什么今天没账单」在结算页上看得见，
-		// 不只活在日志里。
-		if lag, ok := e.laggingSites(ctx, end); !ok || len(lag) > 0 {
+		// 出账闸门（按站点结算方式分流）：方式1看日志游标（没收全的日子
+		// 整日让路，含重算日——用残缺的日志重算会把写对的账单改小）；方
+		// 式2看渠道收盘读数（该日尚无收盘行的站点让路）。让路落痕：滞后
+		// 站点各落一行 deferred 读数——「为什么今天没账单」在结算页上看
+		// 得见，不只活在日志里。
+		logLag, quotaLag, ok := e.laggingSites(ctx, billDate, end)
+		if !ok || len(logLag) > 0 || len(quotaLag) > 0 {
 			deferred = append(deferred, billDate)
-			e.markDeferred(ctx, billDate, lag)
+			e.markDeferred(ctx, billDate, logLag, "日志游标未过该日日终或仍有欠账段，整日让路未出账")
+			e.markDeferred(ctx, billDate, quotaLag, "渠道收盘读数未齐（每日额度结算：该日尚无收盘行），整日让路未出账")
 			continue
 		}
 		n += e.settleDay(ctx, billDate, i < models.SettlementRecomputeDays)
@@ -192,32 +197,66 @@ func (e *Settlements) Round(ctx context.Context) (n int) {
 	return n
 }
 
-// laggingSites 日志游标没收全的站点清单（出账闸门与让路落痕共用）：每个
-// 「启用且有建成渠道」的站点，游标须推过该日日终（cursor_at ≥ end——新
-// 数据上界越过日终）且无欠账段（backlog_from = 0——没有低于水位的未读旧
-// 段）；从没同步过的新站点没有游标行，按 0 读同样拦住。停用站点不在此列
-// ——它不再产生同步，账以停用前抄到的为准。ok=false 表示查询出错（按未
-// 就绪处理：宁可晚出账，不可缺数据出账；让路落痕那侧对错不敏感）。
-func (e *Settlements) laggingSites(ctx context.Context, end int64) (lag []int64, ok bool) {
+// laggingSites 出账闸门的站点清单（让路落痕共用）：按站点结算方式分流。
+// 方式1（log，含存量默认）：游标须推过该日日终（cursor_at ≥ end——新数据
+// 上界越过日终）且无欠账段（backlog_from = 0）；从没同步过的新站点没有
+// 游标行，按 0 读同样拦住；**未勾「日志读取」模块的站点例外**——日志同
+// 步被模块门控停了，游标永远不会推进，把它算滞后会让全库的账跟着堵死，
+// 它只是不再产生新账（数据源关闸）。方式2（quota_daily）不看游标，看渠
+// 道收盘读数：该日尚无收盘行的站点让路。停用站点不在此列——它不再产生
+// 同步，账以停用前抄到的为准。ok=false 表示查询出错（按未就绪处理：宁
+// 可晚出账，不可缺数据出账；让路落痕那侧对错不敏感）。
+func (e *Settlements) laggingSites(ctx context.Context, billDate string, end int64) (logLag, quotaLag []int64, ok bool) {
+	var rows []struct {
+		Id         int64
+		Modules    string
+		SettleMode string
+		CursorAt   int64
+		BacklogFrom int64
+		NextPage   int64
+	}
 	if err := e.Orm.WithContext(ctx).
 		Table("nasub_site AS s").
 		Joins("LEFT JOIN nasub_key_log_cursor AS c ON c.site_id = s.id").
 		Where("(s.id IN (SELECT DISTINCT site_id FROM nasub_supply_key_channel WHERE newapi_channel_id IS NOT NULL AND abandoned = false AND remote_deleted = false AND state_read_status <> ?) OR "+
 			"(s.id IN (SELECT DISTINCT site_id FROM nasub_supply_key_channel WHERE newapi_channel_id IS NOT NULL) AND COALESCE(c.stopped_at, 0) = 0))",
 			models.StateReadDead).
-		Where("(COALESCE(c.cursor_at, 0) < ? OR COALESCE(c.backlog_from, 0) > 0 OR COALESCE(c.next_page, 0) > 0)", end).
-		Pluck("s.id", &lag).Error; err != nil {
+		Select("s.id AS id, COALESCE(s.modules, '') AS modules, COALESCE(s.settle_mode, '') AS settle_mode, "+
+			"COALESCE(c.cursor_at, 0) AS cursor_at, COALESCE(c.backlog_from, 0) AS backlog_from, COALESCE(c.next_page, 0) AS next_page").
+		Scan(&rows).Error; err != nil {
 		e.errorf("nasub settlement logs ready: %s", err)
-		return nil, false
+		return nil, nil, false
 	}
-	return lag, true
+	for i := range rows {
+		r := &rows[i]
+		if r.SettleMode == models.SettleModeQuotaDaily {
+			continue // 方式2走收盘闸门，不参与日志游标判据
+		}
+		if !models.ParseSiteModules(r.Modules)[models.SiteModuleLogRead] {
+			continue // 模块关闸：不再产生新账，不堵全库出账
+		}
+		if r.CursorAt < end || r.BacklogFrom > 0 || r.NextPage > 0 {
+			logLag = append(logLag, r.Id)
+		}
+	}
+	// 方式2收盘闸门：有登记渠道但该日尚无收盘行的站点。
+	if err := e.Orm.WithContext(ctx).
+		Table("nasub_site AS s").
+		Where("COALESCE(s.settle_mode, '') = ?", models.SettleModeQuotaDaily).
+		Where("s.id IN (SELECT DISTINCT site_id FROM nasub_supply_key_channel WHERE newapi_channel_id IS NOT NULL)").
+		Where("NOT EXISTS (SELECT 1 FROM nasub_site_quota_day q WHERE q.site_id = s.id AND q.day = ?)", billDate).
+		Pluck("s.id", &quotaLag).Error; err != nil {
+		e.errorf("nasub settlement quota ready: %s", err)
+		return nil, nil, false
+	}
+	return logLag, quotaLag, true
 }
 
 // markDeferred 让路落痕：滞后站点各落一行 deferred 读数（checked_at 随轮
 // 更新——它同时是「闸门还堵着」的心跳；站点收全后下一轮 reconcile 翻正）。
 // 让路是「暂缓」不是「推翻」：上次 ok/diff 的对账读数还有参考价值，照抄
 // 进 deferred 行，别抹成 0/0。
-func (e *Settlements) markDeferred(ctx context.Context, billDate string, lag []int64) {
+func (e *Settlements) markDeferred(ctx context.Context, billDate string, lag []int64, reason string) {
 	for _, siteId := range lag {
 		local, remote := int64(0), int64(0)
 		var prev models.SettlementReconcile
@@ -228,13 +267,15 @@ func (e *Settlements) markDeferred(ctx context.Context, billDate string, lag []i
 			local, remote = prev.LocalQuota, prev.RemoteQuota
 		}
 		e.upsertReconcile(ctx, siteId, billDate, models.SettleReconcileDeferred,
-			"日志游标未过该日日终或仍有欠账段，整日让路未出账", local, remote)
+			reason, local, remote)
 	}
 }
 
 // reconcileDay 一天的对账读数：对每个「启用且有建成渠道」的站点，本地
 // 该日合计 vs 站点 /api/log/stat 合计。节流：ok/diff 六小时内不重查；
-// error/deferred 每轮都试（翻正要快）。
+// error/deferred 每轮都试（翻正要快）。方式2站点跳过（它不按日志出账，
+// 日志合计与账单没有可比性）；未勾「用量统计」模块的站点跳过（stat 接
+// 口不在启用范围）。
 func (e *Settlements) reconcileDay(ctx context.Context, billDate string, start, end int64) {
 	var sites []models.Site
 	if err := e.Orm.WithContext(ctx).
@@ -244,6 +285,12 @@ func (e *Settlements) reconcileDay(ctx context.Context, billDate string, start, 
 		return
 	}
 	for i := range sites {
+		if sites[i].SettleMode == models.SettleModeQuotaDaily {
+			continue // 方式2不按日志出账：日志合计与账单口径不可比
+		}
+		if !models.ParseSiteModules(sites[i].Modules)[models.SiteModuleBoard] {
+			continue // 统计模块未启用：stat 接口不调
+		}
 		var prev models.SettlementReconcile
 		findErr := e.Orm.WithContext(ctx).
 			Where("site_id = ? AND bill_date = ?", sites[i].Id, billDate).
@@ -385,10 +432,19 @@ func (e *Settlements) settleDay(ctx context.Context, billDate string, recompute 
 	if err != nil {
 		return 0 // 快照读失败时停在这里，不能按当前折扣重算
 	}
+	// 两条计算路径合流：方式1（日志明细）+ 方式2（收盘差值）落到同一批
+	// 账单（同主体同日合并明细）。方式2的收盘窗口以该日日终为界（start
+	// 即昨日日终，0 开盘判定用）。
 	data, mergedSubs, err := e.computeDay(ctx, start, end, snaps)
 	if err != nil {
 		return 0 // computeDay 已记日志
 	}
+	qdata, qsubs, err := e.computeQuotaDeltaDay(ctx, billDate, start, snaps)
+	if err != nil {
+		return 0 // computeQuotaDeltaDay 已记日志
+	}
+	mergedSubs = append(mergedSubs, qsubs...)
+	data = mergeSettleData(data, qdata)
 	if len(data) == 0 {
 		return 0
 	}
@@ -490,12 +546,13 @@ func (e *Settlements) pruneSubBills(ctx context.Context, billDate string, merged
 }
 
 // RunDaily 全量重算某一天的账单（测试与运维兜底入口，幂等）：对该日有
-// 用量的每个供应商写账（值不变不写），byName 记进账单的生成来源。不经
-// Round 的延迟与日志就绪闸门——运维显式点名要的就是当下这份账；修完同
-// 步再跑一次即按新数据重写。reprice = false（默认）沿用各账单出账时的
-// 折扣快照——数据修复口径，迟到日志只增金额不改单价；reprice = true 按
-// 当前折扣链（分组 > 规则 > 面值）重算单价并刷新快照——纠正折扣配错的
-// 显式动作。
+// 用量的每个供应商写账（值不变不写），byName 记进账单的生成来源。两条
+// 计算路径都跑（方式1日志明细 + 方式2收盘差值，方式2用库内已有收盘读
+// 数——本函数不现场问站点）。不经 Round 的延迟与出账闸门——运维显式
+// 点名要的就是当下这份账；修完同步再跑一次即按新数据重写。reprice =
+// false（默认）沿用各账单出账时的折扣快照——数据修复口径，迟到日志只
+// 增金额不改单价；reprice = true 按当前折扣链（分组 > 规则 > 面值）重算
+// 单价并刷新快照——纠正折扣配错的显式动作。
 func (e *Settlements) RunDaily(ctx context.Context, billDate, byName string, reprice bool) (int, error) {
 	start, end, err := dayRange(billDate)
 	if err != nil {
@@ -512,6 +569,12 @@ func (e *Settlements) RunDaily(ctx context.Context, billDate, byName string, rep
 	if err != nil {
 		return 0, err
 	}
+	qdata, qsubs, err := e.computeQuotaDeltaDay(ctx, billDate, start, snaps)
+	if err != nil {
+		return 0, err
+	}
+	mergedSubs = append(mergedSubs, qsubs...)
+	data = mergeSettleData(data, qdata)
 	ids := make([]int, 0, len(data))
 	for id := range data {
 		ids = append(ids, id)
@@ -598,12 +661,115 @@ func (e *Settlements) computeDay(ctx context.Context, start, end int64, override
 			ownerIds = append(ownerIds, rows[i].OwnerUserId)
 		}
 	}
+	// 出账主体归并、供应商集合与折扣链装载收口到共享装载器：方式2（收盘
+	// 差值）路径逐字复用同一套口径。
+	pc, err := e.loadSettleContext(ctx, ownerIds)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 累计：供应商 → 模型 → (用量, 金额, 行数)。用量按站点换算单位折算
+	// （≤0 兜 new-api 默认 500000，与请求日志页同口径）。
+	billOf := make(map[int]map[string]*settleItemAgg)
+	logRows := make(map[int]int64)
+	ratesOf := make(map[int]map[string]float64)
+	for i := range rows {
+		r := &rows[i]
+		// 出账主体归并：子账号的消耗记到创建者名下（折扣仍按消耗者自己的
+		// 分组取价——见 loadSettleContext 的 profGroups）。
+		owner := pc.billOwnerOf[r.OwnerUserId]
+		if !pc.supplierSet[owner] {
+			continue
+		}
+		unit := r.QuotaPerUnit
+		if unit <= 0 {
+			unit = 500000
+		}
+		usage := quantize6(float64(r.Quota) / unit)
+		// 单价四档：账单快照（已出账单沿用出账时折扣）→ 用户折扣分组（按
+		// 消耗发生者的档案绑定取价，组启用才参与，组内查不到落下一级）→
+		// 推送规则（行启停不参与）→ 面值 1。用到的键（含面值命中）记进
+		// ratesOf——后来才配的折扣不追溯已出账单。
+		key := rateKeyOf(r.SiteId, derefStr(r.ChannelType), r.ModelName)
+		if owner != r.OwnerUserId {
+			key = fmt.Sprintf("u%d:%s", r.OwnerUserId, key)
+			// A legacy merged snapshot cannot tell whose price survived the
+			// overwrite. Preserve the existing bill until explicitly repriced.
+			if _, exists := overrides[owner][key]; !exists && overrides[owner] != nil && overrides[owner][rateSnapshotVersionKey] < 2 {
+				if _, ambiguous := overrides[owner][rateKeyOf(r.SiteId, derefStr(r.ChannelType), r.ModelName)]; ambiguous {
+					err := fmt.Errorf("legacy merged rate snapshot for supplier %d lacks source account %d; explicit repricing is required", owner, r.OwnerUserId)
+					e.errorf("nasub settlement snapshot: %s", err)
+					return nil, nil, err
+				}
+			}
+		}
+		rate := pc.resolveRateOf(overrides, owner, r.OwnerUserId, r.SiteId, derefStr(r.ChannelType), r.ModelName)
+		if ratesOf[owner] == nil {
+			ratesOf[owner] = make(map[string]float64)
+		}
+		ratesOf[owner][rateSnapshotVersionKey] = 2
+		ratesOf[owner][key] = rate
+		modelsOf := billOf[owner]
+		if modelsOf == nil {
+			modelsOf = make(map[string]*settleItemAgg)
+			billOf[owner] = modelsOf
+		}
+		agg := modelsOf[r.ModelName]
+		if agg == nil {
+			agg = &settleItemAgg{}
+			modelsOf[r.ModelName] = agg
+		}
+		agg.usage += usage
+		// 金额按组量化（与用量同法）：浮点积先落六位再累加，累加序（SQL
+		// GROUP BY 的行序无保证）不再影响终值——重算同数据同结果的数值前
+		// 提对金额也成立，billUnchanged 的精确等值比较才有根基。
+		agg.amount += quantize6(usage * rate)
+		logRows[owner] += r.Cnt
+	}
+	return finalizeSettleBill(billOf, logRows, ratesOf), pc.mergedSubs, nil
+}
+
+// ruleRateKey 是推送规则折扣查表的键（站点 × 渠道分类）。
+type ruleRateKey struct {
+	site        int64
+	channelType string
+}
+
+// settleContext 是一次出账聚合共用的主体与价格装载：出账主体归并链（子
+// 账号 → 创建者）、可出账供应商集合、折扣分组与推送规则查表。两条计算
+// 路径（方式1日志明细 computeDay / 方式2收盘差值 computeQuotaDeltaDay）
+// 共用同一份装载——口径一处收口，改任何一档两边同时生效。
+type settleContext struct {
+	billOwnerOf  map[int]int  // 原始消耗者 → 出账主体（归并后）
+	supplierSet  map[int]bool // 可出账主体集合（归并后的最终持账人）
+	profGroups   map[int]int  // 原始消耗者 → 折扣分组（0 = 未绑定；折扣按消耗者自己的组取价）
+	mergedSubs   []int        // 被归并的子账号（重算日清幽灵账用，见 pruneSubBills）
+	groupEnabled map[int]bool
+	// groupRate: 折扣分组 → 渠道类型 → 模型 → 折扣（第一优先级）
+	groupRate map[int]map[string]map[string]float64
+	// rateOf: (站点, 渠道分类) → 模型 → 折扣（第二优先级；键集兼作方式2
+	// 的候选模型清单来源）
+	rateOf map[ruleRateKey]map[string]float64
+}
+
+// loadSettleContext 装载出账主体与折扣链（两条计算路径共用）。ownerIds
+// 是本轮参与聚合的**原始消耗者**集合（方式1 = 日志提交者；方式2 = 渠道
+// 成员密钥的提交者）。
+func (e *Settlements) loadSettleContext(ctx context.Context, ownerIds []int) (*settleContext, error) {
+	pc := &settleContext{
+		billOwnerOf:  make(map[int]int, len(ownerIds)),
+		supplierSet:  make(map[int]bool, len(ownerIds)),
+		profGroups:   make(map[int]int, len(ownerIds)),
+		mergedSubs:   make([]int, 0, 2),
+		groupEnabled: make(map[int]bool),
+		groupRate:    make(map[int]map[string]map[string]float64),
+		rateOf:       make(map[ruleRateKey]map[string]float64),
+	}
 	// 出账主体归并：子供应商（portal_sub / LevelSub）的消耗不单独出账——
 	// 沿 sys_user.create_by 链并入创建者名下（两跳装载，环/缺档护栏）。
 	// 创建者不可出账（平台号/无工作台角色）时保持子账号自账——宁多算不丢
 	// 账；折扣仍按消耗发生者自己的档案分组算价，再并进创建者的账单。
 	profLevels := make(map[int]int, len(ownerIds))
-	profGroups := make(map[int]int, len(ownerIds))
 	var profs []struct {
 		UserId          int
 		Level           int
@@ -613,11 +779,11 @@ func (e *Settlements) computeDay(ctx context.Context, start, end int64, override
 		Where("user_id IN ?", ownerIds).
 		Select("user_id, level, discount_group_id").Scan(&profs).Error; err != nil {
 		e.Log.Errorf("nasub settlement profile groups: %s", err)
-		return nil, nil, err
+		return nil, err
 	}
 	for i := range profs {
 		profLevels[profs[i].UserId] = profs[i].Level
-		profGroups[profs[i].UserId] = profs[i].DiscountGroupId
+		pc.profGroups[profs[i].UserId] = profs[i].DiscountGroupId
 	}
 	createBy := make(map[int]int, len(ownerIds))
 	roles := make(map[int]string, len(ownerIds))
@@ -640,7 +806,7 @@ func (e *Settlements) computeDay(ctx context.Context, start, end int64, override
 			Select("u.user_id AS user_id, u.create_by AS create_by, r.role_key AS role_key").
 			Scan(&us).Error; err != nil {
 			e.Log.Errorf("nasub settlement user meta: %s", err)
-			return nil, nil, err
+			return nil, err
 		}
 		next := make([]int, 0, len(us))
 		for _, u := range us {
@@ -674,7 +840,7 @@ func (e *Settlements) computeDay(ctx context.Context, start, end int64, override
 			Where("user_id IN ?", chainIds).
 			Select("user_id, level").Scan(&chainProfs).Error; err != nil {
 			e.Log.Errorf("nasub settlement chain profiles: %s", err)
-			return nil, nil, err
+			return nil, err
 		}
 		for i := range chainProfs {
 			profLevels[chainProfs[i].UserId] = chainProfs[i].Level
@@ -684,10 +850,8 @@ func (e *Settlements) computeDay(ctx context.Context, start, end int64, override
 		return (roles[id] == models.RoleKeyPortal || roles[id] == models.RoleKeyPortalMaster) &&
 			profLevels[id] != models.LevelSub
 	}
-	billOwnerOf := make(map[int]int, len(ownerIds))
 	billOwnerIds := make([]int, 0, len(ownerIds))
 	boSeen := make(map[int]bool, len(ownerIds))
-	mergedSubs := make([]int, 0, 2) // 被归并的子账号（重算日清其旧口径未结账）
 	for _, o := range ownerIds {
 		cur := o
 		visited := map[int]bool{cur: true}
@@ -699,9 +863,9 @@ func (e *Settlements) computeDay(ctx context.Context, start, end int64, override
 			visited[cb] = true
 			cur = cb
 		}
-		billOwnerOf[o] = cur
+		pc.billOwnerOf[o] = cur
 		if cur != o {
-			mergedSubs = append(mergedSubs, o)
+			pc.mergedSubs = append(pc.mergedSubs, o)
 		}
 		if !boSeen[cur] {
 			boSeen[cur] = true
@@ -721,14 +885,10 @@ func (e *Settlements) computeDay(ctx context.Context, start, end int64, override
 			[]string{models.RoleKeyPortal, models.RoleKeyPortalMaster}, models.LevelSub, models.RoleKeyPortalSub).
 		Pluck("u.user_id", &supplierIds).Error; err != nil {
 		e.Log.Errorf("nasub settlement suppliers: %s", err)
-		return nil, nil, err
+		return nil, err
 	}
-	supplierSet := make(map[int]bool, len(supplierIds))
 	for _, id := range supplierIds {
-		supplierSet[id] = true
-	}
-	if len(supplierSet) == 0 {
-		return map[int]*settleBillData{}, nil, nil
+		pc.supplierSet[id] = true
 	}
 
 	// 折扣分组：按**消耗发生者**（归并前的原始用户）档案绑定的组取价——
@@ -739,24 +899,21 @@ func (e *Settlements) computeDay(ctx context.Context, start, end int64, override
 	gids := make([]int, 0, len(ownerIds))
 	gidSeen := make(map[int]bool, len(ownerIds))
 	for _, o := range ownerIds {
-		if g := profGroups[o]; g > 0 && !gidSeen[g] {
+		if g := pc.profGroups[o]; g > 0 && !gidSeen[g] {
 			gidSeen[g] = true
 			gids = append(gids, g)
 		}
 	}
-	groupEnabled := make(map[int]bool, len(gids))
-	// groupRate: 组 → 渠道类型 → 模型 → 折扣
-	groupRate := make(map[int]map[string]map[string]float64, len(gids))
 	if len(gids) > 0 {
 		var grows []models.DiscountGroup
 		if err := e.Orm.WithContext(ctx).Where("id IN ?", gids).Find(&grows).Error; err != nil {
 			e.Log.Errorf("nasub settlement discount groups: %s", err)
-			return nil, nil, err
+			return nil, err
 		}
 		enabledGids := make([]int, 0, len(grows))
 		for i := range grows {
 			if grows[i].Enabled {
-				groupEnabled[grows[i].Id] = true
+				pc.groupEnabled[grows[i].Id] = true
 				enabledGids = append(enabledGids, grows[i].Id)
 			}
 		}
@@ -764,13 +921,13 @@ func (e *Settlements) computeDay(ctx context.Context, start, end int64, override
 			var items []models.DiscountGroupItem
 			if err := e.Orm.WithContext(ctx).Where("group_id IN ?", enabledGids).Find(&items).Error; err != nil {
 				e.Log.Errorf("nasub settlement discount group items: %s", err)
-				return nil, nil, err
+				return nil, err
 			}
 			for i := range items {
-				byType := groupRate[items[i].GroupId]
+				byType := pc.groupRate[items[i].GroupId]
 				if byType == nil {
 					byType = make(map[string]map[string]float64)
-					groupRate[items[i].GroupId] = byType
+					pc.groupRate[items[i].GroupId] = byType
 				}
 				byModel := byType[items[i].ChannelType]
 				if byModel == nil {
@@ -789,131 +946,44 @@ func (e *Settlements) computeDay(ctx context.Context, start, end int64, override
 	var rules []models.SitePushRule
 	if err := e.Orm.WithContext(ctx).Find(&rules).Error; err != nil {
 		e.Log.Errorf("nasub settlement rules: %s", err)
-		return nil, nil, err
+		return nil, err
 	}
-	type rateKey struct {
-		site        int64
-		channelType string
-	}
-	rateOf := make(map[rateKey]map[string]float64, len(rules))
 	for i := range rules {
-		key := rateKey{site: int64(rules[i].SiteId), channelType: rules[i].ChannelType}
-		lines := rateOf[key]
+		key := ruleRateKey{site: int64(rules[i].SiteId), channelType: rules[i].ChannelType}
+		lines := pc.rateOf[key]
 		if lines == nil {
 			lines = make(map[string]float64)
-			rateOf[key] = lines
+			pc.rateOf[key] = lines
 		}
 		for _, line := range parseRuleModels(rules[i].Models) {
 			lines[line.Model] = line.Rate
 		}
 	}
+	return pc, nil
+}
 
-	// 累计：供应商 → 模型 → (用量, 金额, 行数)。用量按站点换算单位折算
-	// （≤0 兜 new-api 默认 500000，与请求日志页同口径）。
-	type itemAgg struct {
-		usage  float64
-		amount float64
+// resolveRateOf 是四档折扣链的单价解析（两路径共用）：账单快照 override
+// （已出账单沿用出账时折扣）→ 用户折扣分组（消耗发生者的档案绑定，组启
+// 用才参与）→ 推送规则 → 面值 1。
+func (pc *settleContext) resolveRateOf(overrides map[int]map[string]float64, billOwner, rawOwner int, siteId int64, channelType, modelName string) float64 {
+	key := rateKeyOf(siteId, channelType, modelName)
+	if rawOwner != billOwner {
+		key = fmt.Sprintf("u%d:%s", rawOwner, key)
 	}
-	billOf := make(map[int]map[string]*itemAgg)
-	logRows := make(map[int]int64)
-	ratesOf := make(map[int]map[string]float64)
-	for i := range rows {
-		r := &rows[i]
-		// 出账主体归并：子账号的消耗记到创建者名下（折扣仍按消耗者自己的
-		// 分组取价——见上方 profGroups）。
-		owner := billOwnerOf[r.OwnerUserId]
-		if !supplierSet[owner] {
-			continue
-		}
-		unit := r.QuotaPerUnit
-		if unit <= 0 {
-			unit = 500000
-		}
-		usage := quantize6(float64(r.Quota) / unit)
-		// 单价四档：账单快照（已出账单沿用出账时折扣）→ 用户折扣分组（按
-		// 消耗发生者的档案绑定取价，组启用才参与，组内查不到落下一级）→
-		// 推送规则（行启停不参与）→ 面值 1。用到的键（含面值命中）记进
-		// ratesOf——后来才配的折扣不追溯已出账单。
-		key := rateKeyOf(r.SiteId, derefStr(r.ChannelType), r.ModelName)
-		if owner != r.OwnerUserId {
-			key = fmt.Sprintf("u%d:%s", r.OwnerUserId, key)
-			// A legacy merged snapshot cannot tell whose price survived the
-			// overwrite. Preserve the existing bill until explicitly repriced.
-			if _, exists := overrides[owner][key]; !exists && overrides[owner] != nil && overrides[owner][rateSnapshotVersionKey] < 2 {
-				if _, ambiguous := overrides[owner][rateKeyOf(r.SiteId, derefStr(r.ChannelType), r.ModelName)]; ambiguous {
-					err := fmt.Errorf("legacy merged rate snapshot for supplier %d lacks source account %d; explicit repricing is required", owner, r.OwnerUserId)
-					e.errorf("nasub settlement snapshot: %s", err)
-					return nil, nil, err
-				}
-			}
-		}
-		rate := 1.0
-		if v, ok := overrides[owner][key]; ok {
-			rate = v
-		} else {
-			resolved := false
-			if g := profGroups[r.OwnerUserId]; g > 0 && groupEnabled[g] {
-				if v, ok := groupRate[g][derefStr(r.ChannelType)][r.ModelName]; ok {
-					rate, resolved = v, true
-				}
-			}
-			if !resolved {
-				if lines := rateOf[rateKey{site: r.SiteId, channelType: derefStr(r.ChannelType)}]; lines != nil {
-					if v, ok := lines[r.ModelName]; ok {
-						rate = v
-					}
-				}
-			}
-		}
-		if ratesOf[owner] == nil {
-			ratesOf[owner] = make(map[string]float64)
-		}
-		ratesOf[owner][rateSnapshotVersionKey] = 2
-		ratesOf[owner][key] = rate
-		modelsOf := billOf[owner]
-		if modelsOf == nil {
-			modelsOf = make(map[string]*itemAgg)
-			billOf[owner] = modelsOf
-		}
-		agg := modelsOf[r.ModelName]
-		if agg == nil {
-			agg = &itemAgg{}
-			modelsOf[r.ModelName] = agg
-		}
-		agg.usage += usage
-		// 金额按组量化（与用量同法）：浮点积先落六位再累加，累加序（SQL
-		// GROUP BY 的行序无保证）不再影响终值——重算同数据同结果的数值前
-		// 提对金额也成立，billUnchanged 的精确等值比较才有根基。
-		agg.amount += quantize6(usage * rate)
-		logRows[owner] += r.Cnt
+	if v, ok := overrides[billOwner][key]; ok {
+		return v
 	}
-
-	// 收口成账单数据：明细按模型名排序、逐项量化（Σ量化明细 = 账单合计，
-	// 重算同数据同结果）。
-	out := make(map[int]*settleBillData, len(billOf))
-	for supplier, modelsOf := range billOf {
-		names := make([]string, 0, len(modelsOf))
-		for name := range modelsOf {
-			names = append(names, name)
+	if g := pc.profGroups[rawOwner]; g > 0 && pc.groupEnabled[g] {
+		if v, ok := pc.groupRate[g][channelType][modelName]; ok {
+			return v
 		}
-		sort.Strings(names)
-		data := &settleBillData{rows: logRows[supplier], rates: ratesOf[supplier]}
-		for _, name := range names {
-			agg := modelsOf[name]
-			usage := quantize6(agg.usage)
-			amount := quantize6(agg.amount)
-			data.items = append(data.items, models.SettlementBillItem{
-				ModelName: name, UsageUsd: usage, AmountUsd: amount,
-				Rate: quantize6(rateOfBill(amount, usage)),
-			})
-			data.usage += usage
-			data.amount += amount
-		}
-		data.usage = quantize6(data.usage)
-		data.amount = quantize6(data.amount)
-		out[supplier] = data
 	}
-	return out, mergedSubs, nil
+	if lines := pc.rateOf[ruleRateKey{site: siteId, channelType: channelType}]; lines != nil {
+		if v, ok := lines[modelName]; ok {
+			return v
+		}
+	}
+	return 1.0
 }
 
 // writeBill 写一家一天的账（幂等）：与库内现存值完全一致则不写（updated_at

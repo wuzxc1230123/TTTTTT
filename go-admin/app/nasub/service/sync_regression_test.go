@@ -482,9 +482,9 @@ func TestSyncRegressionUnfinishedPageBlocksSettlementAndBackfill(t *testing.T) {
 	if err := db.Model(&models.Site{}).Where("id = ?", 1).Update("enabled", false).Error; err != nil {
 		t.Fatal(err)
 	}
-	lag, ok := settlementsSvc(db).laggingSites(context.Background(), end)
-	if !ok || len(lag) != 1 || lag[0] != 1 {
-		t.Fatalf("unfinished page was considered ready: %v %v", lag, ok)
+	logLag, _, ok := settlementsSvc(db).laggingSites(context.Background(), "2026-12-08", end)
+	if !ok || len(logLag) != 1 || logLag[0] != 1 {
+		t.Fatalf("unfinished page was considered ready: %v %v", logLag, ok)
 	}
 	if _, err := siteSvc(db).BackfillLogs(context.Background(), 1, end-1); err == nil {
 		t.Fatal("manual backfill replaced an active pagination checkpoint")

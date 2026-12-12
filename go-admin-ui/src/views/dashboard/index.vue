@@ -1,6 +1,6 @@
 <template>
   <div class="dashboard-container">
-    <!-- 控制台 = 平台数据看板：worker 写好的平台级缓存包，页面只读缓存 -->
+    <!-- 控制台 = 本地数据统计：后端现查本地库，不再同步远方站点 -->
     <div class="board-header">
       <h2 class="board-title">{{ $t('dashboard.board.title') }}</h2>
       <p class="board-desc">{{ $t('dashboard.board.desc') }}</p>
@@ -13,9 +13,9 @@
 import BoardPanel from './board/BoardPanel.vue'
 
 /**
- * The home page: the platform data board (classic mode). Its numbers come
- * from the backend's cached package (the worker syncs the sites on a timer;
- * the page only ever reads that cache), refreshed by a versioned poll inside
+ * The home page: the local statistics board (classic mode). Its numbers are
+ * computed from the local tables on read (supply keys + request logs landed
+ * by the log sync; no remote site calls), refreshed by a plain poll inside
  * BoardPanel.
  */
 defineOptions({ name: 'Dashboard' })

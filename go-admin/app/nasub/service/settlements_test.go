@@ -33,6 +33,7 @@ func settlementsDB(t *testing.T) *gorm.DB {
 		&models.SettlementBill{}, &models.SettlementBillItem{},
 		&models.SettlementOrder{}, &models.SettlementOrderItem{},
 		&models.SettlementReconcile{},
+		&models.SiteQuotaDay{},
 		&models.DiscountGroup{}, &models.DiscountGroupItem{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)

@@ -169,6 +169,12 @@ func (e *KeyLogSync) sitesWithChannels(ctx context.Context) []models.Site {
 	}
 	active := make([]models.Site, 0, len(sites))
 	for i := range sites {
+		// 模块门控（2026-12-12）：未勾「日志读取」的站点不进同步舰队——
+		// 日志 API 不在该站点的启用范围（勾选即能力面），游标与欠账保持
+		// 原状，重新勾选后从既有游标续跑。
+		if !models.ParseSiteModules(sites[i].Modules)[models.SiteModuleLogRead] {
+			continue
+		}
 		var live int64
 		if err := e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
 			Where("site_id = ? AND newapi_channel_id IS NOT NULL AND abandoned = false AND remote_deleted = false AND state_read_status <> ?",

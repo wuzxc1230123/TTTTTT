@@ -96,7 +96,7 @@ func (e *Sites) Create(ctx context.Context, c dto.SiteControl, by int, byName st
 	if err := client.SetProxy(row.Proxy); err != nil {
 		return nil, err
 	}
-	if err := client.Ping(ctx); err != nil {
+	if err := siteSaveProbe(ctx, client, models.ParseSiteModules(row.Modules)); err != nil {
 		return nil, probeFail(err)
 	}
 	// 插入与凭据密封同一事务：AAD 绑定行号位 site:<id>:credential，凭据
@@ -152,6 +152,26 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 	}
 	name := strings.TrimSpace(c.Name)
 	platformSwitched := c.Platform != "" && c.Platform != row.Platform
+	// 结算方式建站选定（2026-12-12）：修改带不同值显式拒绝——差值结算的
+	// 基线（首日收盘）与日志结算的游标是两套时间轴，半路切换口径不清；
+	// 换方式须删站重加。留空 = 不改。
+	if c.SettleMode != "" && c.SettleMode != row.SettleMode {
+		return 0, verrf("结算方式建站后不可变更，请删除站点后重新添加")
+	}
+	// 模块勾选：未提交（nil）保持原值；提交则按白名单校验并复核结算方式
+	// 的硬约束（log 必含日志读取、quota_daily 必含渠道读取）——约束按生效
+	// 方式复核（表单带新值用新值，方式本就不可改所以两者一致）。
+	var modules []string
+	if c.Modules != nil {
+		effectiveMode := row.SettleMode
+		if c.SettleMode != "" {
+			effectiveMode = c.SettleMode
+		}
+		var nerr error
+		if modules, nerr = normalizeSiteModulesFor(effectiveMode, c.Modules); nerr != nil {
+			return 0, nerr
+		}
+	}
 	// 地址是否动了：动了就必须同时给新凭据。类型切换同理——旧凭据对新
 	// 形态没有意义，留着只会让下次复用踩空。
 	hasCred := siteHasCredential(c)
@@ -185,7 +205,15 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 		if err != nil {
 			return 0, err
 		}
-		if err := client.Ping(ctx); err != nil {
+		// 探测分流按生效后的模块面（本次提交的勾选优先，未提交沿用原值）。
+		mods := models.ParseSiteModules(row.Modules)
+		if modules != nil {
+			mods = make(map[string]bool, len(modules))
+			for _, m := range modules {
+				mods[m] = true
+			}
+		}
+		if err := siteSaveProbe(ctx, client, mods); err != nil {
 			return 0, probeFail(err)
 		}
 		sealed, err := sealCredential(box, id, "credential", cred)
@@ -210,6 +238,13 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 		}
 		if platformSwitched {
 			updates["platform"] = effectivePlatform
+		}
+		if modules != nil {
+			raw, merr := json.Marshal(modules)
+			if merr != nil {
+				return 0, merr
+			}
+			updates["modules"] = string(raw)
 		}
 		if baseUrl != row.BaseUrl {
 			// 地址变更 = 旧站的一切事实对新站无效（全量审计 2026-12-11
@@ -239,6 +274,13 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 	updates := map[string]interface{}{
 		"name": name, "base_url": baseUrl,
 		"update_by": by, "updated_name": byName,
+	}
+	if modules != nil {
+		raw, merr := json.Marshal(modules)
+		if merr != nil {
+			return 0, merr
+		}
+		updates["modules"] = string(raw)
 	}
 	if baseUrl != row.BaseUrl {
 		updates["groups_json"] = ""
@@ -324,6 +366,11 @@ func (e *Sites) applyUpdateWithOwnershipReset(ctx context.Context, id int, updat
 		// 日志游标：旧站的时间轴/日志 id 序列对新站无效，整行删掉由同步
 		// 舰队重建（OnConflict bootstrap）
 		if err := tx.Where("site_id = ?", id).Delete(&models.KeyLogCursor{}).Error; err != nil {
+			return err
+		}
+		// 方式2收盘读数：旧站的累计值时间轴对新站无效（基线随换址作废，
+		// 重建后从新地址的首轮快照起算），硬删
+		if err := tx.Where("site_id = ?", id).Delete(&models.SiteQuotaDay{}).Error; err != nil {
 			return err
 		}
 		// 对账读数：旧站的对比值对新站是误导（diff 永远假红），硬删
@@ -483,7 +530,7 @@ func (e *Sites) Test(ctx context.Context, id int) error {
 	if err != nil {
 		return err
 	}
-	if err := client.Ping(ctx); err != nil {
+	if err := siteSaveProbe(ctx, client, models.ParseSiteModules(row.Modules)); err != nil {
 		return probeFail(err)
 	}
 	return nil
@@ -515,7 +562,8 @@ func (e *Sites) Probe(ctx context.Context, id int) (*newapi.ProbeReport, error) 
 	if err := client.SetProxy(row.Proxy); err != nil {
 		return nil, err
 	}
-	report := client.StreamProbe(ctx, func(platform.ProbeResult) {})
+	modules := siteEnabledModules(row)
+	report := client.StreamProbe(ctx, modules, func(platform.ProbeResult) {})
 	logProbeVerdicts(e.Log, row.Id, report)
 	return report, nil
 }
@@ -602,14 +650,15 @@ func (e *Sites) StartProbe(ctx context.Context, id int) (string, *newapi.ProbeRe
 		}
 	}
 	probeId := fmt.Sprintf("%d-%d", row.Id, time.Now().UnixNano())
-	job := &probeJob{siteId: row.Id, report: client.ProbeSkeleton(), started: time.Now()}
+	modules := siteEnabledModules(row)
+	job := &probeJob{siteId: row.Id, report: client.ProbeSkeleton(modules), started: time.Now()}
 	probeJobs.m[probeId] = job
 	probeJobs.mu.Unlock()
 
 	// 探测脱离请求生命周期：请求一返回 goroutine 继续跑（130s 上界由
 	// StreamProbe 自己的整轮预算封顶）。
 	go func() {
-		report := client.StreamProbe(context.Background(), job.set)
+		report := client.StreamProbe(context.Background(), modules, job.set)
 		job.finish(report)
 		logProbeVerdicts(e.Log, row.Id, report)
 	}()
@@ -651,7 +700,8 @@ func logProbeVerdicts(log *logger.Helper, siteId int, report *newapi.ProbeReport
 
 // ---- 组装与校验 ----
 
-// buildRow 校验表单并组装新站点行（Create 专用）。
+// buildRow 校验表单并组装新站点行（Create 专用）：结算方式与模块勾选在
+// 此定档——方式白名单、模块白名单、方式↔模块硬约束一次收口。
 func (e *Sites) buildRow(c dto.SiteControl, by int, byName string) (*models.Site, *siteCredential, error) {
 	name := strings.TrimSpace(c.Name)
 	if name == "" || len([]rune(name)) > siteNameMax {
@@ -659,6 +709,17 @@ func (e *Sites) buildRow(c dto.SiteControl, by int, byName string) (*models.Site
 	}
 	if !models.ValidPlatform(c.Platform) {
 		return nil, nil, verrf("平台类型不在支持范围")
+	}
+	settleMode := c.SettleMode
+	if settleMode == "" {
+		settleMode = models.SettleModeLog // 缺省 = 日志结算（现行口径，与列默认一致）
+	}
+	if !models.ValidSettleMode(settleMode) {
+		return nil, nil, verrf("结算方式不在支持范围")
+	}
+	modules, err := normalizeSiteModulesFor(settleMode, c.Modules)
+	if err != nil {
+		return nil, nil, err
 	}
 	baseUrl := NormalizeBaseUrl(c.BaseUrl)
 	if err := ValidateBaseUrl(baseUrl); err != nil {
@@ -668,11 +729,89 @@ func (e *Sites) buildRow(c dto.SiteControl, by int, byName string) (*models.Site
 	if err != nil {
 		return nil, nil, err
 	}
+	modulesJSON, err := json.Marshal(modules)
+	if err != nil {
+		return nil, nil, err
+	}
 	row := &models.Site{
 		Name: name, BaseUrl: baseUrl, Platform: c.Platform, Enabled: true,
+		Modules: string(modulesJSON), SettleMode: settleMode,
 		CreateBy: by, UpdateBy: by, UpdatedName: byName, Version: 1,
 	}
 	return row, cred, nil
+}
+
+// normalizeSiteModulesFor 校验模块勾选并复核结算方式的硬约束：log 必含
+// 日志读取（日志结算是按日志明细算的）、quota_daily 必含渠道读取（收盘
+// 差值靠渠道清单快照）。空勾选 = 全开。
+func normalizeSiteModulesFor(settleMode string, in []string) ([]string, error) {
+	if len(in) == 0 {
+		return append([]string(nil), models.SiteModules...), nil // 空勾选 = 全开
+	}
+	modules, err := models.NormalizeSiteModules(in)
+	if err != nil {
+		return nil, verrf("模块勾选不在支持范围")
+	}
+	// 结算方式的最低接口组合（用户口径 2026-12-12）：两种方式都必含分组；
+	// 方式1 必含日志读取、方式2 必含渠道读取。修改渠道/禁用启用/状态回读
+	// 不在最低组合——站点不支持时相应功能降级，不挡推送与结算。
+	missing := make([]string, 0, 2)
+	for _, m := range models.SiteModulesRequiredBySettleMode(settleMode) {
+		found := false
+		for _, got := range modules {
+			if got == m {
+				found = true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, m)
+		}
+	}
+	if len(missing) > 0 {
+		names := make([]string, 0, len(missing))
+		for _, m := range missing {
+			names = append(names, siteModuleLabel(m))
+		}
+		return nil, verrf("「%s」模块不可取消勾选：该结算方式的最低接口组合依赖它", strings.Join(names, "」「"))
+	}
+	return modules, nil
+}
+
+// siteModuleLabel 模块键的用户面名称（校验文案用）。
+func siteModuleLabel(m string) string {
+	switch m {
+	case models.SiteModuleLogRead:
+		return "日志读取"
+	case models.SiteModuleStateRead:
+		return "渠道读取"
+	case models.SiteModuleCatalog:
+		return "分组（模型目录）"
+	}
+	return m
+}
+
+// siteEnabledModules 站点启用的可选模块键列表（探针过滤入参）：按白名单
+// 序输出，未勾选组不进计划。
+func siteEnabledModules(row models.Site) []string {
+	enabled := models.ParseSiteModules(row.Modules)
+	out := make([]string, 0, len(models.SiteModules))
+	for _, m := range models.SiteModules {
+		if enabled[m] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// siteSaveProbe 保存/测试时的现场探测分流：渠道读取模块启用时 Ping（读
+// 渠道——推送前链路的真验证），未启用改走 PingAuth（认证轻探测：读渠道
+// 不在该站点的启用范围，不越权调用）。
+func siteSaveProbe(ctx context.Context, client platform.SiteAPI, mods map[string]bool) error {
+	if mods[models.SiteModuleStateRead] {
+		return client.Ping(ctx)
+	}
+	return client.PingAuth(ctx)
 }
 
 // buildCredential 按平台类型收敛凭据形态：token 必填；login 账号密码均必填。
@@ -916,9 +1055,11 @@ func siteViews(rows []models.Site) []dto.SiteView {
 }
 
 func siteView(r models.Site) dto.SiteView {
+	enabled := siteEnabledModules(r)
 	return dto.SiteView{
 		Id: r.Id, Name: r.Name, BaseUrl: r.BaseUrl, Platform: r.Platform,
 		Enabled: r.Enabled, CredentialSet: len(r.Credential) > 0,
+		SettleMode: r.SettleMode, Modules: enabled,
 		UpdatedAt: r.UpdatedAt.Unix(), UpdatedName: r.UpdatedName,
 	}
 }

@@ -675,6 +675,15 @@ func (c *Client) Ping(ctx context.Context) error {
 	return err
 }
 
+// PingAuth verifies the credential authenticates via the lightest authed
+// read（GET /api/user/self，登录账号自身资料，不沾任何可选模块的语义）：
+// 站点未勾「渠道读取」模块时的保存探测——读渠道不在启用范围，凭据验证
+// 收敛到认证本身。
+func (c *Client) PingAuth(ctx context.Context) error {
+	_, err := c.do(ctx, http.MethodGet, "/api/user/self", nil)
+	return err
+}
+
 // Groups lists the group names the account can attach channels to——推送规
 // 则的上游分组选项来源：**只要「该账号可用的分组」**（2026-12-11 用户口径
 // 统一：不取站点全量）。GET /api/user/self/groups（profile:read scope，
