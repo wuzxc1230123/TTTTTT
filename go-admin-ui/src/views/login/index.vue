@@ -1,19 +1,34 @@
 <template>
   <div class="login-page">
-    <lang-select id="lang-select" class="lang-switch" />
+    <!-- 左：深色科技叙事面板——slate 底、发光网格、粒子网、HUD 角标与状态行 -->
+    <section class="brand-pane">
+      <particle-field variant="dark" />
 
-    <!-- 粒子背板：科技感的动层，铺在网格与光斑之上、舞台之下 -->
-    <particle-field />
+      <!-- HUD 四角括号：锚定面板边缘的仪表台语气，纯装饰 -->
+      <div class="brand-frame" aria-hidden="true">
+        <i class="corner corner-tl" />
+        <i class="corner corner-tr" />
+        <i class="corner corner-bl" />
+        <i class="corner corner-br" />
+      </div>
 
-    <div class="login-stage">
-      <!-- 品牌区：桌面在表单左侧讲述「这是什么」，窄屏折到表单上方 -->
-      <section class="brand-pane">
+      <div class="brand-inner">
         <div class="brand-logo">AI</div>
         <div class="brand-copy">
           <h1 class="brand-title">{{ appName }}</h1>
           <p class="brand-subtitle">{{ $t('login.subtitle') }}</p>
         </div>
-      </section>
+        <!-- 装饰性状态行：等宽字体的遥测语气，aria-hidden 不进可读树 -->
+        <div class="brand-status" aria-hidden="true">
+          <span class="status-dot" />
+          <span class="status-text">SYSTEM ONLINE</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 右：浅色表单区——锚定令牌铺底 + 蓝图网格，白玻璃卡承载表单 -->
+    <section class="form-pane">
+      <lang-select id="lang-select" class="lang-switch" />
 
       <!-- 表单面板（.login-card 类名是 e2e 契约，改名先改测试） -->
       <section class="login-card">
@@ -95,7 +110,7 @@
           <p class="login-tip">{{ $t('login.forgotPassword') }}</p>
         </el-form>
       </section>
-    </div>
+    </section>
   </div>
 </template>
 
@@ -220,21 +235,175 @@ export default {
 </script>
 
 <style lang="scss" scoped>
-// 晨光底色：冷白渐变铺底，品牌双色（青/蓝）径向光斑给浅面注入活力，
-// ::before 画蓝图网格（中心淡出）。动层交给 ParticleField 的粒子网。
-// 装饰全部在背景层与独立组件里，表单结构零耦合；reduced-motion 下
-// 粒子静止、动画全停。
+// 双色分屏：左侧深色 slate 科技叙事面板（网格 + 粒子网 + HUD 装饰），
+// 右侧浅色锚定面铺底、白玻璃卡承载表单。深色面板的底色是登录页局部
+// 值（中性 slate，刻意避开 --ga-navy 海军蓝）；浅色一侧读 --ga-anchor
+// 锚定令牌。装饰全部在背景层与独立组件里，表单结构零耦合；
+// reduced-motion 下粒子静止、动画全停。
 .login-page {
   min-height: 100%;
   display: flex;
+  overflow: hidden;
+}
+
+.lang-switch {
+  position: absolute;
+  top: 16px;
+  right: 24px;
+  z-index: 10;
+}
+
+// ── 左面板：深色科技叙事 ────────────────────────────────────────────
+// slate 渐变打底，网格与双色辉光作装饰层，粒子网在内容之下流动。
+.brand-pane {
+  position: relative;
+  flex: 0 0 50%;
+  min-width: 420px;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  background: linear-gradient(168deg, #101b2c 0%, #0a1220 100%);
+
+  // 发光网格：白线 24px 方格，径向蒙版让内容区可见、边缘淡出——
+  // 边缘交给 HUD 角括号锚定
+  &::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(rgba(255, 255, 255, 0.05) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.05) 1px, transparent 1px);
+    background-size: 24px 24px;
+    -webkit-mask-image: radial-gradient(ellipse 90% 80% at 30% 45%, #000 0%, transparent 78%);
+    mask-image: radial-gradient(ellipse 90% 80% at 30% 45%, #000 0%, transparent 78%);
+    pointer-events: none;
+  }
+
+  // 双色辉光：青光在品牌区上方、蓝光沉在右下角，深底上替代光斑
+  &::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(ellipse 55% 45% at 22% 16%, rgba(0, 169, 179, 0.20) 0%, transparent 70%),
+      radial-gradient(ellipse 50% 42% at 84% 82%, rgba(62, 164, 236, 0.16) 0%, transparent 70%);
+    pointer-events: none;
+  }
+}
+
+// HUD 四角括号：青色发丝线，描出仪表台的取景框
+.brand-frame {
+  position: absolute;
+  inset: 18px;
+  pointer-events: none;
+
+  .corner {
+    position: absolute;
+    width: 26px;
+    height: 26px;
+    border: 0 solid rgba(0, 169, 179, 0.55);
+  }
+
+  .corner-tl { top: 0; left: 0; border-top-width: 1px; border-left-width: 1px; }
+  .corner-tr { top: 0; right: 0; border-top-width: 1px; border-right-width: 1px; }
+  .corner-bl { bottom: 0; left: 0; border-bottom-width: 1px; border-left-width: 1px; }
+  .corner-br { bottom: 0; right: 0; border-bottom-width: 1px; border-right-width: 1px; }
+}
+
+.brand-inner {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  max-width: 460px;
+  padding: 48px clamp(40px, 6vw, 88px);
+}
+
+.brand-logo {
+  width: 60px;
+  height: 60px;
+  margin-bottom: 26px;
+  border-radius: 16px;
+  background: linear-gradient(135deg, var(--ga-accent), var(--ga-brand));
+  box-shadow: var(--ga-glow);
+  color: #fff;
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 60px;
+  text-align: center;
+}
+
+.brand-title {
+  margin: 0;
+  font-size: 34px;
+  font-weight: 700;
+  color: #fff;
+  letter-spacing: 3px;
+}
+
+// 标题下的一线品牌渐变：青色在深底上比浅底更亮一档
+.brand-title::after {
+  content: '';
+  display: block;
+  width: 46px;
+  height: 3px;
+  margin-top: 14px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, var(--ga-accent), rgba(0, 169, 179, 0));
+}
+
+.brand-subtitle {
+  margin: 12px 0 0;
+  font-size: 14px;
+  letter-spacing: 1px;
+  color: rgba(255, 255, 255, 0.62);
+}
+
+// 装饰状态行：等宽字体 + 青色脉冲点的遥测语气；只是氛围，不承载信息
+.brand-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 30px;
+  padding: 8px 14px;
+  border: 1px solid rgba(0, 169, 179, 0.28);
+  border-radius: 4px;
+  background: rgba(0, 169, 179, 0.06);
+  font-family: var(--ga-font-mono);
+  font-size: 11px;
+  letter-spacing: 0.22em;
+  color: rgba(255, 255, 255, 0.58);
+}
+
+.status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ga-accent);
+  box-shadow: 0 0 8px color-mix(in oklab, var(--ga-accent) 70%, transparent);
+  animation: status-pulse 2.4s ease-in-out infinite;
+}
+
+@keyframes status-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+
+// ── 右表单区：浅色锚定面 ────────────────────────────────────────────
+// 冷白渐变（--ga-anchor 锚定令牌）铺底，品牌双色径向光斑给浅面注入活力，
+// ::before 画蓝图网格（中心淡出）。表单卡独立于装饰层。
+.form-pane {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
   align-items: center;
   justify-content: center;
+  padding: 32px 24px;
   background:
     radial-gradient(ellipse 60% 50% at 18% 20%, rgba(0, 169, 179, 0.14) 0%, transparent 70%),
     radial-gradient(ellipse 50% 40% at 85% 75%, rgba(62, 164, 236, 0.18) 0%, transparent 70%),
-    linear-gradient(160deg, #f2f8fd 0%, #eef8f8 100%);
-  position: relative;
-  overflow: hidden;
+    linear-gradient(160deg, var(--ga-anchor) 0%, var(--ga-anchor-deep) 100%);
 
   // 蓝图网格：24px 方格，径向蒙版让中心格淡出，只保留视野边缘的图纸感
   &::before {
@@ -251,76 +420,8 @@ export default {
   }
 }
 
-.lang-switch {
-  position: absolute;
-  top: 16px;
-  right: 24px;
-  z-index: 10;
-}
-
-// 舞台：桌面左品牌右表单，间距随视口呼吸；窄屏折成单列
-.login-stage {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: clamp(48px, 7vw, 112px);
-  width: 100%;
-  padding: 32px 24px;
-}
-
-// ── 品牌区 ────────────────────────────────────────────────────────
-.brand-pane {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  max-width: 420px;
-  color: #1f2d3d;
-}
-
-.brand-logo {
-  width: 60px;
-  height: 60px;
-  margin-bottom: 22px;
-  border-radius: 16px;
-  background: linear-gradient(135deg, var(--ga-accent), var(--ga-brand));
-  box-shadow: var(--ga-glow);
-  color: #fff;
-  font-size: 28px;
-  font-weight: 700;
-  line-height: 60px;
-  text-align: center;
-}
-
-.brand-title {
-  margin: 0;
-  font-size: 30px;
-  font-weight: 700;
-  color: #1f2d3d;
-  letter-spacing: 3px;
-}
-
-// 标题下的一线品牌渐变：给标题和副标题之间一个结构锚点，不引入新内容
-.brand-title::after {
-  content: '';
-  display: block;
-  width: 44px;
-  height: 3px;
-  margin-top: 12px;
-  border-radius: 2px;
-  background: linear-gradient(90deg, var(--ga-accent), transparent);
-}
-
-.brand-subtitle {
-  margin: 12px 0 0;
-  font-size: 14px;
-  letter-spacing: 1px;
-  color: rgba(15, 30, 55, 0.6);
-}
-
 // ── 表单面板：白色玻璃卡 ───────────────────────────────────────────
-// 粒子网从卡后透过来被 blur 染成淡淡的色雾——玻璃感来自「看得见背后在动」。
+// 粒子网留在左侧深色面板里；这张卡靠锚定面网格与光斑衬出玻璃感。
 .login-card {
   position: relative;
   width: 400px;
@@ -352,7 +453,7 @@ export default {
   }
 
   // 品牌腰带：卡顶 3px 流动渐变（accent→brand→accent），整卡唯一的
-  // 持续 CSS 动画，是这张卡在粒子海里被记住的方式
+  // 持续 CSS 动画
   &::before {
     content: '';
     position: absolute;
@@ -372,18 +473,25 @@ export default {
   }
 }
 
-// 入场编排：品牌区先落，面板随后上浮，同一收势曲线（ease-out 轻落定）
-.brand-pane,
-.login-card {
-  animation: login-rise-in 0.8s var(--ga-ease-out) both;
-}
-
+// 入场编排：深色面板从左滑入，卡片随后上浮，同一收势曲线
 .brand-pane {
-  animation-delay: 0.05s;
+  animation: pane-slide-in 0.7s var(--ga-ease-out) both;
 }
 
 .login-card {
-  animation-delay: 0.18s;
+  animation: login-rise-in 0.8s var(--ga-ease-out) 0.15s both;
+}
+
+@keyframes pane-slide-in {
+  from {
+    opacity: 0;
+    transform: translateX(-36px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 @keyframes login-rise-in {
@@ -492,21 +600,33 @@ export default {
   color: #a3adb8;
 }
 
-// 窄屏：折成单列——品牌区缩成一行（logo + 文案），面板占满剩余宽度。
+// 窄屏：分屏折叠成上下——深色面板缩成顶部横向 band（logo + 文案一行），
+// 粒子与网格在 band 内继续，HUD 角括号与状态行让位；表单卡占满剩余宽度。
 // 手机端 e2e 断言此断点下无纵向滚动、提交按钮在视口内。
 @media (max-width: 860px) {
-  .login-stage {
+  .login-page {
     flex-direction: column;
-    gap: 22px;
-    padding: 24px 18px;
   }
 
   .brand-pane {
+    flex: none;
+    min-width: 0;
+    animation-name: login-rise-in;
+  }
+
+  .brand-frame,
+  .brand-status {
+    display: none;
+  }
+
+  .brand-inner {
     flex-direction: row;
     align-items: center;
     gap: 14px;
     max-width: 400px;
     width: 100%;
+    margin: 0 auto;
+    padding: 16px 20px;
   }
 
   .brand-logo {
@@ -517,6 +637,12 @@ export default {
     font-size: 20px;
     line-height: 44px;
     flex-shrink: 0;
+  }
+
+  // 标题/副标题收回一列，占满 logo 右侧的剩余宽度，长名自然换行
+  .brand-copy {
+    flex: 1;
+    min-width: 0;
   }
 
   .brand-title::after {
@@ -534,6 +660,15 @@ export default {
     font-size: 12px;
   }
 
+  .form-pane {
+    padding: 24px 18px;
+  }
+
+  .lang-switch {
+    top: 12px;
+    right: 16px;
+  }
+
   .login-card {
     padding: 28px 22px 20px;
   }
@@ -545,13 +680,14 @@ export default {
   }
 }
 
-// 降级出口：系统要求减弱动态效果时，腰带流光、入场动画全部静止；
-// 粒子场组件内部同样只画一帧静网。
+// 降级出口：系统要求减弱动态效果时，腰带流光、脉冲点、入场动画全部
+// 静止；粒子场组件内部同样只画一帧静网。
 @media (prefers-reduced-motion: reduce) {
 
-  .login-card::before,
   .brand-pane,
-  .login-card {
+  .login-card,
+  .login-card::before,
+  .status-dot {
     animation: none;
   }
 }

@@ -12,10 +12,21 @@ import { onBeforeUnmount, onMounted, ref } from 'vue'
  * 连线成网；指针作为临时节点加入网络，以更亮的连线呼应——「页面在回应
  * 你」才是科技感的来源，粒子本身只是介质。
  *
+ * variant 决定整体亮度档位：'light'（浅底，连线压到 0.18 作底噪）与
+ * 'dark'（深色面板，连线与粒子整体提亮，网络读得清但不喧宾）。
+ *
  * 色彩从设计令牌读取（--ga-accent / --ga-brand），与主题色同源换肤；
  * prefers-reduced-motion 只画一帧静网不跑循环；页面隐藏即停摆。粒子数
  * 与连线距离随画布面积缩放，4K 不会稀成星空，手机不会挤成噪点。
  */
+
+const props = withDefaults(
+  defineProps<{
+    /** 宿主底色档位：浅底用默认档，深色面板传 'dark' 提亮 */
+    variant?: 'light' | 'dark'
+  }>(),
+  { variant: 'light' }
+)
 
 /** 粒子间连线距离（px） */
 const LINK_DIST = 120
@@ -94,14 +105,20 @@ const draw = (): void => {
   ctx.clearRect(0, 0, width, height)
   ctx.lineWidth = 1
 
-  // 粒子间连线：距离越近越实，封顶 0.18——浅底上网络仍是「底噪」，不抢表单
+  // 亮度档位：深色宿主上网络整体提亮一档，浅底维持「底噪」级别
+  const dark = props.variant === 'dark'
+  const linkMax = dark ? 0.30 : 0.18
+  const pointerMax = dark ? 0.45 : 0.35
+  const dotGain = dark ? 1.5 : 1
+
+  // 粒子间连线：距离越近越实，封顶 linkMax——浅底上是底噪，深底上是织网
   for (let i = 0; i < dots.length; i++) {
     for (let j = i + 1; j < dots.length; j++) {
       const dx = dots[i].x - dots[j].x
       const dy = dots[i].y - dots[j].y
       const d2 = dx * dx + dy * dy
       if (d2 >= LINK_DIST * LINK_DIST) continue
-      const alpha = (1 - Math.sqrt(d2) / LINK_DIST) * 0.18
+      const alpha = (1 - Math.sqrt(d2) / LINK_DIST) * linkMax
       ctx.strokeStyle = `rgba(${accent[0]},${accent[1]},${accent[2]},${alpha})`
       ctx.beginPath()
       ctx.moveTo(dots[i].x, dots[i].y)
@@ -117,7 +134,7 @@ const draw = (): void => {
       const dy = pointer.y - dot.y
       const d2 = dx * dx + dy * dy
       if (d2 >= POINTER_DIST * POINTER_DIST) continue
-      const alpha = (1 - Math.sqrt(d2) / POINTER_DIST) * 0.35
+      const alpha = (1 - Math.sqrt(d2) / POINTER_DIST) * pointerMax
       ctx.strokeStyle = `rgba(${brand[0]},${brand[1]},${brand[2]},${alpha})`
       ctx.beginPath()
       ctx.moveTo(pointer.x, pointer.y)
@@ -136,10 +153,10 @@ const draw = (): void => {
   // 粒子本体：普通点平铺，枢纽点带辉光
   for (const dot of dots) {
     if (dot.hub) {
-      ctx.shadowBlur = 10
+      ctx.shadowBlur = dark ? 14 : 10
       ctx.shadowColor = `rgba(${dot.rgb[0]},${dot.rgb[1]},${dot.rgb[2]},0.8)`
     }
-    ctx.fillStyle = `rgba(${dot.rgb[0]},${dot.rgb[1]},${dot.rgb[2]},${dot.a})`
+    ctx.fillStyle = `rgba(${dot.rgb[0]},${dot.rgb[1]},${dot.rgb[2]},${Math.min(1, dot.a * dotGain)})`
     ctx.beginPath()
     ctx.arc(dot.x, dot.y, dot.r, 0, Math.PI * 2)
     ctx.fill()
