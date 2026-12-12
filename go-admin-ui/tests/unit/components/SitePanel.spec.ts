@@ -260,9 +260,9 @@ describe('SitePanel', () => {
     await editBtn!.trigger('click')
     await flushPromises()
 
-    // 平台类型随时可切（2026-12-11 放开）：radio 组（结算方式组在编辑态锁定）
+    // 平台类型与结算方式同为建站选定（2026-12-12）：编辑态两组 radio 全锁定
     for (const radio of radioGroup(wrapper, 0)) {
-      expect(radio.find('input').attributes('disabled')).toBeUndefined()
+      expect(radio.find('input').attributes('disabled')).not.toBeUndefined()
     }
 
     await dialogInput(wrapper, 0).setValue('主站-新')
@@ -278,7 +278,7 @@ describe('SitePanel', () => {
     expect('token' in sent).toBe(false)
   })
 
-  it('编辑中切换平台类型：账密两字段随 platform 上送（切型必填由后端兜底校验）', async() => {
+  it('编辑态平台类型锁定：radio 禁用不可切（选错停用重建）', async() => {
     const wrapper = await mountPanel()
 
     const editBtn = wrapper.find('.pro-table__actions-row')
@@ -286,21 +286,21 @@ describe('SitePanel', () => {
     await editBtn!.trigger('click')
     await flushPromises()
 
-    // token → login：凭据区切形态，填上新凭据提交（空表单不发这条在 jsdom
-    // 下受 el-form 校验空过假红家族影响不可靠，必填防线由后端
-    // 「平台类型变更需同时填写新凭据」兜底并有专测）
+    // 平台类型 radio 全禁用；凭据区保持 token 形态（不随切型变形）
     const radios = radioGroup(wrapper, 0)
-    await radios[1].find('input').setValue('newapi_login')
-    await flushPromises()
+    expect(radios.length).toBe(2)
+    for (const radio of radios) {
+      expect(radio.find('input').attributes('disabled')).not.toBeUndefined()
+    }
+    // 同类型换凭据原路径不受影响：填 token + 改名提交
     const inputs = wrapper.findAll('.el-dialog .el-input__inner')
-    await inputs[2].setValue('admin')
-    await inputs[3].setValue('p@ss:word')
+    await inputs[2].setValue('sk-rotated')
     await buttonByText(wrapper, '确 定').trigger('click')
     await flushPromises()
     expect(mocks.updateSite).toHaveBeenCalledWith(1, {
-      name: '主站', baseUrl: 'https://a.example.com', platform: 'newapi_login',
+      name: '主站', baseUrl: 'https://a.example.com', platform: 'newapi_token',
       modules: defaultModules,
-      username: 'admin', password: 'p@ss:word'
+      token: 'sk-rotated'
     })
   })
 

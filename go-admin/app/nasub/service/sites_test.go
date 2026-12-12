@@ -382,11 +382,10 @@ func TestSiteUpdateRules(t *testing.T) {
 	}
 	id := view.Id
 
-	// 改平台类型不带凭据 → 拒绝（切型必须同时给新凭据）；带凭据的切型由
-	// TestSitePlatformSwitch 专测（成功路径与会话换血）
+	// 改平台类型 → 显式拒绝（类型建站选定，选错停用重建）；带不带凭据都一样
 	_, err = s.Update(ctx, id, dto.SiteControl{Name: "原站", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin}, 1, "a")
-	if err == nil || !strings.Contains(err.Error(), "平台类型变更需同时填写新凭据") {
-		t.Fatalf("platform change without credential: err = %v", err)
+	if err == nil || !strings.Contains(err.Error(), "平台类型建站后不可变更") {
+		t.Fatalf("platform change should be locked: err = %v", err)
 	}
 
 	// 凭据留空 + 只改名 → 通过，凭据不动
@@ -740,9 +739,9 @@ func TestSiteProbeAsyncStartAndPoll(t *testing.T) {
 	}
 }
 
-// 平台类型切换（2026-12-11 放开）：切型必须同时提交新凭据并现场探测，
-// 地址不变则站点侧事实（分组缓存等）保留；token→login 会话落库，
-// login→token 会话清列。
+// 平台类型建站选定（2026-12-12 收口）：修改带不同值显式拒绝——带不带凭
+// 据都一样；选错的兜底 = 停用本站点后重新创建。不带 platform 字段或同值
+// 重申的原路径（只换凭据/改名）不受影响。
 func TestSitePlatformSwitch(t *testing.T) {
 	f := newFakeNewAPI(t, true)
 	db := siteDB(t)
@@ -756,46 +755,33 @@ func TestSitePlatformSwitch(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 
-	// 切型不带凭据：显式拒绝
+	// 切型（token → login）：显式拒绝
 	_, err = s.Update(ctx, view.Id, dto.SiteControl{
 		Name: "切换站", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin,
 	}, 2, "b")
-	if err == nil || !strings.Contains(err.Error(), "平台类型变更需同时填写新凭据") {
-		t.Fatalf("platform switch without credentials: err=%v", err)
+	if err == nil || !strings.Contains(err.Error(), "平台类型建站后不可变更") {
+		t.Fatalf("platform switch should be locked: err=%v", err)
 	}
-
-	// token → login：探测走登录链，会话领养落库；分组缓存等站点事实保留
-	if _, err := s.Update(ctx, view.Id, dto.SiteControl{
+	// 带凭据的切型同样拒绝
+	_, err = s.Update(ctx, view.Id, dto.SiteControl{
 		Name: "切换站", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin,
 		Username: "admin", Password: "p",
-	}, 2, "b"); err != nil {
-		t.Fatalf("switch to login: %v", err)
+	}, 2, "b")
+	if err == nil || !strings.Contains(err.Error(), "平台类型建站后不可变更") {
+		t.Fatalf("platform switch with credentials should also be locked: err=%v", err)
+	}
+
+	// 同类型换凭据 / 同值重申 platform：原路径不受影响，类型保持
+	if _, err := s.Update(ctx, view.Id, dto.SiteControl{
+		Name: "切换站", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken, Token: "sk-2",
+	}, 3, "c"); err != nil {
+		t.Fatalf("re-credential same type: %v", err)
 	}
 	var row models.Site
 	if err := db.First(&row, "id = ?", view.Id).Error; err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if row.Platform != models.PlatformNewAPILogin || len(row.LoginSession) == 0 {
-		t.Fatalf("after switch: platform=%q loginSession=%d bytes", row.Platform, len(row.LoginSession))
-	}
-
-	// login → token：凭据形态换回令牌，登录会话清列（旧形态会话作废）
-	if _, err := s.Update(ctx, view.Id, dto.SiteControl{
-		Name: "切换站", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken, Token: "sk-2",
-	}, 3, "c"); err != nil {
-		t.Fatalf("switch back to token: %v", err)
-	}
-	if err := db.First(&row, "id = ?", view.Id).Error; err != nil {
-		t.Fatalf("reload: %v", err)
-	}
-	if row.Platform != models.PlatformNewAPIToken || len(row.LoginSession) != 0 {
-		t.Fatalf("after switch back: platform=%q loginSession=%d bytes", row.Platform, len(row.LoginSession))
-	}
-
-	// 不带 platform 字段的原路径不受影响：只换凭据，类型保持
-	if _, err := s.Update(ctx, view.Id, dto.SiteControl{
-		Name: "切换站", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken, Token: "sk-3",
-	}, 4, "d"); err != nil {
-		t.Fatalf("re-credential same type: %v", err)
+	if row.Platform != models.PlatformNewAPIToken {
+		t.Fatalf("platform = %q, want newapi_token", row.Platform)
 	}
 }

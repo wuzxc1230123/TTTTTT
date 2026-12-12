@@ -125,10 +125,11 @@ func (e *Sites) Create(ctx context.Context, c dto.SiteControl, by int, byName st
 
 // Update 修改站点。凭据留空 = 保持原值（此时地址也不得变——凭据是绑定
 // 站点的，改了地址旧凭据没有意义）；凭据或地址变更现场探测，名称单改不
-// 探测（站点临时失联不该锁死改名）。平台类型可切换（2026-12-11）：凭据
-// 形态跟类型走，切类型旧凭据对新形态无意义——必须同时提交新凭据并现场
-// 探测；地址不变则站点侧一切事实（分组缓存/换算单位/日志游标/渠道归属）
-// 全保留，只换凭据与会话（hasCred 路径本就清 login_session）。
+// 探测（站点临时失联不该锁死改名）。平台类型与结算方式同为建站选定
+// （2026-12-12）：凭据形态与探测分流跟类型走，半路切型会让存量渠道与会
+// 话链失去对应的连接形态——修改带不同值显式拒绝，选错请停用本站点后重
+// 新创建；地址不变则站点侧一切事实（分组缓存/换算单位/日志游标/渠道归
+// 属）全保留，只换凭据与会话（hasCred 路径本就清 login_session）。
 // Update 改站点；返回删不掉的旧站渠道数（0 = 清场干净）——换址回执据此
 // 提示「旧站残留渠道，用量可能漏账，已落预警台账」。
 func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, byName string) (int, error) {
@@ -151,12 +152,17 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 		return 0, verrf("请填写站点名称（最多 64 个字符）")
 	}
 	name := strings.TrimSpace(c.Name)
-	platformSwitched := c.Platform != "" && c.Platform != row.Platform
+	// 平台类型建站选定（2026-12-12）：修改带不同值显式拒绝——凭据形态与
+	// 探测分流跟类型走，半路切型会让存量渠道与会话链失去对应的连接形态；
+	// 选错请停用本站点后重新创建。留空 = 不改。
+	if c.Platform != "" && c.Platform != row.Platform {
+		return 0, verrf("平台类型建站后不可变更，请停用本站点后重新创建")
+	}
 	// 结算方式建站选定（2026-12-12）：修改带不同值显式拒绝——差值结算的
 	// 基线（首日收盘）与日志结算的游标是两套时间轴，半路切换口径不清；
-	// 换方式须删站重加。留空 = 不改。
+	// 换方式须停用本站点后重新创建。留空 = 不改。
 	if c.SettleMode != "" && c.SettleMode != row.SettleMode {
-		return 0, verrf("结算方式建站后不可变更，请删除站点后重新添加")
+		return 0, verrf("结算方式建站后不可变更，请停用本站点后重新创建")
 	}
 	// 模块勾选：未提交（nil）保持原值；提交则按白名单校验并复核结算方式
 	// 的硬约束（log 必含日志读取、quota_daily 必含渠道读取）——约束按生效
@@ -172,14 +178,10 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 			return 0, nerr
 		}
 	}
-	// 地址是否动了：动了就必须同时给新凭据。类型切换同理——旧凭据对新
-	// 形态没有意义，留着只会让下次复用踩空。
+	// 地址是否动了：动了就必须同时给新凭据。
 	hasCred := siteHasCredential(c)
 	if baseUrl != row.BaseUrl && !hasCred {
 		return 0, verrf("地址变更需同时填写新凭据")
-	}
-	if platformSwitched && !hasCred {
-		return 0, verrf("平台类型变更需同时填写新凭据")
 	}
 	if name != row.Name || baseUrl != row.BaseUrl {
 		if err := e.checkUnique(ctx, name, baseUrl, id); err != nil {
@@ -191,13 +193,8 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 		if err != nil {
 			return 0, err
 		}
-		// 凭据按「生效平台」构建：表单带了类型用表单的（切换/重申），没带
-		// 用行上既有类型。
-		effectivePlatform := row.Platform
-		if c.Platform != "" {
-			effectivePlatform = c.Platform
-		}
-		cred, err := buildCredential(effectivePlatform, c)
+		// 凭据按行上既有类型构建（类型建站选定，表单送回的恒为原值）。
+		cred, err := buildCredential(row.Platform, c)
 		if err != nil {
 			return 0, err
 		}
@@ -235,9 +232,6 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 			"credential":    sealed,
 			"login_session": sessionCol, "version": row.Version + 1,
 			"update_by": by, "updated_name": byName,
-		}
-		if platformSwitched {
-			updates["platform"] = effectivePlatform
 		}
 		if modules != nil {
 			raw, merr := json.Marshal(modules)
@@ -448,9 +442,32 @@ func (e *Sites) fileRetireResidual(ctx context.Context, row *models.Site, channe
 	}
 }
 
-// SetStatus 启停：停用立即退出推送目标清单（推送方按 enabled = 1 取目标）。
-// 只动开关，不探测、不动凭据与会话。
+// SetStatus 启停：停用立即退出推送目标清单（推送方按 enabled = 1 取目标）；
+// **启用前做冲突检查**（2026-12-12 唯一性口径放宽到启用态之后的守门）：
+// 同名/同地址的另一个启用站点在场即拒绝启用并点名——两个启用站点指向
+// 同一地址会让推送与日志同步互相踩踏。只动开关，不探测、不动凭据与会话。
 func (e *Sites) SetStatus(ctx context.Context, id int, enabled bool, by int, byName string) error {
+	var row models.Site
+	if err := e.Orm.WithContext(ctx).First(&row, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return verrf("站点不存在或已删除")
+		}
+		e.Log.Errorf("nasub site get: %s", err)
+		return err
+	}
+	if enabled {
+		var conflicts []models.Site
+		if err := e.Orm.WithContext(ctx).Model(&models.Site{}).
+			Where("enabled = ? AND id <> ?", true, id).
+			Where("name = ? OR base_url = ?", row.Name, row.BaseUrl).
+			Find(&conflicts).Error; err != nil {
+			e.Log.Errorf("nasub site enable conflict check: %s", err)
+			return err
+		}
+		if len(conflicts) > 0 {
+			return verrf("启用冲突：站点「%s」已启用且占用相同名称或地址，请先停用它再启用本站点", conflicts[0].Name)
+		}
+	}
 	res := e.Orm.WithContext(ctx).Model(&models.Site{}).Where("id = ?", id).
 		Updates(map[string]interface{}{"enabled": enabled, "update_by": by, "updated_name": byName})
 	if res.Error != nil {
@@ -458,10 +475,8 @@ func (e *Sites) SetStatus(ctx context.Context, id int, enabled bool, by int, byN
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
-		if rowsExist(ctx, e.Orm, &models.Site{}, "id = ?", id) {
-			return nil // 同值启停：MySQL 按变更行数计 0，行其实在
-		}
-		return verrf("站点不存在或已删除")
+		// 同值启停：MySQL 按变更行数计 0，行其实在（上方 First 已确认存在）
+		return nil
 	}
 	return nil
 }
@@ -844,11 +859,15 @@ func siteHasCredential(c dto.SiteControl) bool {
 	return strings.TrimSpace(c.Token) != "" || strings.TrimSpace(c.Username) != "" || c.Password != ""
 }
 
-// checkUnique 名称与地址的唯一性预检（excludeId 供 Update 排除自身；索引
-// 兜底并发窗口）。名称冲突先报——它是表单第一项。
+// checkUnique 名称与地址的唯一性预检（excludeId 供 Update 排除自身）。
+// 唯一性口径是**启用站点之间**（2026-12-12）：禁用站点不占名字/地址——
+// 「停用旧站 → 新建正确口径的新站」的选错兜底路径依赖这一点；重新启用
+// 时由 SetStatus 的冲突检查把关。名称冲突先报——它是表单第一项。
 func (e *Sites) checkUnique(ctx context.Context, name, baseUrl string, excludeId int) error {
 	q := func(col string, val string) *gorm.DB {
-		q := e.Orm.WithContext(ctx).Model(&models.Site{}).Where(col+" = ?", val)
+		q := e.Orm.WithContext(ctx).Model(&models.Site{}).
+			Where(col+" = ?", val).
+			Where("enabled = ?", true)
 		if excludeId > 0 {
 			q = q.Where("id <> ?", excludeId)
 		}

@@ -132,8 +132,12 @@ func allSiteModules() map[string]bool {
 // 登录接口限流且有会话数上限）；另一半是进程内的缓存复用，在 service/newapi。
 type Site struct {
 	models.Model
-	Name         string `gorm:"size:64;uniqueIndex;comment:站点名称"`
-	BaseUrl      string `gorm:"size:255;uniqueIndex;comment:站点地址"` // 归一形（去尾斜杠）
+	// Name / BaseUrl 在**启用站点之间**唯一（应用层 checkUnique + 启用动作
+	// 的冲突检查收口，DB 索引为普通索引）：结算方式建站后不可改，选错的
+	// 处理路径是「停用旧站 → 新建正确口径的新站」，新站常复用旧站的名称
+	// 与地址——禁用行不阻塞登记，重新启用时才做冲突检查。
+	Name         string `gorm:"size:64;index;comment:站点名称"`
+	BaseUrl      string `gorm:"size:255;index;comment:站点地址"` // 归一形（去尾斜杠）
 	Platform     string `gorm:"size:24;comment:平台类型"`              // newapi_token / newapi_login
 	Enabled      bool   `gorm:"default:true;comment:启用"`           // 停用即不再推送
 	Credential   []byte `gorm:"comment:凭据密文"`

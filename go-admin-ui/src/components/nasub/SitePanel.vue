@@ -135,12 +135,13 @@
       class="ga-dlg"
     >
       <el-form ref="formRef" v-loading="saving" :model="form" :rules="rules" label-width="auto">
+        <!-- 平台类型：建站选定后不可改（凭据形态与探测分流跟类型走，选错停用重建） -->
         <el-form-item :label="$t('nasub.site.formPlatform')" prop="platform">
-          <el-radio-group v-model="form.platform">
+          <el-radio-group v-model="form.platform" :disabled="!!form.id">
             <el-radio-button value="newapi_token">{{ $t('nasub.site.platformToken') }}</el-radio-button>
             <el-radio-button value="newapi_login">{{ $t('nasub.site.platformLogin') }}</el-radio-button>
           </el-radio-group>
-          <div class="form-hint">{{ platformSwitched ? $t('nasub.site.platformSwitchHint') : (form.id ? $t('nasub.site.editPlatformHint') : $t('nasub.site.platformHint')) }}</div>
+          <div class="form-hint">{{ form.id ? $t('nasub.site.editPlatformHint') : $t('nasub.site.platformHint') }}</div>
         </el-form-item>
         <!-- 结算方式：建站选定后不可改（换方式须删站重加，基线才能干净落位） -->
         <el-form-item :label="$t('nasub.site.formSettleMode')" prop="settleMode">
@@ -268,11 +269,11 @@ const rowBusy = (id: number) => pendingRows.value.has(id)
 // ---- 添加 / 编辑（共用弹窗）----
 const formRef = ref<FormInstance>()
 const form = reactive<{
-  visible: boolean; id: number | null; platform: SitePlatform; originalPlatform: SitePlatform
+  visible: boolean; id: number | null; platform: SitePlatform
   settleMode: SiteSettleMode; modules: SiteModule[]
   name: string; baseUrl: string; token: string; username: string; password: string
 }>({
-  visible: false, id: null, platform: 'newapi_token', originalPlatform: 'newapi_token',
+  visible: false, id: null, platform: 'newapi_token',
   settleMode: 'log', modules: ['logRead', 'stateRead', 'board', 'catalog'],
   name: '', baseUrl: '', token: '', username: '', password: ''
 })
@@ -296,13 +297,10 @@ watch(requiredModules, ms => {
   }
 })
 
-// 切换平台类型（编辑中类型与打开时不一致）：旧凭据对新形态无意义，凭据
-// 必填；类型未变的编辑照旧可留空保持原值
-const platformSwitched = computed(() => !!form.id && form.platform !== form.originalPlatform)
-// 凭据可留空 = 编辑且类型未切换（模板 placeholder 与校验共用）
-const credOptional = computed(() => !!form.id && !platformSwitched.value)
+// 凭据可留空 = 编辑（平台类型建站选定不可切；模板 placeholder 与校验共用）
+const credOptional = computed(() => !!form.id)
 
-// 校验随编辑态与类型切换变化
+// 校验随编辑态变化
 const rules = computed<FormRules>(() => {
   const optional = credOptional.value
   const r: FormRules = {
@@ -339,7 +337,6 @@ const rules = computed<FormRules>(() => {
 function openAdd() {
   form.id = null
   form.platform = 'newapi_token'
-  form.originalPlatform = 'newapi_token'
   form.settleMode = 'log'
   form.modules = ['logRead', 'stateRead', 'board', 'catalog']
   form.name = ''
@@ -354,7 +351,6 @@ function openAdd() {
 function openEdit(row: SiteItem) {
   form.id = row.id
   form.platform = row.platform
-  form.originalPlatform = row.platform
   form.settleMode = row.settleMode || 'log'
   // 后端空清单 = 全开：编辑态展开成全选，避免保存时把存量「全开」缩成勾选子集
   form.modules = row.modules?.length ? [...row.modules] : ['logRead', 'stateRead', 'board', 'catalog']
