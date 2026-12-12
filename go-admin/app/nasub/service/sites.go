@@ -129,24 +129,26 @@ func (e *Sites) Create(ctx context.Context, c dto.SiteControl, by int, byName st
 // 形态跟类型走，切类型旧凭据对新形态无意义——必须同时提交新凭据并现场
 // 探测；地址不变则站点侧一切事实（分组缓存/换算单位/日志游标/渠道归属）
 // 全保留，只换凭据与会话（hasCred 路径本就清 login_session）。
-func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, byName string) error {
+// Update 改站点；返回删不掉的旧站渠道数（0 = 清场干净）——换址回执据此
+// 提示「旧站残留渠道，用量可能漏账，已落预警台账」。
+func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, byName string) (int, error) {
 	var row models.Site
 	if err := e.Orm.WithContext(ctx).First(&row, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return verrf("站点不存在或已删除")
+			return 0, verrf("站点不存在或已删除")
 		}
 		e.Log.Errorf("nasub site get: %s", err)
-		return err
+		return 0, err
 	}
 	if c.Platform != "" && !models.ValidPlatform(c.Platform) {
-		return verrf("平台类型不在支持范围")
+		return 0, verrf("平台类型不在支持范围")
 	}
 	baseUrl := NormalizeBaseUrl(c.BaseUrl)
 	if err := ValidateBaseUrl(baseUrl); err != nil {
-		return err
+		return 0, err
 	}
 	if name := strings.TrimSpace(c.Name); name == "" || len([]rune(name)) > siteNameMax {
-		return verrf("请填写站点名称（最多 64 个字符）")
+		return 0, verrf("请填写站点名称（最多 64 个字符）")
 	}
 	name := strings.TrimSpace(c.Name)
 	platformSwitched := c.Platform != "" && c.Platform != row.Platform
@@ -154,20 +156,20 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 	// 形态没有意义，留着只会让下次复用踩空。
 	hasCred := siteHasCredential(c)
 	if baseUrl != row.BaseUrl && !hasCred {
-		return verrf("地址变更需同时填写新凭据")
+		return 0, verrf("地址变更需同时填写新凭据")
 	}
 	if platformSwitched && !hasCred {
-		return verrf("平台类型变更需同时填写新凭据")
+		return 0, verrf("平台类型变更需同时填写新凭据")
 	}
 	if name != row.Name || baseUrl != row.BaseUrl {
 		if err := e.checkUnique(ctx, name, baseUrl, id); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if hasCred {
 		box, err := requireMasterBox()
 		if err != nil {
-			return err
+			return 0, err
 		}
 		// 凭据按「生效平台」构建：表单带了类型用表单的（切换/重申），没带
 		// 用行上既有类型。
@@ -177,18 +179,18 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 		}
 		cred, err := buildCredential(effectivePlatform, c)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		client, err := clientForCredential(baseUrl, cred)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if err := client.Ping(ctx); err != nil {
-			return probeFail(err)
+			return 0, probeFail(err)
 		}
 		sealed, err := sealCredential(box, id, "credential", cred)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		// 换凭据 = 旧登录会话作废：清列 + 版本栅栏 +1，让在飞的旧 client
 		// 的会话回存落不进来。探测期间（登录型站点 Ping 时）新建立的会话
@@ -217,16 +219,22 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 			// 渠道先尽力撤下（旧凭据此刻仍可用——改写发生在其后），同实
 			// 例换别名时旧渠道会带着密钥继续跑而新地址的同步再也抄不到它
 			// 的用量（静默漏账）；站点行上的分组缓存/换算单位一并作废。
-			e.retireSiteChannels(ctx, &row)
+			residual := e.retireSiteChannels(ctx, &row)
 			updates["groups_json"] = ""
 			updates["groups_fetched_at"] = 0
 			updates["state_scan_token"] = ""
 			updates["state_scan_page"] = 0
 			updates["state_scan_started_at"] = 0
 			updates["quota_per_unit"] = 0
-			return e.applyUpdateWithOwnershipReset(ctx, id, updates)
+			if err := e.applyUpdateWithOwnershipReset(ctx, id, updates); err != nil {
+				return 0, err
+			}
+			return len(residual), nil
 		}
-		return e.applyUpdate(ctx, id, updates)
+		if err := e.applyUpdate(ctx, id, updates); err != nil {
+			return 0, err
+		}
+		return 0, nil
 	}
 	updates := map[string]interface{}{
 		"name": name, "base_url": baseUrl,
@@ -236,7 +244,10 @@ func (e *Sites) Update(ctx context.Context, id int, c dto.SiteControl, by int, b
 		updates["groups_json"] = ""
 		updates["groups_fetched_at"] = 0
 	}
-	return e.applyUpdate(ctx, id, updates)
+	if err := e.applyUpdate(ctx, id, updates); err != nil {
+		return 0, err
+	}
+	return 0, nil
 }
 
 // applyUpdate 落一笔修改；0 行受影响即站点已被并发删除。
@@ -329,33 +340,63 @@ func (e *Sites) applyUpdateWithOwnershipReset(ctx context.Context, id int, updat
 // 日志不拦改址；但同实例换别名（域名/协议变而后端同一台）时旧渠道会带
 // 着全部密钥继续服务，新地址的同步却再也抄不回它的用量（静默漏账），所
 // 以能删尽删。调用点必须在新凭据落库之前（此刻行上还是旧的地址与凭据）。
-func (e *Sites) retireSiteChannels(ctx context.Context, row *models.Site) {
+// 返回删失败的站点渠道 id 清单：每条落 site_retire_residual 台账（远端事
+// 实换址后无法复核，不进自动销警，人工核对旧站后显式处理），并把数量带回
+// 调用方进换址回执。
+func (e *Sites) retireSiteChannels(ctx context.Context, row *models.Site) []int {
 	var ids []int
 	if err := e.Orm.WithContext(ctx).Model(&models.SupplyKeyChannel{}).
 		Where("site_id = ? AND state = ? AND abandoned = false AND newapi_channel_id IS NOT NULL",
 			row.Id, models.SupplyKeyChannelCreated).
 		Distinct().Pluck("newapi_channel_id", &ids).Error; err != nil || len(ids) == 0 {
-		return
+		return nil
 	}
 	box, err := requireMasterBox()
 	if err != nil {
 		e.Log.Errorf("nasub site retire %d: master box: %s", row.Id, err)
-		return
+		return nil
 	}
 	client, err := SiteClient(e.Orm, box, *row)
 	if err != nil {
 		e.Log.Errorf("nasub site retire %d: client: %s", row.Id, err)
-		return
+		return nil
 	}
 	if err := client.SetProxy(row.Proxy); err != nil {
 		e.Log.Errorf("nasub site retire %d: proxy: %s", row.Id, err)
-		return
+		return nil
 	}
+	residual := make([]int, 0)
 	for _, channelId := range ids {
 		if err := client.DeleteChannel(ctx, channelId); err != nil {
 			// 旧渠道删不掉：记日志继续——旧站失联是改址的常见原因，改址
-			// 本身就是逃生动作
+			// 本身就是逃生动作。落台账：与全库「丢行看得见」的纪律对齐，
+			// 别让唯一真实的漏账路径只活在进程日志里。
 			e.Log.Errorf("nasub site retire %d channel %d: %s", row.Id, channelId, MaskClientErr(err))
+			e.fileRetireResidual(ctx, row, channelId, MaskClientErr(err))
+			residual = append(residual, channelId)
+		}
+	}
+	return residual
+}
+
+// fileRetireResidual 换址残留台账：一个建成渠道行一条（row 级指纹，多次
+// 失败并一行涨次数）。行上此刻仍是旧地址事实，快照列照常取得到。
+func (e *Sites) fileRetireResidual(ctx context.Context, row *models.Site, channelId int, reason string) {
+	var rows []models.SupplyKeyChannel
+	if err := e.Orm.WithContext(ctx).
+		Where("site_id = ? AND state = ? AND abandoned = false AND newapi_channel_id = ?",
+			row.Id, models.SupplyKeyChannelCreated, channelId).
+		Order("id ASC").Find(&rows).Error; err != nil {
+		e.Log.Errorf("nasub site retire %d residual rows channel %d: %s", row.Id, channelId, err)
+		return
+	}
+	for i := range rows {
+		if _, err := fileKeyAnomaly(ctx, e.Orm, models.KeyAnomalySiteRetireResidual,
+			anomalySnapshot{Row: rows[i]},
+			map[string]interface{}{
+				"remote_channel_id": channelId, "old_base_url": row.BaseUrl, "reason": reason,
+			}); err != nil {
+			e.Log.Errorf("nasub site retire %d residual file row=%d: %s", row.Id, rows[i].Id, err)
 		}
 	}
 }

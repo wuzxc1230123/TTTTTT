@@ -1,6 +1,8 @@
 package apis
 
 import (
+	"fmt"
+
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
 	"github.com/go-admin-team/go-admin-core/v2/jwtauth/user"
@@ -101,8 +103,15 @@ func (e Sites) Update(c *gin.Context) {
 		e.Error(400, err, "参数不合法")
 		return
 	}
-	if err := s.Update(c.Request.Context(), id.Id, req, user.GetUserId(c), user.GetUserName(c)); err != nil {
+	residual, err := s.Update(c.Request.Context(), id.Id, req, user.GetUserId(c), user.GetUserName(c))
+	if err != nil {
 		nasubBizErr(&e.Api, err)
+		return
+	}
+	// 换址回执：删不掉的旧站渠道有静默漏账风险（台账已落 site_retire_
+	// residual），回执里点名让运维核对新旧两站。
+	if residual > 0 {
+		e.OK(nil, fmt.Sprintf("站点已更新，但 %d 条旧站渠道删除失败——旧渠道可能仍带着密钥服务、其用量将无法同步，已落预警台账，请人工核对旧站", residual))
 		return
 	}
 	e.OK(nil, "ok")

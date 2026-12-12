@@ -38,6 +38,11 @@ const (
 	AnomalyReadErrorAfter     = 15 * time.Minute
 	AnomalySweepEvery         = 5 * time.Minute
 	AnomalyEveryTicks         = int(AnomalySweepEvery / SweepEvery)
+	// AnomalyAmbiguousAfter 建渠道歧义的台账阈值：冻结名行按 1h 封顶退避
+	// 无限重试（歧义创建可按名找回的设计意图），重试次数到重试封顶（8 次
+	// ——无批次名行在此转终态失败，只有冻结名行继续）仍找不回时落
+	// push_ambiguous，此后每轮复现涨次数——让人工去站点搜推送名裁决。
+	AnomalyAmbiguousAfter = models.SupplyKeyChannelAttemptMax
 )
 
 // anomalyFingerprint 是去重键（kind|row|shape 哈希）：行级问题用渠道行
@@ -250,7 +255,7 @@ func (e *KeyPush) resolveAnomalyOpenRows(ctx context.Context, now int64) {
 	var open []models.KeyAnomaly
 	if err := e.Orm.WithContext(ctx).
 		Where("resolved_at = 0 AND kind IN ?", []string{
-			models.KeyAnomalyPushStuck, models.KeyAnomalyDeliveryStuck,
+			models.KeyAnomalyPushStuck, models.KeyAnomalyDeliveryStuck, models.KeyAnomalyPushAmbiguous,
 			models.KeyAnomalyRemoteDeleted, models.KeyAnomalyAutoDisabled, models.KeyAnomalyStillEnabled,
 		}).Find(&open).Error; err != nil {
 		e.errorf("nasub anomaly open scan: %s", err)
@@ -308,6 +313,13 @@ func (e *KeyPush) resolveAnomalyOpenRows(ctx context.Context, now int64) {
 func anomalyStillOpen(kind string, row models.SupplyKeyChannel) bool {
 	switch kind {
 	case models.KeyAnomalyPushStuck:
+		if row.State == models.SupplyKeyChannelFailed {
+			return true
+		}
+		return row.State == models.SupplyKeyChannelPending || row.State == models.SupplyKeyChannelPushing
+	case models.KeyAnomalyPushAmbiguous:
+		// 与 push_stuck 同尺：行收口（created 找回 / failed 终态 / removed
+		// 撤下）即问题结束；还在 pending/pushing 退避重试就仍然开放。
 		if row.State == models.SupplyKeyChannelFailed {
 			return true
 		}

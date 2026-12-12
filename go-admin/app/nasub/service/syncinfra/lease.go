@@ -23,6 +23,11 @@ import (
 // this interval.
 const LeaseTTL = 2 * time.Minute
 
+// keepAliveEvery is the heartbeat cadence (TTL/3 — a heartbeat must fail well
+// before the lease expires). A package variable so tests can shorten the
+// wait; production never touches it.
+var keepAliveEvery = LeaseTTL / 3
+
 // LeaseSlot 是租约行的槽位：每个后台舰队占一行，互不挤占。共抢一行时，
 // 节拍快的舰队每轮续租，节拍慢的几乎总在 TTL 内撞墙——整轮整轮地让路。
 // 行 id 即槽位号（nasub_worker_lease 按行分槽，无列变更、无迁移）。
@@ -143,7 +148,7 @@ func (l *Lease) KeepAlive(parent context.Context) (context.Context, context.Canc
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(LeaseTTL / 3)
+		ticker := time.NewTicker(keepAliveEvery)
 		defer ticker.Stop()
 		for {
 			select {

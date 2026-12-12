@@ -18,6 +18,7 @@ import (
 
 	"go-admin/app/nasub/dbx"
 	"go-admin/app/nasub/models"
+	"go-admin/app/nasub/service/audit"
 	"go-admin/app/nasub/service/dto"
 	"go-admin/app/nasub/service/newapi"
 	"go-admin/app/nasub/service/syncinfra"
@@ -1241,17 +1242,24 @@ func settleRowOf(r *settleRowScan) dto.SettlementRow {
 // familyScope 一个出账主体的家族用户集（自己 + 名下创建的子供应商）：后
 // 台的结算面按家族出账单与结算单——子供应商各有自己的账本，行上带归属，
 // 结算时按归属各自落单。非供应商（子代理/无档案）家族只有自己。
+// Pluck 失败降级为「只有自己」但必须记日志（与 keys.ownerScope 同一理
+// 由）：DB 抖动期间家族账单会从结算面静默消失，运营以为丢数据——留痕
+// 让人分得清「没出过账」与「查不到」。
 func (e *Settlements) familyScope(ctx context.Context, supplierId int) []int {
 	ids := []int{supplierId}
 	var level int
 	if err := e.Orm.WithContext(ctx).Model(&models.PortalProfile{}).
-		Where("user_id = ?", supplierId).Pluck("level", &level).Error; err != nil || level != models.LevelSupplier {
+		Where("user_id = ?", supplierId).Pluck("level", &level).Error; err != nil {
+		e.errorf("nasub settlement family scope level of %d: %s", supplierId, err)
+		return ids
+	} else if level != models.LevelSupplier {
 		return ids
 	}
 	var childIds []int
 	if err := e.Orm.WithContext(ctx).Table("sys_user").
 		Where("create_by = ? AND deleted_at = 0", supplierId).
 		Pluck("user_id", &childIds).Error; err != nil {
+		e.errorf("nasub settlement family scope children of %d: %s", supplierId, err)
 		return ids
 	}
 	return append(ids, childIds...)
@@ -1500,6 +1508,7 @@ func (e *Settlements) Settle(ctx context.Context, supplierId int, billIds []int,
 	// 算撞结算」的毫秒级快照漂移（迟到数据在锁后可见，只增金额不改单价）。
 	// 业务拒绝（verrf）从事务里返回即整体回滚，文案与旧口径一致。
 	order := models.SettlementOrder{}
+	itemsAmount := 0.0 // 子表 Σ 金额（审计差额用）
 	err := e.Orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var bills []models.SettlementBill
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
@@ -1559,6 +1568,7 @@ func (e *Settlements) Settle(ctx context.Context, supplierId int, billIds []int,
 				ModelName: name, UsageUsd: usage, Rate: rate,
 				Amount: quantize6(exchangeRate * usage * rate),
 			})
+			itemsAmount += orderItems[len(orderItems)-1].Amount
 		}
 		order = models.SettlementOrder{
 			SupplierUserId: supplierId, SettledThrough: maxDate, BillCount: len(ids),
@@ -1599,7 +1609,32 @@ func (e *Settlements) Settle(ctx context.Context, supplierId int, billIds []int,
 		}
 		return err
 	}
+	e.auditSettle(ctx, byId, supplierId, &order, itemsAmount)
 	return e.loadOrderView(ctx, order.Id, out)
+}
+
+// auditSettle 结算落单的审计行（best effort）：金额口径进 Detail——人工填
+// 的结算金额与子表 Σ 的差额是财务自由裁量的事实（注释见 validOrderParams），
+// 从此有痕可查，而不是只活在结算页的对照里。失败的拒绝由路由层 Audit 中间
+// 件补记（covered 路由的成功行由这里独占）。
+func (e *Settlements) auditSettle(ctx context.Context, byId, supplierId int, order *models.SettlementOrder, itemsAmount float64) {
+	actorName := "system"
+	var name string
+	if err := e.Orm.WithContext(ctx).Table("sys_user").
+		Where("user_id = ?", byId).Pluck("username", &name).Error; err == nil && name != "" {
+		actorName = name
+	}
+	_ = audit.Write(ctx, e.Orm, audit.Record{
+		ActorID: byId, ActorName: actorName, Action: "settlement.settle",
+		Target: "settlement_order", TargetID: fmt.Sprintf("%d", order.Id), Success: true,
+		Detail: audit.Detail{
+			"supplier_user_id": supplierId, "bill_count": order.BillCount,
+			"settled_usage": order.SettledUsage, "settled_through": order.SettledThrough,
+			"exchange_rate": order.ExchangeRate, "amount": order.Amount,
+			"items_amount": quantize6(itemsAmount), "amount_diff": quantize6(order.Amount - itemsAmount),
+			"remark": order.Remark,
+		},
+	})
 }
 
 // Order 一张结算单的完整视图（母表 + 关联账单 + 逐模型子表）。

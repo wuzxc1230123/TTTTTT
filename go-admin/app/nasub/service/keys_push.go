@@ -407,12 +407,32 @@ func (e *KeyPush) pushChunk(ctx context.Context, client platform.SiteAPI, siteId
 			return
 		}
 		e.retryChunk(valid, MaskClientErr(err), claimToken)
+		e.fileAmbiguousAnomaly(ctx, valid, MaskClientErr(err))
 	case len(ids) > 0:
 		e.created(valid, ids[0], claimToken)
 	default:
 		// 受理了但没回 id、按名找回也没找到：当作歧义退回重试（真没建成
 		// 的，重试会再建一次——按名兜底在多数部署上已把这条压住）。
 		e.retryChunk(valid, "站点未回渠道 id", claimToken)
+		e.fileAmbiguousAnomaly(ctx, valid, "站点未回渠道 id")
+	}
+}
+
+// fileAmbiguousAnomaly 歧义重试超阈值的台账（best effort）：行还在退避重
+// 试、按名一直找不回——可能已在站点建成（重试会建重复渠道），也可能真
+// 没建成。只看冻结名行（无批次名行到封顶即终态失败，不存在无限重试），
+// attempts 到 AnomalyAmbiguousAfter 起落 push_ambiguous、每轮复现涨次数
+// （指纹去重）；行最终收口由复评销警自动平息。
+func (e *KeyPush) fileAmbiguousAnomaly(ctx context.Context, rows []models.SupplyKeyChannel, reason string) {
+	for i := range rows {
+		if rows[i].PushBatchName == "" || rows[i].Attempts+1 < AnomalyAmbiguousAfter {
+			continue
+		}
+		if _, err := fileKeyAnomaly(ctx, e.Orm, models.KeyAnomalyPushAmbiguous,
+			anomalySnapshot{Row: rows[i]},
+			map[string]interface{}{"attempts": rows[i].Attempts + 1, "reason": reason}); err != nil {
+			e.errorf("nasub key push ambiguous anomaly row=%d: %s", rows[i].Id, err)
+		}
 	}
 }
 
@@ -1270,8 +1290,11 @@ func (e *KeyPush) reconcileSiteStates(ctx context.Context, box *secret.Key, site
 			}
 		}
 	}
-	progress := map[string]interface{}{"state_scan_page": nextPage,
-		"state_read_next_at": now + int64(StateReadBackEvery/time.Second)}
+	// 未完扫描只进页码、不推 state_read_next_at：翻页进行中的站点下一拍
+	// 立即续翻——推了会把 10 页/轮的大站拖成 4 倍周期（回读阶梯排程是「完
+	// 成一次完整翻页」之后的事，见下方 complete 分支），remote_deleted 的
+	// 判定与状态快照也跟着滞后。
+	progress := map[string]interface{}{"state_scan_page": nextPage}
 	if complete {
 		updatedRows, err := e.stateRows(ctx, site.Id)
 		if err != nil {

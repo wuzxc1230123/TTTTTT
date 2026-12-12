@@ -1,5 +1,5 @@
-// Package worker is the nasub module's background writers: the board's
-// single-writer loop and the key-push worker. It self-registers a
+// Package worker is the nasub module's background writers: the key-push
+// worker, the key-log sync and the settlement loop. It self-registers a
 // before-startup callback — the core registry runs these after the routers
 // are built and before the process serves — so the module mounts its workers
 // without touching cmd/.
@@ -18,14 +18,12 @@ import (
 
 	"go-admin/app/nasub/runtime"
 	"go-admin/app/nasub/service"
-	"go-admin/app/nasub/service/board"
 	"go-admin/app/nasub/service/syncinfra"
 )
 
 const asynqRetryInterval = 30 * time.Second
 
 var (
-	boardOnce   sync.Once
 	keyPushOnce sync.Once
 	settleOnce  sync.Once
 	// asynqSrv 是在跑的 Asynq server：优雅停机时 Shutdown（退出前回调）。
@@ -80,13 +78,8 @@ func startWorkers() {
 			}
 		})
 	})
-	boardOnce.Do(func() {
-		workerWG.Add(1)
-		go func() {
-			defer workerWG.Done()
-			board.NewRunner(runtime.Orm()).StartContext(workerCtx)
-		}()
-	})
+	// 看板不再有 writer：控制台改读本地统计（service/board.Stats 现查本地
+	// 表），逐站点同步的 board worker 已随旧缓存包体系退场。
 	keyPushOnce.Do(func() {
 		startKeyPush(workerCtx)
 		// 请求日志同步：每三分钟一轮，从有存活渠道的站点增量抄有归属的消费日志——
@@ -146,14 +139,7 @@ func startKeyPush(ctx context.Context) {
 			}
 			if q := runtime.Queue(); q != nil {
 				mux := asynq.NewServeMux()
-				mux.HandleFunc(syncinfra.TaskKeyPush, func(taskCtx context.Context, t *asynq.Task) error {
-					var p syncinfra.KeyPushPayload
-					if err := json.Unmarshal(t.Payload(), &p); err != nil {
-						return nil // 坏载荷直接丢弃——sweep 会兜底，不值得进归档
-					}
-					push.ProcessGroup(taskCtx, p.SiteId, p.RuleId)
-					return nil
-				})
+				mux.HandleFunc(syncinfra.TaskKeyPush, keyPushTaskHandler(push))
 				srv := asynq.NewServer(q.RedisOpt(), asynq.Config{
 					Concurrency: 4,
 					Queues:      map[string]int{syncinfra.QueueDefault: 1},
@@ -180,4 +166,24 @@ func startKeyPush(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+// pushDispatcher 是 asynq kick 的分发目标（*service.KeyPush 满足）。接口
+// 化只为把 handler 的载荷与分发语义做成可单测的纯函数——生产路径不走反射。
+type pushDispatcher interface {
+	ProcessGroup(ctx context.Context, siteId, ruleId int)
+}
+
+// keyPushTaskHandler 是 nasub:key_push 的 asynq 处理器：坏载荷直接丢弃
+// （返回 nil 不进 asynq 重试/归档——sweep 每 30s 是投递保证，kick 只是加
+// 速器，见 syncinfra/queue.go 的口径），好载荷分发到对应分组。
+func keyPushTaskHandler(push pushDispatcher) func(taskCtx context.Context, t *asynq.Task) error {
+	return func(taskCtx context.Context, t *asynq.Task) error {
+		var p syncinfra.KeyPushPayload
+		if err := json.Unmarshal(t.Payload(), &p); err != nil {
+			return nil // 坏载荷直接丢弃——sweep 会兜底，不值得进归档
+		}
+		push.ProcessGroup(taskCtx, p.SiteId, p.RuleId)
+		return nil
+	}
 }

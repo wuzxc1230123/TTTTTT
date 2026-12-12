@@ -250,7 +250,7 @@ func TestSiteLifecycle(t *testing.T) {
 
 	// 改名不探测（站点失联也改得了名）：停掉 fake 后只改名应成功
 	f.Close()
-	if err := s.Update(ctx, id, dto.SiteControl{Name: "主站-新", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken}, 9, "王五"); err != nil {
+	if _, err := s.Update(ctx, id, dto.SiteControl{Name: "主站-新", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken}, 9, "王五"); err != nil {
 		t.Fatalf("rename: %v", err)
 	}
 	if err := db.First(&row, "id = ?", id).Error; err != nil || row.Name != "主站-新" || row.UpdatedName != "王五" || row.UpdateBy != 9 {
@@ -258,7 +258,7 @@ func TestSiteLifecycle(t *testing.T) {
 	}
 
 	// 换凭据走探测：服务已关，应给「站点不可达」
-	if err := s.Update(ctx, id, dto.SiteControl{
+	if _, err := s.Update(ctx, id, dto.SiteControl{
 		Name: "主站-新", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken, Token: "sk-new",
 	}, 9, "王五"); err == nil || !strings.Contains(err.Error(), "站点不可达") {
 		t.Fatalf("re-credential update on dead site: err=%v", err)
@@ -383,13 +383,13 @@ func TestSiteUpdateRules(t *testing.T) {
 
 	// 改平台类型不带凭据 → 拒绝（切型必须同时给新凭据）；带凭据的切型由
 	// TestSitePlatformSwitch 专测（成功路径与会话换血）
-	err = s.Update(ctx, id, dto.SiteControl{Name: "原站", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin}, 1, "a")
+	_, err = s.Update(ctx, id, dto.SiteControl{Name: "原站", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin}, 1, "a")
 	if err == nil || !strings.Contains(err.Error(), "平台类型变更需同时填写新凭据") {
 		t.Fatalf("platform change without credential: err = %v", err)
 	}
 
 	// 凭据留空 + 只改名 → 通过，凭据不动
-	if err := s.Update(ctx, id, dto.SiteControl{Name: "原站2", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken}, 2, "b"); err != nil {
+	if _, err := s.Update(ctx, id, dto.SiteControl{Name: "原站2", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken}, 2, "b"); err != nil {
 		t.Fatalf("rename: %v", err)
 	}
 	var row models.Site
@@ -403,7 +403,7 @@ func TestSiteUpdateRules(t *testing.T) {
 	// 换凭据（token 模式，地址不变）：探测一次，version+1
 	f2 := newFakeNewAPI(t, false)
 	defer f2.Close()
-	if err := s.Update(ctx, id, dto.SiteControl{
+	if _, err := s.Update(ctx, id, dto.SiteControl{
 		Name: "原站2", BaseUrl: f2.URL, Platform: models.PlatformNewAPIToken, Token: "sk-new",
 	}, 3, "c"); err != nil {
 		t.Fatalf("re-credential: %v", err)
@@ -506,7 +506,7 @@ func TestSiteUpdateBaseUrlResetsOwnership(t *testing.T) {
 	}
 
 	// 改址（带新凭据，UI 口径：地址变更必须同时换凭据）
-	if err := siteSvc(db).Update(context.Background(), siteId, dto.SiteControl{
+	if _, err := siteSvc(db).Update(context.Background(), siteId, dto.SiteControl{
 		Name: "改址站", BaseUrl: fNew.URL, Platform: models.PlatformNewAPIToken, Token: "sk-1",
 	}, 1, "a"); err != nil {
 		t.Fatalf("update: %v", err)
@@ -609,7 +609,7 @@ func TestSiteUpdateCredentialAdoptsProbeSession(t *testing.T) {
 	}
 
 	// 换凭据（地址不变）：探测登录的新会话随同一次落库领养
-	if err := s.Update(ctx, view.Id, dto.SiteControl{
+	if _, err := s.Update(ctx, view.Id, dto.SiteControl{
 		Name: "login-site", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin, Username: "u2", Password: "p2",
 	}, 2, "b"); err != nil {
 		t.Fatalf("update: %v", err)
@@ -756,7 +756,7 @@ func TestSitePlatformSwitch(t *testing.T) {
 	}
 
 	// 切型不带凭据：显式拒绝
-	err = s.Update(ctx, view.Id, dto.SiteControl{
+	_, err = s.Update(ctx, view.Id, dto.SiteControl{
 		Name: "切换站", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin,
 	}, 2, "b")
 	if err == nil || !strings.Contains(err.Error(), "平台类型变更需同时填写新凭据") {
@@ -764,7 +764,7 @@ func TestSitePlatformSwitch(t *testing.T) {
 	}
 
 	// token → login：探测走登录链，会话领养落库；分组缓存等站点事实保留
-	if err := s.Update(ctx, view.Id, dto.SiteControl{
+	if _, err := s.Update(ctx, view.Id, dto.SiteControl{
 		Name: "切换站", BaseUrl: f.URL, Platform: models.PlatformNewAPILogin,
 		Username: "admin", Password: "p",
 	}, 2, "b"); err != nil {
@@ -779,7 +779,7 @@ func TestSitePlatformSwitch(t *testing.T) {
 	}
 
 	// login → token：凭据形态换回令牌，登录会话清列（旧形态会话作废）
-	if err := s.Update(ctx, view.Id, dto.SiteControl{
+	if _, err := s.Update(ctx, view.Id, dto.SiteControl{
 		Name: "切换站", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken, Token: "sk-2",
 	}, 3, "c"); err != nil {
 		t.Fatalf("switch back to token: %v", err)
@@ -792,7 +792,7 @@ func TestSitePlatformSwitch(t *testing.T) {
 	}
 
 	// 不带 platform 字段的原路径不受影响：只换凭据，类型保持
-	if err := s.Update(ctx, view.Id, dto.SiteControl{
+	if _, err := s.Update(ctx, view.Id, dto.SiteControl{
 		Name: "切换站", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken, Token: "sk-3",
 	}, 4, "d"); err != nil {
 		t.Fatalf("re-credential same type: %v", err)

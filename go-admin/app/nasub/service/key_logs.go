@@ -211,7 +211,7 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 	}
 	// Seed only the key. A read failure must never be mistaken for a new site,
 	// because that would replace an established cursor with a 24-hour window.
-	if err := e.Orm.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).
+	if err := e.Orm.WithContext(ctx).Clauses(cursorOnConflict(e.Orm)).
 		Create(&models.KeyLogCursor{SiteId: int64(site.Id)}).Error; err != nil {
 		e.errorf("nasub key log cursor bootstrap site=%d: %s", site.Id, err)
 		return
@@ -229,8 +229,12 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 	if activeChannels > 0 {
 		if cursor.StopAfter != 0 || cursor.StoppedAt != 0 {
 			cursor.StopAfter, cursor.StoppedAt = 0, 0
-			_ = e.Orm.WithContext(ctx).Model(&models.KeyLogCursor{}).Where("site_id = ?", site.Id).
-				Updates(map[string]interface{}{"stop_after": 0, "stopped_at": 0}).Error
+			if err := e.Orm.WithContext(ctx).Model(&models.KeyLogCursor{}).Where("site_id = ?", site.Id).
+				Updates(map[string]interface{}{"stop_after": 0, "stopped_at": 0}).Error; err != nil {
+				// 清失败只记日志：下一轮 activeChannels>0 条件仍成立会重试，
+				// 但不能无声——站点该恢复同步却每轮白抄时要有迹可循。
+				e.errorf("nasub key log stop reset site=%d: %s", site.Id, err)
+			}
 		}
 	} else {
 		if cursor.StopAfter == 0 {
@@ -246,8 +250,11 @@ func (e *KeyLogSync) SyncSite(ctx context.Context, site *models.Site, now int64)
 		}
 		if now >= cursor.StopAfter && cursor.CursorAt >= cursor.StopAfter && cursor.BacklogFrom == 0 && cursor.NextPage == 0 {
 			if cursor.StoppedAt == 0 {
-				_ = e.Orm.WithContext(ctx).Model(&models.KeyLogCursor{}).Where("site_id = ?", site.Id).
-					Update("stopped_at", now).Error
+				if err := e.Orm.WithContext(ctx).Model(&models.KeyLogCursor{}).Where("site_id = ?", site.Id).
+					Update("stopped_at", now).Error; err != nil {
+					// 落痕失败只记日志：本轮先退出，下一轮条件仍成立会补写。
+					e.errorf("nasub key log stopped stamp site=%d: %s", site.Id, err)
+				}
 			}
 			return
 		}
@@ -604,18 +611,37 @@ func (e *KeyLogSync) syncByPages(ctx context.Context, client platform.SiteAPI, s
 	newBacklog := int64(0)
 	if backlog > 0 {
 		// 追账轮：新数据上界不动
-		if more && pageOldest > 0 {
-			newBacklog = pageOldest
+		if more {
+			if pageOldest > 0 {
+				newBacklog = pageOldest
+			} else {
+				// 整轮没有一条可信时间戳（CreatedAt<=0 的损坏行）：欠账原
+				// 地不动，下一轮同窗重读由幂等主键去重——清零会让更旧的页
+				// 永远没人追（静默丢数据）。
+				newBacklog = cursor.BacklogFrom
+			}
 		}
 	} else {
 		newCursor = end
-		if more && pageOldest > 0 {
-			newBacklog = pageOldest
+		if more {
+			if pageOldest > 0 {
+				newBacklog = pageOldest
+			} else {
+				// 同上：还有更旧的页没读完、又没有可信时间戳可压水位——
+				// 退回本轮窗口下沿立欠账，下一轮从那里接着追。
+				newBacklog = start
+			}
 		}
 	}
 	progress := models.KeyLogCursor{}
 	if more {
 		progress.PageStart, progress.PageEnd, progress.NextPage = start, end, nextPage
+	} else {
+		// 窗口读完：显式清翻页断点（0 值也要写库）——断点残留会把下一轮
+		// 钉回旧分页窗（start/end 复用 PageStart/PageEnd），无欠账收口把
+		// CursorAt 回退到 page_end 并永久卡死，新数据只剩顺带抄新的两页
+		// 在救（每轮最新 200 行，其余永久漏）。
+		progress.PageStart, progress.PageEnd, progress.NextPage = 0, 0, 0
 	}
 	e.recordCursor(ctx, site.Id, max64(newCursor, doneTo), newBacklog, b.inserted, composeCursorErr(fails, ""), now, progress)
 }
@@ -660,6 +686,20 @@ func keyLogOnConflict(orm *gorm.DB) clause.OnConflict {
 		return clause.OnConflict{
 			Columns:   []clause.Column{{Name: "site_id"}, {Name: "log_id"}, {Name: "created_at"}},
 			DoUpdates: clause.Assignments(map[string]interface{}{"log_id": gorm.Expr("log_id")}),
+		}
+	}
+	return clause.OnConflict{DoNothing: true}
+}
+
+// cursorOnConflict 游标播种（只插主键行）的幂等冲突子句：与 keyLogOnConflict
+// 同一理由——MySQL 的 DoNothing 渲染成 INSERT IGNORE，会把截断等一切错误
+// 吞成警告静默丢错；换成原值自写的 ON DUPLICATE KEY UPDATE，重复照旧静默，
+// 其余错误照常上抛。行里只有主键 + 默认值，风险本来就低，这里统一口径。
+func cursorOnConflict(orm *gorm.DB) clause.OnConflict {
+	if orm.Dialector.Name() == "mysql" {
+		return clause.OnConflict{
+			Columns:   []clause.Column{{Name: "site_id"}},
+			DoUpdates: clause.Assignments(map[string]interface{}{"site_id": gorm.Expr("site_id")}),
 		}
 	}
 	return clause.OnConflict{DoNothing: true}

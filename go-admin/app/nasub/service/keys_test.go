@@ -87,6 +87,7 @@ type fakeChannelSite struct {
 	channels       []channelRowShape // 渠道清单（状态回读对账）
 	sets           int               // SetStatus 调用计数
 	deletes        int               // DeleteChannel 调用计数
+	deleteFail     bool              // DeleteChannel 回 500（换址残留演练）
 	setKeys        int               // SetKey 调用计数
 	nextID         int
 	listHits       int
@@ -336,7 +337,12 @@ func (f *fakeChannelSite) handleChannel(w http.ResponseWriter, r *http.Request) 
 	case http.MethodDelete: // 撤下（幂等，缺 id 也不报错）
 		f.mu.Lock()
 		f.deletes++
+		fail := f.deleteFail
 		f.mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": nil})
 	case http.MethodPut: // 换钥/配置重推（PATCH 语义）
 		var body fakePutBody

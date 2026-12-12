@@ -75,6 +75,10 @@ var auditRoutes = map[string]auditRoute{
 	"POST /api/v1/nasub/keys/offline":      {action: "supplykey.offline", target: "supply_key"},
 	"POST /api/v1/nasub/keys/repush":       {action: "supplykey.repush", target: "supply_key"},
 	"POST /api/v1/nasub/keys/channel-test": {action: "supplykey.test", target: "supply_key_channel"},
+	// 结算（后台）：落单成功由服务层埋点独占（金额口径与「人工结算金额 −
+	// 子表合计」的差额进 Detail，见 Settlements.auditSettle）——covered 路由
+	// 的失败仍由中间件补记（「每次拒绝都留痕」的承诺不变）。
+	"POST /api/v1/nasub/settlements/settle": {action: "settlement.settle", target: "settlement_order", covered: true},
 }
 
 // auditPrefix 是 nasub 路由模板的公共前缀：中间件只看本模块的路由。

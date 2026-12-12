@@ -53,6 +53,15 @@ const (
 	KeyAnomalyPushStuck     = "push_stuck"      // 推送未收口：终态失败，或重试中超时（推送 stuck 阈值）
 	KeyAnomalyDeliveryStuck = "delivery_stuck"  // 变更未送达：脏标志持续超时（送达 stuck 阈值）
 	KeyAnomalySiteReadError = "site_read_error" // 站点回读异常：StateReadErrorSince 持续超时（problem 档）
+	// KeyAnomalyPushAmbiguous 建渠道歧义：受理未回 id 且按名找回一直找不
+	// 回，反复退避重试——可能已在站点建成（重试会建重复渠道），也可能真
+	// 没建成；台账让人工去站点搜推送名裁决，而不是等无限重试自己收敛。
+	KeyAnomalyPushAmbiguous = "push_ambiguous"
+	// KeyAnomalySiteRetireResidual 换址残留：换址前旧站渠道删除失败（同实
+	// 例换别名时旧渠道带着密钥继续服务、新地址的同步抄不回它的用量——静
+	// 默漏账风险）。远端事实在换址后无法复核，本档位不进自动销警，人工
+	// 核对旧站后显式处理。
+	KeyAnomalySiteRetireResidual = "site_retire_residual"
 )
 
 // 类别（页面的粗分组）：生命周期 / 推送 / 站点。
@@ -65,12 +74,14 @@ const (
 // KeyAnomalyKindCategory 是 Kind → 类别的封闭映射；未知 Kind 读作 ""
 // （页面显示 —，类别过滤匹配不到它）。
 var KeyAnomalyKindCategory = map[string]string{
-	KeyAnomalyRemoteDeleted: KeyAnomalyCatLifecycle,
-	KeyAnomalyAutoDisabled:  KeyAnomalyCatLifecycle,
-	KeyAnomalyStillEnabled:  KeyAnomalyCatLifecycle,
-	KeyAnomalyPushStuck:     KeyAnomalyCatPush,
-	KeyAnomalyDeliveryStuck: KeyAnomalyCatPush,
-	KeyAnomalySiteReadError: KeyAnomalyCatSite,
+	KeyAnomalyRemoteDeleted:      KeyAnomalyCatLifecycle,
+	KeyAnomalyAutoDisabled:       KeyAnomalyCatLifecycle,
+	KeyAnomalyStillEnabled:       KeyAnomalyCatLifecycle,
+	KeyAnomalyPushStuck:          KeyAnomalyCatPush,
+	KeyAnomalyDeliveryStuck:      KeyAnomalyCatPush,
+	KeyAnomalyPushAmbiguous:      KeyAnomalyCatPush,
+	KeyAnomalySiteReadError:      KeyAnomalyCatSite,
+	KeyAnomalySiteRetireResidual: KeyAnomalyCatSite,
 }
 
 func (*KeyAnomaly) TableName() string    { return "nasub_key_anomaly" }
