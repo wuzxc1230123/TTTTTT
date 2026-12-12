@@ -461,7 +461,7 @@ func TestSyncRegressionExpiredPushClaimCannotCreate(t *testing.T) {
 	}
 	push := keyPushSvc(db)
 	push.nowf = func() int64 { return now }
-	push.pushChunk(context.Background(), client, siteID, 14, []models.SupplyKeyChannel{row}, map[int]models.SupplyKey{key.Id: key}, box, "expired-owner")
+	push.pushChunk(context.Background(), client, siteID, []models.SupplyKeyChannel{row}, map[int]models.SupplyKey{key.Id: key}, box, "expired-owner")
 	creates, _ := f.snapshot()
 	if len(creates) != 0 {
 		t.Fatalf("expired owner created %d channels", len(creates))

@@ -91,7 +91,6 @@ func TestCreateSplitsKickPerRule(t *testing.T) {
 	fa := newFakeChannelSite(t)
 	fb := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	siteA := enabledSiteWithRule(t, db, fa.URL, "vip", 1, nil)
 	siteB := enabledSiteWithRule(t, db, fb.URL, "vip", 2, nil)
@@ -143,7 +142,6 @@ func TestCreateSplitsKickPerRule(t *testing.T) {
 func TestCreateKickErrorsAreNonFatal(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 	svc := keysSvc(db)

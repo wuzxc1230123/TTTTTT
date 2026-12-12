@@ -5,7 +5,7 @@ import ChannelTypePanel from '@/components/nasub/ChannelTypePanel.vue'
 
 /**
  * 渠道分类管理面板：守四条主线——清单非分页全量拉取、新建（value trim +
- * 格式前置校验）、编辑（value 灰显锁定、显示名与类型码可改）、启停（行内
+ * 格式前置校验）、编辑（value 灰显锁定、显示名可改）、启停（行内
  * 开关即时保存，失败回滚）。
  */
 
@@ -23,8 +23,8 @@ vi.mock('@/api/nasub', () => ({
   setChannelTypeStatus: mocks.setChannelTypeStatus
 }))
 
-const row = (over: Partial<{ id: number; value: string; name: string; sort: number; enabled: boolean; typeCode: number }> = {}) => ({
-  id: 1, value: 'anthropic', name: 'Anthropic', sort: 1, enabled: true, typeCode: 14, ...over
+const row = (over: Partial<{ id: number; value: string; name: string; sort: number; enabled: boolean }> = {}) => ({
+  id: 1, value: 'anthropic', name: 'Anthropic', sort: 1, enabled: true, ...over
 })
 
 const catalogOf = (rows: unknown[]) => ({ code: 200, data: rows })
@@ -107,12 +107,12 @@ describe('ChannelTypePanel', () => {
     await buttonByText(wrapper, '确定').trigger('click')
     await flushPromises()
 
-    expect(mocks.addChannelType).toHaveBeenCalledWith({ value: 'deepseek', name: 'DeepSeek', typeCode: 0 })
+    expect(mocks.addChannelType).toHaveBeenCalledWith({ value: 'deepseek', name: 'DeepSeek' })
     expect(document.querySelector('.el-message')?.textContent).toContain('已保存')
     expect(mocks.listChannelTypes).toHaveBeenCalledTimes(2)
   })
 
-  it('编辑：value 灰显锁定，只送显示名与类型码', async() => {
+  it('编辑：value 灰显锁定，只改显示名', async() => {
     const wrapper = await mountPanel()
 
     const editBtn = wrapper.findAll('.el-table__body tr')[0]
@@ -126,12 +126,10 @@ describe('ChannelTypePanel', () => {
     expect(valueInput.disabled).toBe(true)
 
     await dialogInput(wrapper, 1).setValue('Claude 家族')
-    // 类型码输入框（el-input-number 第三格）：补 21
-    await dialogInput(wrapper, 2).setValue(21)
     await buttonByText(wrapper, '确定').trigger('click')
     await flushPromises()
 
-    expect(mocks.updateChannelType).toHaveBeenCalledWith(1, { value: 'anthropic', name: 'Claude 家族', typeCode: 21 })
+    expect(mocks.updateChannelType).toHaveBeenCalledWith(1, { value: 'anthropic', name: 'Claude 家族' })
     expect(mocks.addChannelType).not.toHaveBeenCalled()
   })
 

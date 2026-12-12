@@ -455,7 +455,6 @@ func TestSiteUpdateBaseUrlResetsOwnership(t *testing.T) {
 	if err := db.AutoMigrate(&models.SettlementReconcile{}); err != nil {
 		t.Fatalf("migrate reconcile: %v", err)
 	}
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	siteId := enabledSiteWithRule(t, db, fOld.URL, "vip", 1, nil)
 

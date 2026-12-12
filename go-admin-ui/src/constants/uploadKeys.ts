@@ -86,7 +86,9 @@ export const CATEGORY_META: Record<string, UploadCategoryMeta> = {
   azure_claude: { subtitleKey: 'azure_claude', accent: '#0078d4' },
   vertexai: { subtitleKey: 'vertexai', accent: '#1a73e8' },
   vertexai_claude: { subtitleKey: 'vertexai_claude', accent: '#1a73e8' },
-  openrouter: { subtitleKey: 'openrouter', accent: '#8b5cf6' }
+  openrouter: { subtitleKey: 'openrouter', accent: '#8b5cf6' },
+  openrouter_claude: { subtitleKey: 'openrouter_claude', accent: '#8b5cf6' },
+  openrouter_gemini: { subtitleKey: 'openrouter_gemini', accent: '#8b5cf6' }
 }
 
 /** 分类卡元数据：未知 value 兜底（无副标题、主色头像）。 */
@@ -203,24 +205,27 @@ const VALUE_TEMPLATES: Record<string, UploadTypeTemplate> = {
     placeholderSingle: 'sk-or-v1-xxx',
     placeholderBatch: 'sk-or-v1-xxx1\nsk-or-v1-xxx2',
     segments: 0, jsonUpload: false, proxyLine: false
+  },
+  // OpenRouter Claude / Gemini：入口同 openrouter（sk-or-v1- 密钥、官方地
+  // 址），分类拆分只为模型家族各自的名单与规则行
+  openrouter_claude: {
+    hintKey: 'openrouter_claude',
+    placeholderSingle: 'sk-or-v1-xxx',
+    placeholderBatch: 'sk-or-v1-xxx1\nsk-or-v1-xxx2',
+    segments: 0, jsonUpload: false, proxyLine: false
+  },
+  openrouter_gemini: {
+    hintKey: 'openrouter_gemini',
+    placeholderSingle: 'sk-or-v1-xxx',
+    placeholderBatch: 'sk-or-v1-xxx1\nsk-or-v1-xxx2',
+    segments: 0, jsonUpload: false, proxyLine: false
   }
 }
 
-/** 类型码 → 上传模板：目录 value 未收录时按 new-api 类型码回落（管理员
- * 自建分类沿用通用家族格式），仍未命中走通用模板。 */
-const TYPE_CODE_TEMPLATES: Record<number, UploadTypeTemplate> = {
-  1: VALUE_TEMPLATES.openai,
-  3: VALUE_TEMPLATES.azure,
-  14: VALUE_TEMPLATES.anthropic,
-  20: VALUE_TEMPLATES.openrouter,
-  24: VALUE_TEMPLATES.ai_studio,
-  33: VALUE_TEMPLATES.awsb,
-  41: VALUE_TEMPLATES.vertexai
-}
-
-/** 取一个分类的上传模板：value 优先，未知 value 按类型码回落，再走通用。 */
-export function typeTemplateOf(value: string, typeCode: number): UploadTypeTemplate {
-  return VALUE_TEMPLATES[value] ?? TYPE_CODE_TEMPLATES[typeCode] ?? GENERIC_TEMPLATE
+/** 取一个分类的上传模板：按目录 value 命中，未收录的 value（管理员自建
+ * 分类）走通用模板——新分类要家族格式就在 VALUE_TEMPLATES 补一行。 */
+export function typeTemplateOf(value: string): UploadTypeTemplate {
+  return VALUE_TEMPLATES[value] ?? GENERIC_TEMPLATE
 }
 
 /** 段数校验结果：bad 是格式不符的行数，firstBad 是首个坏行的行号（1 起，
@@ -308,6 +313,7 @@ export interface UploadPayload {
   tpm?: number
   rpm?: number
   region?: string
+  proxy?: string
   remark?: string
 }
 
@@ -323,6 +329,7 @@ export function buildUploadPayload(input: {
   tpm?: number
   rpm?: number
   region?: string
+  proxy?: string
   remark?: string
 }): UploadPayload {
   return {
@@ -335,6 +342,7 @@ export function buildUploadPayload(input: {
     ...(input.tpm !== undefined ? { tpm: input.tpm } : {}),
     ...(input.rpm !== undefined ? { rpm: input.rpm } : {}),
     ...(input.region !== undefined ? { region: input.region } : {}),
+    ...(input.proxy !== undefined && input.proxy.trim() !== '' ? { proxy: input.proxy.trim() } : {}),
     ...(input.remark !== undefined ? { remark: input.remark.trim() } : {}),
     requestId: input.requestId
   }

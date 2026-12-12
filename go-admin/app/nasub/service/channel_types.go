@@ -26,8 +26,9 @@ var channelTypeValuePattern = regexp.MustCompile(channelTypeValueRe)
 
 // ChannelTypes 渠道分类目录（「配置与运维 · 渠道分类」页，后台专用）。
 // 目录是 nasub 内部的分类学：模型配置按分类挂模型名单，站点推送规则按
-// 分类一行。只有三种写操作——新建、改名/补类型码、启停；不做删除，被
-// 模型名单与站点规则行引用的分类停用即撤下，历史数据保留。
+// 分类一行。只有三种写操作——新建、改名、启停；不做删除，被模型名单与
+// 站点规则行引用的分类停用即撤下，历史数据保留。平台原生的渠道类型映射
+// 不在目录里——各平台 adapter 自带（见 newapi 包的类型映射表）。
 type ChannelTypes struct {
 	service.Service
 }
@@ -77,11 +78,8 @@ func (e *ChannelTypes) Add(ctx context.Context, c dto.ChannelTypeControl, by int
 		e.Log.Errorf("nasub channel type max sort: %s", err)
 		return nil, err
 	}
-	if err := validateTypeCode(c.TypeCode); err != nil {
-		return nil, err
-	}
 	row := &models.ChannelType{
-		Value: value, Name: name, Sort: maxSort + 1, Enabled: true, TypeCode: c.TypeCode,
+		Value: value, Name: name, Sort: maxSort + 1, Enabled: true,
 	}
 	row.CreateBy = by
 	if err := e.Orm.WithContext(ctx).Create(row).Error; err != nil {
@@ -92,21 +90,17 @@ func (e *ChannelTypes) Add(ctx context.Context, c dto.ChannelTypeControl, by int
 	return &view, nil
 }
 
-// Update 改显示名与类型码。value 是稳定标识，创建后锁定——改了它，落在
-// 模型名单与站点规则行上的旧值就成了孤儿。类型码是「补」的写操作：推送
-// 建渠道取它，上传密钥遇到 0（未配置）的分类整单拒绝。
+// Update 改显示名。value 是稳定标识，创建后锁定——改了它，落在模型名单
+// 与站点规则行上的旧值就成了孤儿。
 func (e *ChannelTypes) Update(ctx context.Context, id int, c dto.ChannelTypeControl, by int) error {
 	name := strings.TrimSpace(c.Name)
 	if name == "" || len([]rune(name)) > channelTypeNameMax {
 		return verrf("请填写显示名（最多 64 个字符）")
 	}
-	if err := validateTypeCode(c.TypeCode); err != nil {
-		return err
-	}
 	res := e.Orm.WithContext(ctx).Model(&models.ChannelType{}).
 		Where("id = ?", id).
 		Updates(map[string]interface{}{
-			"name": name, "type_code": c.TypeCode, "update_by": by,
+			"name": name, "update_by": by,
 		})
 	if res.Error != nil {
 		e.Log.Errorf("nasub channel type update: %s", res.Error)
@@ -167,17 +161,7 @@ func AllValues(ctx context.Context, orm *gorm.DB) ([]string, error) {
 func channelTypeView(r models.ChannelType) dto.ChannelTypeView {
 	return dto.ChannelTypeView{
 		Id: r.Id, Value: r.Value, Name: r.Name, Sort: r.Sort, Enabled: r.Enabled,
-		TypeCode: r.TypeCode,
 	}
-}
-
-// validateTypeCode 类型码的边界：0 = 未配置（合法，上传时整单拒绝），
-// 正整数 = new-api 的渠道类型号；负数不收。
-func validateTypeCode(code int) error {
-	if code < 0 {
-		return verrf("类型码须为 0 或正整数（0 = 未配置）")
-	}
-	return nil
 }
 
 // UploadList returns only categories accepted by active sites and rules.
@@ -190,7 +174,7 @@ func (e *ChannelTypes) UploadList(ctx context.Context, list *[]dto.ChannelTypeVi
 	out := make([]dto.ChannelTypeView, 0)
 	keys := Keys{Service: e.Service}
 	for _, item := range *list {
-		if !item.Enabled || item.TypeCode <= 0 {
+		if !item.Enabled {
 			continue
 		}
 		matches, _, err := keys.matchRules(ctx, item.Value, 1)

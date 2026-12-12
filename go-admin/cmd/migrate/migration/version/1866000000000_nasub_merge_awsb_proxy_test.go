@@ -20,9 +20,17 @@ func TestMergeAwsbProxy(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, value := range []string{"awsb", "awsb_proxy"} {
-				if err := db.Create(&models.ChannelType{Value: value, Name: value, TypeCode: 33, Enabled: true}).Error; err != nil {
+				if err := db.Create(&models.ChannelType{Value: value, Name: value, Enabled: true}).Error; err != nil {
 					t.Fatal(err)
 				}
+			}
+			// type_code 列不在模型上（2026-12-12 起退役，1827 垫片建列到
+			// 1891 drop 为止）：测试里手工补列补码，模拟 1831 播种后的库态。
+			if err := db.Exec("ALTER TABLE nasub_channel_types ADD COLUMN `type_code` INTEGER DEFAULT 0").Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Exec("UPDATE nasub_channel_types SET type_code = 33").Error; err != nil {
+				t.Fatal(err)
 			}
 			model := models.ModelConfig{ChannelType: "awsb_proxy", Name: "claude", Enabled: true}
 			rule := models.SitePushRule{ChannelType: "awsb_proxy", SiteId: 1, GroupName: "vip", Split: 1}

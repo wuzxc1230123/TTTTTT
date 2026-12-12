@@ -7,25 +7,22 @@
 import request from '@/utils/request'
 import type { ApiResponse } from '@/types/api'
 
-/** 一行渠道分类。typeCode 是 new-api 的数字渠道类型码（上传密钥推送建
- * 渠道取它，0 = 未配置——上传会被拒绝，需管理员在分类页补码）。 */
+/** 一行渠道分类。平台原生的渠道类型码不在目录里——各平台 adapter 自带
+ * 映射（newapi 是 value→数字类型号的代码内映射表）。 */
 export interface ChannelTypeItem {
   id: number
   value: string
   name: string
   sort: number
   enabled: boolean
-  typeCode: number
   groups?: string[]
   models?: string[]
 }
 
-/** 新建/修改表单：value 只在新建时生效（修改带也按锁定处理）；typeCode
- * 新建可一并带上（缺省 0），修改可单独补。 */
+/** 新建/修改表单：value 只在新建时生效（修改带也按锁定处理）。 */
 export interface ChannelTypeControl {
   value: string
   name: string
-  typeCode: number
 }
 
 /** 分类清单（全量，含停用，按 sort,id 排序）；data 直接是数组——目录小而

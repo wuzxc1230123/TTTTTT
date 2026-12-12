@@ -45,6 +45,13 @@ func IsConfirmedRejection(err error) bool {
 // must look them up by name. A *Rejected error means nothing was created;
 // any other error leaves the outcome unknown.
 func (c *Client) CreateChannel(ctx context.Context, req CreateRequest) ([]int, error) {
+	// 平台中立的渠道分类 value → newapi 数字类型号；未收录的分类是确认
+	// 拒绝——请求根本不该发出，不重试也不按名找回。
+	code, err := resolveTypeCode(req.Channel.ChannelType)
+	if err != nil {
+		return nil, err
+	}
+	req.Channel.Type = code
 	// 渠道 base_url 指向站点自身（同主机）时置空：远端 new-api 对自指地址
 	// 的防环校验会拒绝，而 base_url 留空正是 new-api「使用本机」的标准
 	// 语义——站点渠道本就回指站点自身。

@@ -9,7 +9,8 @@ import (
 // 标签 ≤40 字符（生成名「标签-YYYYMMDD-HHMMSS-rand6」≤63，落 new-api 的
 // 128 与本列 64 之内）；状态留启停位（停用 = 站点渠道同步停用，对账轮下发）。
 // Remark/Tpm/Rpm 是提交级元数据（备注/TPM/RPM 速率保护上限）——一次提交
-// 一个口径，同批每行同值；Tpm/Rpm 另冻结进渠道子表随 setting 下发。
+// 一个口径，同批每行同值；Tpm/Rpm 另冻结进渠道子表随 setting 下发。Proxy
+// 同为提交级（渠道外呼代理，可选），随渠道子表进 setting 下发。
 const (
 	SupplyKeyLabelMax   = 40
 	SupplyKeyModeSingle = "single"
@@ -22,6 +23,7 @@ const (
 	SupplyKeyTpmMax     = 100000000 // TPM 保护上限（对齐 tokenrio 快捷值档位顶格）
 	SupplyKeyRpmMax     = 1000000   // RPM 保护上限（tokenrio 快捷值顶格 10,000 之上留余量）
 	SupplyKeyRegionMax  = 512       // 部署地区配置上限（区域名或按模型 JSON，冻结进渠道）
+	SupplyKeyProxyMax   = 255       // 渠道代理地址上限（与站点代理列同宽）
 )
 
 // SupplyKey 是一把上传的密钥（nasub_supply_key，密钥主表）：供应商工作台
@@ -51,6 +53,7 @@ type SupplyKey struct {
 	Models          string `gorm:"type:text;comment:提交时所选模型JSON"`
 	BaseURL         string `gorm:"size:255;comment:密钥外呼地址(仅AWS代理分类)"`
 	VertexRegion    string `gorm:"size:512;comment:部署地区(区域名或JSON,仅Vertex分类)"`
+	Proxy           string `gorm:"size:255;comment:渠道外呼代理(可选,http(s)/socks5(h))"`
 	Mode            string `gorm:"size:16;comment:上传方式single/batch"`
 	GroupName       string `gorm:"size:255;comment:提交时指定的分组过滤"`
 	DiscountGroupId int    `gorm:"default:0;comment:提交者折扣分组ID"`

@@ -1,7 +1,7 @@
 package dto
 
-// SupplyKeyCreateReq 上传密钥的表单：channelType 须在启用目录内且有类型码；
-// key 是原始文本（single 整段一把，batch 逐行拆；awsb_proxy 行内联
+// SupplyKeyCreateReq 上传密钥的表单：channelType 须在启用目录内；key 是
+// 原始文本（single 整段一把，batch 逐行拆；awsb_proxy 行内联
 // 「APIKey<空格|逗号>BaseURL」，BaseURL 走官方域白名单）；label 留空 =
 // 服务端自动生成；group 是分组过滤（空 = 该分类全部接收分组，非空须在命
 // 中规则的分组名单内）；models 是必填模型范围（至少一项，逐项须在
@@ -9,7 +9,11 @@ package dto
 // TPM/RPM 速率保护上限（0 = 不限，随渠道 setting 冻结下发）；region 是
 // 部署地区（仅 Vertex 分类接受：纯区域字符串 = 全模型默认，或 JSON 形态
 // {"default":...,"模型":"区域"} = 按模型专用区域，随渠道 other 冻结下发）；
-// remark 是提交级元数据（落本系统，不进站点渠道）；requestId 是客户端幂
+// proxy 是渠道外呼代理（可选，textarea 多行口径）：填 1 行 = 所有密钥共
+// 用；填多行 = 与密钥逐行对应（行数须与密钥一致）；每行 http(s):// 或
+// socks5(h)://host[:port]（可含账号密码），随渠道 setting 的 proxy 键冻结
+// 下发，空 = 不带；remark 是
+// 提交级元数据（落本系统，不进站点渠道）；requestId 是客户端幂
 // 等键（UUID），重试重发靠它挡重复建行。
 type SupplyKeyCreateReq struct {
 	ChannelType string   `json:"channelType"`
@@ -19,6 +23,7 @@ type SupplyKeyCreateReq struct {
 	Tpm         int      `json:"tpm"`
 	Rpm         int      `json:"rpm"`
 	Region      string   `json:"region"`
+	Proxy       string   `json:"proxy"`
 	Remark      string   `json:"remark"`
 	Mode        string   `json:"mode"` // single / batch
 	Key         string   `json:"key"`
@@ -26,16 +31,14 @@ type SupplyKeyCreateReq struct {
 }
 
 // SupplyKeyUploadOption 上号选项：一个「有启用站点 × 启用规则 × 有可推模
-// 型 × 有类型码」的 分类——上传页只显示接得了单的分类。groups 是全部命中
-// 规则的接收分组并集（规则的逗号分组拆开、保序去重），models 是可推模型
-// 并集（目录启用名单剔除各规则明细停用行，按目录序）；typeCode 是 new-api
-// 数字渠道类型码（工作台前端拿它出该分类的密钥模板口径——占位/格式/校验）。
+// 型」的 分类——上传页只显示接得了单的分类。groups 是全部命中规则的接收
+// 分组并集（规则的逗号分组拆开、保序去重），models 是可推模型并集（目录
+// 启用名单剔除各规则明细停用行，按目录序）。
 type SupplyKeyUploadOption struct {
-	Value    string   `json:"value"`
-	Name     string   `json:"name"`
-	TypeCode int      `json:"typeCode"`
-	Groups   []string `json:"groups"`
-	Models   []string `json:"models"`
+	Value  string   `json:"value"`
+	Name   string   `json:"name"`
+	Groups []string `json:"groups"`
+	Models []string `json:"models"`
 }
 
 // SupplyKeyMatch 回执里一个命中的站点规则：keys 把密钥将在这个站点上按

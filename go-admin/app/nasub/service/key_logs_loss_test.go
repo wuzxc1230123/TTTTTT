@@ -15,7 +15,6 @@ import (
 // uploadOne 造「一把密钥 × 一条启用规则」的最小素材并返回站点 id。
 func uploadOne(t *testing.T, db *gorm.DB, f *fakeChannelSite, requestID string) int {
 	t.Helper()
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	siteId := enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 	if _, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{

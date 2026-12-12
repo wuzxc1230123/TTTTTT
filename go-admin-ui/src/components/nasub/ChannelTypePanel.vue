@@ -20,13 +20,6 @@
               <span>{{ row.name }}</span>
             </template>
           </el-table-column>
-          <!-- 类型码：new-api 的数字渠道类型号，上传密钥推送建渠道取它 -->
-          <el-table-column :label="$t('nasub.channelType.colNewApiType')" width="120">
-            <template #default="{ row }">
-              <span v-if="row.typeCode > 0" class="value-cell">{{ row.typeCode }}</span>
-              <el-tag v-else type="warning" size="small">{{ $t('nasub.channelType.typeCodeMissing') }}</el-tag>
-            </template>
-          </el-table-column>
           <!-- 状态即开关：停用 = 从模型配置菜单、批量添加校验与站点推送规则中撤下 -->
           <el-table-column :label="$t('nasub.channelType.colStatus')" width="90">
             <template #default="{ row }">
@@ -69,10 +62,6 @@
         </el-form-item>
         <el-form-item :label="$t('nasub.channelType.formName')" prop="name">
           <el-input v-model="form.name" clearable :maxlength="64" :placeholder="$t('nasub.channelType.namePh')" />
-        </el-form-item>
-        <el-form-item :label="$t('nasub.channelType.formNewApiType')" prop="typeCode">
-          <el-input-number v-model="form.typeCode" :min="0" :max="9999" controls-position="right" />
-          <div class="form-hint">{{ $t('nasub.channelType.typeCodeHint') }}</div>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -120,8 +109,8 @@ const rowBusy = (id: number) => pendingRows.value.has(id)
 
 // ---- 新增 / 编辑（共用弹窗）----
 const formRef = ref<FormInstance>()
-const form = reactive<{ visible: boolean; id: number | null; value: string; name: string; typeCode: number }>({
-  visible: false, id: null, value: '', name: '', typeCode: 0
+const form = reactive<{ visible: boolean; id: number | null; value: string; name: string }>({
+  visible: false, id: null, value: '', name: ''
 })
 const rules: FormRules = {
   value: [
@@ -144,7 +133,6 @@ function openAdd() {
   form.id = null
   form.value = ''
   form.name = ''
-  form.typeCode = 0
   form.visible = true
   formRef.value?.clearValidate()
 }
@@ -153,7 +141,6 @@ function openEdit(row: ChannelTypeItem) {
   form.id = row.id
   form.value = row.value
   form.name = row.name
-  form.typeCode = row.typeCode
   form.visible = true
   formRef.value?.clearValidate()
 }
@@ -164,9 +151,9 @@ async function submit() {
   saving.value = true
   try {
     if (form.id) {
-      await updateChannelType(form.id, { value: form.value, name: form.name.trim(), typeCode: form.typeCode })
+      await updateChannelType(form.id, { value: form.value, name: form.name.trim() })
     } else {
-      await addChannelType({ value: form.value.trim(), name: form.name.trim(), typeCode: form.typeCode })
+      await addChannelType({ value: form.value.trim(), name: form.name.trim() })
     }
     ElMessage.success(t('nasub.channelType.saveOk'))
     form.visible = false

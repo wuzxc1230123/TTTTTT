@@ -7,7 +7,7 @@
          切换收进密钥栏头部的分段控件——它改变的是密钥框的拆分口径 -->
     <el-form label-position="top" class="keys-form" @submit.prevent>
       <div class="upload-grid">
-        <section class="pane pane-config">
+        <section class="pane pane-config" data-build="v2-proxy">
           <h3 class="pane-heading">{{ $t('nasub.uploadKeys.channelConfig') }}</h3>
           <el-form-item :label="$t('nasub.uploadKeys.category')" required>
             <div v-if="loadingTypes" class="muted">{{ $t('common.loading') }}</div>
@@ -247,6 +247,20 @@
               <div class="form-hint">{{ $t('nasub.uploadKeys.regionHint') }}</div>
             </div>
           </el-form-item>
+
+          <!-- 代理功能：可选，随上传模式换文案——单个 = 一把密钥一个代理；
+               批量 = 1 行全部共用 / 多行与密钥逐行对应（行数须一致）。
+               随渠道 setting 冻结下发，留空 = 站点默认直连。 -->
+          <el-form-item :label="proxyLabel">
+            <el-input
+              v-model="channelProxy"
+              type="textarea"
+              :rows="proxyRows"
+              :maxlength="2048"
+              :placeholder="proxyPh"
+            />
+            <div class="form-hint">{{ proxyHintText }}</div>
+          </el-form-item>
         </section>
       </div>
 
@@ -312,6 +326,19 @@ const loadingTypes = ref(false)
 const types = ref<SupplyKeyUploadOption[]>([])
 const picked = ref('')
 const label = ref('')
+// 渠道外呼代理：可选（SOCKS5/HTTP），随渠道 setting 冻结下发；空 = 站点直连。
+// 文案随上传模式切换：单个 = 一把一个；批量 = 1 行共用 / 多行逐行对应。
+const channelProxy = ref('')
+const proxyLabel = computed(() =>
+  mode.value === 'batch' ? t('nasub.uploadKeys.proxyBatch') : t('nasub.uploadKeys.proxy')
+)
+const proxyPh = computed(() =>
+  mode.value === 'batch' ? t('nasub.uploadKeys.proxyPh') : t('nasub.uploadKeys.proxyPhSingle')
+)
+const proxyHintText = computed(() =>
+  mode.value === 'batch' ? t('nasub.uploadKeys.proxyHintBatch') : t('nasub.uploadKeys.proxyHint')
+)
+const proxyRows = computed(() => (mode.value === 'batch' ? 2 : 1))
 const selectedModels = ref<string[]>([])
 // 速率保护：RPM / TPM 两下拉的值（0 = 不限，随渠道 setting 冻结下发）
 const tpm = ref(0)
@@ -500,10 +527,8 @@ function clearVertexFiles() {
 const regionPayload = computed(() => buildRegionConfig(regionDefault.value, regionRows.value))
 
 // ---- 上传模板：随所选分类的目录 value 取格式口径（说明/占位/校验/JSON 上
-// 传），未知 value 按类型码回落，再走通用模板----
-const typeTemplate = computed(() =>
-  typeTemplateOf(selectedType.value?.value ?? '', selectedType.value?.typeCode ?? 0)
-)
+// 传），未知 value 走通用模板----
+const typeTemplate = computed(() => typeTemplateOf(selectedType.value?.value ?? ''))
 // 生效段数：awsb 随密钥形式切换（AK/SK 两段 / ABSK 单段 / 混传不校验）
 const activeSegments = computed(() =>
   isAwsb.value ? AWSB_FORMAT_SEGMENTS[awsbFormat.value] : typeTemplate.value.segments
@@ -591,6 +616,7 @@ async function submit() {
       key: isAwsbProxy.value && proxyInput.value === 'split' ? splitKeyLine.value : keyRaw.value,
       models: selectedModels.value, tpm: tpm.value, rpm: rpm.value,
       ...(isVertex.value ? { region: regionPayload.value } : {}),
+      proxy: channelProxy.value,
       requestId: requestId.value
     })
     const res = await uploadKeys(payload)

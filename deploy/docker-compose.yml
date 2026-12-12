@@ -45,6 +45,11 @@ services:
     depends_on:
       goadmin:
         condition: service_started
+    volumes:
+      # /api 与 /login 反代到 goadmin:8000（带 resolver 防容器重建 IP 失效）。
+      # 不挂载它，ui 用镜像内置 conf，/api 全部 404——登录页验证码加载
+      # 不出来，看起来就像「发布启动失败」。
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
     ports:
       - "8080:80"
     networks:

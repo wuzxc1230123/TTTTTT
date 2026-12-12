@@ -41,16 +41,19 @@ describe('uploadKeys constants', () => {
     expect(UPLOAD_KEY_LINES_MAX).toBe(50)
   })
 
-  it('typeTemplateOf：目录 value 优先给专属模板，未知 value 按类型码回落，再走通用', () => {
-    expect(typeTemplateOf('anthropic', 14).placeholderSingle).toContain('sk-ant')
-    expect(typeTemplateOf('azure', 3).segments).toBe(3) // Azure 三段式
-    expect(typeTemplateOf('awsb_proxy', 33).proxyLine).toBe(true) // 代理：行内 BaseURL 校验，不与 awsb 共用模板
-    expect(typeTemplateOf('vertexai', 41).jsonUpload).toBe(true) // Vertex JSON 上传区
-    expect(typeTemplateOf('vertexai_claude', 0).jsonUpload).toBe(true)
-    // 未知 value 按类型码回落（管理员自建分类沿用通用家族格式）
-    expect(typeTemplateOf('deepseek', 1).hintKey).toBe('openai')
-    // 未知 value + 未知类型码：通用模板，不校验不带格式说明
-    const generic = typeTemplateOf('deepseek', 999)
+  it('typeTemplateOf：按目录 value 给专属模板，未知 value 走通用', () => {
+    expect(typeTemplateOf('anthropic').placeholderSingle).toContain('sk-ant')
+    expect(typeTemplateOf('azure').segments).toBe(3) // Azure 三段式
+    expect(typeTemplateOf('awsb_proxy').proxyLine).toBe(true) // 代理：行内 BaseURL 校验，不与 awsb 共用模板
+    expect(typeTemplateOf('vertexai').jsonUpload).toBe(true) // Vertex JSON 上传区
+    expect(typeTemplateOf('vertexai_claude').jsonUpload).toBe(true)
+    // OpenRouter 两个变体：sk-or-v1- 占位，专属格式说明
+    expect(typeTemplateOf('openrouter_claude').placeholderSingle).toContain('sk-or-v1')
+    expect(typeTemplateOf('openrouter_claude').hintKey).toBe('openrouter_claude')
+    expect(typeTemplateOf('openrouter_gemini').placeholderBatch).toContain('sk-or-v1')
+    // 未知 value（管理员自建分类）：通用模板，不校验不带格式说明——
+    // 新分类要家族格式就在 VALUE_TEMPLATES 补一行
+    const generic = typeTemplateOf('deepseek')
     expect(generic.segments).toBe(0)
     expect(generic.hintKey).toBe('')
     expect(generic.placeholderSingle).toBe('')
@@ -62,6 +65,9 @@ describe('uploadKeys constants', () => {
     expect(categoryMetaOf('awsb')).toMatchObject({ subtitleKey: 'awsb', accent: '#ff9900' })
     expect(categoryMetaOf('awsb_proxy').accent).toBe('#ff9900')
     expect(categoryMetaOf('vertexai_claude').subtitleKey).toBe('vertexai_claude')
+    // OpenRouter 两个变体与主入口同色（紫），副标题独立
+    expect(categoryMetaOf('openrouter_claude')).toMatchObject({ subtitleKey: 'openrouter_claude', accent: '#8b5cf6' })
+    expect(categoryMetaOf('openrouter_gemini')).toMatchObject({ subtitleKey: 'openrouter_gemini', accent: '#8b5cf6' })
     // 未知 value：兜底（无副标题、accent 空串由样式回退主色）
     expect(categoryMetaOf('deepseek')).toEqual({ subtitleKey: '', accent: '' })
     // RPM/TPM 快捷值（对齐 tokenrio 档位）
@@ -130,5 +136,18 @@ describe('uploadKeys constants', () => {
     expect(buildUploadPayload({
       channelType: 'anthropic', label: '', mode: 'single', key: 'sk-a', requestId: 'req-4'
     }).region).toBeUndefined()
+  })
+
+  it('buildUploadPayload：proxy 可选——空白丢弃，合法值 trim 上送', () => {
+    const withProxy = buildUploadPayload({
+      channelType: 'anthropic', label: '', mode: 'single', key: 'sk-a',
+      proxy: ' socks5://10.0.0.1:1080 ', requestId: 'req-5'
+    })
+    expect(withProxy.proxy).toBe('socks5://10.0.0.1:1080')
+    // 空白 = 不带代理（站点默认直连），键从载荷里消失
+    expect(buildUploadPayload({
+      channelType: 'anthropic', label: '', mode: 'single', key: 'sk-b',
+      proxy: '   ', requestId: 'req-6'
+    }).proxy).toBeUndefined()
   })
 })

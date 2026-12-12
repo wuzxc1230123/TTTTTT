@@ -48,15 +48,6 @@ func logSvc(db *gorm.DB) service.Service {
 	return service.Service{Orm: db, Log: logger.NewHelper(logger.DefaultLogger)}
 }
 
-// typeCode 给测试库的一类分类补类型码（生产里由迁移 1831000000000 播种）。
-func typeCode(t *testing.T, db *gorm.DB, value string, code int) {
-	t.Helper()
-	if err := db.Model(&models.ChannelType{}).Where("value = ?", value).
-		Update("type_code", code).Error; err != nil {
-		t.Fatalf("seed type code %s: %v", value, err)
-	}
-}
-
 // seedModelList 给一个分类播两条启用模型。
 func seedModelList(t *testing.T, db *gorm.DB, channelType string, names ...string) {
 	t.Helper()
@@ -422,7 +413,6 @@ func enabledSiteWithRule(t *testing.T, db *gorm.DB, url, group string, split int
 func TestSupplyKeysCreateLifecycle(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5", "glm-4")
 	// 规则明细：opus 启用（0.8 折扣），glm 停用（不推）——可推模型只剩 opus
 	enabledSiteWithRule(t, db, f.URL, "vip", 2, []dto.SiteRuleModel{
@@ -538,7 +528,6 @@ func TestSupplyKeysCreateLifecycle(t *testing.T) {
 func TestSupplyKeysCreateSkipsAndNoMatch(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	s := siteSvc(db)
 	ctx := context.Background()
@@ -570,7 +559,6 @@ func TestSupplyKeysCreateSkipsAndNoMatch(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("add openai rule: %v", err)
 	}
-	typeCode(t, db, "openai", 1)
 	seedModelList(t, db, "openai", "gpt-4o")
 	if err := s.SetRuleStatus(ctx, view.Id, "openai", true); err != nil {
 		t.Fatalf("enable openai rule: %v", err)
@@ -594,16 +582,7 @@ func TestSupplyKeysCreateSkipsAndNoMatch(t *testing.T) {
 		t.Fatalf("disabled type: err = %v", err)
 	}
 
-	// 类型码缺失：整单拒绝
-	_, err = ks.Create(ctx, 1, dto.SupplyKeyCreateReq{
-		ChannelType: "vertexai_claude", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle, Key: "sk-w", RequestID: "r3",
-	})
-	if err == nil || !strings.Contains(err.Error(), "未配置类型码") {
-		t.Fatalf("missing type code: err = %v", err)
-	}
-
 	// 全部规则都不接单（该分类无任何规则行）：整单拒绝
-	typeCode(t, db, "awsb", 33)
 	_, err = ks.Create(ctx, 1, dto.SupplyKeyCreateReq{
 		ChannelType: "awsb", Mode: models.SupplyKeyModeSingle, Key: "sk-v", RequestID: "r4",
 	})
@@ -612,12 +591,97 @@ func TestSupplyKeysCreateSkipsAndNoMatch(t *testing.T) {
 	}
 }
 
+// 渠道外呼代理（textarea 多行口径）：1 行=全部密钥共用；多行=与密钥逐行
+// 对应（行数须一致，否则整单拒绝）；行格式非法整单拒绝；冻结进主表与子表。
+func TestSupplyKeysCreateProxy(t *testing.T) {
+	f := newFakeChannelSite(t)
+	db := keysDB(t)
+	seedModelList(t, db, "anthropic", "claude-opus-4-5")
+	s := siteSvc(db)
+	view, err := s.Create(context.Background(), dto.SiteControl{
+		Name: "代理站", BaseUrl: f.URL, Platform: models.PlatformNewAPIToken, Token: "sk-1",
+	}, 1, "a")
+	if err != nil {
+		t.Fatalf("create site: %v", err)
+	}
+	if err := s.AddRule(context.Background(), view.Id, dto.SitePushRuleAddReq{
+		ChannelType: "anthropic", GroupName: "default", Split: 1,
+	}); err != nil {
+		t.Fatalf("add rule: %v", err)
+	}
+	if err := s.SetRuleStatus(context.Background(), view.Id, "anthropic", true); err != nil {
+		t.Fatalf("enable rule: %v", err)
+	}
+
+	// 非法行：整单拒绝，行不落库
+	for _, bad := range []string{"ftp://10.0.0.1:21", "socks5://", "http://"} {
+		_, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
+			ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
+			Key: "sk-x1\nsk-x2", Proxy: bad, RequestID: "req-bad-" + bad,
+		})
+		if err == nil || !strings.Contains(err.Error(), "代理地址须为") {
+			t.Fatalf("bad proxy %q: err = %v, want 代理地址须为", bad, err)
+		}
+	}
+	// 行数不匹配：2 行代理配 2 把密钥合法；2 行配 1 把拒绝
+	_, err = keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle,
+		Key: "sk-x0", Proxy: "http://a:1\nhttp://b:2", RequestID: "req-count-mismatch",
+	})
+	if err == nil || !strings.Contains(err.Error(), "代理行数须为 1 或与密钥行数一致") {
+		t.Fatalf("count mismatch: err = %v, want 行数须为 1 或与密钥行数一致", err)
+	}
+
+	// 1 行 = 全部共用：2 把密钥冻结同一代理
+	if _, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
+		Key: "sk-ok1\nsk-ok2", Proxy: " http://10.0.0.1:8080 ", RequestID: "req-proxy-shared",
+	}); err != nil {
+		t.Fatalf("upload shared proxy: %v", err)
+	}
+	var keyRows []models.SupplyKey
+	if err := db.Where("channel_type = ?", "anthropic").Order("id ASC").Find(&keyRows).Error; err != nil {
+		t.Fatalf("load keys: %v", err)
+	}
+	if len(keyRows) != 2 || keyRows[0].Proxy != "http://10.0.0.1:8080" || keyRows[1].Proxy != "http://10.0.0.1:8080" {
+		t.Fatalf("shared proxies = %q / %q, want same trimmed value", keyRows[0].Proxy, keyRows[1].Proxy)
+	}
+
+	// 多行 = 与密钥逐行对应：两把各自冻结自己的代理
+	if _, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeBatch,
+		Key: "sk-ok3\nsk-ok4",
+		Proxy: "http://10.0.0.1:8080\nsocks5://u:p@10.0.0.2:1080",
+		RequestID: "req-proxy-perline",
+	}); err != nil {
+		t.Fatalf("upload per-line proxies: %v", err)
+	}
+	var first, second models.SupplyKey
+	if err := db.Where("submit_id = ?", "req-proxy-perline").Order("line_no ASC").
+		First(&first).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Where("submit_id = ?", "req-proxy-perline").Order("line_no DESC").
+		First(&second).Error; err != nil {
+		t.Fatal(err)
+	}
+	if first.Proxy != "http://10.0.0.1:8080" || second.Proxy != "socks5://u:p@10.0.0.2:1080" {
+		t.Fatalf("per-line proxies = %q / %q, want per-key freeze", first.Proxy, second.Proxy)
+	}
+	var sub models.SupplyKeyChannel
+	if err := db.Where("supply_key_id = ?", first.Id).First(&sub).Error; err != nil {
+		t.Fatalf("load sub: %v", err)
+	}
+	if sub.Proxy != first.Proxy {
+		t.Fatalf("sub proxy = %q, want frozen %q", sub.Proxy, first.Proxy)
+	}
+}
+
 // awsb_proxy 上传：行内 BaseURL 过白名单、规则 split 被强制成 1（一把一
 // 渠道一地址）、RPM/TPM 冻结进主表与子表。
 func TestSupplyKeysCreateAwsbProxy(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, ChannelValueAwsbProxy, 42)
 	seedModelList(t, db, ChannelValueAwsbProxy, "claude-opus-4-5")
 	s := siteSvc(db)
 	view, err := s.Create(context.Background(), dto.SiteControl{
@@ -674,7 +738,6 @@ func TestSupplyKeysCreateAwsbProxy(t *testing.T) {
 func TestSupplyKeysCreateAwsbWithBaseURL(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "awsb", 33)
 	seedModelList(t, db, "awsb", "claude-opus-4-5")
 	s := siteSvc(db)
 	view, err := s.Create(context.Background(), dto.SiteControl{
@@ -738,8 +801,6 @@ func TestSupplyKeysCreateAwsbWithBaseURL(t *testing.T) {
 func TestSupplyKeysCreateVertexRegion(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, ChannelValueVertexGemini, 24)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, ChannelValueVertexGemini, "gemini-2.0-flash")
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	// 两个分类各配一条启用规则（同站点同 split）
@@ -922,7 +983,6 @@ func TestPushName(t *testing.T) {
 func TestSupplyKeysListAndChannels(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
@@ -1182,7 +1242,6 @@ func TestSupplyKeysListAndChannels(t *testing.T) {
 func TestSupplyKeysUploadOptions(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5", "glm-4")
 	enabledSiteWithRule(t, db, f.URL, "vip", 2, []dto.SiteRuleModel{
 		{Model: "claude-opus-4-5", Rate: 0.8, Enabled: true},
@@ -1198,8 +1257,8 @@ func TestSupplyKeysUploadOptions(t *testing.T) {
 		t.Fatalf("options = %+v, want exactly the anthropic row", list)
 	}
 	got := list[0]
-	if got.Value != "anthropic" || got.TypeCode != 14 || got.Name == "" {
-		t.Fatalf("option = %+v, want anthropic with type code 14", got)
+	if got.Value != "anthropic" || got.Name == "" {
+		t.Fatalf("option = %+v, want anthropic row", got)
 	}
 	if len(got.Groups) != 1 || got.Groups[0] != "vip" {
 		t.Fatalf("groups = %v, want [vip]", got.Groups)

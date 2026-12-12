@@ -66,6 +66,9 @@ type SupplyKeyChannel struct {
 	// {"default":"global","模型":"区域"}（按模型专用区域），与 new-api
 	// vertex 适配器 GetModelRegion 的口径一致。
 	VertexRegion string `gorm:"size:512;comment:冻结部署地区(区域名或JSON,仅Vertex分类)"`
+	// Proxy 是渠道外呼代理冻结值（提交级，可选）：随渠道 setting 的 proxy
+	// 键下发，站点侧按它给该渠道出网；空 = 不带（站点默认直连）。
+	Proxy string `gorm:"size:255;comment:冻结渠道外呼代理(空=不带)"`
 	models.Model
 	SupplyKeyId     int    `gorm:"index;comment:密钥ID"`
 	SiteId          int    `gorm:"index;comment:站点ID"`

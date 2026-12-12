@@ -180,6 +180,7 @@
         </el-form-item>
         <el-form-item :label="$t('nasub.site.formBaseUrl')" prop="baseUrl">
           <el-input v-model="form.baseUrl" clearable :placeholder="$t('nasub.site.baseUrlPh')" />
+          <div v-if="urlChanged" class="form-hint baseUrl-changed-hint">{{ $t('nasub.site.baseUrlChangedHint') }}</div>
         </el-form-item>
 
         <!-- 凭据区随平台类型切换；类型未变的编辑留空 = 保持原值 -->
@@ -297,8 +298,15 @@ watch(requiredModules, ms => {
   }
 })
 
-// 凭据可留空 = 编辑（平台类型建站选定不可切；模板 placeholder 与校验共用）
-const credOptional = computed(() => !!form.id)
+// 凭据可留空 = 编辑且地址没动（平台类型建站选定不可切；模板 placeholder
+// 与校验共用）。地址一改凭据即必填：后端规则「地址变更需同时填写新凭据」
+// （换地址=换部署，旧凭据未必在新地址有效；保存时会拿新地址探测验证），
+// 这里前置拦截，不让人吃了 toast 才知道。
+const originalBaseUrl = ref('')
+const urlChanged = computed(() =>
+  !!form.id && form.baseUrl.trim().replace(/\/+$/, '') !== originalBaseUrl.value
+)
+const credOptional = computed(() => !!form.id && !urlChanged.value)
 
 // 校验随编辑态变化
 const rules = computed<FormRules>(() => {
@@ -341,6 +349,7 @@ function openAdd() {
   form.modules = ['logRead', 'stateRead', 'board', 'catalog']
   form.name = ''
   form.baseUrl = ''
+  originalBaseUrl.value = ''
   form.token = ''
   form.username = ''
   form.password = ''
@@ -356,6 +365,7 @@ function openEdit(row: SiteItem) {
   form.modules = row.modules?.length ? [...row.modules] : ['logRead', 'stateRead', 'board', 'catalog']
   form.name = row.name
   form.baseUrl = row.baseUrl
+  originalBaseUrl.value = row.baseUrl
   form.token = ''
   form.username = ''
   form.password = ''

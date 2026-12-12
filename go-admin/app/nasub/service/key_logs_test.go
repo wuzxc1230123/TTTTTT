@@ -62,7 +62,6 @@ func TestContentHashIncludesStableLogIdentityFields(t *testing.T) {
 func TestKeyLogSyncRound(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
@@ -166,7 +165,6 @@ func TestKeyLogSyncRound(t *testing.T) {
 func TestKeyLogSyncBacklog(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
@@ -223,7 +221,6 @@ func TestKeyLogSyncBacklog(t *testing.T) {
 func TestKeyLogSyncKeepsDisabledSiteChannelsRunning(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	siteId := enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 	if _, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
@@ -256,7 +253,6 @@ func TestKeyLogSyncKeepsDisabledSiteChannelsRunning(t *testing.T) {
 func TestKeyLogsQuery(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5", "glm-4")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
@@ -323,7 +319,6 @@ func TestKeyLogsQuery(t *testing.T) {
 func TestKeyChannelsMaskedKeyAndSuccessRate(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
@@ -399,7 +394,6 @@ func TestKeyChannelsMaskedKeyAndSuccessRate(t *testing.T) {
 func streamSeed(t *testing.T, f *fakeChannelSite, keys, requestID string) (*KeyLogSync, *gorm.DB) {
 	t.Helper()
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 	if _, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{

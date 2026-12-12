@@ -85,8 +85,14 @@ type ChannelInput struct {
 	Setting string `json:"setting,omitempty"`
 	// Other 是渠道的杂项配置：vertex 分类上是部署地区（纯区域字符串或
 	// {"default":...,"模型":...} JSON，站点侧 GetModelRegion 解析）。
-	Other    string `json:"other,omitempty"`
-	Type     int    `json:"type"`
+	Other string `json:"other,omitempty"`
+	// ChannelType 是 nasub 渠道分类的 value（anthropic/openai/…）——平台
+	// 中立词汇，service 层填充；各平台 adapter 在建渠道入口把它翻译成自
+	// 家的原生渠道类型（newapi 是数字类型号，见 newapi 包的映射表）。
+	ChannelType string `json:"-"`
+	// Type 是 newapi 平台线上的数字渠道类型号：由 newapi adapter 查表填
+	// 充，service 层不填；不上报时 omitempty 掉。
+	Type     int    `json:"type,omitempty"`
 	Key      string `json:"key"`
 	Name     string `json:"name"`
 	BaseURL  string `json:"base_url"`

@@ -20,7 +20,6 @@ import (
 // upload3 造「三把密钥 × 一条启用规则」的标准素材，返回站点 id。
 func upload3(t *testing.T, db *gorm.DB, f *fakeChannelSite, split int) int {
 	t.Helper()
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5", "glm-4")
 	// 明细是白名单：两行都启用 = 两个模型都可推
 	siteId := enabledSiteWithRule(t, db, f.URL, "vip", split, []dto.SiteRuleModel{
@@ -188,7 +187,6 @@ func TestKeyPushCrossSubmissionBlockHeadConfig(t *testing.T) {
 func TestKeyPushSettingAndBaseURL(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	siteId := enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 	if _, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
@@ -213,8 +211,25 @@ func TestKeyPushSettingAndBaseURL(t *testing.T) {
 		t.Fatalf("other = %q, want empty for non-vertex types", creates[0].Channel.Other)
 	}
 
+	// 带代理的提交：setting 追加 proxy 键（socks5(h)/http(s) 皆此口径），
+	// 不带代理的提交照旧没有 proxy 键（站点默认直连）
+	if _, err := keysSvc(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
+		ChannelType: "anthropic", Models: []string{"claude-opus-4-5"}, Mode: models.SupplyKeyModeSingle,
+		Key: "sk-b", Tpm: 100000, Rpm: 60, Proxy: "socks5://u:p@10.0.0.1:1080", RequestID: "req-setting-proxy",
+	}); err != nil {
+		t.Fatalf("upload with proxy: %v", err)
+	}
+	resetSiteGuard()
+	keyPushSvc(db).Sweep(context.Background())
+	creates, _ = f.snapshot()
+	if len(creates) != 2 {
+		t.Fatalf("creates = %d, want 2", len(creates))
+	}
+	if creates[1].Channel.Setting != `{"tpm":100000,"rpm":60,"proxy":"socks5://u:p@10.0.0.1:1080"}` {
+		t.Fatalf("proxied setting = %q, want tpm+rpm+proxy", creates[1].Channel.Setting)
+	}
+
 	// Vertex 分类：部署地区随渠道 other 下发（复用同一站点，另加一条规则）
-	typeCode(t, db, ChannelValueVertexGemini, 24)
 	seedModelList(t, db, ChannelValueVertexGemini, "gemini-2.0-flash")
 	if err := siteSvc(db).AddRule(context.Background(), siteId, dto.SitePushRuleAddReq{
 		ChannelType: ChannelValueVertexGemini, GroupName: "default", Split: 1,
@@ -234,11 +249,11 @@ func TestKeyPushSettingAndBaseURL(t *testing.T) {
 	resetSiteGuard()
 	keyPushSvc(db).Sweep(context.Background())
 	creates, _ = f.snapshot()
-	if len(creates) != 2 {
-		t.Fatalf("creates = %d, want 2（anthropic + vertex 各一）", len(creates))
+	if len(creates) != 3 {
+		t.Fatalf("creates = %d, want 3（anthropic×2 + vertex）", len(creates))
 	}
-	if creates[1].Channel.Other != `{"default":"global"}` {
-		t.Fatalf("vertex other = %q, want frozen region json", creates[1].Channel.Other)
+	if creates[2].Channel.Other != `{"default":"global"}` {
+		t.Fatalf("vertex other = %q, want frozen region json", creates[2].Channel.Other)
 	}
 }
 
@@ -484,7 +499,7 @@ func TestKeyPushOfflineAfterCreate(t *testing.T) {
 	push := keyPushSvc(db)
 	push.nowf = func() int64 { return NOW }
 	resetSiteGuard()
-	push.pushChunk(context.Background(), client, siteId, 14, []models.SupplyKeyChannel{row},
+	push.pushChunk(context.Background(), client, siteId, []models.SupplyKeyChannel{row},
 		map[int]models.SupplyKey{keyRow.Id: keyRow}, box, "direct-claim")
 
 	if err := db.First(&row, "id = ?", subs[0].Id).Error; err != nil {

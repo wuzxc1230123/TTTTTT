@@ -360,7 +360,7 @@ func (c *Client) probePushWrite(ctx context.Context, groups []string) []ProbeRes
 		ids, err := c.CreateChannel(ctx, CreateRequest{
 			Mode: "single",
 			Channel: ChannelInput{
-				Type: 1, Key: "sk-" + probeChannelMark, Name: name,
+				ChannelType: "openai", Key: "sk-" + probeChannelMark, Name: name,
 				Models: probeChannelMark + "-model", Group: group, Status: 1,
 				Remark: "平台全接口探针的一次性探测渠道",
 				Extra:  Extra{Tag: probeChannelMark},

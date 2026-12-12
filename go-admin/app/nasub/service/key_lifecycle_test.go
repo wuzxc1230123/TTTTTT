@@ -64,7 +64,6 @@ func keySvcOf(db *gorm.DB) *Keys {
 func TestKeyFamilyScope(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 	seedFamily(t, db)
@@ -111,7 +110,6 @@ func TestKeyFamilyScope(t *testing.T) {
 func TestKeyLifecycleStatus(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
@@ -174,7 +172,6 @@ func TestKeyLifecycleStatus(t *testing.T) {
 func TestAdminChannelStatus(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 2, nil) // split=2：3 把聚 2 块
 
@@ -325,7 +322,6 @@ func TestAdminChannelStatus(t *testing.T) {
 func TestKeyStatusRollupAndRevive(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
@@ -386,7 +382,6 @@ func TestKeyStatusRollupAndRevive(t *testing.T) {
 func TestKeyChannelUsage(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 2, nil) // split=2：两把聚一块
 
@@ -449,7 +444,6 @@ func TestKeyStatusSyncPush(t *testing.T) {
 	f1 := newFakeChannelSite(t)
 	f2 := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f1.URL, "vip", 1, nil)
 	enabledSiteWithRule(t, db, f2.URL, "vip", 1, nil)
@@ -520,7 +514,6 @@ func TestKeyStatusSyncPush(t *testing.T) {
 func TestStatusDirtyCASKeepsNewerIntent(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
@@ -580,7 +573,6 @@ func TestStatusDirtyCASKeepsNewerIntent(t *testing.T) {
 func TestKeyLifecycleChangeKey(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 2, nil) // split=2：3 把聚 2 块
 
@@ -650,7 +642,6 @@ func TestKeyLifecycleChangeKey(t *testing.T) {
 func TestKeyLifecycleOffline(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
@@ -706,7 +697,6 @@ func TestKeyLifecycleOffline(t *testing.T) {
 func TestKeyStateReconcile(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
@@ -762,7 +752,6 @@ func TestKeyStateReconcile(t *testing.T) {
 func TestKeyTestRow(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
@@ -889,7 +878,6 @@ func TestSiteGuardTrip(t *testing.T) {
 func TestKeyRepushConfig(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
@@ -934,7 +922,6 @@ func TestKeyLifecycleRefusalKeepsIntent(t *testing.T) {
 	f := newFakeChannelSite(t)
 	f.refusePut = true
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
@@ -972,7 +959,6 @@ func TestKeyLifecycleRefusalKeepsIntent(t *testing.T) {
 func TestReconcileStatesClosesWithdrawnOnDeleted(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 
@@ -1009,7 +995,6 @@ func TestReconcileStatesClosesWithdrawnOnDeleted(t *testing.T) {
 func TestAdminKeysListAcrossOwners(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 	for _, u := range []adminmodels.SysUser{
@@ -1103,7 +1088,6 @@ func excludeFixture(t *testing.T, db *gorm.DB) {
 func TestKeyStatusExcludeWithSiblings(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 2, nil)
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
@@ -1150,7 +1134,6 @@ func TestKeyStatusExcludeWithSiblings(t *testing.T) {
 func TestKeyStatusRejoinAfterExclude(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 2, nil)
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
@@ -1200,7 +1183,6 @@ func TestKeyStatusRejoinAfterExclude(t *testing.T) {
 func TestChangeKeySkipsExcludedRows(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 2, nil)
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
@@ -1242,7 +1224,6 @@ func TestChangeKeySkipsExcludedRows(t *testing.T) {
 func TestEnableAfterRemovalRepends(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	siteId := enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
@@ -1290,7 +1271,6 @@ func TestEnableAfterRemovalRepends(t *testing.T) {
 func TestExcludeThenOfflineLastActiveRebuilds(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	siteId := enabledSiteWithRule(t, db, f.URL, "vip", 2, nil)
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{
@@ -1343,7 +1323,6 @@ func TestExcludeThenOfflineLastActiveRebuilds(t *testing.T) {
 func TestAdminChannelsList(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	siteId := enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 	for _, u := range []adminmodels.SysUser{{UserId: 21, Username: "alpha"}, {UserId: 22, Username: "beta"}} {
@@ -1515,7 +1494,6 @@ func TestAdminChannelsList(t *testing.T) {
 func TestKeyListScope(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := lifecycleDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	enabledSiteWithRule(t, db, f.URL, "vip", 1, nil)
 	seedFamily(t, db)
@@ -1568,7 +1546,6 @@ func TestKeyListScope(t *testing.T) {
 func TestReviveAfterPartialWithdrawRebuildsUnderFreshName(t *testing.T) {
 	f := newFakeChannelSite(t)
 	db := keysDB(t)
-	typeCode(t, db, "anthropic", 14)
 	seedModelList(t, db, "anthropic", "claude-opus-4-5")
 	siteId := enabledSiteWithRule(t, db, f.URL, "vip", 3, nil)
 	if _, err := keySvcOf(db).Create(context.Background(), 7, dto.SupplyKeyCreateReq{

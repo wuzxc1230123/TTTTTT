@@ -248,14 +248,6 @@ func (e *KeyPush) ProcessGroup(ctx context.Context, siteId, ruleId int) {
 		return
 	}
 
-	// Configuration failures cannot prove that a previous remote create failed.
-	var ct models.ChannelType
-	if err := e.Orm.WithContext(ctx).Where("value = ?", owned[0].ChannelType).
-		First(&ct).Error; err != nil || ct.TypeCode <= 0 {
-		e.pause(owned, "渠道分类未配置类型码", claimToken)
-		return
-	}
-
 	// 密钥解封：主表行一起取，标签作 tag、密文现场解——明文只活在本次推送。
 	keyIds := make([]int, 0, len(owned))
 	for i := range owned {
@@ -289,7 +281,7 @@ func (e *KeyPush) ProcessGroup(ctx context.Context, siteId, ruleId int) {
 		}
 	}
 	for _, chunk := range byBatch {
-		e.pushChunk(ctx, client, site.Id, ct.TypeCode, chunk, keyById, box, claimToken)
+		e.pushChunk(ctx, client, site.Id, chunk, keyById, box, claimToken)
 	}
 	owned = fresh
 	start := 0
@@ -298,7 +290,7 @@ func (e *KeyPush) ProcessGroup(ctx context.Context, siteId, ruleId int) {
 		if start+size > len(owned) {
 			break // 尾块不足阈值：攒着等
 		}
-		e.pushChunk(ctx, client, site.Id, ct.TypeCode, owned[start:start+size], keyById, box, claimToken)
+		e.pushChunk(ctx, client, site.Id, owned[start:start+size], keyById, box, claimToken)
 		start += size
 	}
 	if start < len(owned) {
@@ -306,10 +298,27 @@ func (e *KeyPush) ProcessGroup(ctx context.Context, siteId, ruleId int) {
 	}
 }
 
+// channelSettingJson 是渠道 setting 的冻结形态：tpm/rpm 恒带（0 = 不限，
+// 站点侧照 0 处理），proxy 仅在提交带了代理时出现（omitempty）。
+type channelSettingJson struct {
+	Tpm   int    `json:"tpm"`
+	Rpm   int    `json:"rpm"`
+	Proxy string `json:"proxy,omitempty"`
+}
+
+// marshalChannelSetting 出渠道 setting JSON：proxy 空时输出与历史
+// {"tpm":N,"rpm":M} 逐字节一致。
+func marshalChannelSetting(tpm, rpm int, proxy string) string {
+	raw, _ := json.Marshal(channelSettingJson{Tpm: tpm, Rpm: rpm, Proxy: proxy})
+	return string(raw)
+}
+
 // pushChunk 推一个块：一把（single）或 N 把（multi_to_single + random），
 // 结果推进块内全部行。解密失败的行单独记终态、退出本块——建渠道与后续
-// 收口都只带解密成功的行（valid），坏行不许被整块的 created 掩盖。
-func (e *KeyPush) pushChunk(ctx context.Context, client platform.SiteAPI, siteId int, typeCode int,
+// 收口都只带解密成功的行（valid），坏行不许被整块的 created 掩盖。渠道分
+// 类取块首冻结行（一个块内的行同规则同分类），平台原生的类型翻译在
+// adapter 的建渠道入口做。
+func (e *KeyPush) pushChunk(ctx context.Context, client platform.SiteAPI, siteId int,
 	chunk []models.SupplyKeyChannel, keyById map[int]models.SupplyKey, box *secret.Key, claimToken string) {
 	if err := e.renewPushClaim(ctx, chunk, claimToken); err != nil {
 		e.errorf("nasub key push renew claim: %s", err)
@@ -367,11 +376,14 @@ func (e *KeyPush) pushChunk(ctx context.Context, client platform.SiteAPI, siteId
 		e.failChunk(valid, "冻结的模型名单损坏", claimToken)
 		return
 	}
+	// Setting 是渠道的速率保护与出口代理（new-api 渠道级 setting）：tpm/rpm
+	// 恒带（0 = 不限），proxy 仅在提交带了代理时出现——站点侧对 proxy 键
+	// 严格校验，空串不上送。
 	creq := newapi.CreateRequest{
 		Mode: "single",
 		Channel: newapi.ChannelInput{
-			Type: typeCode, Key: keys[0],
-			Setting: fmt.Sprintf(`{"tpm":%d,"rpm":%d}`, chunk[0].Tpm, chunk[0].Rpm),
+			ChannelType: chunk[0].ChannelType, Key: keys[0],
+			Setting: marshalChannelSetting(chunk[0].Tpm, chunk[0].Rpm, chunk[0].Proxy),
 			Other:   chunk[0].VertexRegion,
 			Name:    chunk[0].ChannelName, BaseURL: chunk[0].BaseURL,
 			Models: strings.Join(modelNames, ","), Group: chunk[0].GroupName,

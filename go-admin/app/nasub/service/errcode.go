@@ -65,7 +65,6 @@ var ErrCodes = map[string]string{
 	"channeltype.value_dup":    "分类标识已存在",
 	"channeltype.name_need":    "请填写显示名（最多 64 个字符）",
 	"channeltype.not_found":    "渠道分类不存在或已删除",
-	"channeltype.typecode":     "类型码须为 0 或正整数（0 = 未配置）",
 
 	// ── 子供应商 ──
 	"subsupplier.name_need":    "请填写用户名（最多 32 个字符）",
@@ -91,7 +90,8 @@ var ErrCodes = map[string]string{
 
 	// ── 上传密钥 ──（分类停用/不存在沿用 site.rule_type_unknown 的同文案，
 	// 不重复注册——文案反查共享一个码）
-	"supplykey.type_code":        "该分类未配置类型码，无法推送，请联系管理员补全",
+	"supplykey.proxy_lines":      "代理行数须为 1 或与密钥行数一致",
+	"supplykey.proxy_len":        "代理地址过长",
 	"supplykey.label_invalid":    "标签须为 1–40 个字符且不含控制字符（留空则自动生成）",
 	"supplykey.key_need":         "请粘贴密钥",
 	"supplykey.key_too_big":      "密钥文本过大（上限 64KB）",

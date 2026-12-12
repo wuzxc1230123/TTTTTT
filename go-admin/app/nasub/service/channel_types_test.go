@@ -146,35 +146,6 @@ func TestChannelTypeLifecycle(t *testing.T) {
 	}
 }
 
-// 类型码：新建可带、修改可补；负数拒绝；view 回带。
-func TestChannelTypeCode(t *testing.T) {
-	db := channelTypeDB(t)
-	s := channelTypeSvc(db)
-	ctx := context.Background()
-
-	view, err := s.Add(ctx, dto.ChannelTypeControl{Value: "moonshot", Name: "Moonshot", TypeCode: 99}, 3)
-	if err != nil {
-		t.Fatalf("add with code: %v", err)
-	}
-	if view.TypeCode != 99 {
-		t.Fatalf("view code = %d, want 99", view.TypeCode)
-	}
-	if err := s.Update(ctx, view.Id, dto.ChannelTypeControl{Name: "月之暗面", TypeCode: 0}, 3); err != nil {
-		t.Fatalf("update clears code: %v", err)
-	}
-	var row models.ChannelType
-	if err := db.Where("id = ?", view.Id).First(&row).Error; err != nil {
-		t.Fatalf("load row: %v", err)
-	}
-	if row.TypeCode != 0 {
-		t.Fatalf("cleared code = %d, want 0（0 = 未配置是合法态）", row.TypeCode)
-	}
-	if err := s.Update(ctx, view.Id, dto.ChannelTypeControl{Name: "月之暗面", TypeCode: -1}, 3); err == nil ||
-		!strings.Contains(err.Error(), "类型码须为 0 或正整数") {
-		t.Fatalf("negative code: err = %v", err)
-	}
-}
-
 func containsString(list []string, v string) bool {
 	for _, s := range list {
 		if s == v {

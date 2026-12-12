@@ -32,8 +32,17 @@ func _1866000000000NasubMergeAwsbProxy(db *gorm.DB, version string) error {
 		if err := tx.Where("value = ?", "awsb").First(&target).Error; err != nil {
 			return fmt.Errorf("merge awsb_proxy: missing awsb: %w", err)
 		}
-		if legacy.TypeCode > 0 && legacy.TypeCode != target.TypeCode {
-			return fmt.Errorf("merge awsb_proxy: conflicting downstream type codes (%d / %d)", legacy.TypeCode, target.TypeCode)
+		// 类型码不在 models.ChannelType 上（2026-12-12 起模型已删字段，列由
+		// 1827 垫片维持到 1891 drop 为止，本迁移执行时列必然存在）——裸列读。
+		var legacyCode, targetCode int
+		if err := tx.Raw("SELECT type_code FROM nasub_channel_types WHERE value = ?", "awsb_proxy").Scan(&legacyCode).Error; err != nil {
+			return err
+		}
+		if err := tx.Raw("SELECT type_code FROM nasub_channel_types WHERE value = ?", "awsb").Scan(&targetCode).Error; err != nil {
+			return err
+		}
+		if legacyCode > 0 && legacyCode != targetCode {
+			return fmt.Errorf("merge awsb_proxy: conflicting downstream type codes (%d / %d)", legacyCode, targetCode)
 		}
 		for _, spec := range []struct{ table, identity string }{
 			{"nasub_type_models", "a.model = b.model"},

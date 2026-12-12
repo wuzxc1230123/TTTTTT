@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/big"
 	mrand "math/rand"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -79,7 +80,7 @@ func (e *Keys) UploadOptions(ctx context.Context, list *[]dto.SupplyKeyUploadOpt
 	out := make([]dto.SupplyKeyUploadOption, 0, len(views))
 	for _, v := range views {
 		out = append(out, dto.SupplyKeyUploadOption{
-			Value: v.Value, Name: v.Name, TypeCode: v.TypeCode,
+			Value: v.Value, Name: v.Name,
 			Groups: v.Groups, Models: v.Models,
 		})
 	}
@@ -87,11 +88,11 @@ func (e *Keys) UploadOptions(ctx context.Context, list *[]dto.SupplyKeyUploadOpt
 	return nil
 }
 
-// Create 受理一次上传：校验分类（启用 + 有类型码）→ 解析密钥 → 匹配启用
-// 站点规则 → 单事务落密钥主表与渠道子表 → 提交后尽力投递推送 kick。回执
-// 只说「排了哪些任务」，渠道在各站点陆续建成是 worker 的事。
+// Create 受理一次上传：校验分类（启用）→ 解析密钥 → 匹配启用站点规则 →
+// 单事务落密钥主表与渠道子表 → 提交后尽力投递推送 kick。回执只说「排了
+// 哪些任务」，渠道在各站点陆续建成是 worker 的事。
 func (e *Keys) Create(ctx context.Context, callerId int, req dto.SupplyKeyCreateReq) (*dto.SupplyKeyCreateResult, error) {
-	// ---- 1. 分类：启用目录 + 类型码 ----
+	// ---- 1. 分类：启用目录 ----
 	var ct models.ChannelType
 	if err := e.Orm.WithContext(ctx).Where("value = ?", strings.TrimSpace(req.ChannelType)).
 		First(&ct).Error; err != nil {
@@ -103,9 +104,6 @@ func (e *Keys) Create(ctx context.Context, callerId int, req dto.SupplyKeyCreate
 	}
 	if !ct.Enabled {
 		return nil, verrf("渠道分类不存在或已停用")
-	}
-	if ct.TypeCode <= 0 {
-		return nil, verrf("该分类未配置类型码，无法推送，请联系管理员补全")
 	}
 
 	// ---- 2. 标签：留空自动生成（PushName 口径）----
@@ -180,6 +178,41 @@ func (e *Keys) Create(ctx context.Context, callerId int, req dto.SupplyKeyCreate
 				return nil, verrf("部署地区配置过长")
 			}
 		}
+	}
+	// 渠道外呼代理：textarea 多行口径（对齐 tokenrio 上传页）——填 1 行 =
+	// 所有密钥共用；填多行 = 与密钥逐行对应（行数须与密钥一致）；留空 =
+	// 全部不带（站点默认直连）。每行是 http(s):// 或 socks5(h)://host[:port]
+	// （可含账号密码）——站点侧对 setting.proxy 严格校验，这里同口径先拦
+	// （行格式文案与站点页同串，错误码反查共享 site.proxy_invalid）。
+	proxyLines := make([]string, 0, len(keys))
+	for _, line := range strings.Split(req.Proxy, "\n") {
+		if line = strings.TrimSpace(line); line == "" {
+			continue
+		}
+		u, perr := url.Parse(line)
+		if perr != nil || u.Host == "" ||
+			(u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h") {
+			return nil, verrf("代理地址须为 http(s):// 或 socks5(h)://host[:port]（可含账号密码）")
+		}
+		if len(line) > models.SupplyKeyProxyMax {
+			return nil, verrf("代理地址过长")
+		}
+		proxyLines = append(proxyLines, line)
+	}
+	switch {
+	case len(proxyLines) == 0 || len(proxyLines) == 1:
+	case len(proxyLines) == len(keys):
+	default:
+		return nil, verrf("代理行数须为 1 或与密钥行数一致")
+	}
+	proxyFor := func(i int) string {
+		if len(proxyLines) == 1 {
+			return proxyLines[0]
+		}
+		if len(proxyLines) == len(keys) {
+			return proxyLines[i]
+		}
+		return ""
 	}
 	if len(matches) > 0 && len(req.Models) == 0 {
 		return nil, verrf("请至少选择一个模型")
@@ -282,7 +315,8 @@ func (e *Keys) Create(ctx context.Context, callerId int, req dto.SupplyKeyCreate
 				OwnerUserId: callerId, Label: tag, ChannelType: ct.Value,
 				Remark: strings.TrimSpace(req.Remark), Tpm: req.Tpm, Rpm: req.Rpm,
 				Models: string(selectedJSON), BaseURL: keys[i].BaseURL, VertexRegion: region,
-				Mode: req.Mode, GroupName: req.Group,
+				Proxy: proxyFor(i),
+				Mode:  req.Mode, GroupName: req.Group,
 				DiscountGroupId: routing.DiscountGroupId, Priority: routing.Priority, Weight: routing.Weight,
 				KeySealed: box.Seal("supply_key", []byte(keys[i].Key)),
 				SubmitId:  submitId, LineNo: i, Status: models.SupplyKeyStatusOn,
@@ -302,6 +336,7 @@ func (e *Keys) Create(ctx context.Context, callerId int, req dto.SupplyKeyCreate
 					Split: m.split, State: models.SupplyKeyChannelPending,
 					Tpm: req.Tpm, Rpm: req.Rpm, BaseURL: keys[i].BaseURL,
 					VertexRegion:  region,
+					Proxy:         proxyFor(i),
 					ChannelName:   PushName(label),
 					Remark:        fmt.Sprintf("portal:u%d:%s", callerId, randHex(8)),
 					NextAttemptAt: time.Now().Unix(),

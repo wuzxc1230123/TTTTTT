@@ -8,13 +8,11 @@
 import request from '@/utils/request'
 import type { ApiResponse, PageResult } from '@/types/api'
 
-/** 上号选项：一个接得了单的分类（启用站点 × 启用规则 × 有可推模型 × 有
- * 类型码）。groups/models 是命中并集（分组胶囊与模型范围的候选源）；typeCode
- * 给前端出该分类的密钥模板口径（占位/格式/校验）。 */
+/** 上号选项：一个接得了单的分类（启用站点 × 启用规则 × 有可推模型）。
+ * groups/models 是命中并集（分组胶囊与模型范围的候选源）。 */
 export interface SupplyKeyUploadOption {
   value: string
   name: string
-  typeCode: number
   groups?: string[]
   models?: string[]
 }
@@ -33,7 +31,6 @@ export interface ChannelTypeCatalogItem {
   name: string
   sort: number
   enabled: boolean
-  typeCode: number
 }
 
 /** 全量分类目录（工作台「密钥管理」页分类筛选候选）：启用 + 停用全出，

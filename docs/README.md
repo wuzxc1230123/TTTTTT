@@ -14,7 +14,7 @@
 | 动站点推送、日志同步、对账 | [07-站点对接](07-站点对接.md) |
 | 改前端页面、表格、表单 | [08-前端指南](08-前端指南.md) |
 | 写测试、跑测试、排查假红 | [09-测试与验证](09-测试与验证.md) |
-| 部署 | [installation/本地Docker](installation/本地Docker.md)、[installation/BT](installation/BT.md) |
+| 部署 | [installation/发布流程](installation/发布流程.md)（日常发布照这份）、[installation/本地Docker](installation/本地Docker.md)、[installation/BT](installation/BT.md) |
 
 ## 文档总目录
 
@@ -29,6 +29,7 @@
 9. [测试与验证](09-测试与验证.md) — 测试基建、假红基线、联调手法
 10. [本地 Docker 部署](installation/本地Docker.md)
 11. [宝塔云服务器部署](installation/BT.md)
+12. [完整发布流程](installation/发布流程.md) — 本地打包→上传→部署→验证→回滚端到端手册（日常发布照这份走）
 
 ## 约定
 

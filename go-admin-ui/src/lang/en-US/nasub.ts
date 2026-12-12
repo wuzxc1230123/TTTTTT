@@ -36,7 +36,6 @@ export default {
     editTitle: 'Edit type',
     colValue: 'Identifier',
     colName: 'Display name',
-    colNewApiType: 'new-api type code',
     colStatus: 'Status',
     formValue: 'Identifier',
     valuePh: 'lower-case leading, e.g. deepseek',
@@ -44,9 +43,6 @@ export default {
     valueLocked: 'The identifier is locked after creation.',
     formName: 'Display name',
     namePh: 'e.g. DeepSeek',
-    formNewApiType: 'new-api type code',
-    typeCodeHint: 'The numeric channel type of new-api: key uploads use it to create channels. 0 = unset; types without a code cannot receive uploads.',
-    typeCodeMissing: 'Unset',
     saveOk: 'Saved',
     enableOk: 'Enabled',
     disableOk: 'Disabled',
@@ -99,7 +95,9 @@ export default {
       azure_claude: "Claude models on Azure.\nKey format: Resource{'|'}ApiKey{'|'}ApiVersion (Resource is the Azure resource name);\nthe address https://{'{resource}'}.services.ai.azure.com/anthropic is assembled automatically.",
       vertexai: 'Gemini models.\nFor multiple service accounts use "Upload files" (one file per key);\nwhen pasting, minify each service account to one line, one per line (must contain project_id / private_key / client_email);\npure Vertex API keys also work (one per line).\nNo Base URL needed.',
       vertexai_claude: 'For Claude models on Vertex AI.\nUpload one JSON file per credential (multiple files in batch mode);\nwhen pasting, enter one compact JSON object per line with project_id, private_key and client_email;\nfor API keys, switch to API Key and enter one AIza… key per line.\nNo Base URL is needed.',
-      openrouter: 'OpenRouter key: one string starting with sk-or-v1-.'
+      openrouter: 'OpenRouter key: one string starting with sk-or-v1-.',
+      openrouter_claude: 'Claude models on OpenRouter (catalog slugs carry the anthropic/ prefix).\nJust paste an OpenRouter key: one string starting with sk-or-v1-.\nNo Base URL needed.',
+      openrouter_gemini: 'Gemini models on OpenRouter (catalog slugs carry the google/ prefix).\nJust paste an OpenRouter key: one string starting with sk-or-v1-.\nNo Base URL needed.'
     },
     categorySubtitles: {
       anthropic: 'Official Claude',
@@ -111,7 +109,9 @@ export default {
       azure_claude: 'Azure Claude',
       vertexai: 'Vertex AI · Gemini',
       vertexai_claude: 'Vertex AI · Claude',
-      openrouter: 'Aggregated API'
+      openrouter: 'Aggregated API',
+      openrouter_claude: 'Aggregated API · Claude',
+      openrouter_gemini: 'Aggregated API · Gemini'
     },
     rate: 'Rate limits',
     rateUnlimited: 'Unlimited',
@@ -119,6 +119,12 @@ export default {
     label: 'Label',
     labelPh: 'Enter a label',
     labelHint: 'Up to 40 characters. Leave blank to generate a label. Keys in the same submission share a label you can use to find their channels.',
+    proxy: 'Proxy (optional, SOCKS5/HTTP)',
+    proxyPh: "socks5://user:pass{'@'}host:port (1 line = shared by all)\nor one per line, matching the keys line by line",
+    proxyPhSingle: "socks5://user:pass{'@'}host:port",
+    proxyHint: 'Optional. When set, the channel for this key dials out through this proxy (credentials allowed); leave blank for the site default direct connection.',
+    proxyHintBatch: 'One line = one proxy shared by all keys; multiple lines = mapped to the keys line by line (line count must match). Credentials allowed; leave blank for the site default direct connection.',
+    proxyBatch: 'Proxy SOCKS5/HTTP (1 line = shared by all keys; multiple lines = mapped line by line)',
     category: 'Channel type',
     categoryEmpty: 'No uploadable channel types yet (an enabled site, an enabled push rule, and enabled models are all required). Contact an administrator.',
     categoryNeed: 'Pick a channel type first',
@@ -452,6 +458,7 @@ export default {
     passwordKeepPh: 'Leave empty to keep the current password',
     formHint: 'Saving probes the site live to verify the credentials; login sites sign in once and the token is reused afterwards, never re-applied.',
     editCredHint: 'Leave credentials empty to keep them; changing the base URL requires re-entering them.',
+    baseUrlChangedHint: 'Address changed: re-enter the credentials — the save probes the new address with them.',
     rules: {
       nameRequired: 'Enter a site name',
       nameMax: 'Site name is limited to 64 characters',

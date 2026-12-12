@@ -36,7 +36,6 @@ export default {
     editTitle: '编辑分类',
     colValue: '分类标识',
     colName: '显示名',
-    colNewApiType: 'new-api 类型码',
     colStatus: '状态',
     formValue: '分类标识',
     valuePh: '小写字母开头，如 deepseek',
@@ -44,9 +43,6 @@ export default {
     valueLocked: '分类标识创建后锁定不可修改。',
     formName: '显示名',
     namePh: '如 DeepSeek',
-    formNewApiType: 'new-api 类型码',
-    typeCodeHint: 'new-api 的数字渠道类型号：上传密钥推送建渠道取它。0 = 未配置，未配置的分类不可上传。',
-    typeCodeMissing: '未配置',
     saveOk: '已保存',
     enableOk: '已启用',
     disableOk: '已停用',
@@ -97,7 +93,9 @@ export default {
       azure_claude: "Azure 上的 Claude 模型。\nKey 格式：Resource{'|'}ApiKey{'|'}ApiVersion（Resource 为 Azure 资源名），\n系统自动拼接地址 https://{'{resource}'}.services.ai.azure.com/anthropic。",
       vertexai: '走 Gemini 模型。\n多个服务账号用「上传文件」一次多选导入（每个文件一把）；\n粘贴文本则每个服务账号压成一行、一行一个（须含 project_id / private_key / client_email）；\n也支持纯 Vertex API Key（一行一个）。\n无需 Base URL。',
       vertexai_claude: '用于 Vertex AI 上的 Claude 模型。\n上传文件时每个 JSON 文件是一把密钥，批量模式支持多选；\n粘贴时每行填写一个单行 JSON，须含 project_id、private_key 和 client_email；\n也可切换到 API Key 格式，每行填一个 AIza… 密钥。\n无需 Base URL。',
-      openrouter: 'OpenRouter 密钥：以 sk-or-v1- 开头的一整串。'
+      openrouter: 'OpenRouter 密钥：以 sk-or-v1- 开头的一整串。',
+      openrouter_claude: 'OpenRouter 上的 Claude 模型（名单为 anthropic/ 前缀 slug）。\n只需填写 OpenRouter 密钥：以 sk-or-v1- 开头的一整串。\n无需 Base URL。',
+      openrouter_gemini: 'OpenRouter 上的 Gemini 模型（名单为 google/ 前缀 slug）。\n只需填写 OpenRouter 密钥：以 sk-or-v1- 开头的一整串。\n无需 Base URL。'
     },
     categorySubtitles: {
       anthropic: 'Claude 官方',
@@ -109,7 +107,9 @@ export default {
       azure_claude: 'Azure Claude',
       vertexai: 'Vertex AI · Gemini',
       vertexai_claude: 'Vertex AI · Claude',
-      openrouter: '聚合 API'
+      openrouter: '聚合 API',
+      openrouter_claude: '聚合 API · Claude',
+      openrouter_gemini: '聚合 API · Gemini'
     },
     rate: '速率限制',
     rateUnlimited: '不限',
@@ -117,6 +117,14 @@ export default {
     label: '标签',
     labelPh: '输入标签',
     labelHint: '最多 40 个字符。留空时自动生成。同一次提交的密钥共用一个标签，可在站点侧按标签查找渠道。',
+    proxy: '代理（可选，SOCKS5/HTTP）',
+    // @ 是 vue-i18n 链接消息语法前缀，须按字面量转义 {'@'}（同 awsb 提示的 {'|'} 口径），
+    // 否则 $t 在插槽内抛错、代理表单项整棵子树静默失败
+    proxyPh: "socks5://user:pass{'@'}host:port（1 行 = 全部共用）\n或一行一个，与上面的密钥按行对应",
+    proxyPhSingle: "socks5://user:pass{'@'}host:port",
+    proxyHint: '可选。填了则这把密钥的渠道走此代理出网（可含账号密码），留空 = 站点默认直连。',
+    proxyHintBatch: '填 1 行 = 所有 key 共用一个代理；填多行 = 与密钥逐行对应（行数须与密钥一致）。可含账号密码，留空 = 站点默认直连。',
+    proxyBatch: '代理 SOCKS5/HTTP（填 1 行=所有 key 共用；填多行=与密钥逐行对应）',
     category: '渠道分类',
     categoryEmpty: '还没有可上传的渠道分类（需启用站点、启用推送规则且有启用的模型），请联系管理员。',
     categoryNeed: '请先选择渠道分类',
@@ -450,6 +458,7 @@ export default {
     passwordKeepPh: '留空保持原密码',
     formHint: '保存时会现场连接站点验证凭据；账号密码站点登录一次后自动复用令牌，不重复申请。',
     editCredHint: '凭据留空保持原值；修改站点地址时需同时填写新凭据。',
+    baseUrlChangedHint: '地址已变更：须同时重填凭据，保存时会用新地址 + 新凭据做连通探测。',
     rules: {
       nameRequired: '请填写站点名称',
       nameMax: '站点名称最多 64 个字符',
